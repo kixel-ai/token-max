@@ -2,7 +2,7 @@
 
 ## Goal
 
-On a destination of another platform, `--ssh` runs a binary there only when it is this build, matched by its wire fingerprint (`wire::build()`) rather than its version, and otherwise fails with the command to fix it, never `token-max there did not start an SSH audit (exit 2)`.
+On a destination of another platform, `--ssh` runs a binary there only when it is this build, matched by a fingerprint of its analyzer rather than its version, and otherwise fails with the command to fix it, never `token-max there did not start an SSH audit (exit 2)`.
 
 Non-goal: the 0.1.0 release, which [release 0.1](/quest/m1/release-0.1.md) owns.
 
@@ -14,8 +14,9 @@ Why: `RUN` in `src/ssh.rs` picks a cross-platform stand-in by version: the cache
 
 Agent's choices, for the implementer to revisit:
 
-- Give `--ssh-scan` builds a way to report their fingerprint before any scan, such as a hidden `--ssh-build` printing `wire::build()`. Have `RUN` take the coordinator's fingerprint and try the cached release, then each installed `token-max`, running the first whose fingerprint matches. A binary too old to answer is skipped, as a wrong one is.
-- When none matches, keep the 2026-11-08 decision's behavior: download this version's release when this build is that release, else fail with `BUILD`'s command, now naming each candidate it skipped and its fingerprint.
+- Select by a platform-independent fingerprint of the analyzer: every source file and `Cargo.lock`, hashed at build time as `build.rs` hashes the wire files today. The wire fingerprint covers only what crosses the stream, so [kixel-ai/token-max#302](https://github.com/kixel-ai/token-max/pull/302) changed replays under an unchanged one. Keep `wire::IDENTITY` for the stream's compatibility check.
+- Give `--ssh-scan` builds a way to report that fingerprint before any scan, such as a hidden `--ssh-build`. Have `RUN` take the coordinator's and try the cached release, then each installed `token-max`, running the first that matches. A binary too old to answer is skipped, as a wrong one is.
+- When none matches, keep the 2026-11-08 decision's behavior: download this version's release when this build is that release, else fail with a runnable install command pinned to this build's source revision, embedded at build time (the git commit, or the flake's `self.rev` under Nix), in place of `BUILD`'s `<commit>` placeholder, naming each candidate it skipped. A build with no clean revision says so and names no command that would install another build.
 - Keep the header check as the last guard, and turn an exit before the header from a stand-in into the same error rather than the generic one.
 
-Tests: a cached release of this version with another fingerprint is skipped for an installed build that matches; a binary that cannot report its fingerprint is skipped; no match fails with `BUILD`'s command and the skipped candidates; a release build still downloads and runs its release.
+Tests: a cached release of this version with another fingerprint is skipped for an installed build that matches; a binary that cannot report its fingerprint is skipped; two builds with the same wire fingerprint but different analyzer sources do not match; no match fails with a command naming this build's revision and the skipped candidates; a release build still downloads and runs its release.

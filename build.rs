@@ -63,7 +63,7 @@ fn main() {
 
 /// The commit whose files are exactly this build's inputs, or none: a modified or untracked
 /// input, a tree that is not a git checkout, or git missing or failing all leave none, and
-/// never fail the build. A build without git, such as Nix's, names its commit in
+/// never fail the build. A packaged crate names the commit Cargo recorded, unless it was dirty. A build without git, such as Nix's, names its commit in
 /// `TOKEN_MAX_REVISION`, which may be empty when it has none.
 fn revision(root: &Path) -> Option<String> {
     println!("cargo:rerun-if-env-changed=TOKEN_MAX_REVISION");
@@ -74,6 +74,16 @@ fn revision(root: &Path) -> Option<String> {
             "TOKEN_MAX_REVISION must be a 40-digit lowercase hex commit, or empty"
         );
         return Some(given).filter(|given| !given.is_empty());
+    }
+    // A packaged crate has no git, but Cargo recorded the commit it was packaged from, which
+    // is this build's unless that tree was modified.
+    if let Ok(info) = std::fs::read_to_string(root.join(".cargo_vcs_info.json")) {
+        let compact: String = info.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains(r#""dirty":true"#) {
+            return None;
+        }
+        let (_, rest) = compact.split_once(r#""sha1":""#)?;
+        return rest.get(..40).filter(|sha| commit(sha)).map(String::from);
     }
     let git = |args: &[&str]| -> Option<String> {
         let output = Command::new("git")

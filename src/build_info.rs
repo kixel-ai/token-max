@@ -9,7 +9,7 @@
 pub const ANALYZER: &str = env!("TOKEN_MAX_ANALYZER");
 
 /// The git commit this build's inputs are exactly, or none when its tree was modified, had no
-/// git, or git failed. Under Nix the flake's `self.rev` stands in for git.
+/// git or commit record, or git failed. Under Nix the flake's `self.rev` stands in for git.
 pub const REVISION: Option<&str> = if env!("TOKEN_MAX_BUILD_REVISION").is_empty() {
     None
 } else {

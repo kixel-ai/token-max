@@ -1315,20 +1315,21 @@ the destination's `sh` to run `token-max doctor --ssh-scan`, or
 `token-max sessions --ssh-scan` for session lines or `token-max audit --ssh-scan`
 for an audit, with this build on Linux or
 macOS, x86_64 or arm64. The script first prints one short line:
-`run` before it execs the binary it found, or `copy`, `download <target>` or
-`none` when it found none, after a `skipped <build> <path>` line for each
-binary on another platform's destination that did not match. Then a second `ssh` streams this binary to the cache
-there, or downloads and unpacks this version's release archive there;
-either checks the binary runs before an
-atomic rename into the cache, and a third `ssh` runs the audit. The cache
-names a copy by the first 16 hex digits of its SHA-256 and a release by
-version and target. On the coordinator's platform only its copy runs; on
-another, the script runs this version's cached release, else the first
-installed `token-max`, whose `--ssh-build` prints this build's analyzer
-fingerprint (the sources, manifest and lockfile, not the version), skipping
-each that prints another or nothing. With none, it downloads the release
-unless one is cached, and then fails naming what it skipped and the
-`cargo install` command for this build's commit, which the person runs there.
+`run` before it execs the binary it found, or `copy`, `musl`, `download <target>`
+or `none` when it found none, after a `skipped <build> <path>` line for each
+stand-in that did not match. Separate `ssh` calls stream a copy of this
+binary or download this version's release archive, then run the audit.
+Provisioning checks that the binary runs before an atomic rename into the
+cache. The cache names a copy by the first 16 hex digits of its SHA-256 and
+a release by version and target. On the coordinator's platform the exact
+copy takes precedence. Linux can reuse a matching cached musl release or
+download it if a newly uploaded or cached copy fails to run. On another
+platform the script checks this version's cached release, then installed
+binaries, and requests a download when neither a matching binary nor a
+cached release is available. All stand-ins must print this
+build's analyzer fingerprint with `--ssh-build`. The fingerprint covers the
+sources, manifest and lockfile. When there is no match, the error names the
+skipped candidates and gives a way to use this build.
 The stream's header still rejects one of another build. The destination's own discovery, frozen
 snapshots, readers, exposure extraction and checks produce the same report a
 local run there would, priced from the catalog the coordinator sends and dated

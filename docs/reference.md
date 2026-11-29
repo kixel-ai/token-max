@@ -1746,22 +1746,29 @@ earlier questions are asked stops the run before the next question.
 Each run first asks the destination its OS and architecture, over the
 connection that then runs the audit:
 
-- **On this host's platform**, it runs a copy of this exact binary. Without
-  one, token-max copies itself there over SSH, checked by its SHA-256. An
-  installed token-max is not used, since every build after a release reports
-  that release's version.
+- **On this host's platform**, it prefers a copy of this exact binary.
+  Linux can reuse this version's cached static musl release if the copy
+  is absent or fails to start and the release's analyzer fingerprint matches.
+  Without a usable cached binary, token-max copies itself there over SSH and
+  checks its SHA-256, or skips the upload if a cached copy already failed to
+  start. If the copy fails to run on Linux, for example because the
+  destination has an older glibc or uses musl, the destination downloads
+  this version's static musl release and checks its analyzer fingerprint
+  before using it. If the release is unavailable or incompatible, the error
+  names the static target to run on this host.
 - **On another platform**, a binary there runs only when it is this build,
   which `token-max --ssh-build` tells by a fingerprint of the analyzer: every
   source file, the manifest and `Cargo.lock`, the same for a crates.io build
   and a checkout of one commit, and not the version, which every build after a
   release shares. It asks this version's cached release, then each installed
-  `token-max` on the non-interactive `PATH`, in `$XDG_BIN_HOME`,
+  `token-max` on the non-interactive `PATH`, in `$CRABX_INSTALL_DIR` if set
+  in that shell, in `$XDG_BIN_HOME`,
   `$XDG_DATA_HOME/../bin` and `~/.local/bin` (where crabx's installers and
   0.0.1's put it), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
   the first that matches. One that answers another fingerprint or none, such
   as a release before `--ssh-build`, is skipped. With no match and no release
-  cached there, the destination downloads this version's release from GitHub,
-  which needs `curl`, `tar` and `gzip` there, and runs it if it is this build.
+  cached there, the destination downloads this version's release from GitHub
+  and runs it if it is this build.
   Otherwise the run fails naming each
   binary it skipped and the build each reported, with the command that
   installs this build there: `cargo install --locked --git ... --rev <commit>`,
@@ -1770,12 +1777,13 @@ connection that then runs the audit:
   and run `cargo install --locked --path .` from its root. A build from a
   modified tree, or without git, has no commit to name and says so.
 
+Release downloads require `curl` and `tar` with gzip support on the destination.
+
 Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
 `$XDG_CACHE_HOME`): a copy named by its digest, a release by version and
 target. Later runs reuse them, and each new one replaces the binaries cached
 there before it. Either step checks that the binary runs there before caching
-it. A copy linked against this host's libraries fails with a statically
-linked build to run here instead, such as `run.sh`'s.
+it.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

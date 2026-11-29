@@ -156,10 +156,8 @@ pub(crate) enum Effect {
         component: Option<Box<Component>>,
         at: Millis,
     },
-    Describe(Text, Option<String>),
-    InstructionSize(Text, Option<crate::model::InstructionSize>),
-    SkillPath(Text, Option<String>),
-    Members(Text, Vec<String>),
+    /// A component field set to a value.
+    Set(Text, Field),
     Invocation {
         invocation: Box<Invocation>,
         copy: (Text, Profiles),
@@ -180,6 +178,15 @@ pub(crate) enum Effect {
     ),
     TurnAlias(String, String),
     Shape(String, Arc<Shape>),
+}
+
+/// A component field an [`Effect::Set`] sets.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) enum Field {
+    Description(Option<String>),
+    InstructionSize(Option<crate::model::InstructionSize>),
+    SkillPath(Option<String>),
+    Members(Vec<String>),
 }
 
 /// What a transcript read from what earlier transcripts left, by key, with what it found:
@@ -210,8 +217,10 @@ pub struct ExposureReader {
     held_snapshot: Option<Arc<[(Text, i64, bool)]>>,
     // Tools the harness provides for the whole session, which a full world state does not replace.
     provided: HashSet<Text>,
-    // Each component revision this transcript placed: its key and category.
-    placed: HashMap<Text, (Id, Category)>,
+    // Each component revision this transcript placed: its key, category and earliest time.
+    placed: HashMap<Text, (Id, Category, Millis)>,
+    // Each component field this transcript set, as last set.
+    fields: HashMap<(Text, std::mem::Discriminant<Field>), Field>,
     // This transcript's API request views by reference.
     refs: HashMap<String, Arc<ExposureView>>,
     file: Option<File>,
@@ -548,6 +557,7 @@ impl ExposureReader {
             held_snapshot: None,
             provided: HashSet::default(),
             placed: HashMap::default(),
+            fields: HashMap::default(),
             refs: HashMap::default(),
             file: None,
             active: IndexMap::default(),
@@ -808,6 +818,15 @@ impl ExposureReader {
             .clone()
     }
 
+    /// Set a component's field, unless this transcript already set it to the same value.
+    fn set(&mut self, id: Text, field: Field) {
+        let slot = (id.clone(), std::mem::discriminant(&field));
+        if self.fields.get(&slot) != Some(&field) {
+            self.fields.insert(slot, field.clone());
+            self.effects.push(Effect::Set(id, field));
+        }
+    }
+
     /// The shape recorded under `hash`, in this transcript or an earlier one.
     fn shape(&mut self, hash: String, shared: &ExposureCollector) -> Option<Arc<Shape>> {
         if let Some(shape) = self.shapes.get(&hash) {
@@ -1010,7 +1029,7 @@ impl ExposureReader {
                         };
                         members.push(self.component(new, Content::Text(entry), at).to_string());
                     }
-                    self.effects.push(Effect::Members(aggregate, members));
+                    self.set(aggregate, Field::Members(members));
                 }
                 for (name, text) in &context.namespaces {
                     self.component(
@@ -1096,6 +1115,7 @@ impl ExposureReader {
 
     fn switch(&mut self, snapshot: &Snapshot) {
         self.placed.clear();
+        self.fields.clear();
         self.refs.clear();
         self.turn_aliases.clear();
         self.shapes.clear();
@@ -1221,21 +1241,24 @@ impl ExposureReader {
         };
         let description = content.description(new.category);
         let id = self.place(new, &key, &revision, &size, at);
-        self.effects
-            .push(Effect::InstructionSize(id.clone(), instruction_size));
-        self.effects.push(Effect::Describe(id.clone(), description));
+        self.set(id.clone(), Field::InstructionSize(instruction_size));
+        self.set(id.clone(), Field::Description(description));
         id
     }
 
     fn place(&mut self, new: New<'_>, key: &Text, revision: &str, size: &Size, at: Millis) -> Text {
-        let revision = match self.placed.get_key_value(revision) {
-            Some((id, _)) => {
-                let id = id.clone();
-                self.effects.push(Effect::Place {
-                    revision: id.clone(),
-                    component: None,
-                    at,
-                });
+        let placed = self.placed.get_key_value(revision);
+        let revision = match placed.map(|(id, &(_, _, first))| (id.clone(), first)) {
+            Some((id, first)) => {
+                // Only an earlier time changes when it was first seen.
+                if at < first {
+                    self.placed.get_mut(&id).expect("placed").2 = at;
+                    self.effects.push(Effect::Place {
+                        revision: id.clone(),
+                        component: None,
+                        at,
+                    });
+                }
                 id
             }
             None => {
@@ -1283,7 +1306,7 @@ impl ExposureReader {
                     }),
                 };
                 self.placed
-                    .insert(revision.clone(), (component.key.clone(), category));
+                    .insert(revision.clone(), (component.key.clone(), category, at));
                 self.effects.push(Effect::Place {
                     revision: revision.clone(),
                     component: Some(Box::new(component)),
@@ -1320,8 +1343,7 @@ impl ExposureReader {
             targets: None,
         };
         let id = self.place(new, &placed.key, &placed.revision, &placed.size, at);
-        self.effects
-            .push(Effect::Describe(id.clone(), placed.description.clone()));
+        self.set(id.clone(), Field::Description(placed.description.clone()));
         id
     }
 
@@ -1391,17 +1413,15 @@ impl ExposureReader {
                 let size = Content::Text(span).measure();
                 let revision = identity(&format!("{key}:{}", size.fingerprint));
                 let member = self.place(new, &key, &revision, &size, at);
-                self.effects.push(Effect::SkillPath(member.clone(), path));
+                self.set(member.clone(), Field::SkillPath(path));
                 member
             } else {
                 self.component(new, Content::Text(span), at)
             };
-            self.effects
-                .push(Effect::Describe(member.clone(), description));
+            self.set(member.clone(), Field::Description(description));
             members.push(member.to_string());
         }
-        self.effects
-            .push(Effect::Members(aggregate.clone(), members));
+        self.set(aggregate.clone(), Field::Members(members));
         aggregate
     }
 
@@ -1614,8 +1634,7 @@ impl ExposureReader {
                 };
                 let id = self.component(New::active(category, name, provenance), content, at);
                 if field == "tools" {
-                    self.effects
-                        .push(Effect::Describe(id, crate::descriptions::sentence(body)));
+                    self.set(id, Field::Description(crate::descriptions::sentence(body)));
                 }
             }
         }
@@ -1786,7 +1805,7 @@ impl ExposureReader {
                     let same = self.surfaced.get(&reference).cloned().ok_or_else(|| {
                         ScanError::new("unresolved surfaced definition reference")
                     })?;
-                    let (key, category) = self
+                    let (key, category, _) = self
                         .placed
                         .get(&same)
                         .expect("a surfaced definition is placed in its transcript");
@@ -2619,10 +2638,15 @@ impl ExposureCollector {
                     self.components.insert(revision, component);
                 }
             },
-            Effect::Describe(id, description) => self.components[&*id].description = description,
-            Effect::InstructionSize(id, size) => self.components[&*id].instruction_size = size,
-            Effect::SkillPath(id, path) => self.components[&*id].skill_path = path,
-            Effect::Members(id, members) => self.components[&*id].members = members,
+            Effect::Set(id, field) => {
+                let component = &mut self.components[&*id];
+                match field {
+                    Field::Description(description) => component.description = description,
+                    Field::InstructionSize(size) => component.instruction_size = size,
+                    Field::SkillPath(path) => component.skill_path = path,
+                    Field::Members(members) => component.members = members,
+                }
+            }
             Effect::Invocation {
                 invocation,
                 copy: (session, profiles),

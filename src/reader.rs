@@ -830,6 +830,8 @@ fn set(slot: &mut Option<Text>, value: Option<&str>) {
 /// Per-file reading state.
 struct FileState {
     context: Context,
+    /// The last native session ids read for T3, and the session they were read in.
+    native: Option<(String, Option<String>)>,
     subagent: bool,
     /// The raw Claude session ID that `context.session` was derived from.
     session_raw: Option<String>,
@@ -904,6 +906,7 @@ impl FileState {
             spawn: (subagent && snapshot.harness == Harness::Claude)
                 .then(|| Spawn::read(&snapshot.file)),
             subagent,
+            native: None,
             earlier_model: None,
             session_raw: None,
             previous_total: None,
@@ -1656,7 +1659,8 @@ impl Normalizer {
             names: Names::of(raw, snapshot.harness),
         }));
         if self.t3
-            && let Some(native) = Native::of(raw, snapshot.harness, &file.context.session)
+            && let Some(mut native) = Native::of(raw, snapshot.harness, &file.context.session)
+            && !native.repeats(&mut file.native)
         {
             self.effects.push(Effect::Native(native));
         }
@@ -1795,6 +1799,7 @@ impl Normalizer {
                 "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown"
                     .into(),
             );
+            self.strings.request(&mut pending);
             self.effects.push(Effect::Ref(reference, pending));
             return Ok(());
         }

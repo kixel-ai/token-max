@@ -1238,6 +1238,24 @@ pub(crate) struct Native {
 }
 
 impl Native {
+    /// Drop the native ids `last` already recorded for the same session, as applying them again
+    /// would change nothing; true when nothing is left.
+    pub(crate) fn repeats(&mut self, last: &mut Option<(String, Option<String>)>) -> bool {
+        let current = self
+            .ids
+            .as_ref()
+            .map(|(native, parent)| (format!("{native}\n{}", self.session), parent.clone()));
+        if current.is_some() && current == *last {
+            self.ids = None;
+        } else if current.is_some() {
+            *last = current;
+        }
+        self.ids.is_none()
+            && self.turn.is_none()
+            && self.compaction.is_none()
+            && self.message.is_none()
+    }
+
     /// What `raw` names natively, or None when it names nothing.
     pub(crate) fn of(raw: &Map<String, Value>, harness: Harness, session: &str) -> Option<Self> {
         let payload = raw.get("payload").and_then(Value::as_object);

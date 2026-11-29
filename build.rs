@@ -52,6 +52,9 @@ fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     // A new source file changes the directory, which cargo rescans.
     println!("cargo:rerun-if-changed=src");
+    for (_, path) in fingerprint::inputs(&root).unwrap_or_else(|error| panic!("{error}")) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     let analyzer = fingerprint::analyzer(&root).unwrap_or_else(|error| panic!("{error}"));
     println!("cargo:rustc-env=TOKEN_MAX_ANALYZER={analyzer}");
     let revision = revision(&root).unwrap_or_default();
@@ -116,7 +119,14 @@ fn revision(root: &Path) -> Option<String> {
         "skills/token-audit/SKILL.md",
         "src",
     ];
-    if !git(&status)?.is_empty() {
+    // Hidden files are not inputs, so an editor's or Finder's do not count.
+    let hidden = |line: &str| {
+        let path = line.get(3..).unwrap_or(line).trim_end_matches('/');
+        path.rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with('.'))
+    };
+    if git(&status)?.lines().any(|line| !hidden(line)) {
         return None;
     }
     git(&["rev-parse", "HEAD"]).filter(|head| commit(head))

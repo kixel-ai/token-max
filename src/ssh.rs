@@ -479,7 +479,7 @@ fn connection_failed(destination: &str) -> String {
 }
 
 /// Put this build on `destination`, by copying this binary or downloading its release there.
-fn provision(destination: &str, found: &Found) -> Result<(), ScanError> {
+fn provision(destination: &str, found: &Found, skipped: &[Skipped]) -> Result<(), ScanError> {
     let (command, stdin) = match found {
         Found::Copy => {
             let binary = binary()?;
@@ -530,7 +530,9 @@ fn provision(destination: &str, found: &Found) -> Result<(), ScanError> {
     };
     // The release may not exist, such as for a build before its release, or not run there.
     let fix = match found {
-        Found::Download(_) if status != Some(SSH_FAILED) => format!("; or {}", install()),
+        Found::Download(_) if status != Some(SSH_FAILED) => {
+            format!("{}; or {}", skipped_note(skipped), install())
+        }
         _ => String::new(),
     };
     Err(ScanError::new(format!("{destination}: {message}{fix}")))
@@ -563,22 +565,31 @@ fn stand_in(ran: &str, binary: &Binary) -> bool {
 
 /// The failure when no binary there is this build, naming each that was skipped and why.
 fn no_match(skipped: &[Skipped]) -> String {
-    let mut message = format!(
-        "no token-max there is this build {}",
-        crate::build_info::ANALYZER
-    );
-    for (index, skip) in skipped.iter().enumerate() {
-        message.push_str(if index == 0 { " (skipped " } else { ", " });
-        let build = match skip.build.as_str() {
-            "?" => "it did not report its build".to_string(),
-            build => format!("build {}", terminal_text(build)),
-        };
-        message.push_str(&format!("{}: {build}", terminal_text(&skip.path)));
+    format!(
+        "no token-max there is this build {}{}; {}",
+        crate::build_info::ANALYZER,
+        skipped_note(skipped),
+        install()
+    )
+}
+
+/// ` (skipped <path>: <the build it reported>, ...)`, or nothing when none was skipped.
+fn skipped_note(skipped: &[Skipped]) -> String {
+    let list: Vec<String> = skipped
+        .iter()
+        .map(|skip| {
+            let build = match skip.build.as_str() {
+                "?" => "it did not report its build".to_string(),
+                build => format!("build {}", terminal_text(build)),
+            };
+            format!("{}: {build}", terminal_text(&skip.path))
+        })
+        .collect();
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!(" (skipped {})", list.join(", "))
     }
-    if !skipped.is_empty() {
-        message.push(')');
-    }
-    format!("{message}; {}", install())
 }
 
 /// Start this build of `token-max` on `destination`, putting it there first if needed, and
@@ -594,7 +605,7 @@ pub fn connect(
     let (mut session, stdout, ran) = loop {
         let (mut session, mut stdout) = spawn(destination, command.clone(), Stdio::piped())?;
         let found = found(&mut stdout);
-        let found = match found {
+        let (found, skipped) = match found {
             Ok((Found::Run(ran), _)) => break (session, stdout, ran),
             Ok((Found::Nothing, skipped)) => {
                 return Err(session.fail(true, |_| no_match(&skipped)));
@@ -606,7 +617,7 @@ pub fn connect(
             }
             // Only once: a binary just put there that the script still cannot find means the
             // cache does not keep it.
-            Ok((found, _)) if !provisioned => found,
+            Ok((found, skipped)) if !provisioned => (found, skipped),
             Ok(_) => {
                 return Err(session.fail(true, |_| {
                     "token-max was put in its cache there but is still missing; another build may have replaced it, so run again".into()
@@ -624,7 +635,7 @@ pub fn connect(
             }
         };
         session.stop(true);
-        provision(destination, &found)?;
+        provision(destination, &found, &skipped)?;
         provisioned = true;
     };
     let mut stream = Stream::new(stdout, scope.stream());

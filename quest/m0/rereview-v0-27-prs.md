@@ -37,7 +37,7 @@ Repository window:
 - Volume at the upper bound: 57 non-bot PRs merged between #245 and #306 (52 of them since the `v0.27.0` pin, #249), counting merges between #245 and #249 such as #218 and #237.
 - Known `passed with no local reviewer` PRs include #206, #267, #281, #287, #289.
 - Open at the cutover and still on the audit list through merge: #312, #313, #314, #315 (checked 2026-11-29).
-- Target ladder: `v0.30.0`'s rungs below, as the maintainer decided on 2026-11-27. `v0.31.0` (2026-11-28) replaced them with the `XXS`-`XXL` levels in `quest review --help`; do not retarget to those without the maintainer.
+- Target ladder: `v0.30.0`'s rungs below, as the maintainer decided on 2026-11-27. `v0.31.1` (2026-11-29) replaced them with the `XXS`-`XXL` levels in `quest review --help` (`v0.31.0` still used the numbered rungs); do not retarget to those without the maintainer.
 - Reviewer hosts (2026-11-29): `mini`, `desktop`, `nixos`, and `fedora` all run `quest` `ef75749` (`v0.31.1`), above `v0.30.0`. `kixtop` was unreachable. Reviews it recorded are classified by the models and efforts they record, not by its binary, so it does not block this audit.
 
 Steps:

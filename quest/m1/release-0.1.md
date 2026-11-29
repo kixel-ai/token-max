@@ -43,8 +43,12 @@ checks. Also:
   latest, since the pipeline creates releases with `make_latest` false and 0.0.1 is latest today.
   Check that `/releases/latest` redirects to `v0.1.0`. Deploy main's `site/` only once an
   unpinned `crabx install token-max` picks 0.1.0: crabx waits a day after a release before an
-  unpinned run takes it, and refuses 0.0.1, so main's `/install.sh` fails until then; Decided 2026-11-25 (maintainer, this quest's planning review): ✅ mark it
-  latest here (rejected: accepting the risk);
+  unpinned run takes it, and refuses 0.0.1, so main's `/install.sh` fails until then. Decided
+  2026-11-25 (maintainer, this quest's planning review): ✅ mark it latest here (rejected:
+  accepting the risk);
+- right after deploying main's `site/`, open a kixel-ai/quest PR dropping "the release's
+  checksums" from `SETUP.md`, since the run scripts no longer check any. Decided 2026-11-29
+  (maintainer, /quest-run): ✅ a step here (rejected: a separate quest in kixel-ai/quest; drop);
 - check that `gh attestation verify` on each archive names crabx's pipeline workflow as signer;
 - run `npx @kixel/crabx token-max@0.1.0 --version` on x86_64 glibc Linux, on macOS and on Windows
   (CI legs are fine), and `run.sh` on Alpine, which picks the musl archive;

@@ -9,6 +9,8 @@ project override never hides an upgrade.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Findings from the re-review, verified on main:
 
 - [#247](https://github.com/kixel-ai/token-max/pull/247): `idle.rs` ~2168-2174

@@ -10,8 +10,9 @@ branch only behind `main` needs no merge; merge `main` only when the PR
 conflicts or the queue refuses its head.
 
 Run local checks and the independent review before requesting landing. GitHub
-keeps auto-merge armed across a push, so disable it before pushing to a PR
-that has it, or the queue lands the new head unreviewed.
+keeps auto-merge armed across a push by anyone with write access, so disable
+it before such a push to a PR that has it, or the queue lands the new head
+unreviewed.
 Then use `quest merge <pr> --squash --land <full-head-sha>`, which enqueues
 the reviewed head, or arms auto-merge bound to it while checks are pending.
 Never bypass the required checks or use `--direct`.

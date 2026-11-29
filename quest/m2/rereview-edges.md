@@ -8,6 +8,9 @@ or that the fix costs more than the harm.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep in m2, and prune and split it with
+`/quest-plan` before starting (rejected: drop).
+
 [kixel-ai/token-max#318](https://github.com/kixel-ai/token-max/pull/318)
 re-reviewed PRs merged under `quest`'s flat review policy. These findings
 trace to a real path on main at 57c7af7, but each needs an unusual setup: a

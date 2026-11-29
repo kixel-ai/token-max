@@ -8,6 +8,8 @@ change in a card that spans hosts.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Findings from the re-review, verified on main:
 
 - [#252](https://github.com/kixel-ai/token-max/pull/252): `walk` (`src/cli.rs`

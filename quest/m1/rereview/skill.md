@@ -9,6 +9,8 @@ without a prompt.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Findings from the re-review, verified on main:
 
 - [#278](https://github.com/kixel-ai/token-max/pull/278): when only Claude

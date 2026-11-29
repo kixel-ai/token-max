@@ -10,6 +10,8 @@ exceed what was really spent.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Finding from the re-review of
 [#271](https://github.com/kixel-ai/token-max/pull/271), verified on main:
 `Spend::share` and `of_month` (`src/report.rs` ~1146-1157) divide by

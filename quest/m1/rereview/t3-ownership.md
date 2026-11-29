@@ -8,6 +8,8 @@ T3 instance's inline config from the instance, not from this shell.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Findings from the re-review, verified on main:
 
 - [#248](https://github.com/kixel-ai/token-max/pull/248): `subagent_item`
@@ -21,8 +23,7 @@ Findings from the re-review, verified on main:
   (`src/t3.rs` ~849) counts every named provider whose home is missing,
   whatever its `enabled`. So a Claude-only user with a legacy
   `providers.codex` entry and no `~/.codex` reads "1 T3 instance with a
-  missing history home". Count it only when the instance is enabled, or when
-  its home was set explicitly.
+  missing history home". Count it only when the instance is enabled.
 - [#295](https://github.com/kixel-ai/token-max/pull/295): `OPENCODE_LOCATIONS`
   (`src/t3.rs` ~79) leaves out `OPENCODE_CONFIG_CONTENT`. So
   `opencode_instance` keeps the host's value from `options.env`, and

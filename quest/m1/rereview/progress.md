@@ -8,6 +8,8 @@ figures before other hosts' savings. The loading panel shows the "found
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Findings from the re-review, verified on main:
 
 - [#256](https://github.com/kixel-ai/token-max/pull/256): `Shown::tally`

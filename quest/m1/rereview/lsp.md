@@ -8,6 +8,8 @@ whenever Claude Code would match it to that session's checkout.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep (rejected: drop).
+
 Findings from the re-review of
 [#218](https://github.com/kixel-ai/token-max/pull/218), verified on main
 against the Claude Code 2.1.332 binary:

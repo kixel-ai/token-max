@@ -12,9 +12,9 @@
 //! `doctor`'s walk can go on to `vibes`' in the same audit, so the destination scans once.
 //!
 //! A destination without this build gets one first, cached there for later runs: a copy of this
-//! binary when its platform matches. On another platform only a binary whose analyzer
-//! fingerprint is this build's runs (see [`crate::build_info`]); there is no copy, so one that
-//! has it is this version's release, downloaded there, or a build the person installed there.
+//! binary when its platform matches. When a Linux copy cannot run, its static musl release
+//! can stand in. On another platform, this version's release or an installed build can stand
+//! in. A stand-in must match the analyzer fingerprint (see [`crate::build_info`]).
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::panic::{self, AssertUnwindSafe};
@@ -74,21 +74,65 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux abi=unknown-linu
 ///
 /// Prints a `run` line with the path of the binary it execs, or `copy`, `download <target>` or
 /// `none` and exits. The path goes through `printf %s`, since dash's `echo` would act on a `\c`
-/// in it. On the coordinator's own platform only its copy runs, since every build from a
-/// commit after a release reports that release's version. On another platform nothing else
-/// can, so a binary stands in when `--ssh-build` says its analyzer fingerprint is this build's:
-/// this version's cached release, else the first installed `token-max` that does. A binary
-/// that answers anything else, or nothing, such as one before `--ssh-build`, is skipped, and
-/// each is first named in a `skipped <fingerprint or ?> <path>` line. With no match it prints
-/// `download` unless this version's release is already cached, which downloading again would
-/// not change, then `none`.
+/// in it. On the coordinator's platform the exact copy takes precedence. A cached musl
+/// release can stand in on Linux. On another platform try this version's cached release,
+/// then installed binaries. A stand-in must answer `--ssh-build` with this build's analyzer
+/// fingerprint. Each rejected candidate produces a `skipped <fingerprint or ?> <path>` line.
+/// With no match, ask for a copy on the coordinator's platform. On another platform ask
+/// for a download, or print `none` when the release is already cached.
 ///
-/// Installed ones are searched on `PATH`, then in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and
-/// `~/.local/bin`, where crabx's installers and 0.0.1's put one, then in `cargo install`'s
-/// `~/.cargo/bin`; non-interactive shells often leave these off `PATH`. An empty `PATH` entry
-/// is the current directory, as POSIX has it. A candidate reads no stdin, which the one that
-/// runs inherits.
-const RUN: &str = r#"if [ "$os $arch" = "$1 $2" ]; then bin=$cache/$3; [ -x "$bin" ] || { echo copy; exit 0; }; else want=$5; release=$cache/token-max-v$4-$arch-$abi; try() { [ -x "$1" ] || return 1; got=$("$1" --ssh-build 2>/dev/null </dev/null); [ "$got" = "$want" ] && return 0; case $got in ""|*[!0-9a-f]*) got=? ;; esac; [ ${#got} -le 64 ] || got=?; printf "skipped %s " "$got"; printf "%s" "$1"; echo; return 1; }; if try "$release"; then bin=$release; else bin=; dirs=$PATH:${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin}:$HOME/.local/bin:${CARGO_HOME:-$HOME/.cargo}/bin; set -f; IFS=:; for dir in $dirs; do dir=${dir:-.}; if try "$dir/token-max"; then bin=$dir/token-max; break; fi; done; unset IFS; set +f; if [ -z "$bin" ]; then if [ -e "$release" ]; then echo none; else echo download $arch-$abi; fi; exit 0; fi; fi; fi; printf "run %s" "$bin"; echo; shift 5; exec "$bin" "$@""#;
+/// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
+/// bin directories. Only `PATH` is a colon-separated list. Its empty entries name the current
+/// directory. A candidate reads no stdin, which the one that runs inherits.
+const RUN: &str = r#"
+want=$5
+release=$cache/token-max-v$4-$arch-$abi
+try() {
+    [ -x "$1" ] || return 1
+    got=$("$1" --ssh-build 2>/dev/null </dev/null)
+    [ "$got" = "$want" ] && return 0
+    case $got in ""|*[!0-9a-f]*) got=? ;; esac
+    [ ${#got} -le 64 ] || got=?
+    printf "skipped %s %s" "$got" "$1"
+    echo
+    return 1
+}
+if [ "$os $arch" = "$1 $2" ]; then
+    bin=$cache/$3
+    if [ ! -x "$bin" ]; then
+        if [ "$os" = linux ] && try "$release"; then
+            bin=$release
+        else
+            echo copy
+            exit 0
+        fi
+    fi
+elif try "$release"; then
+    bin=$release
+else
+    bin=
+    set -f
+    IFS=:
+    path=$PATH:
+    xdg_bin=${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin}
+    for dir in $path ${CRABX_INSTALL_DIR:+"$CRABX_INSTALL_DIR"} "$xdg_bin" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
+        dir=${dir:-.}
+        if try "$dir/token-max"; then
+            bin=$dir/token-max
+            break
+        fi
+    done
+    unset IFS
+    set +f
+    if [ -z "$bin" ]; then
+        if [ -e "$release" ]; then echo none; else echo download "$arch-$abi"; fi
+        exit 0
+    fi
+fi
+printf "run %s" "$bin"
+echo
+shift 5
+exec "$bin" "$@""#;
 
 /// Picks a SHA-256 command for a copy, since Linux and macOS ship different ones.
 const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; elif command -v shasum >/dev/null; then sum="shasum -a 256"; else exit 5; fi; mkdir -p "$cache" || exit 1; "#;
@@ -96,7 +140,7 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 /// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2` and it runs there.
 /// Each step writes beside the cache so the final move is an atomic rename, and then removes
 /// every other binary there, so repeated builds don't pile up.
-const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 755 "$tmp" && "$tmp" --version >/dev/null 2>&1 || exit 4; mv -f "$tmp" "$cache/$1" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/$1" ] || rm -f "$old"; done"#;
+const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 755 "$tmp" || exit 1; "$tmp" --version >/dev/null 2>&1 || exit 4; mv -f "$tmp" "$cache/$1" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/$1" ] || rm -f "$old"; done"#;
 
 /// Caches release `$1` from the releases at `$2` for the destination's platform, as the run
 /// script names it, once it runs there as that version. crabx's pipeline names the archive
@@ -414,10 +458,16 @@ fn spawn(
 enum Found {
     /// The binary the script runs, as a path there.
     Run(String),
-    Copy,
-    Download(&'static str),
+    Need(Source),
     /// No binary there is this build, and downloading the release again would change nothing.
     Nothing,
+}
+
+/// What to put in the destination's cache.
+#[derive(Clone, Copy)]
+enum Source {
+    Copy,
+    Release(&'static str),
 }
 
 /// A binary on the destination that did not match this build.
@@ -457,7 +507,7 @@ fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>), b
             continue;
         }
         let found = match line {
-            "copy" => Some(Found::Copy),
+            "copy" => Some(Found::Need(Source::Copy)),
             "none" => Some(Found::Nothing),
             other if other.starts_with("run ") && other.len() > 4 => {
                 Some(Found::Run(other[4..].to_string()))
@@ -466,7 +516,7 @@ fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>), b
                 TARGETS
                     .iter()
                     .find(|t| **t == target)
-                    .map(|t| Found::Download(t))
+                    .map(|t| Found::Need(Source::Release(t)))
             }),
         };
         return found.map(|found| (found, skipped)).ok_or(false);
@@ -478,10 +528,10 @@ fn connection_failed(destination: &str) -> String {
     format!("SSH connection failed; check that `ssh {destination} true` works without a prompt")
 }
 
-/// Put this build on `destination`, by copying this binary or downloading its release there.
-fn provision(destination: &str, found: &Found, skipped: &[Skipped]) -> Result<(), ScanError> {
-    let (command, stdin) = match found {
-        Found::Copy => {
+/// Put a binary on the destination and return the script's exit status.
+fn put(destination: &str, source: Source) -> Result<Option<i32>, ScanError> {
+    let (command, stdin) = match source {
+        Source::Copy => {
             let binary = binary()?;
             let file = std::env::current_exe()
                 .and_then(std::fs::File::open)
@@ -491,29 +541,27 @@ fn provision(destination: &str, found: &Found, skipped: &[Skipped]) -> Result<()
                 Stdio::from(file),
             )
         }
-        Found::Download(_) => (remote(DOWNLOAD, &[VERSION, RELEASES]), Stdio::null()),
-        Found::Run(_) | Found::Nothing => return Ok(()),
+        Source::Release(_) => (remote(DOWNLOAD, &[VERSION, RELEASES]), Stdio::null()),
     };
     let (mut session, mut stdout) = spawn(destination, command, stdin)?;
     // Reading to the end, rather than waiting, keeps the child registered so cancellation can
     // stop it; nothing it prints is kept.
     let _ = io::copy(&mut stdout, &mut io::sink());
-    let status = session.stop(false).and_then(|s| s.code());
-    let what = match found {
-        Found::Download(target) => format!("the token-max {VERSION} release for {target}"),
-        _ => "this token-max".to_string(),
+    Ok(session.stop(false).and_then(|s| s.code()))
+}
+
+const COPY_REJECTED: &str = "a copy of this token-max does not run there";
+
+fn provision_error(destination: &str, source: Source, status: Option<i32>) -> String {
+    let what = match source {
+        Source::Copy => "this token-max".to_string(),
+        Source::Release(target) => format!("the token-max {VERSION} release for {target}"),
     };
-    let message = match status {
-        Some(0) => return Ok(()),
+    match status {
         Some(SSH_FAILED) => connection_failed(destination),
-        Some(DOES_NOT_RUN) => match found {
-            // Most often a Linux build linked against this host's C library.
-            Found::Copy if cfg!(target_os = "linux") => format!(
-                "a copy of this token-max does not run there; run a statically linked build here, such as run.sh's or one for {}-unknown-linux-musl",
-                std::env::consts::ARCH
-            ),
-            Found::Copy => "a copy of this token-max does not run there".to_string(),
-            _ => format!("{what} does not run there"),
+        Some(DOES_NOT_RUN) => match source {
+            Source::Copy => COPY_REJECTED.to_string(),
+            Source::Release(_) => format!("{what} does not run there"),
         },
         Some(NO_CHECKSUM) => format!("needs sha256sum or shasum to check {what}"),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
@@ -521,15 +569,78 @@ fn provision(destination: &str, found: &Found, skipped: &[Skipped]) -> Result<()
         Some(NOT_DOWNLOADED) => format!("could not download {what} from {RELEASES}"),
         Some(NOT_UNPACKED) => format!("could not unpack {what}; tar there needs gzip"),
         status => format!("could not put {what} there ({})", exit(status)),
-    };
-    // The release may not exist, such as for a build before its release, or not run there.
-    let fix = match found {
-        Found::Download(_) if status != Some(SSH_FAILED) => {
-            format!("{}; or {}", skipped_note(skipped), install())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Provisioned {
+    Requested,
+    Musl(&'static str),
+}
+
+/// Put this build there. When a Linux copy fails to execute, try this version's static release.
+fn provision(
+    destination: &str,
+    source: Source,
+    skipped: &[Skipped],
+) -> Result<Provisioned, ScanError> {
+    let status = put(destination, source)?;
+    if status == Some(0) {
+        return Ok(Provisioned::Requested);
+    }
+    if matches!(source, Source::Copy)
+        && status == Some(DOES_NOT_RUN)
+        && let Some(target) = musl_target()
+    {
+        if !skipped.is_empty() {
+            return Err(musl_failed(
+                destination,
+                target,
+                &musl_mismatch(target, skipped),
+            ));
         }
-        _ => String::new(),
-    };
-    Err(ScanError::new(format!("{destination}: {message}{fix}")))
+        let source = Source::Release(target);
+        let status = put(destination, source)
+            .map_err(|error| musl_failed(destination, target, &error.message))?;
+        if status == Some(0) {
+            return Ok(Provisioned::Musl(target));
+        }
+        return Err(musl_failed(
+            destination,
+            target,
+            &provision_error(destination, source, status),
+        ));
+    }
+
+    let mut message = provision_error(destination, source, status);
+    if matches!(source, Source::Release(_)) && status != Some(SSH_FAILED) {
+        message.push_str(&format!("{}; or {}", skipped_note(skipped), install()));
+    }
+    Err(ScanError::new(format!("{destination}: {message}")))
+}
+
+fn musl_target() -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        TARGETS.into_iter().find(|target| {
+            target.strip_suffix("-unknown-linux-musl") == Some(std::env::consts::ARCH)
+        })
+    } else {
+        None
+    }
+}
+
+fn musl_mismatch(target: &str, skipped: &[Skipped]) -> String {
+    format!(
+        "the cached token-max {VERSION} release for {target} does not match build {}{}",
+        crate::build_info::ANALYZER,
+        skipped_note(skipped)
+    )
+}
+
+fn musl_failed(destination: &str, target: &str, reason: &str) -> ScanError {
+    ScanError::new(format!(
+        "{destination}: {COPY_REJECTED}; {reason}; run a statically linked build here, such as run.sh's or one for {target}"
+    ))
 }
 
 /// A destination running this build's audit, before it scans: for a report, waiting for how
@@ -551,8 +662,7 @@ pub struct Profiles {
     pub roots: Vec<String>,
 }
 
-/// Whether `ran`, the binary the run script started, is not the copy of this binary, which is
-/// the only one that runs on this platform.
+/// Whether the run script started a matching build in place of this exact binary.
 fn stand_in(ran: &str, binary: &Binary) -> bool {
     !ran.ends_with(&format!("/{}", binary.name))
 }
@@ -595,23 +705,34 @@ pub fn connect(
 ) -> Result<Connected, ScanError> {
     let binary = binary()?;
     let command = run_command(binary, since, scope);
-    let mut provisioned = false;
+    let mut provisioned = None;
     let (mut session, stdout, ran) = loop {
         let (mut session, mut stdout) = spawn(destination, command.clone(), Stdio::piped())?;
         let found = found(&mut stdout);
-        let (found, skipped) = match found {
+        let (source, skipped) = match found {
             Ok((Found::Run(ran), _)) => break (session, stdout, ran),
             Ok((Found::Nothing, skipped)) => {
                 return Err(session.fail(true, |_| no_match(&skipped)));
             }
             // A downloaded release that still is not this build, since this one may be a
             // development build of the same version.
-            Ok((Found::Download(_), skipped)) if provisioned => {
+            Ok((Found::Need(Source::Release(_)), skipped)) if provisioned.is_some() => {
                 return Err(session.fail(true, |_| no_match(&skipped)));
+            }
+            Ok((Found::Need(Source::Copy), skipped))
+                if let Some(Provisioned::Musl(target)) = provisioned =>
+            {
+                session.stop(true);
+                let reason = if skipped.is_empty() {
+                    "the musl release was downloaded but is missing from the cache there".into()
+                } else {
+                    musl_mismatch(target, &skipped)
+                };
+                return Err(musl_failed(destination, target, &reason));
             }
             // Only once: a binary just put there that the script still cannot find means the
             // cache does not keep it.
-            Ok((found, skipped)) if !provisioned => (found, skipped),
+            Ok((Found::Need(source), skipped)) if provisioned.is_none() => (source, skipped),
             Ok(_) => {
                 return Err(session.fail(true, |_| {
                     "token-max was put in its cache there but is still missing; another build may have replaced it, so run again".into()
@@ -629,8 +750,7 @@ pub fn connect(
             }
         };
         session.stop(true);
-        provision(destination, &found, &skipped)?;
-        provisioned = true;
+        provisioned = Some(provision(destination, source, &skipped)?);
     };
     let mut stream = Stream::new(stdout, scope.stream());
     let header = match stream.value::<Header>(Limit::HEADER) {

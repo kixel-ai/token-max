@@ -31,20 +31,39 @@ maintainer's host):
 - All 13 `CHECKPOINT` steps on the host (2026-11-29) fired at 518K-593K
   tokens of context, and no `PLANNER_RESPONSE` read more than about 510K. All
   ran on Gemini 4 models with 1,048,576-token windows, so the unset default
-  sits near 512K. Treat it as Claude's unset window is treated: each model's
-  latest observed automatic compaction. Confirm the default with `/context`
-  on a maintainer host, and stay advisory where neither gives one.
+  sits near 512K there. A checkpoint alone can't set the baseline, though:
+  `/compact` writes one too (one here follows a `USER_INPUT` step), an
+  override set in the shell when it fired left no record, and agy 1.5.19
+  changed the default for Gemini API-key sessions. Keep a table of the
+  unset default per model and sign-in mode (`modelProvider` in
+  `settings.json`, or a `GEMINI_API_KEY`), each verified with `/context`, as
+  Claude Code's documented default is a constant. Use recorded automatic
+  checkpoints only to confirm it. A model or sign-in mode missing from the
+  table leaves the line advisory.
 - A `CHECKPOINT` records no model; the reader already prices it at its
   conversation's model. Each one gives a summary size, and the request after
   it gives the resumed prefix, which together are the replay's calibration
-  samples.
+  samples. After each of the 13 checkpoints here, the first resumed request
+  read its 8K-15K prefix with no cache read, and the next one read it from
+  cache. Price a replayed compaction the same way: its first resumed request
+  pays for the prefix uncached. Each later request hits or misses the cache
+  as its recorded counterpart did, since Gemini's implicit cache lifetime is
+  undocumented and the record is the only evidence of it. State that
+  assumption on the line. A model or sign-in mode with no recorded
+  post-compaction requests leaves its candidates unpriced.
 - No Gemini 4 model in models.dev has a long-context price tier, so the
   saving is cached input that is no longer re-read, against the summaries
   added. The replay already handles tiers if the catalog adds them.
-- Transcripts record no agy version, so the 1.5.15 gate can't be judged per
-  request. The step names the version it needs, and the line follows the
-  [harness upgrade](/docs/reference.md#harness-upgrades) rules for an
-  unrecorded version: it advises no upgrade and names no command.
+- Transcripts record no agy version, but each CLI run's log,
+  `log/cli-<start time>.log` in the profile's root, opens with
+  `Language server version: <version>`. This host's 660 logs show 1.5.14 and
+  1.5.17. Read only that line from each log, and give each request the
+  version of the latest log started before it. Check whether a T3
+  instance's `antigravity-acp` root keeps the same logs. A request with no
+  such log has an unknown version, which holds the line advisory with no
+  upgrade advice under the
+  [harness upgrade](/docs/reference.md#harness-upgrades) rules. Where every
+  request ran 1.5.15 or later, the change is offered.
 
 Implementation:
 

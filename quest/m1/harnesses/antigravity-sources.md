@@ -41,6 +41,14 @@ leaves out:
   `../` or a symlink, as agy does.
 - Workspace plugins listed in `.agents/plugins.json`, each counted by the
   servers, skills and rules it bundles, as configured plugins are.
+- Each plugin's components, in the format its `plugin.json` declares. A
+  plugin with an Agent Plugins `$schema` keeps its MCP servers in
+  `mcp.json`, not `mcp_config.json`, which token-max alone reads today. agy
+  1.5.x fixed its own listing of such plugins, which had read the wrong
+  file. A plugin can also declare skills, agents, rules and hooks in its
+  manifest or under `extensions["com.google.antigravity"]`. Build one
+  inventory of plugin components, servers and agents included, for
+  configured, built-in and workspace plugins alike.
 - Per-server `tools.eager` and `enabledTools` in each `mcp_config.json`. An
   eager tool is sent in every prompt rather than loaded on use. The server's
   line says which of its tools load eagerly, still with its cost unmeasured.

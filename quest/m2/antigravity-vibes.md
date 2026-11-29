@@ -19,8 +19,10 @@ Gemini settings token-max misses):
   This lifts the harness epic's "no Antigravity cards yet" boundary for
   these cards.
 - ✅ A 400K cap (rejected: 240K like Codex's; no cap card). That is below the
-  observed default near 512K, so an unset threshold is advised the cap,
-  through the same step by hand the compaction line uses. Gemini 4's 1M
+  default near 512K observed here, so an unset threshold whose default in
+  the compaction quest's table is above the cap is advised the cap, through
+  the same step by hand the compaction line uses. One token-max can't
+  resolve gets a card that advises nothing, as an unset Codex limit does. Gemini 4's 1M
   window matches Claude Code's native-1M models, whose cap is 400K. Cite
   Google's long-context guidance if it says how output quality changes with
   context length; otherwise the card rests on Kixel's pick alone and says so,

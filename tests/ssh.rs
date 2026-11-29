@@ -47,18 +47,18 @@ impl Hosts {
         std::fs::create_dir_all(&tools).unwrap();
         let path = std::env::var_os("PATH").unwrap();
         // Linux ships sha256sum and macOS shasum; either checks a copy.
-        let sums = ["sha256sum", "shasum"];
+        let optional = ["sha256sum", "shasum", "gzip"];
         for tool in [
-            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm",
+            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar",
         ]
         .into_iter()
-        .chain(sums)
+        .chain(optional)
         {
             let Some(found) = std::env::split_paths(&path)
                 .map(|dir| dir.join(tool))
                 .find(|file| file.is_file())
             else {
-                assert!(sums.contains(&tool), "{tool} is not on PATH");
+                assert!(optional.contains(&tool), "{tool} is not on PATH");
                 continue;
             };
             let found = std::env::current_dir().unwrap().join(found);
@@ -96,7 +96,10 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
     fn fake(&self, host: &str, body: &str) {
         let cache = self.cache(host);
         std::fs::create_dir_all(&cache).unwrap();
-        script(&cache.join(copy_name()), body);
+        script(
+            &cache.join(copy_name()),
+            &format!("[ \"$1\" = --version ] && exit 0\n{body}"),
+        );
     }
 
     /// A destination whose `uname` names another platform than this one, and the release
@@ -139,6 +142,15 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
         std::fs::create_dir_all(&bin).unwrap();
         let _ = std::fs::remove_file(bin.join(name));
         script(&bin.join(name), body);
+    }
+
+    fn missing_loader(&self, host: &str) {
+        // Simulate a binary with an unavailable loader once the copy passes its checksum.
+        self.replace(
+            host,
+            "chmod",
+            r##"printf "#!/no-such-loader\n" > "$2"; exec "$TEST_PATH/chmod" "$@""##,
+        );
     }
 
     /// The coordinator's `doctor`, with this host's home as `local` and only the test's environment.
@@ -1172,8 +1184,120 @@ fn another_platform_runs_its_installed_build() {
     assert!(!hosts.cache("installed").exists());
 }
 
+#[test]
+fn another_platform_finds_crabxs_custom_install_directory() {
+    let hosts = Hosts::new();
+    let home = hosts.home("custom");
+    hosts.elsewhere("custom");
+    let bin = home.join("custom: bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    symlink(BIN, bin.join("token-max")).unwrap();
+    let (status, stdout, stderr) = run(hosts
+        .command(&["--ssh", "custom"])
+        .env("CRABX_INSTALL_DIR", &bin));
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("token-max: total over 2 hosts  "),
+        "{stdout}"
+    );
+    assert!(!hosts.cache("custom").exists());
+}
+
 /// This build's analyzer fingerprint, which a destination's binary must report to stand in.
 const ANALYZER: &str = env!("TOKEN_MAX_ANALYZER");
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_copy_that_cannot_run_uses_a_matching_musl_release() {
+    let hosts = Hosts::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let target = support::TARGET;
+    let folder = format!("token-max-{target}-v{version}");
+    let archive_name = format!("{folder}.tgz");
+    for (host, build) in [
+        ("matching", ANALYZER),
+        ("cached", ANALYZER),
+        ("different", "0123456789ab"),
+        ("missing", ""),
+    ] {
+        hosts.host(host);
+        let cache = hosts.cache(host);
+        let copy = cache.join(copy_name());
+        if host == "cached" {
+            // A copy checked on a newer Linux host can fail here when they share a cache.
+            script(&copy, "exit 127");
+        } else {
+            hosts.missing_loader(host);
+        }
+        let remote = hosts.root.join("remote").join(host);
+        let stage = remote.join(&folder);
+        if !build.is_empty() {
+            script(
+                &stage.join("token-max"),
+                &format!(
+                    r#"case "$1" in --ssh-build) echo {build} ;; *) exec "{BIN}" "$@" ;; esac"#
+                ),
+            );
+            assert!(
+                Command::new("tar")
+                    .current_dir(&remote)
+                    .args(["-czf", &archive_name, &folder])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        hosts.replace(host, "curl", &format!(r#"[ "$4" = "https://github.com/kixel-ai/token-max/releases/download/v{version}/{archive_name}" ] || exit 1
+exec cat "{}/{archive_name}" > "$3""#, remote.display()));
+
+        let release = cache.join(format!("token-max-v{version}-{target}"));
+        let log = hosts.root.join("ssh.args");
+        std::fs::write(&log, "").unwrap();
+        for _ in 0..2 {
+            let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
+            if build == ANALYZER {
+                assert_eq!(status, 0, "{stderr}");
+                assert!(
+                    stdout.starts_with("token-max: total over 2 hosts  "),
+                    "{stdout}"
+                );
+            } else {
+                assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+                assert!(
+                    stderr.contains("a copy of this token-max does not run there"),
+                    "{stderr}"
+                );
+                assert!(
+                    stderr.contains(&format!(
+                        "statically linked build here, such as run.sh's or one for {target}"
+                    )),
+                    "{stderr}"
+                );
+                if build.is_empty() {
+                    assert!(stderr.contains("could not download"), "{stderr}");
+                } else {
+                    assert!(
+                        stderr.contains(&format!("{}: build {build}", release.display())),
+                        "{stderr}"
+                    );
+                }
+            }
+            assert_eq!(release.exists(), !build.is_empty());
+            assert!(!copy.exists());
+        }
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.matches(".download.XXXXXX").count(),
+            if build.is_empty() { 2 } else { 1 }
+        );
+        if build == ANALYZER {
+            assert_eq!(
+                args.matches(".copy.XXXXXX").count(),
+                usize::from(host != "cached")
+            );
+        }
+    }
+}
 
 /// The tail of the error for a destination without this build, whichever way this build was made.
 fn install() -> String {
@@ -1303,7 +1427,9 @@ fn any_failed_destination_fails_the_whole_report() {
     hosts.host("windows");
     hosts.replace("windows", "uname", "echo Windows_NT");
     hosts.host("static");
-    hosts.replace("static", "chmod", "exit 1");
+    hosts.missing_loader("static");
+    hosts.host("permissions");
+    hosts.replace("permissions", "chmod", "exit 1");
     hosts.host("damaged");
     for sum in ["sha256sum", "shasum"] {
         hosts.replace("damaged", sum, "echo 00 -");
@@ -1353,6 +1479,10 @@ fn any_failed_destination_fails_the_whole_report() {
             "static: a copy of this token-max does not run there",
         ),
         (
+            "permissions",
+            "permissions: could not put this token-max there (exit 1)",
+        ),
+        (
             "damaged",
             "damaged: the copy of this token-max arrived damaged\n",
         ),
@@ -1379,7 +1509,7 @@ fn any_failed_destination_fails_the_whole_report() {
         }
     }
     // A failed copy leaves nothing behind.
-    for host in ["static", "damaged"] {
+    for host in ["static", "permissions", "damaged"] {
         let cache = hosts.cache(host);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "{host}");
     }

@@ -1223,6 +1223,99 @@ pub(crate) fn attribute_compactions(scan: &mut Scan, charges: &[CompactionCharge
     }
 }
 
+/// What one transcript record names natively, which T3 metadata joins on.
+pub(crate) struct Native {
+    /// The reader's key for the record's session.
+    session: String,
+    /// The record's native session id, and for a Codex subagent its parent's.
+    ids: Option<(String, Option<String>)>,
+    turn: Option<String>,
+    /// A Claude compaction boundary's uuid.
+    compaction: Option<String>,
+    /// A Claude assistant message's name, and the record uuid and item keys T3 keys it by.
+    message: Option<(String, Vec<String>)>,
+}
+
+impl Native {
+    /// What `raw` names natively, or None when it names nothing.
+    pub(crate) fn of(raw: &Map<String, Value>, harness: Harness, session: &str) -> Option<Self> {
+        let payload = raw.get("payload").and_then(Value::as_object);
+        // A Claude subagent file records its parent's session id under its own session key.
+        let (native, parent) = if harness == Harness::Claude {
+            (raw.get("sessionId").and_then(Value::as_str), None)
+        } else if raw.get("type").and_then(Value::as_str) == Some("session_meta")
+            && let Some(p) = payload
+        {
+            let thread = crate::reader::CodexThread::parse(p);
+            (thread.id, thread.parent)
+        } else {
+            (None, None)
+        };
+        let mut record = Native {
+            session: session.into(),
+            ids: native.map(|native| (native.into(), parent.map(str::to_string))),
+            turn: None,
+            compaction: None,
+            message: None,
+        };
+        if harness == Harness::Codex {
+            record.turn = payload
+                .and_then(|p| p.get("turn_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+        if harness == Harness::Claude {
+            if raw.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+                record.compaction = raw.get("uuid").and_then(Value::as_str).map(str::to_string);
+            }
+            record.message = message(raw);
+        }
+        let empty = record.ids.is_none()
+            && record.turn.is_none()
+            && record.compaction.is_none()
+            && record.message.is_none();
+        (!empty).then_some(record)
+    }
+}
+
+/// A Claude assistant record's message name and the keys T3 keys its items by.
+fn message(raw: &Map<String, Value>) -> Option<(String, Vec<String>)> {
+    if raw.get("type").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let message = raw.get("message").and_then(Value::as_object);
+    let message_id = message.and_then(|m| m.get("id")).filter(|v| !v.is_null());
+    let name = message_id
+        .or_else(|| raw.get("requestId").filter(|v| !v.is_null()))
+        .or_else(|| raw.get("requestRef"))
+        .and_then(Value::as_str)?;
+    let uuid = raw.get("uuid").and_then(Value::as_str)?;
+    // T3 keys text by record uuid, tools by tool-use id, and thinking by
+    // `<message id>:thinking:<n>`, which `item_key` reduces to `<message id>:thinking`.
+    let mut keys = vec![uuid.to_string()];
+    for block in message
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_use" | "server_tool_use") => {
+                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    keys.push(id.into());
+                }
+            }
+            Some("thinking") => {
+                if let Some(id) = message_id.and_then(Value::as_str) {
+                    keys.push(format!("{id}:thinking"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((name.into(), keys))
+}
+
 /// Private native keys exist only until metadata has been joined; all exported identities stay hashed.
 #[derive(Default)]
 pub(crate) struct NativeIds {
@@ -1250,101 +1343,63 @@ impl NativeIds {
     }
 
     /// Record one transcript record's native keys; `session` is the key the reader gave it.
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, raw: &Map<String, Value>, harness: Harness, session: &str) {
-        let payload = raw.get("payload").and_then(Value::as_object);
-        // A Claude subagent file records its parent's session id under its own session key.
-        let (native, parent) = if harness == Harness::Claude {
-            (raw.get("sessionId").and_then(Value::as_str), None)
-        } else if raw.get("type").and_then(Value::as_str) == Some("session_meta")
-            && let Some(p) = payload
-        {
-            let thread = crate::reader::CodexThread::parse(p);
-            (thread.id, thread.parent)
-        } else {
-            (None, None)
-        };
-        if let Some(native) = native
+        if let Some(native) = Native::of(raw, harness, session) {
+            self.apply(native);
+        }
+    }
+
+    /// Record what one transcript record names natively.
+    pub(crate) fn apply(&mut self, record: Native) {
+        let Native {
+            session,
+            ids,
+            turn,
+            compaction,
+            message,
+        } = record;
+        if let Some((native, parent)) = ids
             && (native != self.last_session.0 || session != self.last_session.1)
         {
-            let key = identity(native);
-            self.ids.entry(key.clone()).or_insert_with(|| native.into());
+            let key = identity(&native);
+            self.ids.entry(key.clone()).or_insert_with(|| native.clone());
             let parent = match parent {
                 Some(parent) => {
-                    let parent_key = identity(parent);
-                    self.ids
-                        .entry(parent_key.clone())
-                        .or_insert_with(|| parent.into());
+                    let parent_key = identity(&parent);
+                    self.ids.entry(parent_key.clone()).or_insert(parent);
                     parent_key
                 }
                 None => key,
             };
             if parent != session {
-                self.parents.insert(session.into(), parent);
+                self.parents.insert(session.clone(), parent);
             }
-            self.last_session = (native.into(), session.into());
+            self.last_session = (native, session);
         }
-        if harness == Harness::Codex
-            && let Some(turn) = payload
-                .and_then(|p| p.get("turn_id"))
-                .and_then(Value::as_str)
+        if let Some(turn) = turn
             && turn != self.last_turn
         {
             self.ids
-                .entry(identity(turn))
-                .or_insert_with(|| turn.into());
-            self.last_turn = turn.into();
+                .entry(identity(&turn))
+                .or_insert_with(|| turn.clone());
+            self.last_turn = turn;
         }
-        if harness != Harness::Claude {
-            return;
-        }
-        if raw.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
-            && let Some(uuid) = raw.get("uuid").and_then(Value::as_str)
-        {
+        if let Some(uuid) = compaction {
             self.events
-                .insert(digest(&format!("claude:compaction:{uuid}")), uuid.into());
+                .insert(digest(&format!("claude:compaction:{uuid}")), uuid);
         }
-        if raw.get("type").and_then(Value::as_str) != Some("assistant") {
-            return;
-        }
-        let message = raw.get("message").and_then(Value::as_object);
-        let message_id = message.and_then(|m| m.get("id")).filter(|v| !v.is_null());
-        let name = message_id
-            .or_else(|| raw.get("requestId").filter(|v| !v.is_null()))
-            .or_else(|| raw.get("requestRef"))
-            .and_then(Value::as_str);
-        let (Some(name), Some(uuid)) = (name, raw.get("uuid").and_then(Value::as_str)) else {
+        let Some((name, keys)) = message else {
             return;
         };
         if self.last_message.0 != name {
-            self.last_message = (name.into(), format!("claude:{}", identity(name)));
+            let key = format!("claude:{}", identity(&name));
+            self.last_message = (name, key);
         }
         let items = self.items.entry(self.last_message.1.clone()).or_default();
-        let mut add = |item: &str| {
-            if !items.iter().any(|v| v == item) {
-                items.push(item.into());
-            }
-        };
-        // T3 keys text by record uuid, tools by tool-use id, and thinking by
-        // `<message id>:thinking:<n>`, which `item_key` reduces to `<message id>:thinking`.
-        add(uuid);
-        for block in message
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            match block.get("type").and_then(Value::as_str) {
-                Some("tool_use" | "server_tool_use") => {
-                    if let Some(id) = block.get("id").and_then(Value::as_str) {
-                        add(id);
-                    }
-                }
-                Some("thinking") => {
-                    if let Some(id) = message_id.and_then(Value::as_str) {
-                        add(&format!("{id}:thinking"));
-                    }
-                }
-                _ => {}
+        for item in keys {
+            if !items.contains(&item) {
+                items.push(item);
             }
         }
     }

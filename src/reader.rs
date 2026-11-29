@@ -30,7 +30,8 @@ use crate::prices::Catalog;
 use crate::safe::{
     MAX_SAFE_INTEGER, ScanError, count, digest, id, identity, iso, label, object, timestamp, truthy,
 };
-use crate::sessions::{Record, Sessions};
+use crate::sessions::{Names, Record, Sessions};
+use crate::t3::{Native, NativeIds};
 use crate::tally::{Basis, Tally};
 use crate::totals::{Checked, Counts};
 use crate::unreadable::ToolIds;
@@ -1158,9 +1159,8 @@ impl Requests {
 /// State shared across every file of one scan.
 struct Reader {
     since: Option<Millis>,
-    /// Keep records before `since` too, as [`Reach::Replay`] reads them.
-    replay: bool,
     exposure: ExposureCollector,
+    native_ids: NativeIds,
     strings: Interner,
     requests: Requests,
     // Events in arrival order, and each one's position by id.
@@ -1181,27 +1181,94 @@ struct Reader {
     antigravity: Vec<crate::antigravity::Feature>,
 }
 
-impl Reader {
-    /// Keep a pre-window Codex request, without usage, when it starts its transcript or changes
-    /// its model: subagent attribution needs a run's start and its parent's model at spawn.
-    fn earlier(
-        &mut self,
-        snapshot: &Snapshot,
-        file: &mut FileState,
-        location: &Location,
-        time: Option<Millis>,
-    ) {
-        let Some(time) = time else { return };
-        if file.earlier_model.as_ref() == Some(&file.context.model) {
-            return;
-        }
-        file.earlier_model = Some(file.context.model.clone());
-        let mut r = request(snapshot, location, &file.context, time, String::new());
-        r.requested_speed = None;
-        self.strings.request(&mut r);
-        self.earlier.push(r);
-    }
+/// Per-transcript reading: what a transcript's own records establish, which never depends on
+/// another transcript. Its effects on the cross-transcript state wait in `effects`.
+struct Normalizer {
+    since: Option<Millis>,
+    /// Keep records before `since` too, as [`Reach::Replay`] reads them.
+    replay: bool,
+    /// Whether T3 joins its metadata on native ids, which are read only then.
+    t3: bool,
+    /// Shares each transcript's profiles among its records.
+    strings: Interner,
+    effects: Vec<Effect>,
+}
 
+/// One change a transcript's records make to what the scan holds across transcripts, in
+/// record order. A transcript's effects come from its own bytes alone, so applying them
+/// again in discovery order rebuilds what reading it would have.
+enum Effect {
+    Issue(Text),
+    Request(Request),
+    Event(StructuralEvent),
+    /// An API request record by its reference.
+    Ref(Text, Request),
+    Spawned(Subagent),
+    /// A type a subagent's records name, which fills only one its metadata left unrecorded.
+    SubagentKind(Text, String),
+    CompactParent(Key, Link),
+    NoticeParent(Id, Option<Key>),
+    ModernTotal(String),
+    Earlier(Request),
+    Legacy(Request, String),
+    Session(crate::sessions::Record),
+    Native(crate::t3::Native),
+}
+
+impl Reader {
+    /// Apply one transcript effect to what every transcript read so far holds.
+    fn apply(&mut self, file: &Text, effect: Effect) {
+        match effect {
+            Effect::Issue(issue) => {
+                self.issues.insert(issue);
+            }
+            Effect::Request(r) => self.add(r),
+            Effect::Event(e) => self.add_event(e),
+            Effect::Ref(reference, mut pending) => {
+                if let Some(prior) = self.refs.records.get(&reference) {
+                    pending.profiles = self.strings.union(prior.profiles(), &pending.profiles);
+                }
+                self.strings.request(&mut pending);
+                self.refs.record(reference, pending);
+            }
+            Effect::Spawned(subagent) => self.spawned(subagent),
+            Effect::SubagentKind(session, kind) => {
+                if let Some(known) = self.subagents.get_mut(&session)
+                    && known.kind == UNRECORDED
+                {
+                    known.kind = kind;
+                }
+            }
+            Effect::CompactParent(record, link) => match self.compact_parents.get_mut(&record) {
+                Some(existing) if existing.as_ref() != Some(&link) => *existing = None,
+                _ => {
+                    self.compact_parents.insert(record, Some(link));
+                }
+            },
+            Effect::NoticeParent(notice, parent) => {
+                self.notice_parents.entry(notice).or_default().insert(parent);
+            }
+            Effect::ModernTotal(total) => {
+                if let Some(tally) = &mut self.requests.tally {
+                    tally.supersede(&total);
+                }
+                self.modern_totals.insert(total);
+            }
+            Effect::Earlier(mut r) => {
+                self.strings.request(&mut r);
+                self.earlier.push(r);
+            }
+            Effect::Legacy(mut r, total) => {
+                self.strings.request(&mut r);
+                self.legacy.push((r, total));
+            }
+            Effect::Session(record) => self.sessions.observe(file, record),
+            Effect::Native(native) => self.native_ids.apply(native),
+        }
+    }
+}
+
+impl Reader {
     /// Record a subagent session once; a later copy can only name a type the first left unrecorded.
     fn spawned(&mut self, mut subagent: Subagent) {
         subagent.session = self.strings.text(&subagent.session);
@@ -1475,9 +1542,43 @@ impl Reader {
             }
         }
     }
+}
+
+impl Normalizer {
+    fn add(&mut self, r: Request) {
+        self.effects.push(Effect::Request(r));
+    }
+
+    fn add_event(&mut self, e: StructuralEvent) {
+        self.effects.push(Effect::Event(e));
+    }
+
+    fn spawned(&mut self, subagent: Subagent) {
+        self.effects.push(Effect::Spawned(subagent));
+    }
+
+    /// Keep a pre-window Codex request, without usage, when it starts its transcript or changes
+    /// its model: subagent attribution needs a run's start and its parent's model at spawn.
+    fn earlier(
+        &mut self,
+        snapshot: &Snapshot,
+        file: &mut FileState,
+        location: &Location,
+        time: Option<Millis>,
+    ) {
+        let Some(time) = time else { return };
+        if file.earlier_model.as_ref() == Some(&file.context.model) {
+            return;
+        }
+        file.earlier_model = Some(file.context.model.clone());
+        let mut r = request(snapshot, location, &file.context, time, String::new());
+        r.requested_speed = None;
+        self.effects.push(Effect::Earlier(r));
+    }
 
     fn consume(
         &mut self,
+        exposure: &mut ExposureCollector,
         snapshot: &Snapshot,
         file: &mut FileState,
         raw: &Map<String, Value>,
@@ -1488,14 +1589,14 @@ impl Reader {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        if let Err(error) = self.exposure.observe(raw, snapshot, location) {
+        if let Err(error) = exposure.observe(raw, snapshot, location) {
             if selected {
                 return Err(error);
             }
-            self.exposure.invalidate();
-            self.issues.insert(
+            exposure.invalidate();
+            self.effects.push(Effect::Issue(
                 "invalid pre-window component metadata; subsequent exposure is incomplete".into(),
-            );
+            ));
         }
         let kept = selected || self.replay;
         let read = match snapshot.harness {
@@ -1526,16 +1627,19 @@ impl Reader {
                 .push("pre-window record is invalid; cache predecessor remains unknown".into());
             self.add(r);
         }
-        self.sessions.observe(Record {
-            harness: snapshot.harness,
-            session: &file.context.session,
+        self.effects.push(Effect::Session(Record {
+            session: file.context.session.clone(),
             subagent: file.subagent,
-            file: &location.file,
-            cwd: file.context.cwd.as_ref(),
-            raw,
+            cwd: file.context.cwd.clone(),
             time,
             selected,
-        });
+            names: Names::of(raw, snapshot.harness),
+        }));
+        if self.t3
+            && let Some(native) = Native::of(raw, snapshot.harness, &file.context.session)
+        {
+            self.effects.push(Effect::Native(native));
+        }
         Ok(())
     }
 
@@ -1588,15 +1692,14 @@ impl Reader {
         }
         // Transcripts without a metadata file still name their agent type on records.
         if file.spawn.as_ref().is_some_and(|s| s.kind.is_none())
-            && let Some(known) = self.subagents.get_mut(&context.session)
-            && known.kind == UNRECORDED
             && let Some(kind) = label(member(raw, "attributionAgent")).or_else(|| {
                 string(raw, "querySource")
                     .and_then(|s| s.strip_prefix("agent:builtin:"))
                     .and_then(|kind| label(&Value::from(kind)))
             })
         {
-            known.kind = kind;
+            self.effects
+                .push(Effect::SubagentKind(context.session.clone(), kind));
         }
         if let Some(version) = label(member(raw, "version")) {
             set(&mut context.version, Some(&version));
@@ -1620,12 +1723,7 @@ impl Reader {
                 boundary: (kind == Some("system"))
                     .then(|| digest(&format!("claude:compaction:{uuid}"))),
             };
-            match self.compact_parents.get_mut(&record) {
-                Some(existing) if existing.as_ref() != Some(&link) => *existing = None,
-                _ => {
-                    self.compact_parents.insert(record, Some(link));
-                }
-            }
+            self.effects.push(Effect::CompactParent(record, link));
         }
         if kind == Some("api-request") {
             let time = time.ok_or_else(|| ScanError::new("missing request timestamp"))?;
@@ -1677,11 +1775,7 @@ impl Reader {
                 "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown"
                     .into(),
             );
-            if let Some(prior) = self.refs.records.get(&reference) {
-                pending.profiles = self.strings.union(prior.profiles(), &pending.profiles);
-            }
-            self.strings.request(&mut pending);
-            self.refs.record(reference, pending);
+            self.effects.push(Effect::Ref(reference, pending));
             return Ok(());
         }
         let assistant = kind == Some("assistant") && !is_true(raw, "isApiErrorMessage");
@@ -1838,10 +1932,10 @@ impl Reader {
             e.idle_attribution = IdleAttribution::Notice;
             let notice = e.id.clone();
             self.add_event(e);
-            self.notice_parents
-                .entry(notice)
-                .or_default()
-                .insert(parent.map(|parent| lineage(&context.session, parent)));
+            self.effects.push(Effect::NoticeParent(
+                notice,
+                parent.map(|parent| lineage(&context.session, parent)),
+            ));
         } else if kind == Some("user") {
             let Some(time) = time else { return Ok(()) };
             let m = nested(raw, "message");
@@ -2084,10 +2178,7 @@ impl Reader {
                     context.session,
                     serde_json::to_string(&total).expect("usage serializes")
                 );
-                if let Some(tally) = &mut self.requests.tally {
-                    tally.supersede(&total);
-                }
-                self.modern_totals.insert(total);
+                self.effects.push(Effect::ModernTotal(total));
             }
             self.add(r);
         } else if kind == Some("event_msg") && payload_kind == Some("token_count") {
@@ -2189,8 +2280,7 @@ impl Reader {
                 speed: None,
                 geo: None,
             }];
-            self.strings.request(&mut r);
-            self.legacy.push((r, total_key));
+            self.effects.push(Effect::Legacy(r, total_key));
         } else if kind == Some("compacted") && selected {
             let time = time.ok_or_else(|| ScanError::new("missing compaction timestamp"))?;
             let fallback = format!("{}:{time}", context.session);
@@ -2532,12 +2622,17 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         let total = snapshots.iter().map(|s| s.bytes).sum();
         reading.total.store(total, Ordering::Relaxed);
     }
-    let mut native_ids = crate::t3::NativeIds::default();
-    let has_t3 = profiles.iter().any(|p| p.t3.is_some());
-    let mut reader = Reader {
+    let mut normalizer = Normalizer {
         since,
         replay: options.reach == Reach::Replay,
+        t3: profiles.iter().any(|p| p.t3.is_some()),
+        strings: Interner::default(),
+        effects: vec![],
+    };
+    let mut reader = Reader {
+        since,
         exposure: ExposureCollector::new(since),
+        native_ids: NativeIds::default(),
         strings: Interner::default(),
         requests: Requests {
             tally: options.reading.as_ref().map(|_| Tally::default()),
@@ -2563,18 +2658,18 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     for snapshot in &mut snapshots {
         // Records update the snapshot's counters while records are consumed against its metadata.
         let view = snapshot.clone();
-        let mut file = FileState::new(&view, &mut reader.strings);
+        let mut file = FileState::new(&view, &mut normalizer.strings);
         let mut ids = ToolIds::default();
         let mut records = read_snapshot(snapshot)?;
         while let Some(record) = records.next() {
             let (raw, location) = record?;
-            reader
-                .consume(&view, &mut file, &raw, &location)
-                .map_err(|error| ScanError::at(error.message, location))?;
-            ids.observe(&raw, view.harness);
-            if has_t3 {
-                native_ids.observe(&raw, view.harness, &file.context.session);
+            normalizer
+                .consume(&mut reader.exposure, &view, &mut file, &raw, &location)
+                .map_err(|error| ScanError::at(error.message, location.clone()))?;
+            for effect in normalizer.effects.drain(..) {
+                reader.apply(&location.file, effect);
             }
+            ids.observe(&raw, view.harness);
             // Counted by the chunk, so one large transcript still moves the bar.
             if let Some(reading) = &options.reading {
                 let read = finished + records.position;
@@ -2604,6 +2699,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             .iter()
             .any(|p| p.harness == harness && !p.histories.is_empty())
     };
+    let mut native_ids = std::mem::take(&mut reader.native_ids);
     if unreplayed {
         if let Some(reading) = &options.reading
             && any(&profiles, Harness::OpenCode)

@@ -1746,14 +1746,16 @@ earlier questions are asked stops the run before the next question.
 Each run first asks the destination its OS and architecture, over the
 connection that then runs the audit:
 
-- **On this host's platform**, it runs a copy of this exact binary. Without
-  one, Linux can reuse this version's cached static musl release if its
-  analyzer fingerprint matches. Otherwise token-max copies itself there over
-  SSH and checks the copy's SHA-256. If the copy fails to run on Linux, for
-  example because the destination has an older glibc or uses musl, the
-  destination downloads this version's static musl release and checks its
-  analyzer fingerprint before using it. If the release is unavailable or
-  incompatible, the error names the static target to run on this host.
+- **On this host's platform**, it prefers a copy of this exact binary.
+  Linux can reuse this version's cached static musl release if the copy
+  is absent or fails to start and the release's analyzer fingerprint matches.
+  Without a usable cached binary, token-max copies itself there over SSH and
+  checks its SHA-256, or skips the upload if a cached copy already failed to
+  start. If the copy fails to run on Linux, for example because the
+  destination has an older glibc or uses musl, the destination downloads
+  this version's static musl release and checks its analyzer fingerprint
+  before using it. If the release is unavailable or incompatible, the error
+  names the static target to run on this host.
 - **On another platform**, a binary there runs only when it is this build,
   which `token-max --ssh-build` tells by a fingerprint of the analyzer: every
   source file, the manifest and `Cargo.lock`, the same for a crates.io build
@@ -1765,8 +1767,8 @@ connection that then runs the audit:
   0.0.1's put it), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
   the first that matches. One that answers another fingerprint or none, such
   as a release before `--ssh-build`, is skipped. With no match and no release
-  cached there, the destination downloads this version's release from GitHub,
-  which needs `curl`, `tar` and `gzip` there, and runs it if it is this build.
+  cached there, the destination downloads this version's release from GitHub
+  and runs it if it is this build.
   Otherwise the run fails naming each
   binary it skipped and the build each reported, with the command that
   installs this build there: `cargo install --locked --git ... --rev <commit>`,
@@ -1774,6 +1776,8 @@ connection that then runs the audit:
   that commit was pushed, so the error also says to copy a checkout of it there
   and run `cargo install --locked --path .` from its root. A build from a
   modified tree, or without git, has no commit to name and says so.
+
+Release downloads require `curl` and `tar` with gzip support on the destination.
 
 Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
 `$XDG_CACHE_HOME`): a copy named by its digest, a release by version and

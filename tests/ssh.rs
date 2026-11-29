@@ -96,7 +96,10 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
     fn fake(&self, host: &str, body: &str) {
         let cache = self.cache(host);
         std::fs::create_dir_all(&cache).unwrap();
-        script(&cache.join(copy_name()), body);
+        script(
+            &cache.join(copy_name()),
+            &format!("[ \"$1\" = --version ] && exit 0\n{body}"),
+        );
     }
 
     /// A destination whose `uname` names another platform than this one, and the release
@@ -1213,11 +1216,19 @@ fn a_linux_copy_that_cannot_run_uses_a_matching_musl_release() {
     let archive_name = format!("{folder}.tgz");
     for (host, build) in [
         ("matching", ANALYZER),
+        ("cached", ANALYZER),
         ("different", "0123456789ab"),
         ("missing", ""),
     ] {
         hosts.host(host);
-        hosts.missing_loader(host);
+        let cache = hosts.cache(host);
+        let copy = cache.join(copy_name());
+        if host == "cached" {
+            // A copy checked on a newer Linux host can fail here when they share a cache.
+            script(&copy, "exit 127");
+        } else {
+            hosts.missing_loader(host);
+        }
         let remote = hosts.root.join("remote").join(host);
         let stage = remote.join(&folder);
         if !build.is_empty() {
@@ -1239,8 +1250,6 @@ fn a_linux_copy_that_cannot_run_uses_a_matching_musl_release() {
         hosts.replace(host, "curl", &format!(r#"[ "$4" = "https://github.com/kixel-ai/token-max/releases/download/v{version}/{archive_name}" ] || exit 1
 exec cat "{}/{archive_name}" > "$3""#, remote.display()));
 
-        let cache = hosts.cache(host);
-        let copy = cache.join(copy_name());
         let release = cache.join(format!("token-max-v{version}-{target}"));
         let log = hosts.root.join("ssh.args");
         std::fs::write(&log, "").unwrap();
@@ -1282,7 +1291,10 @@ exec cat "{}/{archive_name}" > "$3""#, remote.display()));
             if build.is_empty() { 2 } else { 1 }
         );
         if build == ANALYZER {
-            assert_eq!(args.matches(".copy.XXXXXX").count(), 1);
+            assert_eq!(
+                args.matches(".copy.XXXXXX").count(),
+                usize::from(host != "cached")
+            );
         }
     }
 }

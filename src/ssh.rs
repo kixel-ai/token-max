@@ -72,66 +72,67 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux abi=unknown-linu
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
 /// token-max's arguments.
 ///
-/// Prints a `run` line with the path of the binary it execs, or `copy`, `download <target>` or
-/// `none` and exits. The path goes through `printf %s`, since dash's `echo` would act on a `\c`
-/// in it. On the coordinator's platform the exact copy takes precedence. A cached musl
+/// Prints a `run` line with the path of the binary it execs, or `copy`, `musl`,
+/// `download <target>` or `none` and exits. The path goes through `printf %s`, since dash's
+/// `echo` would act on a `\c` in it. On the coordinator's platform the exact copy takes
+/// precedence. Linux checks that it runs because systems can share a cache. A cached musl
 /// release can stand in on Linux. On another platform try this version's cached release,
 /// then installed binaries. A stand-in must answer `--ssh-build` with this build's analyzer
 /// fingerprint. Each rejected candidate produces a `skipped <fingerprint or ?> <path>` line.
-/// With no match, ask for a copy on the coordinator's platform. On another platform ask
-/// for a download, or print `none` when the release is already cached.
+/// With no match, ask for a copy on the coordinator's platform or for musl if a copy failed to
+/// run. On another platform ask for a download, or print `none` when the release is cached.
 ///
 /// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
 /// bin directories. Only `PATH` is a colon-separated list. Its empty entries name the current
 /// directory. A candidate reads no stdin, which the one that runs inherits.
 const RUN: &str = r#"
-want=$5
-release=$cache/token-max-v$4-$arch-$abi
+want=$5;
+release=$cache/token-max-v$4-$arch-$abi;
 try() {
-    [ -x "$1" ] || return 1
-    got=$("$1" --ssh-build 2>/dev/null </dev/null)
-    [ "$got" = "$want" ] && return 0
-    case $got in ""|*[!0-9a-f]*) got=? ;; esac
-    [ ${#got} -le 64 ] || got=?
-    printf "skipped %s %s" "$got" "$1"
-    echo
-    return 1
-}
+    [ -x "$1" ] || return 1;
+    got=$("$1" --ssh-build 2>/dev/null </dev/null);
+    [ "$got" = "$want" ] && return 0;
+    case $got in ""|*[!0-9a-f]*) got=? ;; esac;
+    [ ${#got} -le 64 ] || got=?;
+    printf "skipped %s %s" "$got" "$1";
+    echo;
+    return 1;
+};
 if [ "$os $arch" = "$1 $2" ]; then
-    bin=$cache/$3
-    if [ ! -x "$bin" ]; then
-        if [ "$os" = linux ] && try "$release"; then
-            bin=$release
-        else
-            echo copy
-            exit 0
-        fi
-    fi
+    bin=$cache/$3;
+    if [ -x "$bin" ] && { [ "$os" != linux ] || "$bin" --version >/dev/null 2>&1 </dev/null; }; then
+        :;
+    elif [ "$os" = linux ] && try "$release"; then
+        bin=$release;
+    else
+        if [ -x "$bin" ]; then echo musl; else echo copy; fi;
+        exit 0;
+    fi;
 elif try "$release"; then
-    bin=$release
+    bin=$release;
 else
-    bin=
-    set -f
-    IFS=:
-    path=$PATH:
-    xdg_bin=${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin}
+    bin=;
+    set -f;
+    IFS=:;
+    path=$PATH:;
+    xdg_bin=${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin};
     for dir in $path ${CRABX_INSTALL_DIR:+"$CRABX_INSTALL_DIR"} "$xdg_bin" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
-        dir=${dir:-.}
+        dir=${dir:-.};
         if try "$dir/token-max"; then
-            bin=$dir/token-max
-            break
-        fi
-    done
-    unset IFS
-    set +f
+            bin=$dir/token-max;
+            break;
+        fi;
+    done;
+    unset IFS;
+    set +f;
     if [ -z "$bin" ]; then
-        if [ -e "$release" ]; then echo none; else echo download "$arch-$abi"; fi
-        exit 0
-    fi
-fi
-printf "run %s" "$bin"
-echo
-shift 5
+        if [ -e "$release" ]; then echo none; else echo download "$arch-$abi"; fi;
+        exit 0;
+    fi;
+fi;
+printf "run %s" "$bin";
+echo;
+shift 5;
 exec "$bin" "$@""#;
 
 /// Picks a SHA-256 command for a copy, since Linux and macOS ship different ones.
@@ -194,7 +195,12 @@ fn binary() -> Result<&'static Binary, ScanError> {
 
 /// `script` run by the destination's `sh` with `args`, each already free of single quotes.
 fn remote(script: &str, args: &[&str]) -> String {
-    let mut command = format!("sh -c '{PLATFORM}{script}' sh");
+    // tcsh rejects quoted newlines and expands history even inside single quotes. Escape
+    // each exclamation mark outside the surrounding quotes so every login shell passes it on.
+    let script = format!("{PLATFORM}{script}")
+        .replace('\n', " ")
+        .replace('!', "'\\!'");
+    let mut command = format!("sh -c '{script}' sh");
     for arg in args {
         debug_assert!(!arg.contains('\''));
         command.push_str(&format!(" '{arg}'"));
@@ -468,6 +474,8 @@ enum Found {
 enum Source {
     Copy,
     Release(&'static str),
+    /// The static release requested after the same-platform copy failed to run.
+    Musl(&'static str),
 }
 
 /// A binary on the destination that did not match this build.
@@ -508,6 +516,7 @@ fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>), b
         }
         let found = match line {
             "copy" => Some(Found::Need(Source::Copy)),
+            "musl" => musl_target().map(|target| Found::Need(Source::Musl(target))),
             "none" => Some(Found::Nothing),
             other if other.starts_with("run ") && other.len() > 4 => {
                 Some(Found::Run(other[4..].to_string()))
@@ -541,7 +550,9 @@ fn put(destination: &str, source: Source) -> Result<Option<i32>, ScanError> {
                 Stdio::from(file),
             )
         }
-        Source::Release(_) => (remote(DOWNLOAD, &[VERSION, RELEASES]), Stdio::null()),
+        Source::Release(_) | Source::Musl(_) => {
+            (remote(DOWNLOAD, &[VERSION, RELEASES]), Stdio::null())
+        }
     };
     let (mut session, mut stdout) = spawn(destination, command, stdin)?;
     // Reading to the end, rather than waiting, keeps the child registered so cancellation can
@@ -555,13 +566,15 @@ const COPY_REJECTED: &str = "a copy of this token-max does not run there";
 fn provision_error(destination: &str, source: Source, status: Option<i32>) -> String {
     let what = match source {
         Source::Copy => "this token-max".to_string(),
-        Source::Release(target) => format!("the token-max {VERSION} release for {target}"),
+        Source::Release(target) | Source::Musl(target) => {
+            format!("the token-max {VERSION} release for {target}")
+        }
     };
     match status {
         Some(SSH_FAILED) => connection_failed(destination),
         Some(DOES_NOT_RUN) => match source {
             Source::Copy => COPY_REJECTED.to_string(),
-            Source::Release(_) => format!("{what} does not run there"),
+            Source::Release(_) | Source::Musl(_) => format!("{what} does not run there"),
         },
         Some(NO_CHECKSUM) => format!("needs sha256sum or shasum to check {what}"),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
@@ -572,44 +585,20 @@ fn provision_error(destination: &str, source: Source, status: Option<i32>) -> St
     }
 }
 
-#[derive(Clone, Copy)]
-enum Provisioned {
-    Requested,
-    Musl(&'static str),
-}
-
 /// Put this build there. When a Linux copy fails to execute, try this version's static release.
-fn provision(
-    destination: &str,
-    source: Source,
-    skipped: &[Skipped],
-) -> Result<Provisioned, ScanError> {
+fn provision(destination: &str, source: Source, skipped: &[Skipped]) -> Result<Source, ScanError> {
+    if let Source::Musl(target) = source {
+        return provision_musl(destination, target, skipped);
+    }
     let status = put(destination, source)?;
     if status == Some(0) {
-        return Ok(Provisioned::Requested);
+        return Ok(source);
     }
     if matches!(source, Source::Copy)
         && status == Some(DOES_NOT_RUN)
         && let Some(target) = musl_target()
     {
-        if !skipped.is_empty() {
-            return Err(musl_failed(
-                destination,
-                target,
-                &musl_mismatch(target, skipped),
-            ));
-        }
-        let source = Source::Release(target);
-        let status = put(destination, source)
-            .map_err(|error| musl_failed(destination, target, &error.message))?;
-        if status == Some(0) {
-            return Ok(Provisioned::Musl(target));
-        }
-        return Err(musl_failed(
-            destination,
-            target,
-            &provision_error(destination, source, status),
-        ));
+        return provision_musl(destination, target, skipped);
     }
 
     let mut message = provision_error(destination, source, status);
@@ -617,6 +606,31 @@ fn provision(
         message.push_str(&format!("{}; or {}", skipped_note(skipped), install()));
     }
     Err(ScanError::new(format!("{destination}: {message}")))
+}
+
+fn provision_musl(
+    destination: &str,
+    target: &'static str,
+    skipped: &[Skipped],
+) -> Result<Source, ScanError> {
+    if !skipped.is_empty() {
+        return Err(musl_failed(
+            destination,
+            target,
+            &musl_mismatch(target, skipped),
+        ));
+    }
+    let source = Source::Musl(target);
+    let status = put(destination, source)
+        .map_err(|error| musl_failed(destination, target, &error.message))?;
+    if status == Some(0) {
+        return Ok(source);
+    }
+    Err(musl_failed(
+        destination,
+        target,
+        &provision_error(destination, source, status),
+    ))
 }
 
 fn musl_target() -> Option<&'static str> {
@@ -719,8 +733,8 @@ pub fn connect(
             Ok((Found::Need(Source::Release(_)), skipped)) if provisioned.is_some() => {
                 return Err(session.fail(true, |_| no_match(&skipped)));
             }
-            Ok((Found::Need(Source::Copy), skipped))
-                if let Some(Provisioned::Musl(target)) = provisioned =>
+            Ok((Found::Need(Source::Copy | Source::Musl(_)), skipped))
+                if let Some(Source::Musl(target)) = provisioned =>
             {
                 session.stop(true);
                 let reason = if skipped.is_empty() {
@@ -1479,7 +1493,7 @@ mod tests {
 
     use sha2::{Digest, Sha256};
 
-    use super::{COPY, DOWNLOAD, PLATFORM, RUN, SUM};
+    use super::{COPY, DOWNLOAD, PLATFORM, RUN, SUM, remote};
     use crate::test_support::Workspace;
 
     /// This host's release target, as the run script names it.
@@ -1595,6 +1609,9 @@ mod tests {
     fn scripts_survive_single_quoting() {
         for script in [PLATFORM, RUN, SUM, COPY, DOWNLOAD] {
             assert!(!script.contains(['\'', '\\']), "{script}");
+            let command = remote(script, &[]);
+            assert!(!command.contains('\n'), "{command}");
+            assert!(!command.replace("'\\!'", "").contains('!'), "{command}");
         }
     }
 

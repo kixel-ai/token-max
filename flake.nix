@@ -58,6 +58,9 @@
 
         devShells.default = pkgs.mkShell {
           packages = [
+            # mkShell's darwin stdenv sets DEVELOPER_DIR to its Apple SDK, which
+            # breaks macOS's /usr/bin/git xcrun shim; the shell's own git wins on PATH.
+            pkgs.git
             pkgs.cargo
             pkgs.rustc
             pkgs.clippy

@@ -1303,8 +1303,9 @@ no longer exists, the skill its directory names. Skills are named by their direc
 workspaces is one line. A rule file counts each window conversation whose
 workspace it applies to, taken from `conversation_summaries.db`; a workspace
 that no longer exists has no rule files to find. Gemini's implicit cache lifetime is
-undocumented, and Antigravity has no setting for it or for compaction, so no
-cache or compaction check replays an Antigravity profile.
+undocumented and has no setting, so no cache check replays an Antigravity
+profile. Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is not
+replayed either.
 
 ## SSH hosts
 

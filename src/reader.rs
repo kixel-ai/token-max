@@ -1196,7 +1196,9 @@ struct Normalizer {
     /// Whether T3 joins its metadata on native ids, which are read only then.
     t3: bool,
     exposure: ExposureReader,
-    /// Shares each transcript's profiles among its records.
+    /// Whether the cache keeps the current transcript's effects.
+    keep: bool,
+    /// Shares each transcript's profiles and, when kept, its records' metadata.
     strings: Interner,
     effects: Vec<Effect>,
 }
@@ -1562,14 +1564,18 @@ impl Reader {
 }
 
 impl Normalizer {
-    // Shared within the transcript, so its effects store each shared value once.
+    // Shared within a transcript the cache keeps, so its entry stores each shared value once.
     fn add(&mut self, mut r: Request) {
-        self.strings.request(&mut r);
+        if self.keep {
+            self.strings.request(&mut r);
+        }
         self.effects.push(Effect::Request(r));
     }
 
     fn add_event(&mut self, mut e: StructuralEvent) {
-        self.strings.event(&mut e);
+        if self.keep {
+            self.strings.event(&mut e);
+        }
         self.effects.push(Effect::Event(e));
     }
 
@@ -1799,7 +1805,9 @@ impl Normalizer {
                 "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown"
                     .into(),
             );
-            self.strings.request(&mut pending);
+            if self.keep {
+                self.strings.request(&mut pending);
+            }
             self.effects.push(Effect::Ref(reference, pending));
             return Ok(());
         }
@@ -2652,6 +2660,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         replay: options.reach == Reach::Replay,
         t3: profiles.iter().any(|p| p.t3.is_some()),
         exposure: ExposureReader::new(since),
+        keep: false,
         strings: Interner::default(),
         effects: vec![],
     };
@@ -2730,7 +2739,11 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             cache.misses += 1;
         }
         // Each transcript's effects are kept as they are applied, for its entry.
-        let mut kept = key.as_ref().map(|_| crate::evidence::Encoder::default());
+        let mut kept = key
+            .as_ref()
+            .filter(|key| key.settled(started))
+            .map(|_| crate::evidence::Encoder::default());
+        normalizer.keep = kept.is_some();
         normalizer.strings = Interner::default();
         normalizer.exposure.lookups = Default::default();
         // Records update the snapshot's counters while records are consumed against its metadata.
@@ -2771,7 +2784,6 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
         // Kept only when the transcript was the same file, unchanged, before and after reading.
         if let (Some(cache), Some(key), Some(kept)) = (&mut cache, &key, kept)
-            && key.settled(started)
             && crate::evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
         {
             let counts = crate::evidence::Counts::of(snapshot);

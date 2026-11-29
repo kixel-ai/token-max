@@ -1331,8 +1331,11 @@ fn any_failed_destination_fails_the_whole_report() {
     } else {
         "x86_64-unknown-linux-musl"
     };
+    // The release is what a destination downloads without this build, so a failure to also names
+    // how to install this build.
     let bare = format!(
-        "bare: needs curl and tar to download the token-max {version} release for {target}\n"
+        "bare: needs curl and tar to download the token-max {version} release for {target}; or {}\n",
+        install()
     );
     let other = format!(
         "other: the token-max {version} there, {}, is build 9.9.9+",
@@ -1370,9 +1373,9 @@ fn any_failed_destination_fails_the_whole_report() {
             "{host}: {stderr}"
         );
         assert!(!stderr.contains("SYNTHETIC_PRIVATE") && !stderr.contains("noise"));
-        // The binary that ran is the one to replace.
+        // A stream of another build says how to install this one.
         if host == "other" {
-            assert!(stderr.contains("; run a released token-max here, or delete it there and build this one with `cargo install"), "{stderr}");
+            assert!(stderr.ends_with(&format!("; {}\n", install())), "{stderr}");
         }
     }
     // A failed copy leaves nothing behind.

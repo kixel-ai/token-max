@@ -323,7 +323,7 @@ impl Key {
         }
         let subagent = snapshot.harness == crate::model::Harness::Claude
             && crate::exposure::is_subagent(&snapshot.file);
-        let sidecar = subagent
+        let sidecar: Option<[u8; 32]> = subagent
             .then(|| snapshot.file.strip_suffix(".jsonl"))
             .flatten()
             .and_then(|stem| std::fs::read(format!("{stem}.meta.json")).ok())
@@ -511,4 +511,10 @@ impl Cache {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Transcripts this thread's scans read from the cache.
+    pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

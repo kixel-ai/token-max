@@ -2708,6 +2708,8 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 .and_then(|entry| Some((entry.effects::<Effect>()?, entry.counts)));
             if let Some((effects, counts)) = effects {
                 cache.hits += 1;
+                #[cfg(test)]
+                crate::evidence::HITS.with(|h| h.set(h.get() + 1));
                 let file = Text::from(snapshot.file.as_str());
                 for effect in effects {
                     reader.apply(&file, effect);
@@ -4678,5 +4680,173 @@ mod tests {
         before.since = Some(crate::safe::parse_instant("2026-11-01T00:01:00Z").unwrap());
         let data = scan(&before).unwrap();
         assert_eq!(attribution(&data.cache_context.boundaries), expected);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::test_support::Workspace;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Write `text` to `path` and date it `step` seconds after a fixed past instant, so the
+    /// scan keeps it and each step's change has its own time.
+    fn put(path: &Path, text: &str, step: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        date(path, step);
+    }
+
+    fn date(path: &Path, step: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + step))
+            .unwrap();
+    }
+
+    /// The scan without its snapshot times, which differ between any two scans.
+    fn timeless(mut scan: Scan) -> Scan {
+        scan.snapshot_started_at.clear();
+        scan.snapshot_finished_at.clear();
+        scan
+    }
+
+    /// Scan with and without `cache`, twice with it, and require the same scan each time;
+    /// returns how many transcripts the second cached scan reused.
+    fn same(w: &Workspace, cache: &Path) -> u64 {
+        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let options = ScanOptions {
+            cache: Some(cache.to_path_buf()),
+            ..w.scan_options()
+        };
+        let first = timeless(scan(&options).unwrap());
+        assert!(fresh == first, "the first cached scan differs");
+        crate::evidence::HITS.with(|h| h.set(0));
+        let second = timeless(scan(&options).unwrap());
+        assert!(fresh == second, "the second cached scan differs");
+        crate::evidence::HITS.with(|h| h.replace(0))
+    }
+
+    fn lines(name: &str) -> String {
+        std::fs::read_to_string(crate::test_support::fixture_path(name)).unwrap()
+    }
+
+    fn shape(tool: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "api-request-shape", "shapeHash": "shape",
+                "shape": { "system": [{ "type": "text", "text": "system" }],
+                           "tools": [{ "name": tool, "description": "d", "input_schema": {} }] } })
+        )
+    }
+
+    #[test]
+    fn cached_scans_match_fresh_scans_as_transcripts_change() {
+        let w = Workspace::new();
+        let cache = w.home.join("cache");
+        let project = w.claude.join("projects/project");
+        let claude = project.join("main.jsonl");
+        let codex = w.codex.join("sessions/main.jsonl");
+        put(&claude, &lines("claude.jsonl"), 0);
+        put(&codex, &lines("codex.jsonl"), 0);
+        // A shape one transcript records and a later one's request uses.
+        let shapes = project.join("a-shapes.jsonl");
+        put(&shapes, &shape("Bash"), 0);
+        let user = project.join("b-uses.jsonl");
+        let uses = lines("claude.jsonl").replace(
+            "\"params\":{\"model\":\"claude-opus-5-5\"}",
+            "\"shapeHash\":\"shape\",\"keep\":0,\"params\":{\"model\":\"claude-opus-5-5\"}",
+        );
+        put(&user, &uses.replace("session-a", "session-b"), 0);
+        let total = 4;
+        assert_eq!(same(&w, &cache), total, "unchanged transcripts are reused");
+
+        // An append rereads only its transcript.
+        let mut appended = lines("claude.jsonl");
+        appended.push_str(&lines("claude.jsonl").replace("message-a", "message-z"));
+        put(&claude, &appended, 1);
+        assert_eq!(same(&w, &cache), total);
+
+        // A record still being written is left for later, then read once complete.
+        let record = lines("codex.jsonl")
+            .lines()
+            .last()
+            .unwrap()
+            .replace("turn-a", "turn-z");
+        let (head, tail) = record.split_at(record.len() / 2);
+        put(&codex, &format!("{}{head}", lines("codex.jsonl")), 2);
+        assert_eq!(same(&w, &cache), total);
+        put(
+            &codex,
+            &format!("{}{head}{tail}\n", lines("codex.jsonl")),
+            3,
+        );
+        assert_eq!(same(&w, &cache), total);
+
+        // A same-length rewrite is a change.
+        let text = std::fs::read_to_string(&codex).unwrap();
+        let rewritten = text.replacen("gpt-6.1-sol", "gpt-6.1-sun", 1);
+        assert_eq!(rewritten.len(), text.len());
+        put(&codex, &rewritten, 4);
+        assert_eq!(same(&w, &cache), total);
+
+        // A changed shape changes the request that used it in another transcript.
+        put(&shapes, &shape("Read"), 5);
+        assert_eq!(same(&w, &cache), total);
+
+        // A subagent transcript's metadata is part of what reading it derived.
+        let agent = project.join("session-a/subagents/agent-x.jsonl");
+        put(
+            &agent,
+            &lines("claude.jsonl").replace("message-a", "message-x"),
+            6,
+        );
+        let meta = project.join("session-a/subagents/agent-x.meta.json");
+        put(&meta, r#"{"agentType":"explore"}"#, 6);
+        assert_eq!(same(&w, &cache), total + 1);
+        put(&meta, r#"{"agentType":"review"}"#, 7);
+        assert_eq!(same(&w, &cache), total + 1);
+
+        // A removed transcript's entry goes, and an interrupted write and a damaged entry
+        // are read as no entry.
+        std::fs::remove_file(&agent).unwrap();
+        std::fs::write(cache.join("0.1.2.tmp"), "partial").unwrap();
+        let entries = || -> Vec<PathBuf> {
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect()
+        };
+        let damaged = entries()
+            .into_iter()
+            .find(|p| p.extension().is_none())
+            .unwrap();
+        let bytes = std::fs::read(&damaged).unwrap();
+        std::fs::write(&damaged, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(same(&w, &cache), total);
+        assert_eq!(entries().len() as u64, total, "only live entries remain");
+
+        // Scans sharing the cache at once each see a whole entry or none.
+        put(&claude, &lines("claude.jsonl"), 8);
+        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        std::thread::scope(|s| {
+            let scans: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        timeless(
+                            scan(&ScanOptions {
+                                cache: Some(cache.clone()),
+                                ..w.scan_options()
+                            })
+                            .unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            for scanned in scans {
+                assert!(scanned.join().unwrap() == fresh);
+            }
+        });
+        assert_eq!(same(&w, &cache), total);
     }
 }

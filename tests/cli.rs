@@ -266,6 +266,7 @@ fn analysis(
     .unwrap();
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
+            cache: None,
             discovery,
             since: None,
             reach: Reach::History,
@@ -1392,6 +1393,7 @@ fn explicit_windows_match_the_library_replay() {
         std::fs::write(w.transcript(), lines).unwrap();
         let since = 18 * MIN;
         let selected = scan(&ScanOptions {
+            cache: None,
             discovery: DiscoveryOptions {
                 home: native_path(&w.home),
                 env: Env::default(),

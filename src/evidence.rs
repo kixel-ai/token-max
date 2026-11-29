@@ -256,3 +256,259 @@ where
         }
     }
 }
+
+/// The first bytes of every entry, naming its format.
+const MAGIC: &[u8] = b"token-max scan cache 1\n";
+
+/// How long before the scan a transcript must have last changed to be kept, so a write later
+/// in the same tick of a coarse clock can't leave an entry looking current.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Everything reading one transcript depended on besides its bytes: an entry is reused only
+/// under an equal key.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Key {
+    analyzer: String,
+    file: String,
+    harness: crate::model::Harness,
+    profiles: Vec<String>,
+    /// Each profile's root and aliases, where its auto memory lives.
+    roots: Vec<Vec<String>>,
+    since: Option<crate::model::Millis>,
+    replay: bool,
+    /// Whether native ids were read for T3.
+    t3: bool,
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    /// When it was last modified and, where the platform records it, last changed.
+    modified: (u64, u32),
+    changed: Option<(i64, i64)>,
+    /// A digest of the subagent metadata beside a Claude subagent transcript.
+    sidecar: Option<[u8; 32]>,
+}
+
+/// How a scan reads its transcripts, which every key names.
+pub(crate) struct Reading<'a> {
+    pub since: Option<crate::model::Millis>,
+    pub replay: bool,
+    pub t3: bool,
+    /// Each profile's root and aliases, by profile id.
+    pub roots: &'a HashMap<String, Vec<String>>,
+}
+
+impl Key {
+    /// The key of `snapshot` as it is now; None when its file can't be inspected, or when it
+    /// is no longer the file the snapshot froze.
+    pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading<'_>) -> Option<Self> {
+        let info = std::fs::metadata(&snapshot.file).ok()?;
+        let modified = info
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        #[cfg(unix)]
+        let (device, inode, changed) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                info.dev(),
+                info.ino(),
+                Some((info.ctime(), info.ctime_nsec())),
+            )
+        };
+        #[cfg(not(unix))]
+        let (device, inode, changed) = (snapshot.device, snapshot.inode, None);
+        if (device, inode) != (snapshot.device, snapshot.inode) || info.len() < snapshot.bytes {
+            return None;
+        }
+        let subagent = snapshot.harness == crate::model::Harness::Claude
+            && crate::exposure::is_subagent(&snapshot.file);
+        let sidecar = subagent
+            .then(|| snapshot.file.strip_suffix(".jsonl"))
+            .flatten()
+            .and_then(|stem| std::fs::read(format!("{stem}.meta.json")).ok())
+            .map(|bytes| sha2::Sha256::digest(&bytes).into());
+        Some(Key {
+            analyzer: crate::build_info::ANALYZER.to_string(),
+            file: snapshot.file.clone(),
+            harness: snapshot.harness,
+            profiles: snapshot.profiles.clone(),
+            roots: snapshot
+                .profiles
+                .iter()
+                .map(|p| reading.roots.get(p).cloned().unwrap_or_default())
+                .collect(),
+            since: reading.since,
+            replay: reading.replay,
+            t3: reading.t3,
+            device,
+            inode,
+            bytes: snapshot.bytes,
+            modified: (modified.as_secs(), modified.subsec_nanos()),
+            changed,
+            sidecar,
+        })
+    }
+
+    /// Whether the transcript last changed long enough before `started` for a later change
+    /// to change its key.
+    pub(crate) fn settled(&self, started: std::time::SystemTime) -> bool {
+        let modified =
+            std::time::UNIX_EPOCH + std::time::Duration::new(self.modified.0, self.modified.1);
+        modified + SETTLED <= started
+    }
+
+    /// The entry's file name: the same transcript under the same profiles always has the
+    /// same entry, which a change replaces.
+    fn name(&self) -> String {
+        let named = postcard::to_stdvec(&(&self.file, self.harness, &self.profiles))
+            .expect("a key serializes");
+        let digest: [u8; 32] = sha2::Sha256::digest(&named).into();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+use sha2::Digest as _;
+
+/// What reading a transcript set on its snapshot.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Counts {
+    pub deferred_bytes: u64,
+    pub skipped_lines: u64,
+    pub unreadable: crate::unreadable::Unreadable,
+    pub lines: u64,
+}
+
+impl Counts {
+    pub(crate) fn of(snapshot: &crate::model::Snapshot) -> Self {
+        Counts {
+            deferred_bytes: snapshot.deferred_bytes,
+            skipped_lines: snapshot.skipped_lines,
+            unreadable: snapshot.unreadable.clone(),
+            lines: snapshot.lines,
+        }
+    }
+
+    pub(crate) fn restore(self, snapshot: &mut crate::model::Snapshot) {
+        snapshot.deferred_bytes = self.deferred_bytes;
+        snapshot.skipped_lines = self.skipped_lines;
+        snapshot.unreadable = self.unreadable;
+        snapshot.lines = self.lines;
+    }
+}
+
+/// One transcript's entry, read whole.
+pub(crate) struct Entry {
+    pub counts: Counts,
+    pub lookups: crate::exposure::Lookups,
+    bytes: Vec<u8>,
+    effects: usize,
+}
+
+impl Entry {
+    /// Its effects, in record order; None when any fails to read.
+    pub(crate) fn effects<T: DeserializeOwned>(&self) -> Option<Vec<T>> {
+        let mut decoder = Decoder::new(&self.bytes[self.effects..]);
+        let mut effects = vec![];
+        while !decoder.is_empty() {
+            effects.push(decoder.next().ok()?);
+        }
+        Some(effects)
+    }
+}
+
+/// The scan cache's directory, and what one scan read from and wrote to it.
+pub(crate) struct Cache {
+    dir: std::path::PathBuf,
+    /// Entries this scan used or wrote, which collecting keeps.
+    used: crate::collections::HashSet<String>,
+    /// Transcripts read from entries, and read from their files.
+    pub hits: u64,
+    pub misses: u64,
+    /// Bytes of entries read and written.
+    pub read: u64,
+    pub written: u64,
+}
+
+impl Cache {
+    pub(crate) fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            used: Default::default(),
+            hits: 0,
+            misses: 0,
+            read: 0,
+            written: 0,
+        }
+    }
+
+    /// The entry stored under `key`, if one is; an unreadable or mismatched entry is none.
+    pub(crate) fn load(&mut self, key: &Key) -> Option<Entry> {
+        let name = key.name();
+        self.used.insert(name.clone());
+        let bytes = std::fs::read(self.dir.join(&name)).ok()?;
+        let body = bytes.strip_prefix(MAGIC)?;
+        let (stored, rest) = postcard::take_from_bytes::<Key>(body).ok()?;
+        if stored != *key {
+            return None;
+        }
+        let (counts, rest) = postcard::take_from_bytes::<Counts>(rest).ok()?;
+        let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
+        let effects = bytes.len() - rest.len();
+        self.read += bytes.len() as u64;
+        Some(Entry {
+            counts,
+            lookups,
+            bytes,
+            effects,
+        })
+    }
+
+    /// Store what reading the transcript under `key` derived, replacing its entry whole so
+    /// no reader sees part of it. A failure leaves the transcript to be read next time.
+    pub(crate) fn store(
+        &mut self,
+        key: &Key,
+        counts: &Counts,
+        lookups: &crate::exposure::Lookups,
+        effects: Encoder,
+    ) {
+        let name = key.name();
+        self.used.insert(name.clone());
+        let mut bytes = MAGIC.to_vec();
+        let header = postcard::to_extend(key, bytes)
+            .and_then(|bytes| postcard::to_extend(counts, bytes))
+            .and_then(|bytes| postcard::to_extend(lookups, bytes));
+        let Ok(mut header) = header else { return };
+        header.extend_from_slice(&effects.finish());
+        bytes = header;
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = self
+            .dir
+            .join(format!("{name}.{}.{n}.tmp", std::process::id()));
+        let written = std::fs::create_dir_all(&self.dir)
+            .and_then(|()| std::fs::write(&temporary, &bytes))
+            .and_then(|()| std::fs::rename(&temporary, self.dir.join(&name)));
+        match written {
+            Ok(()) => self.written += bytes.len() as u64,
+            Err(_) => {
+                let _ = std::fs::remove_file(&temporary);
+            }
+        }
+    }
+
+    /// Remove every entry this scan neither used nor wrote, such as a deleted transcript's,
+    /// and any write an interrupted scan left.
+    pub(crate) fn collect(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|name| self.used.contains(name)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}

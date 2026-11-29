@@ -1626,6 +1626,22 @@ fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
     }
 }
 
+/// token-max's cache directory, under `XDG_CACHE_HOME` or `~/.cache`.
+fn cache_dir() -> Result<PathBuf, ScanError> {
+    // The XDG spec ignores an empty or relative base, which would put the cache under
+    // whatever directory the command ran in.
+    let base = env("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute());
+    let base = match base {
+        Some(base) => base,
+        None => std::env::home_dir()
+            .ok_or_else(|| ScanError::new("cannot discover home directory"))?
+            .join(".cache"),
+    };
+    Ok(base.join("token-max"))
+}
+
 /// Where public prices come from.
 fn price_options(
     prices_file: Option<String>,
@@ -1634,20 +1650,7 @@ fn price_options(
 ) -> Result<PriceOptions, ScanError> {
     let cache = match price_cache.filter(|cache| !cache.is_empty()) {
         Some(cache) => PathBuf::from(cache),
-        None => {
-            // The XDG spec ignores an empty or relative base, which would put the cache under
-            // whatever directory the command ran in.
-            let base = env("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .filter(|base| base.is_absolute());
-            let base = match base {
-                Some(base) => base,
-                None => std::env::home_dir()
-                    .ok_or_else(|| ScanError::new("cannot discover home directory"))?
-                    .join(".cache"),
-            };
-            base.join("token-max").join("models.json")
-        }
+        None => cache_dir()?.join("models.json"),
     };
     Ok(PriceOptions {
         file: prices_file
@@ -2217,7 +2220,12 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let mut inline = None;
     {
         let options = ScanOptions {
-            cache: None,
+            // A report's scan keeps what it read from each transcript in a directory of its
+            // own, apart from the prices and binaries, to reuse while the transcript is unchanged.
+            cache: match scope {
+                Scope::Report { .. } => Some(cache_dir()?.join("scan")),
+                _ => None,
+            },
             discovery,
             since,
             reach: scope.reach(),

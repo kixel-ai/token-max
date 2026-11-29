@@ -1559,11 +1559,14 @@ impl Reader {
 }
 
 impl Normalizer {
-    fn add(&mut self, r: Request) {
+    // Shared within the transcript, so its effects store each shared value once.
+    fn add(&mut self, mut r: Request) {
+        self.strings.request(&mut r);
         self.effects.push(Effect::Request(r));
     }
 
-    fn add_event(&mut self, e: StructuralEvent) {
+    fn add_event(&mut self, mut e: StructuralEvent) {
+        self.strings.event(&mut e);
         self.effects.push(Effect::Event(e));
     }
 
@@ -2670,10 +2673,59 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         antigravity: vec![],
     };
     normalizer.exposure.roots(&profiles);
+    let profile_roots: HashMap<String, Vec<String>> = profiles
+        .iter()
+        .map(|p| {
+            let roots = std::iter::once(&p.root).chain(&p.aliases).cloned();
+            (p.id.clone(), roots.collect())
+        })
+        .collect();
+    let keyed = crate::evidence::Reading {
+        since,
+        replay: normalizer.replay,
+        t3: normalizer.t3,
+        roots: &profile_roots,
+    };
+    let mut cache = options.cache.clone().map(crate::evidence::Cache::new);
+    let started = SystemTime::now();
     // Bytes in the transcripts already read.
     let mut finished = 0;
     let mut pace = Pace::new(Instant::now());
     for snapshot in &mut snapshots {
+        let key = cache
+            .as_ref()
+            .and_then(|_| crate::evidence::Key::of(snapshot, &keyed));
+        if let (Some(cache), Some(key)) = (&mut cache, &key) {
+            // An entry holds only while what it read from earlier transcripts is unchanged.
+            let effects = cache
+                .load(key)
+                .filter(|entry| reader.exposure.holds(&entry.lookups))
+                .and_then(|entry| Some((entry.effects::<Effect>()?, entry.counts)));
+            if let Some((effects, counts)) = effects {
+                cache.hits += 1;
+                let file = Text::from(snapshot.file.as_str());
+                for effect in effects {
+                    reader.apply(&file, effect);
+                }
+                counts.restore(snapshot);
+                finished += snapshot.bytes;
+                if let Some(reading) = &options.reading {
+                    reading.read.store(finished, Ordering::Relaxed);
+                    let now = Instant::now();
+                    let catalog = reading.catalog.get();
+                    if pace.due(now, catalog.is_some()) {
+                        reader.count(reading, catalog, &profiles);
+                        pace.counted(now, Instant::now(), catalog.is_some());
+                    }
+                }
+                continue;
+            }
+            cache.misses += 1;
+        }
+        // Each transcript's effects are kept as they are applied, for its entry.
+        let mut kept = key.as_ref().map(|_| crate::evidence::Encoder::default());
+        normalizer.strings = Interner::default();
+        normalizer.exposure.lookups = Default::default();
         // Records update the snapshot's counters while records are consumed against its metadata.
         let view = snapshot.clone();
         let mut file = FileState::new(&view, &mut normalizer.strings);
@@ -2685,6 +2737,11 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 .consume(&reader.exposure, &view, &mut file, &raw, &location)
                 .map_err(|error| ScanError::at(error.message, location.clone()))?;
             for effect in normalizer.effects.drain(..) {
+                if let Some(encoder) = &mut kept
+                    && encoder.push(&effect).is_err()
+                {
+                    kept = None;
+                }
                 reader.apply(&location.file, effect);
             }
             ids.observe(&raw, view.harness);
@@ -2705,10 +2762,21 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
         snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
+        // Kept only when the transcript was the same file, unchanged, before and after reading.
+        if let (Some(cache), Some(key), Some(kept)) = (&mut cache, &key, kept)
+            && key.settled(started)
+            && crate::evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
+        {
+            let counts = crate::evidence::Counts::of(snapshot);
+            cache.store(key, &counts, &normalizer.exposure.lookups, kept);
+        }
         finished += snapshot.bytes;
         if let Some(reading) = &options.reading {
             reading.read.store(finished, Ordering::Relaxed);
         }
+    }
+    if let Some(cache) = &cache {
+        cache.collect();
     }
     // The transcript audit, the only replay-reach scan, covers Claude Code and Codex alone.
     let unreplayed = options.reach != Reach::Replay;

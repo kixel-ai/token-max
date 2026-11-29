@@ -22,12 +22,11 @@ the move to crabx's pipeline and is the first pipeline release
 from a branch, which crabx refuses, and its upgrade offer would look for cargo-dist's asset names
 in every later release.
 
-Follow `docs/releasing.md`'s Publish section, as the switch rewrote it: the version PR after an end to
-end `doctor` run on a real host, a rerun of `assets/demo/site.py` on `nixos`
-so the page's run shows 0.1.0 (read it for private names before committing),
-a `walk.gif` rerun if the cards changed doctor's questions, dispatching
-**Release** on `main`, deploying `site/`, and the post-publication installer
-checks. Also:
+Follow `docs/releasing.md`'s Publish section, as the switch rewrote it. The version PR,
+[kixel-ai/token-max#321](https://github.com/kixel-ai/token-max/pull/321), set 0.1.0 after an end
+to end `doctor` run on `nixos` and reran `assets/demo/site.py` and `walk.gif` with 0.1.0. What
+remains is dispatching **Release** on `main` with version `0.1.0` (authentication `trusted`),
+deploying `site/`, and the post-publication installer checks. Also:
 
 - before the crates.io publish, the Release run uses the pipeline's consumer dry run on its own
   commit, the one the crate will name, and publishes only if every target builds. Decided

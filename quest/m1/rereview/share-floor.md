@@ -2,9 +2,11 @@
 
 ## Goal
 
-A percentage of spend that is divided by a partial total, a floor, reads as
-a bound ("at most N%") wherever the report prints it, not only under
-`--details`.
+A percentage of spend that is divided by an incomplete total says so wherever
+the report prints it, not only under `--details`. It reads as a bound ("at
+most N%") only when the total is a proven lower bound and the line's figure
+is exact or bounded above. An extrapolated total is neither, since it can
+exceed what was really spent.
 
 ## Plan
 

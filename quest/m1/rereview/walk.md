@@ -14,8 +14,11 @@ Findings from the re-review, verified on main:
   ~2981) returns early through `settle(...)?`. A write that fails, a file
   that changed during the confirm (`doctor::write`), a cancel while writing,
   or a failed SSH `remote.write()` therefore skips the NOT WRITTEN and STEPS
-  BY HAND closing (~2991-2998). Print each host's `unwritten` closing, with
-  failed hosts counted as not written, before returning the error.
+  BY HAND closing (~2991-2998). Print each host's closing before returning
+  the error. List as not written only the edits known to be unapplied. Some
+  outcomes are unconfirmed: a file `doctor::write` replaced before its backup
+  commit failed, or an SSH write whose reply was lost. Report those as
+  unknown.
 - [#274](https://github.com/kixel-ai/token-max/pull/274): suppose a card is
   written from doctor's Vibes tab (`v`, check it, Enter, `y`). The same card
   is then counted and offered again when the walk asks whether to show

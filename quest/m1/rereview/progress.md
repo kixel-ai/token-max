@@ -20,5 +20,7 @@ Findings from the re-review, verified on main:
 - [#303](https://github.com/kixel-ai/token-max/pull/303): at 80 columns,
   `piggy_progress` fits each row to 44 cells. `"found up to ~$200/mo ± $7.52
   more by billing"` is 44 cells, plus 2 for the separator, so `fit` drops it
-  even when it is shown alone. Fall back to a form without " more", then
-  without the margin, and test at room 80.
+  even when it is shown alone. An extrapolated figure keeps its margin, and
+  dropping " more" alone doesn't fit `~$10,000/mo ± $12,000`. Shorten the
+  label instead, or give the figure a spare panel row, and test the widest
+  figures at room 80.

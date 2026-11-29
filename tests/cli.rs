@@ -2510,7 +2510,7 @@ mod unix {
         w.fixture();
         let bin = installed(&w);
         let releases = support::Releases::new();
-        // The checksum file lies, so only a yes downloads anything and nothing is replaced.
+        // The archive is cut short, so only a yes downloads anything and nothing is replaced.
         releases.publish("v99.0.0", true);
         let base = prices_args(&w);
         let doctor = args(&base, &["--plain"]);
@@ -2523,7 +2523,7 @@ mod unix {
         let opening = format!("\n  token-max {ours}\n");
         let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let failed = format!(
-            "Downloading v99.0.0... Could not upgrade: token-max-{}.tar.xz does not match its checksum. Continuing with v{ours}.",
+            "Downloading v99.0.0... Could not upgrade: could not unpack token-max-{}-v99.0.0.tgz. Continuing with v{ours}.",
             support::TARGET
         );
         for (keys, said) in [
@@ -2547,7 +2547,7 @@ mod unix {
             assert!(stdout.contains("How is ~/.claude paid for?"), "{stdout}");
             assert_eq!(
                 releases.downloads() - before,
-                if keys[0] == b'y' { 2 } else { 0 }
+                if keys[0] == b'y' { 1 } else { 0 }
             );
             assert_eq!(std::fs::read(&bin).unwrap(), std::fs::read(BIN).unwrap());
             assert_eq!(names(bin.parent().unwrap()), ["token-max"]);

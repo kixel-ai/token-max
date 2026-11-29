@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-
 use crate::prices::{Discard, create_temporary, unique};
 use crate::version::plain;
 
@@ -27,8 +25,6 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// so a bad response fills neither the disk nor the run's time.
 const ARCHIVE_LIMIT: u64 = 100 << 20;
 const BINARY_LIMIT: u64 = 400 << 20;
-/// More than a `.sha256` file's one line.
-const CHECKSUM_LIMIT: u64 = 4 << 10;
 
 /// The release archives' target for this build's platform, as `run.sh` names it; none where
 /// no release is built.
@@ -283,21 +279,14 @@ fn downloader() -> ureq::Agent {
         .into()
 }
 
-/// The release `tag` from `releases`, checked against its published checksum and that it runs
-/// here as that version, staged beside `exe` to replace it.
+/// The release `tag` from `releases`, checked that it runs here as that version, staged beside
+/// `exe` to replace it.
 pub fn stage(releases: &str, tag: &str, exe: &Path, target: &str) -> Result<Staged, String> {
     let dir = exe.parent().ok_or("this binary has no directory")?;
-    let (archive, member) = if cfg!(windows) {
-        (
-            format!("token-max-{target}.zip"),
-            "token-max.exe".to_string(),
-        )
-    } else {
-        (
-            format!("token-max-{target}.tar.xz"),
-            format!("token-max-{target}/token-max"),
-        )
-    };
+    // crabx's pipeline names each archive and the directory in it this way.
+    let folder = format!("token-max-{target}-{tag}");
+    let archive = format!("{folder}.tgz");
+    let member = format!("{folder}/token-max{}", std::env::consts::EXE_SUFFIX);
     let tar = tar()?;
     // Beside the binary, so the final move is a rename on the same filesystem; registered, so
     // Ctrl-C deletes them too.
@@ -311,7 +300,6 @@ pub fn stage(releases: &str, tag: &str, exe: &Path, target: &str) -> Result<Stag
     let agent = downloader();
     let mut response = agent.get(&url).call().map_err(|_| not_downloaded())?;
     let mut file = create_temporary(&packed.0).map_err(cannot_write)?;
-    let mut hasher = Sha256::new();
     let mut body = response
         .body_mut()
         .with_config()
@@ -323,29 +311,9 @@ pub fn stage(releases: &str, tag: &str, exe: &Path, target: &str) -> Result<Stag
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(cannot_write)?;
     }
     drop(file);
-    let actual = crate::safe::hex(&hasher.finalize());
-    let sum = format!("{url}.sha256");
-    let expected = agent
-        .get(&sum)
-        .call()
-        .and_then(|mut r| {
-            r.body_mut()
-                .with_config()
-                .limit(CHECKSUM_LIMIT)
-                .read_to_string()
-        })
-        .map_err(|_| format!("could not download {archive}.sha256"))?;
-    let expected = expected.split_whitespace().next().unwrap_or_default();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("{archive}.sha256 holds no SHA-256"));
-    }
-    if !expected.eq_ignore_ascii_case(&actual) {
-        return Err(format!("{archive} does not match its checksum"));
-    }
 
     unpack(&tar, &packed.0, &member, &unpacked.0).map_err(|error| match error {
         Unpack::Write(error) => cannot_write(error),
@@ -375,8 +343,8 @@ pub fn stage(releases: &str, tag: &str, exe: &Path, target: &str) -> Result<Stag
     })
 }
 
-/// The `tar` that unpacks a release: Windows' own, which reads `.zip`, rather than whichever a
-/// toolchain put first on `PATH`.
+/// The `tar` that unpacks a release: Windows' own rather than whichever a toolchain put first on
+/// `PATH`.
 fn tar() -> Result<PathBuf, String> {
     if cfg!(windows) {
         let root = std::env::var_os("SystemRoot").ok_or("SystemRoot is not set")?;
@@ -399,7 +367,7 @@ enum Unpack {
 fn unpack(tar: &Path, archive: &Path, member: &str, to: &Path) -> Result<(), Unpack> {
     let mut file = create_temporary(to).map_err(Unpack::Write)?;
     let mut child = Command::new(tar)
-        .arg("-xOf")
+        .arg("-xzOf")
         .arg(archive)
         .arg(member)
         .stdin(Stdio::null())

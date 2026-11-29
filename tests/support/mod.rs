@@ -9,8 +9,6 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sha2::{Digest, Sha256};
-
 #[path = "../../src/test_support/paths.rs"]
 mod paths;
 pub use paths::native_path;
@@ -104,8 +102,8 @@ impl Releases {
         self.server.lock().unwrap().latest = Some(tag.into());
     }
 
-    /// Publish `tag` as the latest release, with a checksum file that lies when `corrupt`.
-    /// Only the platforms with a release have an archive to publish.
+    /// Publish `tag` as the latest release, its archive cut short when `truncated`, as a broken
+    /// download would be. Only the platforms with a release have an archive to publish.
     #[cfg(any(
         all(
             target_os = "linux",
@@ -114,25 +112,31 @@ impl Releases {
         target_os = "macos",
         windows
     ))]
-    pub fn publish(&self, tag: &str, corrupt: bool) {
+    pub fn publish(&self, tag: &str, truncated: bool) {
+        // crabx's pipeline names each archive and the directory in it this way.
+        let folder = format!("token-max-{TARGET}-{tag}");
         let stage = self.root.join("stage").join(tag);
         let dir = self.root.join("files/releases/download").join(tag);
-        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(stage.join(&folder)).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
-        let name = archive(&stage, &dir, tag.trim_start_matches('v'), &self.binary);
-        let bytes = std::fs::read(dir.join(&name)).unwrap();
-        let mut hash: String = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        if corrupt {
-            hash.replace_range(..1, if hash.starts_with('0') { "1" } else { "0" });
+        let bin = stage
+            .join(&folder)
+            .join(format!("token-max{}", std::env::consts::EXE_SUFFIX));
+        stand_in(&bin, tag.trim_start_matches('v'), &self.binary);
+        let archive = dir.join(format!("{folder}.tgz"));
+        let status = Command::new(tar())
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&stage)
+            .arg(&folder)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        if truncated {
+            let bytes = std::fs::read(&archive).unwrap();
+            std::fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
         }
-        std::fs::write(
-            dir.join(format!("{name}.sha256")),
-            format!("{hash}  {name}\n"),
-        )
-        .unwrap();
         self.latest(tag);
     }
 
@@ -157,8 +161,8 @@ impl Drop for Releases {
     }
 }
 
-/// Packs a release binary for this target from `stage` into `dir`, as cargo-dist lays it out,
-/// and returns the archive's name.
+/// Writes the release binary at `bin`: elsewhere a shell script that reports `version` and
+/// shows what else it was run with, so the archive stays small.
 #[cfg(any(
     all(
         target_os = "linux",
@@ -166,48 +170,33 @@ impl Drop for Releases {
     ),
     target_os = "macos"
 ))]
-fn archive(stage: &Path, dir: &Path, version: &str, _binary: &Path) -> String {
+fn stand_in(bin: &Path, version: &str, _binary: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    // A stand-in that reports its version and shows what else it was run with, so the archive
-    // stays small.
-    let folder = format!("token-max-{TARGET}");
-    let bin = stage.join(&folder).join("token-max");
-    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(
-        &bin,
+        bin,
         format!(
             "#!/bin/sh\nif [ \"$*\" = --version ]; then echo {version}; else echo \"ran $*\"; fi\n"
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let name = format!("{folder}.tar.xz");
-    let status = Command::new("tar")
-        .arg("-cJf")
-        .arg(dir.join(&name))
-        .arg("-C")
-        .arg(stage)
-        .arg(&folder)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    name
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// Writes the release binary at `bin`: on Windows a copy of `binary`, an executable of its own
+/// that reports whatever version its test gives it.
 #[cfg(windows)]
-fn archive(stage: &Path, dir: &Path, _version: &str, binary: &Path) -> String {
-    // A stand-in is an executable of its own, so it reports whatever version its test gives it.
-    std::fs::copy(binary, stage.join("token-max.exe")).unwrap();
-    let name = format!("token-max-{TARGET}.zip");
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg("Compress-Archive -LiteralPath $env:FROM -DestinationPath $env:TO")
-        .env("FROM", stage.join("token-max.exe"))
-        .env("TO", dir.join(&name))
-        .status()
-        .unwrap();
-    assert!(status.success());
-    name
+fn stand_in(bin: &Path, _version: &str, binary: &Path) {
+    std::fs::copy(binary, bin).unwrap();
+}
+
+/// The `tar` that packs a fixture: Windows' own, as the run script and upgrade use, or the
+/// host's.
+fn tar() -> PathBuf {
+    if cfg!(windows) {
+        Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32\\tar.exe")
+    } else {
+        PathBuf::from("tar")
+    }
 }
 
 /// Answers one request: GitHub's `/latest` redirect, a file, or 404.

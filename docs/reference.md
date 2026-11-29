@@ -22,9 +22,11 @@ with no success report.
 `curl -LsSf https://max.kixel.me/run.sh | sh` and, on Windows,
 `irm https://max.kixel.me/run.ps1 | iex` run `token-max doctor` from the
 latest release without installing it. Each downloads the release archive for
-this platform, refuses it unless it matches the release's `.sha256` file, and
-keeps the binary in `token-max/run` under `$XDG_CACHE_HOME` or `~/.cache`,
-beside the price cache. Later runs reuse it while it is still the latest
+this platform (on Linux, the statically linked musl one), unpacks the binary
+with `tar` (Windows' own `tar.exe` there), and keeps it in `token-max/run`
+under `$XDG_CACHE_HOME` or `~/.cache`, beside the price cache. Neither checks
+the release's attestation, which `crabx` does; both trust GitHub's HTTPS, as a
+piped install does. Later runs reuse it while it is still the latest
 release; a newer one is downloaded beside it, and deleting the directory
 reclaims the space. `run.sh` hands `doctor` the
 terminal from `/dev/tty`, since its stdin is the piped script, so the changes
@@ -32,7 +34,10 @@ are still offered. Options go after `sh -s --`, as in
 `curl -LsSf https://max.kixel.me/run.sh | sh -s -- --since 2026-11-01`, or
 in PowerShell,
 `& ([scriptblock]::Create((irm https://max.kixel.me/run.ps1))) --since 2026-11-01`.
-`install.sh` and `install.ps1` redirect to the release's own installers.
+`install.sh` and `install.ps1` run [crabx](https://crabx.kixel.me)'s installers
+for `token-max`: they install `crabx` and then `crabx install token-max`, which
+checks each release's attestation and puts a `token-max` launcher in
+`~/.local/bin` (or `CRABX_INSTALL_DIR`).
 
 ### Newer releases
 
@@ -48,9 +53,8 @@ build.
 
 When the latest release is newer than this build, a terminal run asks before
 its opening: `Upgrade to v0.0.2 and rerun?`. A yes downloads that release's
-archive for this platform, refuses it unless it matches the release's
-`.sha256` file, unpacks the binary with `tar` (Windows' own `tar.exe` there),
-and checks that it runs and reports that version. Only then does it rename
+archive for this platform, unpacks the binary with `tar` (Windows' own
+`tar.exe` there), and checks that it runs and reports that version. Only then does it rename
 the new binary over the running one, from the same directory, and run it with
 the same options. A failure before the rename leaves the old binary as it
 was, and this run goes on with it. A rerun that cannot start leaves the new
@@ -1747,10 +1751,9 @@ connection that then runs the audit:
   runs the first installed `token-max` whose `--version` matches, on the
   non-interactive `PATH`, then in the release installers' directory (the
   first of `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`),
-  then in `$CARGO_HOME/bin` (default `~/.cargo/bin`). With neither, the destination downloads the
-  release from GitHub and checks it against its published checksum, which
-  needs `curl`, `tar` and `xz` there. Matching the version is not matching
-  the build, so a destination whose build differs from this one fails,
+  then in `$CARGO_HOME/bin` (default `~/.cargo/bin`). With neither, the
+  destination downloads the release from GitHub, which needs `curl`, `tar` and
+  `gzip` there. Matching the version is not matching the build, so a destination whose build differs from this one fails,
   naming the binary that ran there: run a released token-max here, or delete
   that binary there and build this commit with the `cargo install` command it
   gives, since the first binary of this version found is the one that runs.
@@ -1760,7 +1763,7 @@ Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
 target. Later runs reuse them, and each new one replaces the binaries cached
 there before it. Either step checks that the binary runs there before caching
 it. A copy linked against this host's libraries fails with a statically
-linked build to run here instead, such as the release installers'.
+linked build to run here instead, such as `run.sh`'s.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

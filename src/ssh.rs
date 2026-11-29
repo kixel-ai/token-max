@@ -12,8 +12,7 @@
 //! `doctor`'s walk can go on to `vibes`' in the same audit, so the destination scans once.
 //!
 //! A destination without this build gets one first, cached there for later runs: a copy of this
-//! binary when its platform matches, or else this version's release, checked against its
-//! published checksum.
+//! binary when its platform matches, or else this version's release.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::panic::{self, AssertUnwindSafe};
@@ -75,7 +74,7 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux abi=unknown-linu
 /// is the current directory, as POSIX has it.
 const RUN: &str = r#"if [ "$os $arch" = "$1 $2" ]; then bin=$cache/$3; [ -x "$bin" ] || { echo copy; exit 0; }; else bin=$cache/token-max-v$4-$arch-$abi; if [ ! -x "$bin" ]; then bin=; dirs=$PATH:${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin}:$HOME/.local/bin:${CARGO_HOME:-$HOME/.cargo}/bin; set -f; IFS=:; for dir in $dirs; do dir=${dir:-.}; if [ -x "$dir/token-max" ] && [ "$("$dir/token-max" --version 2>/dev/null)" = "$4" ]; then bin=$dir/token-max; break; fi; done; unset IFS; set +f; [ -n "$bin" ] || { echo download $arch-$abi; exit 0; }; fi; fi; printf "run %s" "$bin"; echo; shift 4; exec "$bin" "$@""#;
 
-/// Picks a SHA-256 command, since Linux and macOS ship different ones.
+/// Picks a SHA-256 command for a copy, since Linux and macOS ship different ones.
 const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; elif command -v shasum >/dev/null; then sum="shasum -a 256"; else exit 5; fi; mkdir -p "$cache" || exit 1; "#;
 
 /// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2` and it runs there.
@@ -84,8 +83,9 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 755 "$tmp" && "$tmp" --version >/dev/null 2>&1 || exit 4; mv -f "$tmp" "$cache/$1" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/$1" ] || rm -f "$old"; done"#;
 
 /// Caches release `$1` from the releases at `$2` for the destination's platform, as the run
-/// script names it, once its archive matches the published checksum and it runs there.
-const DOWNLOAD: &str = r#"for tool in curl tar; do command -v $tool >/dev/null || exit 7; done; tmp=$(mktemp -d "$cache/.download.XXXXXX") || exit 1; clean() { rm -rf "$tmp"; }; trap clean EXIT; target=$arch-$abi; archive=token-max-$target.tar.xz; curl -LsSf -o "$tmp/$archive" "$2/download/v$1/$archive" && curl -LsSf -o "$tmp/sum" "$2/download/v$1/$archive.sha256" || exit 8; read -r expected rest <"$tmp/sum"; actual=$($sum <"$tmp/$archive") || exit 1; [ -n "$expected" ] && [ "${actual%% *}" = "$expected" ] || exit 6; tar -xf "$tmp/$archive" -C "$tmp" || exit 9; bin=$tmp/token-max-$target/token-max; [ "$("$bin" --version 2>/dev/null)" = "$1" ] || exit 4; mv -f "$bin" "$cache/token-max-v$1-$target" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/token-max-v$1-$target" ] || rm -f "$old"; done"#;
+/// script names it, once it runs there as that version. crabx's pipeline names the archive
+/// and the directory in it `token-max-<target>-v<version>`.
+const DOWNLOAD: &str = r#"mkdir -p "$cache" || exit 1; for tool in curl tar; do command -v $tool >/dev/null || exit 7; done; tmp=$(mktemp -d "$cache/.download.XXXXXX") || exit 1; clean() { rm -rf "$tmp"; }; trap clean EXIT; target=$arch-$abi; folder=token-max-$target-v$1; curl -LsSf -o "$tmp/$folder.tgz" "$2/download/v$1/$folder.tgz" || exit 8; tar -xzf "$tmp/$folder.tgz" -C "$tmp" "$folder/token-max" || exit 9; bin=$tmp/$folder/token-max; [ "$("$bin" --version 2>/dev/null)" = "$1" ] || exit 4; mv -f "$bin" "$cache/token-max-v$1-$target" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/token-max-v$1-$target" ] || rm -f "$old"; done"#;
 
 /// The longest path Linux allows, and more than macOS does.
 const PATH_MAX: u64 = 4096;
@@ -443,10 +443,7 @@ fn provision(destination: &str, found: &Found) -> Result<(), ScanError> {
                 Stdio::from(file),
             )
         }
-        Found::Download(_) => (
-            remote(&format!("{SUM}{DOWNLOAD}"), &[VERSION, RELEASES]),
-            Stdio::null(),
-        ),
+        Found::Download(_) => (remote(DOWNLOAD, &[VERSION, RELEASES]), Stdio::null()),
         Found::Run(_) => return Ok(()),
     };
     let (mut session, mut stdout) = spawn(destination, command, stdin)?;
@@ -464,20 +461,17 @@ fn provision(destination: &str, found: &Found) -> Result<(), ScanError> {
         Some(DOES_NOT_RUN) => match found {
             // Most often a Linux build linked against this host's C library.
             Found::Copy if cfg!(target_os = "linux") => format!(
-                "a copy of this token-max does not run there; run a statically linked build here, such as the release installers' or one for {}-unknown-linux-musl",
+                "a copy of this token-max does not run there; run a statically linked build here, such as run.sh's or one for {}-unknown-linux-musl",
                 std::env::consts::ARCH
             ),
             Found::Copy => "a copy of this token-max does not run there".to_string(),
             _ => format!("{what} does not run there"),
         },
         Some(NO_CHECKSUM) => format!("needs sha256sum or shasum to check {what}"),
-        Some(MISMATCH) => match found {
-            Found::Copy => "the copy of this token-max arrived damaged".to_string(),
-            _ => format!("{what} does not match its published checksum"),
-        },
+        Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
         Some(NO_DOWNLOADER) => format!("needs curl and tar to download {what}"),
         Some(NOT_DOWNLOADED) => format!("could not download {what} from {RELEASES}"),
-        Some(NOT_UNPACKED) => format!("could not unpack {what}; tar there needs xz"),
+        Some(NOT_UNPACKED) => format!("could not unpack {what}; tar there needs gzip"),
         status => format!("could not put {what} there ({})", exit(status)),
     };
     Err(ScanError::new(format!("{destination}: {message}")))
@@ -1293,7 +1287,7 @@ mod tests {
             // Linux ships sha256sum and macOS shasum; either checks a binary.
             let sums = ["sha256sum", "shasum"];
             for tool in [
-                "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "curl", "tar", "xz",
+                "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "curl", "tar", "gzip",
             ]
             .into_iter()
             .chain(sums)
@@ -1302,9 +1296,9 @@ mod tests {
                     .map(|dir| dir.join(tool))
                     .find(|file| file.is_file())
                 else {
-                    // macOS's tar unpacks xz itself.
+                    // macOS's tar unpacks gzip itself.
                     assert!(
-                        sums.contains(&tool) || tool == "xz",
+                        sums.contains(&tool) || tool == "gzip",
                         "{tool} is not on PATH"
                     );
                     continue;
@@ -1435,17 +1429,18 @@ mod tests {
         );
     }
 
-    /// Releases of `version` for this host under a `file:` URL, with a checksum that lies when
-    /// `corrupt`.
-    fn publish(root: &Path, version: &str, corrupt: bool) -> String {
-        let folder = format!("token-max-{}", target());
+    /// A release of `version` for this host under a `file:` URL, laid out as crabx's pipeline
+    /// publishes it, holding a stand-in that reports `reports`, its archive cut short when
+    /// `truncated`.
+    fn publish(root: &Path, version: &str, reports: &str, truncated: bool) -> String {
+        let folder = format!("token-max-{}-v{version}", target());
         let stage = root.join("stage");
-        release(&stage.join(&folder).join("token-max"), version);
+        release(&stage.join(&folder).join("token-max"), reports);
         let dir = root.join(format!("releases/download/v{version}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join(format!("{folder}.tar.xz"));
+        let archive = dir.join(format!("{folder}.tgz"));
         let status = Command::new("tar")
-            .arg("-cJf")
+            .arg("-czf")
             .arg(&archive)
             .arg("-C")
             .arg(&stage)
@@ -1453,39 +1448,30 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let mut hash = crate::safe::hex(&Sha256::digest(std::fs::read(&archive).unwrap()));
-        if corrupt {
-            hash = hash.replace(|c: char| c != '0', "0");
+        if truncated {
+            let bytes = std::fs::read(&archive).unwrap();
+            std::fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
         }
-        let name = archive.file_name().unwrap().to_str().unwrap();
-        std::fs::write(
-            dir.join(format!("{name}.sha256")),
-            format!("{hash}  {name}\n"),
-        )
-        .unwrap();
         format!("file://{}", root.join("releases").display())
     }
 
     #[test]
-    fn the_download_script_caches_only_a_checked_release() {
+    fn the_download_script_caches_only_a_release_that_runs_as_its_version() {
         let workspace = Workspace::new();
         let home = &workspace.home;
-        let releases = publish(&home.join("good"), "0.0.1", false);
-        let corrupt = publish(&home.join("bad"), "0.0.2", true);
+        let releases = publish(&home.join("good"), "0.0.1", "0.0.1", false);
+        let truncated = publish(&home.join("cut"), "0.0.2", "0.0.2", true);
+        // A release whose binary names another version is not this one.
+        let other = publish(&home.join("other"), "0.0.4", "0.0.1", false);
         let stale = cache(home).join("token-max-0000000000000000");
         script(&stale, "exit 2");
-        let download = format!("{SUM}{DOWNLOAD}");
-        assert_eq!(sh(home, &download, &["0.0.2", &corrupt]).0, Some(6));
-        assert_eq!(sh(home, &download, &["0.0.3", &releases]).0, Some(8));
-        // A release that names another version is not this one.
-        let renamed = home.join("good/releases/download/v0.0.4");
-        std::fs::rename(home.join("good/releases/download/v0.0.1"), &renamed).unwrap();
-        assert_eq!(sh(home, &download, &["0.0.4", &releases]).0, Some(4));
-        std::fs::rename(&renamed, home.join("good/releases/download/v0.0.1")).unwrap();
+        assert_eq!(sh(home, DOWNLOAD, &["0.0.2", &truncated]).0, Some(9));
+        assert_eq!(sh(home, DOWNLOAD, &["0.0.3", &releases]).0, Some(8));
+        assert_eq!(sh(home, DOWNLOAD, &["0.0.4", &other]).0, Some(4));
         // Failures leave the cache as it was.
         assert_eq!(cached(home), ["token-max-0000000000000000"]);
         assert_eq!(
-            sh(home, &download, &["0.0.1", &releases]),
+            sh(home, DOWNLOAD, &["0.0.1", &releases]),
             (Some(0), "".into())
         );
         let name = format!("token-max-v0.0.1-{}", target());

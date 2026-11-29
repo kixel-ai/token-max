@@ -1317,8 +1317,8 @@ for an audit, with this build on Linux or
 macOS, x86_64 or arm64. The script first prints one short line:
 `run` before it execs the binary it found, or `copy` or `download <target>`
 when it found none. Then a second `ssh` streams this binary to the cache
-there, or downloads this version's release archive there and checks it
-against its published `.sha256`; either checks the binary runs before an
+there, or downloads and unpacks this version's release archive there;
+either checks the binary runs before an
 atomic rename into the cache, and a third `ssh` runs the audit. The cache
 names a copy by the first 16 hex digits of its SHA-256 and a release by
 version and target. On the coordinator's platform only its copy runs; on

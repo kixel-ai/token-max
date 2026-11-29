@@ -79,12 +79,14 @@ On Windows, in PowerShell:
 irm https://max.kixel.me/install.ps1 | iex
 ```
 
-Each GitHub release has prebuilt binaries for
-Linux (x86_64 and arm64, statically linked), macOS (Apple silicon and Intel)
-and Windows (x86_64). `install.sh` and `install.ps1` are the release's
-installers, which put `token-max` in `~/.local/bin` by default. `run.sh` and
-`run.ps1` download the binary to a cache instead, check it against the
-release's checksum, and run `token-max doctor`; the
+Each GitHub release has prebuilt binaries, built and attested by
+[crabx](https://crabx.kixel.me)'s release pipeline, for Linux (x86_64 and
+arm64, glibc and statically linked musl), macOS (Apple silicon and Intel) and
+Windows (x86_64 and arm64). `install.sh` and `install.ps1` run crabx's
+installers, which install `crabx` and then `token-max`, checking the release's
+attestation, in `~/.local/bin` by default. `npx @kixel/crabx token-max doctor`
+runs it without installing either. `run.sh` and `run.ps1` download the binary
+to a cache instead and run `token-max doctor`; the
 [reference](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#running-it)
 says how to pass it options.
 

@@ -477,7 +477,8 @@ agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
 sessions ran in, the skill's line offers no switch. An MCP server is turned off with `disabled: true` under
 `mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
 the shape its file declares it; a file may mix both, and `mcp.servers` wins a
-name both declare. A server a project the sessions ran in
+name both declare. That switch is the whole offer: the walk's removals and
+`deniedMcpServers` entries are Claude Code's and Codex's only. A server a project the sessions ran in
 declares, which replaces the global declaration there, gets a line with no
 switch, and so do OpenCode's built-in Code Mode namespaces, `browser` and
 `opencode`. A project whose settings cannot be read leaves every OpenCode

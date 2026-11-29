@@ -107,6 +107,11 @@ pub fn definitions(server: &str, control: &Control, profiles: &[&Profile]) -> Ve
     let Some(profile) = profiles.first() else {
         return vec![];
     };
+    // OpenCode's switch is the server's own `enabled` key, and deniedMcpServers and the
+    // other places below are Claude Code's, which OpenCode never reads.
+    if matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
+        return vec![];
+    }
     if profile.harness == Harness::Codex {
         let [table, id, _] = control.path.as_slice() else {
             return vec![];
@@ -998,6 +1003,27 @@ mod tests {
             [Definition::Manual { .. }]
         ));
         assert!(turned_off(&[p]).is_empty());
+    }
+
+    #[test]
+    fn an_opencode_server_needs_nothing_past_its_switch() {
+        let w = Workspace::new();
+        let root = w
+            .home
+            .join(".config/opencode")
+            .to_string_lossy()
+            .into_owned();
+        let mut p = make_profile("opencode", &root);
+        p.harness = Harness::OpenCode;
+        p.settings_file = format!("{root}/opencode.json");
+        write(&p.settings_file, r#"{"mcp": {"docs": {"type": "local"}}}"#);
+        let control = Control {
+            path: vec!["mcp".into(), "docs".into(), "enabled".into()],
+            value: ControlValue::Bool(false),
+            append: false,
+        };
+        // Not a deniedMcpServers entry, which only Claude Code reads, in opencode.json.
+        assert_eq!(definitions("docs", &control, &[&p]), vec![]);
     }
 
     #[test]

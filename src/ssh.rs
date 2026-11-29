@@ -12,8 +12,10 @@
 //! `doctor`'s walk can go on to `vibes`' in the same audit, so the destination scans once.
 //!
 //! A destination without this build gets one first, cached there for later runs: a copy of this
-//! binary when its platform matches, or else this version's release, checked against its
-//! published checksum.
+//! binary when its platform matches. On another platform only a binary whose analyzer
+//! fingerprint is this build's runs (see [`crate::build_info`]); there is no copy, so one that
+//! has it is this version's release, downloaded and checked against its published checksum, or
+//! a build the person installed there.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::panic::{self, AssertUnwindSafe};
@@ -51,8 +53,15 @@ pub fn destination(value: &str) -> Result<(), ScanError> {
 /// Where release archives are published.
 pub(crate) const RELEASES: &str = "https://github.com/kixel-ai/token-max/releases";
 
-/// The command that builds a development build on a destination of another platform.
-const BUILD: &str = "`cargo install --locked --git https://github.com/kixel-ai/token-max --rev <commit>` there, from this build's commit";
+/// How to put this build on a destination of another platform, where no copy of it runs.
+fn install() -> String {
+    match crate::build_info::REVISION {
+        Some(revision) => format!(
+            "install it there with `cargo install --locked --git https://github.com/kixel-ai/token-max --rev {revision}`; if that commit is not pushed, copy a checkout of it there and run `cargo install --locked --path .` from its root"
+        ),
+        None => "it was built without a clean git revision, so no command installs it there; run a clean checkout of a pushed commit, or a release".into(),
+    }
+}
 
 /// The scripts run on the destination through its login shell, which may not be POSIX: only
 /// `sh` reads them, and they hold no single quotes or backslashes. Each starts by naming the
@@ -60,20 +69,27 @@ const BUILD: &str = "`cargo install --locked --git https://github.com/kixel-ai/t
 /// cache directory, which holds only binaries these scripts put there.
 const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux abi=unknown-linux-musl ;; Darwin) os=macos abi=apple-darwin ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; cache=${XDG_CACHE_HOME:-$HOME/.cache}/token-max/ssh; "#;
 
-/// Finds this build on the destination and runs it, or says how to put it there. Takes the
-/// coordinator's OS, architecture, copy name and version, then token-max's arguments.
+/// Finds this build on the destination and runs it, or says how to get it. Takes the
+/// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
+/// token-max's arguments.
 ///
-/// Prints `run` and the path of the binary it execs, or prints `copy` or `download <target>`
-/// and exits. The path goes through `printf %s`, since dash's `echo` would act on a `\c` in it. On the coordinator's own platform only its copy runs, since every build from a
+/// Prints a `run` line with the path of the binary it execs, or `copy`, `download <target>` or
+/// `none` and exits. The path goes through `printf %s`, since dash's `echo` would act on a `\c`
+/// in it. On the coordinator's own platform only its copy runs, since every build from a
 /// commit after a release reports that release's version. On another platform nothing else
-/// can, so a binary of this version stands in, checked by the stream's header: this version's
-/// cached release, else the first installed `token-max` reporting it.
+/// can, so a binary stands in when `--ssh-build` says its analyzer fingerprint is this build's:
+/// this version's cached release, else the first installed `token-max` that does. A binary
+/// that answers anything else, or nothing, such as one before `--ssh-build`, is skipped, and
+/// each is first named in a `skipped <fingerprint or ?> <path>` line. With no match it prints
+/// `download` unless this version's release is already cached, which downloading again would
+/// not change, then `none`.
 ///
 /// Installed ones are searched on `PATH`, then in the release installers' directory, the first
 /// of `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`, then in `cargo install`'s
 /// `~/.cargo/bin`; non-interactive shells often leave these off `PATH`. An empty `PATH` entry
-/// is the current directory, as POSIX has it.
-const RUN: &str = r#"if [ "$os $arch" = "$1 $2" ]; then bin=$cache/$3; [ -x "$bin" ] || { echo copy; exit 0; }; else bin=$cache/token-max-v$4-$arch-$abi; if [ ! -x "$bin" ]; then bin=; dirs=$PATH:${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin}:$HOME/.local/bin:${CARGO_HOME:-$HOME/.cargo}/bin; set -f; IFS=:; for dir in $dirs; do dir=${dir:-.}; if [ -x "$dir/token-max" ] && [ "$("$dir/token-max" --version 2>/dev/null)" = "$4" ]; then bin=$dir/token-max; break; fi; done; unset IFS; set +f; [ -n "$bin" ] || { echo download $arch-$abi; exit 0; }; fi; fi; printf "run %s" "$bin"; echo; shift 4; exec "$bin" "$@""#;
+/// is the current directory, as POSIX has it. A candidate reads no stdin, which the one that
+/// runs inherits.
+const RUN: &str = r#"if [ "$os $arch" = "$1 $2" ]; then bin=$cache/$3; [ -x "$bin" ] || { echo copy; exit 0; }; else want=$5; release=$cache/token-max-v$4-$arch-$abi; try() { [ -x "$1" ] || return 1; got=$("$1" --ssh-build 2>/dev/null </dev/null); [ "$got" = "$want" ] && return 0; case $got in ""|*[!0-9a-f]*) got=? ;; esac; [ ${#got} -le 64 ] || got=?; printf "skipped %s " "$got"; printf "%s" "$1"; echo; return 1; }; if try "$release"; then bin=$release; else bin=; dirs=$PATH:${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin}:$HOME/.local/bin:${CARGO_HOME:-$HOME/.cargo}/bin; set -f; IFS=:; for dir in $dirs; do dir=${dir:-.}; if try "$dir/token-max"; then bin=$dir/token-max; break; fi; done; unset IFS; set +f; if [ -z "$bin" ]; then if [ -e "$release" ]; then echo none; else echo download $arch-$abi; fi; exit 0; fi; fi; fi; printf "run %s" "$bin"; echo; shift 5; exec "$bin" "$@""#;
 
 /// Picks a SHA-256 command, since Linux and macOS ship different ones.
 const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; elif command -v shasum >/dev/null; then sum="shasum -a 256"; else exit 5; fi; mkdir -p "$cache" || exit 1; "#;
@@ -196,6 +212,7 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
         std::env::consts::ARCH,
         &binary.name,
         VERSION,
+        crate::build_info::ANALYZER,
         command,
         "--ssh-scan",
     ];
@@ -399,31 +416,62 @@ enum Found {
     Run(String),
     Copy,
     Download(&'static str),
+    /// No binary there is this build, and downloading the release again would change nothing.
+    Nothing,
 }
 
-/// Read the run script's first line, at most a word and a path as long as Linux and macOS
-/// allow, so a destination cannot make this host hold more. An error says whether stdout was empty, as it is when `ssh` or the script failed.
-fn found(stdout: &mut BufReader<ChildStdout>) -> Result<Found, bool> {
-    let mut line = String::new();
-    match stdout.take(PATH_MAX + 16).read_line(&mut line) {
-        Ok(0) => return Err(true),
-        Ok(_) => {}
-        Err(_) => return Err(false),
-    }
-    let found = match line.strip_suffix('\n') {
-        Some("copy") => Some(Found::Copy),
-        Some(other) if other.starts_with("run ") && other.len() > 4 => {
-            Some(Found::Run(other[4..].to_string()))
+/// A binary on the destination that did not match this build.
+struct Skipped {
+    /// The analyzer fingerprint it answered, or `?` for none that is one.
+    build: String,
+    path: String,
+}
+
+/// The most skipped binaries this host reads of one destination: a cached release and a
+/// `token-max` on each directory of its `PATH` that holds one.
+const MAX_SKIPPED: usize = 32;
+
+/// Read the run script's lines up to its verdict, each at most a word, a fingerprint and a path
+/// as long as Linux and macOS allow and at most [`MAX_SKIPPED`] before it, so a destination
+/// cannot make this host hold more. An error says whether stdout was empty, as it is when `ssh`
+/// or the script failed.
+fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>), bool> {
+    let mut skipped: Vec<Skipped> = vec![];
+    for lines in 0..=MAX_SKIPPED {
+        let mut line = String::new();
+        match stdout.take(PATH_MAX + 80).read_line(&mut line) {
+            Ok(0) => return Err(lines == 0),
+            Ok(_) => {}
+            Err(_) => return Err(false),
         }
-        Some(other) => other.strip_prefix("download ").and_then(|target| {
-            TARGETS
-                .iter()
-                .find(|t| **t == target)
-                .map(|t| Found::Download(t))
-        }),
-        None => None,
-    };
-    found.ok_or(false)
+        let line = line.strip_suffix('\n').ok_or(false)?;
+        if let Some(rest) = line.strip_prefix("skipped ") {
+            let (build, path) = rest.split_once(' ').ok_or(false)?;
+            // The same binary is found again by a repeated `PATH` entry.
+            if !path.is_empty() && !skipped.iter().any(|seen| seen.path == path) {
+                skipped.push(Skipped {
+                    build: build.to_string(),
+                    path: path.to_string(),
+                });
+            }
+            continue;
+        }
+        let found = match line {
+            "copy" => Some(Found::Copy),
+            "none" => Some(Found::Nothing),
+            other if other.starts_with("run ") && other.len() > 4 => {
+                Some(Found::Run(other[4..].to_string()))
+            }
+            other => other.strip_prefix("download ").and_then(|target| {
+                TARGETS
+                    .iter()
+                    .find(|t| **t == target)
+                    .map(|t| Found::Download(t))
+            }),
+        };
+        return found.map(|found| (found, skipped)).ok_or(false);
+    }
+    Err(false)
 }
 
 fn connection_failed(destination: &str) -> String {
@@ -447,7 +495,7 @@ fn provision(destination: &str, found: &Found) -> Result<(), ScanError> {
             remote(&format!("{SUM}{DOWNLOAD}"), &[VERSION, RELEASES]),
             Stdio::null(),
         ),
-        Found::Run(_) => return Ok(()),
+        Found::Run(_) | Found::Nothing => return Ok(()),
     };
     let (mut session, mut stdout) = spawn(destination, command, stdin)?;
     // Reading to the end, rather than waiting, keeps the child registered so cancellation can
@@ -480,7 +528,12 @@ fn provision(destination: &str, found: &Found) -> Result<(), ScanError> {
         Some(NOT_UNPACKED) => format!("could not unpack {what}; tar there needs xz"),
         status => format!("could not put {what} there ({})", exit(status)),
     };
-    Err(ScanError::new(format!("{destination}: {message}")))
+    // The release may not exist, such as for a build before its release, or not run there.
+    let fix = match found {
+        Found::Download(_) if status != Some(SSH_FAILED) => format!("; or {}", install()),
+        _ => String::new(),
+    };
+    Err(ScanError::new(format!("{destination}: {message}{fix}")))
 }
 
 /// A destination running this build's audit, before it scans: for a report, waiting for how
@@ -502,6 +555,32 @@ pub struct Profiles {
     pub roots: Vec<String>,
 }
 
+/// Whether `ran`, the binary the run script started, is not the copy of this binary, which is
+/// the only one that runs on this platform.
+fn stand_in(ran: &str, binary: &Binary) -> bool {
+    !ran.ends_with(&format!("/{}", binary.name))
+}
+
+/// The failure when no binary there is this build, naming each that was skipped and why.
+fn no_match(skipped: &[Skipped]) -> String {
+    let mut message = format!(
+        "no token-max there is this build {}",
+        crate::build_info::ANALYZER
+    );
+    for (index, skip) in skipped.iter().enumerate() {
+        message.push_str(if index == 0 { " (skipped " } else { ", " });
+        let build = match skip.build.as_str() {
+            "?" => "it did not report its build".to_string(),
+            build => format!("build {}", terminal_text(build)),
+        };
+        message.push_str(&format!("{}: {build}", terminal_text(&skip.path)));
+    }
+    if !skipped.is_empty() {
+        message.push(')');
+    }
+    format!("{message}; {}", install())
+}
+
 /// Start this build of `token-max` on `destination`, putting it there first if needed, and
 /// read its header and, for a report, the profiles it asks about, failing on any error there.
 pub fn connect(
@@ -509,16 +588,25 @@ pub fn connect(
     since: Option<Millis>,
     scope: Scope,
 ) -> Result<Connected, ScanError> {
-    let command = run_command(binary()?, since, scope);
+    let binary = binary()?;
+    let command = run_command(binary, since, scope);
     let mut provisioned = false;
     let (mut session, stdout, ran) = loop {
         let (mut session, mut stdout) = spawn(destination, command.clone(), Stdio::piped())?;
         let found = found(&mut stdout);
         let found = match found {
-            Ok(Found::Run(ran)) => break (session, stdout, ran),
+            Ok((Found::Run(ran), _)) => break (session, stdout, ran),
+            Ok((Found::Nothing, skipped)) => {
+                return Err(session.fail(true, |_| no_match(&skipped)));
+            }
+            // A downloaded release that still is not this build, since this one may be a
+            // development build of the same version.
+            Ok((Found::Download(_), skipped)) if provisioned => {
+                return Err(session.fail(true, |_| no_match(&skipped)));
+            }
             // Only once: a binary just put there that the script still cannot find means the
             // cache does not keep it.
-            Ok(found) if !provisioned => found,
+            Ok((found, _)) if !provisioned => found,
             Ok(_) => {
                 return Err(session.fail(true, |_| {
                     "token-max was put in its cache there but is still missing; another build may have replaced it, so run again".into()
@@ -548,6 +636,15 @@ pub fn connect(
                 session.fail(!error.is_eof(), |status| match (status, &error) {
                     (Some(SSH_FAILED), _) => connection_failed(destination),
                     (_, wire::Error::Exceeded(_)) => invalid_stream(&error, status, None),
+                    // A stand-in that exits before its header is a build that does not know
+                    // this job, such as one from before `--ssh-scan`.
+                    (status, _) if stand_in(&ran, binary) => format!(
+                        "the token-max {VERSION} there, {}, exited ({}) before it started an SSH audit, so it is not this build {}; {}",
+                        terminal_text(&ran),
+                        exit(status),
+                        crate::build_info::ANALYZER,
+                        install()
+                    ),
                     (status, _) => format!(
                         "token-max there did not start an SSH audit ({})",
                         exit(status)
@@ -560,11 +657,12 @@ pub fn connect(
     if header.token_max_scan != local {
         let remote = terminal_text(&header.token_max_scan);
         let ran = terminal_text(&ran);
-        // On another platform the script runs the first binary of this version it finds, so
-        // removing that one is what lets a build of this commit run instead.
+        // The script has already matched what stands in, so this is the last guard: a stream
+        // of another build from the one it fingerprinted.
         return Err(session.fail(true, |_| {
             format!(
-                "the token-max {VERSION} there, {ran}, is build {remote}, not this build {local}; run a released token-max here, or delete it there and build this one with {BUILD}"
+                "the token-max {VERSION} there, {ran}, is build {remote}, not this build {local}; {}",
+                install()
             )
         }));
     }

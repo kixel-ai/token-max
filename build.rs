@@ -1,9 +1,15 @@
-//! Fingerprints the source files that define what an `--ssh` stream carries, so the binary
-//! holds a digest of them instead of their text.
+//! Fingerprints the source files that define what an `--ssh` stream carries, and every input
+//! of the analyzer, and embeds the git commit when the tree is exactly it, so the binary holds
+//! digests instead of their text.
 
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use sha2::{Digest, Sha256};
+
+#[path = "src/fingerprint.rs"]
+mod fingerprint;
 
 /// Each file whose types or values cross an `--ssh` stream, in hashing order.
 const SOURCES: &[&str] = &[
@@ -42,4 +48,81 @@ fn main() {
         write!(schema, "{byte:02x}").expect("writing to a String");
     }
     println!("cargo:rustc-env=TOKEN_MAX_WIRE_SCHEMA={schema}");
+
+    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    // A new source file changes the directory, which cargo rescans.
+    println!("cargo:rerun-if-changed=src");
+    let analyzer = fingerprint::analyzer(&root).unwrap_or_else(|error| panic!("{error}"));
+    println!("cargo:rustc-env=TOKEN_MAX_ANALYZER={analyzer}");
+    let revision = revision(&root).unwrap_or_default();
+    println!("cargo:rustc-env=TOKEN_MAX_BUILD_REVISION={revision}");
+}
+
+/// The commit whose files are exactly this build's inputs, or none: a modified or untracked
+/// input, a tree that is not a git checkout, or git missing or failing all leave none, and
+/// never fail the build. A build without git, such as Nix's, names its commit in
+/// `TOKEN_MAX_REVISION`, which may be empty when it has none.
+fn revision(root: &Path) -> Option<String> {
+    println!("cargo:rerun-if-env-changed=TOKEN_MAX_REVISION");
+    if let Some(given) = std::env::var_os("TOKEN_MAX_REVISION") {
+        let given = given.into_string().expect("TOKEN_MAX_REVISION is UTF-8");
+        assert!(
+            given.is_empty() || commit(&given),
+            "TOKEN_MAX_REVISION must be a 40-digit lowercase hex commit, or empty"
+        );
+        return Some(given).filter(|given| !given.is_empty());
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let output = Command::new("git")
+            .arg("--no-optional-locks")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())?
+            .map(|text| text.trim_end().to_string())
+    };
+    // A crate unpacked inside another repository, such as a registry checkout, is not it.
+    let top = git(&["rev-parse", "--show-toplevel"])?;
+    if std::fs::canonicalize(top).ok()? != std::fs::canonicalize(root).ok()? {
+        return None;
+    }
+    // Rerun when the commit moves. Only paths that exist: cargo reruns on every build for one
+    // that does not.
+    let mut paths = vec!["HEAD".to_string(), "packed-refs".to_string()];
+    if let Some(head) = git(&["symbolic-ref", "--quiet", "HEAD"]) {
+        paths.push(head);
+    }
+    for path in paths {
+        if let Some(path) = git(&["rev-parse", "--git-path", &path]) {
+            let path = root.join(path);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
+    // Ignored files count, since the fingerprint reads them and the commit does not hold them.
+    let status = [
+        "status",
+        "--porcelain",
+        "--ignored",
+        "--",
+        "build.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "skills/token-audit/SKILL.md",
+        "src",
+    ];
+    if !git(&status)?.is_empty() {
+        return None;
+    }
+    git(&["rev-parse", "HEAD"]).filter(|head| commit(head))
+}
+
+/// A full commit ID.
+fn commit(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }

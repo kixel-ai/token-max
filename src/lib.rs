@@ -7,6 +7,7 @@ mod antigravity;
 mod audit;
 mod background;
 mod bash;
+mod build_info;
 mod cache;
 pub mod cli;
 mod collections;
@@ -22,6 +23,8 @@ mod estimates;
 mod exposure;
 mod fable;
 mod fast;
+#[cfg(test)]
+mod fingerprint;
 mod idle;
 mod inbound;
 mod keepalive;

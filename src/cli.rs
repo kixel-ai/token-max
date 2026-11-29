@@ -1942,6 +1942,14 @@ fn run(args: &[String]) -> Result<(Output, u8), ScanError> {
         Some("sessions") => return sessions(&args[1..]),
         Some("audit") => return forensics(&args[1..]),
         Some("skill") => return skill(&args[1..]),
+        // What an `--ssh` run on another platform asks each token-max it finds there, which
+        // answers nothing else, so no other flag is read beside it.
+        Some("--ssh-build") if args.len() == 1 => {
+            return Ok((
+                Output::Text(format!("{}\n", crate::build_info::ANALYZER)),
+                0,
+            ));
+        }
         Some(_) => {}
     }
     let invalid = || ScanError::new("invalid arguments; use --help");

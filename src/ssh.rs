@@ -1372,11 +1372,26 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    /// A stand-in release binary of `version`.
-    fn release(path: &Path, version: &str) {
+    /// The build every stand-in reports unless a test says another.
+    const BUILD: &str = "0123456789ab";
+
+    /// A stand-in release binary of `version` and `build`.
+    fn release(path: &Path, version: &str, build: &str) {
         script(
             path,
-            &format!(r#"[ "$1" = --version ] && echo {version} && exit; echo "ran $*""#),
+            &format!(
+                r#"case "$1" in --version) echo {version} ;; --ssh-build) echo {build} ;; *) echo "ran $*" ;; esac"#
+            ),
+        );
+    }
+
+    /// A binary from before `--ssh-build`, which rejects it.
+    fn before(path: &Path, version: &str) {
+        script(
+            path,
+            &format!(
+                r#"[ "$1" = --version ] && echo {version} && exit; echo "unknown option" >&2; exit 2"#
+            ),
         );
     }
 
@@ -1463,55 +1478,146 @@ mod tests {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let run = |os: &str, version: &str| {
-            sh(home, RUN, &[os, arch, "token-max-copy", version, "doctor"])
+        let run = |os: &str, version: &str, build: &str| {
+            sh(
+                home,
+                RUN,
+                &[os, arch, "token-max-copy", version, build, "doctor"],
+            )
         };
         let download = format!("download {}\n", target());
         // The run line names the binary it runs.
         let ran = |path: &Path| (Some(0), format!("run {}\nran doctor\n", path.display()));
+        let skipped = |build: &str, path: &Path| format!("skipped {build} {}\n", path.display());
         // Nothing there yet.
-        assert_eq!(run(os, "0.0.1"), (Some(0), "copy\n".into()));
-        assert_eq!(run("plan9", "0.0.1"), (Some(0), download.clone()));
-        // Only on another platform does an installed binary of this version stand in for
-        // this build, the first that reports it, even past one that does not.
-        let installed = home.join(".cargo/bin/token-max");
-        release(&installed, "0.0.1");
-        release(&home.join(".local/bin/token-max"), "0.0.2");
-        assert_eq!(run(os, "0.0.1"), (Some(0), "copy\n".into()));
-        assert_eq!(run("plan9", "0.0.1"), ran(&installed));
+        assert_eq!(run(os, "0.0.1", BUILD), (Some(0), "copy\n".into()));
+        assert_eq!(run("plan9", "0.0.1", BUILD), (Some(0), download.clone()));
+        // Only on another platform does an installed binary stand in for this build: the first
+        // whose build is this one, whatever its version, past any that is another.
+        let cargo = home.join(".cargo/bin/token-max");
+        let local = home.join(".local/bin/token-max");
+        release(&cargo, "0.0.1", "aaaaaaaaaaaa");
+        release(&local, "0.0.1", "bbbbbbbbbbbb");
+        assert_eq!(run(os, "0.0.1", "aaaaaaaaaaaa"), (Some(0), "copy\n".into()));
+        assert_eq!(run("plan9", "0.0.1", "bbbbbbbbbbbb"), ran(&local));
+        let (status, stdout) = run("plan9", "0.0.1", "aaaaaaaaaaaa");
+        assert_eq!(status, Some(0));
         assert_eq!(
-            run("plan9", "0.0.2"),
-            ran(&home.join(".local/bin/token-max"))
+            stdout,
+            format!(
+                "{}run {}\nran doctor\n",
+                skipped("bbbbbbbbbbbb", &local),
+                cargo.display()
+            )
         );
-        assert_eq!(run("plan9", "0.0.3"), (Some(0), download.clone()));
-        release(&installed, "0.0.0");
-        assert_eq!(run(os, "0.0.0"), (Some(0), "copy\n".into()));
-        assert_eq!(run("plan9", "0.0.0"), ran(&installed));
-        std::fs::remove_file(&installed).unwrap();
-        std::fs::remove_file(home.join(".local/bin/token-max")).unwrap();
+        // None is this build: each says what it is, and the release is still to download.
+        assert_eq!(
+            run("plan9", "0.0.1", BUILD),
+            (
+                Some(0),
+                format!(
+                    "{}{}{download}",
+                    skipped("bbbbbbbbbbbb", &local),
+                    skipped("aaaaaaaaaaaa", &cargo)
+                )
+            )
+        );
+        // One that cannot report a build, such as a release from before `--ssh-build`, is
+        // skipped like one of another, though it reports this version.
+        before(&local, "0.0.1");
+        assert_eq!(
+            run("plan9", "0.0.1", "aaaaaaaaaaaa"),
+            (
+                Some(0),
+                format!(
+                    "{}run {}\nran doctor\n",
+                    skipped("?", &local),
+                    cargo.display()
+                )
+            )
+        );
+        // And so is one whose answer is not a fingerprint.
+        script(&local, r#"echo "not a build; rm -rf /""#);
+        assert_eq!(
+            run("plan9", "0.0.1", "aaaaaaaaaaaa").1,
+            format!(
+                "{}run {}\nran doctor\n",
+                skipped("?", &local),
+                cargo.display()
+            )
+        );
+        std::fs::remove_file(&local).unwrap();
+        std::fs::remove_file(&cargo).unwrap();
         // The empty entry in this `PATH` is the current directory, the home here.
         let current = home.join("token-max");
-        release(&current, "0.0.1");
-        assert_eq!(run("plan9", "0.0.1"), ran(Path::new("./token-max")));
+        release(&current, "0.0.1", BUILD);
+        assert_eq!(run("plan9", "0.0.1", BUILD), ran(Path::new("./token-max")));
         std::fs::remove_file(&current).unwrap();
         // Cached binaries: the copy on this platform, the release on another.
         script(&cache(home).join("token-max-copy"), r#"echo "copy $*""#);
-        release(
-            &cache(home).join(format!("token-max-v0.0.1-{}", target())),
-            "0.0.1",
-        );
+        let cached_release = cache(home).join(format!("token-max-v0.0.1-{}", target()));
+        release(&cached_release, "0.0.1", BUILD);
         let copy = cache(home).join("token-max-copy");
         assert_eq!(
-            run(os, "0.0.1"),
+            run(os, "0.0.1", BUILD),
             (Some(0), format!("run {}\ncopy doctor\n", copy.display()))
         );
-        // A cached release runs before an installed one of the same version.
-        release(&installed, "0.0.1");
+        // A cached release of this version runs before an installed build that matches too.
+        release(&cargo, "0.0.1", BUILD);
+        assert_eq!(run("plan9", "0.0.1", BUILD), ran(&cached_release));
+        // But another build's cached release, which this version's name does not tell from
+        // this one, is skipped for the installed one that matches.
+        release(&cached_release, "0.0.1", "cccccccccccc");
         assert_eq!(
-            run("plan9", "0.0.1"),
-            ran(&cache(home).join(format!("token-max-v0.0.1-{}", target())))
+            run("plan9", "0.0.1", BUILD).1,
+            format!(
+                "{}run {}\nran doctor\n",
+                skipped("cccccccccccc", &cached_release),
+                cargo.display()
+            )
         );
-        assert_eq!(run("plan9", "0.0.2"), (Some(0), download));
+        // With none matching, a release already cached is not downloaded again.
+        std::fs::remove_file(&cargo).unwrap();
+        assert_eq!(
+            run("plan9", "0.0.1", BUILD),
+            (
+                Some(0),
+                format!("{}none\n", skipped("cccccccccccc", &cached_release))
+            )
+        );
+        // Another version's release is another name, so this version's is downloaded.
+        assert_eq!(run("plan9", "0.0.2", BUILD), (Some(0), download));
+    }
+
+    #[test]
+    fn a_candidate_reads_no_stdin_but_the_one_that_runs_does() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let installed = home.join(".local/bin/token-max");
+        script(
+            &installed,
+            r#"case "$1" in --ssh-build) cat >/dev/null; echo aaaaaaaaaaaa ;; *) cat ;; esac"#,
+        );
+        let input = home.join("input");
+        std::fs::write(&input, "kept\n").unwrap();
+        let output = command(
+            home,
+            RUN,
+            &[
+                "plan9",
+                std::env::consts::ARCH,
+                "token-max-copy",
+                "0.0.1",
+                "aaaaaaaaaaaa",
+            ],
+        )
+        .stdin(std::fs::File::open(&input).unwrap())
+        .output()
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("run {}\nkept\n", installed.display())
+        );
     }
 
     #[test]
@@ -1523,10 +1629,14 @@ mod tests {
         let copy = cache.join("token-max/ssh/token-max-copy");
         script(&copy, r#"echo "copy $*""#);
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let output = command(home, RUN, &[os, arch, "token-max-copy", "0.0.1", "doctor"])
-            .env("XDG_CACHE_HOME", &cache)
-            .output()
-            .unwrap();
+        let output = command(
+            home,
+            RUN,
+            &[os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"],
+        )
+        .env("XDG_CACHE_HOME", &cache)
+        .output()
+        .unwrap();
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             format!("run {}\ncopy doctor\n", copy.display())
@@ -1538,7 +1648,7 @@ mod tests {
     fn publish(root: &Path, version: &str, corrupt: bool) -> String {
         let folder = format!("token-max-{}", target());
         let stage = root.join("stage");
-        release(&stage.join(&folder).join("token-max"), version);
+        release(&stage.join(&folder).join("token-max"), version, BUILD);
         let dir = root.join(format!("releases/download/v{version}"));
         std::fs::create_dir_all(&dir).unwrap();
         let archive = dir.join(format!("{folder}.tar.xz"));
@@ -1590,7 +1700,11 @@ mod tests {
         assert_eq!(cached(home), [name.as_str()]);
         let (os, arch) = ("plan9", std::env::consts::ARCH);
         assert_eq!(
-            sh(home, RUN, &[os, arch, "token-max-copy", "0.0.1", "doctor"]),
+            sh(
+                home,
+                RUN,
+                &[os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"]
+            ),
             (
                 Some(0),
                 format!("run {}/{name}\nran doctor\n", cache(home).display())
@@ -1603,7 +1717,7 @@ mod tests {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let binary = home.join("binary");
-        release(&binary, "0.0.1");
+        release(&binary, "0.0.1", BUILD);
         let bytes = std::fs::read(&binary).unwrap();
         let hash = crate::safe::hex(&Sha256::digest(&bytes));
         let copy = |sha256: &str| {

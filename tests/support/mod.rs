@@ -168,15 +168,16 @@ impl Drop for Releases {
 ))]
 fn archive(stage: &Path, dir: &Path, version: &str, _binary: &Path) -> String {
     use std::os::unix::fs::PermissionsExt;
-    // A stand-in that reports its version and shows what else it was run with, so the archive
-    // stays small.
+    // A stand-in that reports its version and this build's fingerprint, and shows what else it
+    // was run with, so the archive stays small.
     let folder = format!("token-max-{TARGET}");
     let bin = stage.join(&folder).join("token-max");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
     std::fs::write(
         &bin,
         format!(
-            "#!/bin/sh\nif [ \"$*\" = --version ]; then echo {version}; else echo \"ran $*\"; fi\n"
+            "#!/bin/sh\ncase \"$*\" in --version) echo {version} ;; --ssh-build) echo {} ;; *) echo \"ran $*\" ;; esac\n",
+            env!("TOKEN_MAX_ANALYZER")
         ),
     )
     .unwrap();

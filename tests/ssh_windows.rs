@@ -216,8 +216,11 @@ mod windows {
             let home = self.home(name);
             let bin = home.join(".local/bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let script =
-                format!("#!/bin/sh\n[ \"$1\" = --version ] && echo {VERSION} && exit\n{body}\n");
+            // It reports this build's fingerprint, so it stands in, and then misbehaves as `body` says.
+            let script = format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo {VERSION} && exit\n[ \"$1\" = --ssh-build ] && echo {} && exit\n{body}\n",
+                env!("TOKEN_MAX_ANALYZER")
+            );
             std::fs::write(bin.join("token-max"), script).unwrap();
         }
 

@@ -1363,7 +1363,9 @@ impl NativeIds {
             && (native != self.last_session.0 || session != self.last_session.1)
         {
             let key = identity(&native);
-            self.ids.entry(key.clone()).or_insert_with(|| native.clone());
+            self.ids
+                .entry(key.clone())
+                .or_insert_with(|| native.clone());
             let parent = match parent {
                 Some(parent) => {
                     let parent_key = identity(&parent);

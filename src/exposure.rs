@@ -89,40 +89,124 @@ pub fn calibrate(scan: &ExposureScan, requests: &[Request]) -> Vec<Calibration> 
     result.into_values().map(|(c, _, _)| c).collect()
 }
 
-/// Collect derived metadata in the reader's frozen, single parsing pass.
+/// What every transcript's records add up to, applied from each transcript's [`Effect`]s in
+/// discovery order.
 pub struct ExposureCollector {
-    since: Option<Millis>,
     // Tool calls by call id digest, so copies in other transcript files count once.
     calls: IndexMap<CallKey, ToolCall>,
     // Tool results by call id digest, for the same reason.
     results: IndexMap<CallKey, ToolResult>,
     // Auto memory reads and writes by call id digest, for the same reason.
     memory: IndexMap<CallKey, MemoryRecord>,
-    // Each profile's root and aliases, under which its auto memory lives.
-    roots: HashMap<String, Vec<String>>,
-    // Directories of the MEMORY.md files loaded in the current file, which
-    // `autoMemoryDirectory` can move outside the profile root.
-    memory_dirs: IndexSet<String>,
     // Each session's instruction files Claude Code recorded loading as the project's.
     project_files: IndexMap<Text, IndexSet<String>>,
     // One shared copy of each name, and of each profile set calls and results are seen under.
     interner: Interner,
     // One shared copy of each list of sessions a call, result or invocation was copied into.
     copies: HashSet<Copies>,
-    // The tool each call id in the current file belongs to.
-    call_tools: HashMap<String, Text>,
-    // Tool output characters the current conversation holds, by tool, and whether any was opaque.
-    held: IndexMap<Text, (i64, bool)>,
-    held_epoch: u64,
+    // Conversations whose tool output started over so far, the current one's included.
     epochs: u64,
-    // The last snapshot of `held`, shared until it changes.
-    held_snapshot: Option<Arc<ResultTotals>>,
-    // Tools the harness provides for the whole session, which a full world state does not replace.
-    provided: HashSet<Text>,
+    // The last tool output totals applied, shared while unchanged.
+    held: Option<Arc<ResultTotals>>,
     components: IndexMap<Text, Component>,
     // Invocations by id, with their copies; `sessions` and `profiles` are filled on finish.
     invocations: IndexMap<String, (Invocation, Copies)>,
     observations: HashMap<Text, FileObservations>,
+    turn_aliases: HashMap<String, String>,
+    // Request shapes (system prompt and tool definitions) by hash, as sizes only.
+    shapes: HashMap<String, Arc<Shape>>,
+    lists: HashSet<Ids>,
+    views: HashSet<Arc<ExposureView>>,
+    // One shared copy of each list of reasons views give.
+    reasons: HashMap<Vec<&'static str>, Arc<[String]>>,
+}
+
+/// One change a transcript's records make to what [`ExposureCollector`] holds, in record
+/// order. A transcript's effects depend only on its own records, apart from the
+/// [`Lookups`] it made.
+pub(crate) enum Effect {
+    /// The conversation's tool output started over, in another transcript or at a compaction.
+    Epoch,
+    Call {
+        key: CallKey,
+        name: Text,
+        harness: Harness,
+        time: Millis,
+        copy: (Text, Profiles),
+    },
+    Result {
+        key: CallKey,
+        tool: Text,
+        harness: Harness,
+        characters: i64,
+        copy: (Text, Profiles),
+    },
+    Memory {
+        key: CallKey,
+        use_: MemoryUse,
+        line: u64,
+        copy: (Text, Profiles),
+    },
+    /// A component revision placed at a time; the first placement in a transcript carries
+    /// the component, should no earlier transcript have placed it.
+    Place {
+        revision: Text,
+        component: Option<Box<Component>>,
+        at: Millis,
+    },
+    Describe(Text, Option<String>),
+    InstructionSize(Text, Option<crate::model::InstructionSize>),
+    SkillPath(Text, Option<String>),
+    Members(Text, Vec<String>),
+    Invocation {
+        invocation: Box<Invocation>,
+        copy: (Text, Profiles),
+    },
+    ProjectFile(Text, String),
+    /// The exposure and tool output a request record at this line saw.
+    Line {
+        line: u64,
+        view: Arc<ExposureView>,
+        tools: Arc<[(Text, i64, bool)]>,
+    },
+    /// The exposure an API request record named by this reference saw.
+    Ref(String, Arc<ExposureView>),
+    TurnAlias(String, String),
+    Shape(String, Arc<Shape>),
+}
+
+/// What a transcript read from what earlier transcripts left, by key, with what it found:
+/// its effects hold only while those lookups find the same again.
+#[derive(Default)]
+pub(crate) struct Lookups {
+    /// Shape fingerprints by hash.
+    pub shapes: Vec<(String, Option<String>)>,
+    pub turn_aliases: Vec<(String, Option<String>)>,
+}
+
+/// Reads one transcript's records at a time into [`Effect`]s, keeping only what its own
+/// records establish.
+pub struct ExposureReader {
+    since: Option<Millis>,
+    // Each profile's root and aliases, under which its auto memory lives.
+    roots: HashMap<String, Vec<String>>,
+    // Directories of the MEMORY.md files loaded in the current file, which
+    // `autoMemoryDirectory` can move outside the profile root.
+    memory_dirs: IndexSet<String>,
+    // One shared copy of each name, and of each profile set calls and results are seen under.
+    interner: Interner,
+    // The tool each call id in the current file belongs to.
+    call_tools: HashMap<String, Text>,
+    // Tool output characters the current conversation holds, by tool, and whether any was opaque.
+    held: IndexMap<Text, (i64, bool)>,
+    // The last snapshot of `held`, shared until it changes.
+    held_snapshot: Option<Arc<[(Text, i64, bool)]>>,
+    // Tools the harness provides for the whole session, which a full world state does not replace.
+    provided: HashSet<Text>,
+    // Each component revision this transcript placed: its key and category.
+    placed: HashMap<Text, (Id, Category)>,
+    // This transcript's API request views by reference.
+    refs: HashMap<String, Arc<ExposureView>>,
     file: Option<File>,
     // Active revision and category by component key, in insertion order.
     active: IndexMap<Text, (Text, Category)>,
@@ -133,6 +217,7 @@ pub struct ExposureCollector {
     turn: Option<String>,
     turn_from_user: bool,
     turn_available: bool,
+    // Turn aliases this transcript recorded.
     turn_aliases: HashMap<String, String>,
     client: Option<String>,
     version: Option<String>,
@@ -151,7 +236,7 @@ pub struct ExposureCollector {
     user_aliases: HashMap<String, HashMap<String, u64>>,
     // Surfaced tool definitions by attachment uuid and name, for later `sameAs` references.
     surfaced: HashMap<(String, String), Text>,
-    // Request shapes (system prompt and tool definitions) by hash, as sizes only.
+    // Request shapes this transcript recorded, by hash.
     shapes: HashMap<String, Arc<Shape>>,
     // Hash-addressed message sizes in the current file, for complete request sizes.
     // Text characters per message blob, or None when it holds images or other opaque input.
@@ -169,6 +254,10 @@ pub struct ExposureCollector {
     reasons: HashMap<Vec<&'static str>, Arc<[String]>>,
     // The last view created, whose lists the next one usually extends.
     previous: Option<Arc<ExposureView>>,
+    /// The current transcript's effects, until the reader applies them.
+    pub(crate) effects: Vec<Effect>,
+    /// What the current transcript read from earlier ones.
+    pub(crate) lookups: Lookups,
 }
 
 /// The transcript file being observed.
@@ -267,11 +356,21 @@ struct PendingTool {
 }
 
 /// A recorded request shape, measured once and placed on every request that uses it.
-struct Shape {
+pub(crate) struct Shape {
     system: Placed,
     /// The system prompt's auto memory section, measured apart from the rest.
     memory: Option<Placed>,
     tools: Vec<Placed>,
+}
+
+impl Shape {
+    /// The revisions it places, which identify its content.
+    fn fingerprint(&self) -> String {
+        let mut revisions = vec![self.system.revision.as_str()];
+        revisions.extend(self.memory.iter().map(|m| m.revision.as_str()));
+        revisions.extend(self.tools.iter().map(|t| t.revision.as_str()));
+        revisions.join(":")
+    }
 }
 
 /// A component whose identity and size are computed once.
@@ -427,28 +526,20 @@ const FULL_REASON: &str =
     "serialized text includes wire framing; API tokenization is calibrated, not exact";
 const DIGEST_REASON: &str = "request digest/base/keep/tail hashes have no verified content mapping; attachment state is candidate exposure only";
 
-impl ExposureCollector {
-    /// A collector whose tool-call counts start at `since`.
+impl ExposureReader {
+    /// A reader whose tool-call counts start at `since`.
     pub fn new(since: Option<Millis>) -> Self {
         Self {
             since,
-            calls: IndexMap::default(),
-            results: IndexMap::default(),
-            memory: IndexMap::default(),
             roots: HashMap::default(),
             memory_dirs: IndexSet::default(),
-            project_files: IndexMap::default(),
             interner: Interner::default(),
-            copies: HashSet::default(),
             call_tools: HashMap::default(),
             held: IndexMap::default(),
-            held_epoch: 0,
-            epochs: 0,
             held_snapshot: None,
             provided: HashSet::default(),
-            components: IndexMap::default(),
-            invocations: IndexMap::default(),
-            observations: HashMap::default(),
+            placed: HashMap::default(),
+            refs: HashMap::default(),
             file: None,
             active: IndexMap::default(),
             pending_removed: IndexSet::default(),
@@ -479,6 +570,8 @@ impl ExposureCollector {
             previous: None,
             views: HashSet::default(),
             reasons: HashMap::default(),
+            effects: vec![],
+            lookups: Lookups::default(),
         }
     }
 
@@ -523,6 +616,7 @@ impl ExposureCollector {
         raw: &Map<String, Value>,
         snapshot: &Snapshot,
         location: &Location,
+        shared: &ExposureCollector,
     ) -> Result<(), ScanError> {
         debug_assert_eq!(&*location.file, snapshot.file);
         if self.file.as_ref().is_none_or(|f| f.name != snapshot.file) {
@@ -556,7 +650,7 @@ impl ExposureCollector {
                 if self.turn_from_user
                     && let Some(inferred) = &self.turn
                 {
-                    self.turn_aliases.insert(inferred.clone(), recorded.clone());
+                    self.alias(inferred.clone(), recorded.clone());
                     self.turn_available = false;
                 } else if self.turn.as_ref() != Some(&recorded) {
                     self.turn_available = true;
@@ -635,14 +729,13 @@ impl ExposureCollector {
                     group(name),
                 ));
             }
-            self.shapes.insert(
-                hash,
-                Arc::new(Shape {
-                    system,
-                    memory,
-                    tools,
-                }),
-            );
+            let shape = Arc::new(Shape {
+                system,
+                memory,
+                tools,
+            });
+            self.shapes.insert(hash.clone(), shape.clone());
+            self.effects.push(Effect::Shape(hash, shape));
         }
         if kind == Some("api-request-blob") {
             let hash = id(raw.get("hash"))?;
@@ -654,9 +747,9 @@ impl ExposureCollector {
             }
         }
         if kind == Some("api-request") {
-            self.api_request(&line)?;
+            self.api_request(&line, shared)?;
         }
-        self.contents(&line)?;
+        self.contents(&line, shared)?;
         self.completions(&line)?;
 
         let token = kind == Some("token_usage_record")
@@ -665,10 +758,7 @@ impl ExposureCollector {
             let wire = match raw.get("requestRef") {
                 Some(Value::String(_)) if kind == Some("assistant") => {
                     let reference = id(raw.get("requestRef"))?;
-                    self.observations
-                        .get(&*location.file)
-                        .and_then(|o| o.refs.get(&reference))
-                        .cloned()
+                    self.refs.get(&reference).cloned()
                 }
                 _ => None,
             };
@@ -676,10 +766,12 @@ impl ExposureCollector {
                 Some(view) => view,
                 None => self.chronological(),
             };
-            let held = self.held_results();
-            let observed = self.observations.entry(location.file.clone()).or_default();
-            observed.lines.insert(location.line, view);
-            observed.results.insert(location.line, held);
+            let tools = self.held_results();
+            self.effects.push(Effect::Line {
+                line: location.line,
+                view,
+                tools,
+            });
             self.pending_removed.clear();
         }
         if !self.active.is_empty() {
@@ -688,257 +780,56 @@ impl ExposureCollector {
         Ok(())
     }
 
-    /// Link derived views to deduplicated requests, retaining conflicts instead of choosing a copy.
-    pub fn finish(
-        self,
-        requests: &[Request],
-        context: &[Request],
-        since: Option<Millis>,
-    ) -> ExposureScan {
-        let ExposureCollector {
-            calls,
-            results,
-            memory,
-            project_files,
-            components,
-            invocations,
-            observations,
-            mut lists,
-            mut views,
-            reasons: mut reason_lists,
-            turn_aliases,
-            ..
-        } = self;
-        let mut previous: Option<Ids> = None;
-        let mut inherited = |lists: &mut HashSet<Ids>, view: &ExposureView| {
-            let ids = view
-                .components
-                .iter()
-                .chain(view.candidates.iter())
-                .filter(|id| since.is_some_and(|s| components[&***id].first_seen < s))
-                .cloned()
-                .collect();
-            let ids = intern_list(lists, previous.as_ref(), ids);
-            previous = Some(ids.clone());
-            ids
-        };
-        // Final views by the one observed view they derive from.
-        let mut settled: HashMap<usize, Arc<ExposureView>> = HashMap::default();
-        let mut exposures = Vec::with_capacity(requests.len());
-        for r in requests {
-            let found: Vec<&Arc<ExposureView>> = r
-                .locations
-                .iter()
-                .filter_map(|l| {
-                    let file = observations.get(&*l.file)?;
-                    let observed = r.reference.as_ref().and_then(|x| file.refs.get(&**x));
-                    observed.or_else(|| file.lines.get(&l.line))
-                })
-                .collect();
-            let first = found.first().copied();
-            let view = match first {
-                Some(first) if found.iter().all(|v| Arc::ptr_eq(v, first)) => settled
-                    .entry(Arc::as_ptr(first) as usize)
-                    .or_insert_with(|| {
-                        let view = ExposureView {
-                            inherited: inherited(&mut lists, first),
-                            ..(**first).clone()
-                        };
-                        intern_view(&mut views, view)
-                    })
-                    .clone(),
-                Some(first) if found.iter().all(|v| equivalent(v, first)) => {
-                    let removed = unique(found.iter().flat_map(|v| v.removed.iter()));
-                    let view = ExposureView {
-                        removed: intern_list(&mut lists, None, removed),
-                        inherited: inherited(&mut lists, first),
-                        ..(**first).clone()
-                    };
-                    intern_view(&mut views, view)
-                }
-                _ => {
-                    let candidates = unique(
-                        found
-                            .iter()
-                            .flat_map(|v| v.components.iter().chain(v.candidates.iter())),
-                    );
-                    let removed = unique(found.iter().flat_map(|v| v.removed.iter()));
-                    let deferred = unique(found.iter().flat_map(|v| v.deferred.iter()));
-                    let mut view = ExposureView {
-                        components: intern_list(&mut lists, None, vec![]),
-                        candidates: intern_list(&mut lists, None, candidates),
-                        removed: intern_list(&mut lists, None, removed),
-                        inherited: intern_list(&mut lists, None, vec![]),
-                        deferred: intern_list(&mut lists, None, deferred),
-                        linkage: Linkage::Unknown,
-                        coverage: TextCoverage::Unknown,
-                        references: None,
-                        complete_characters: None,
-                        prefix: 0,
-                        wire_model: None,
-                        reasons: reasons(
-                            &mut reason_lists,
-                            &[if found.is_empty() {
-                                "no observed request context"
-                            } else {
-                                "copied/inherited histories disagree on exposure"
-                            }],
-                        ),
-                    };
-                    view.inherited = inherited(&mut lists, &view);
-                    intern_view(&mut views, view)
-                }
-            };
-            // Copies hold the same conversation, so the first location's output stands for all.
-            let results = r.locations.iter().find_map(|l| {
-                observations
-                    .get(&*l.file)
-                    .and_then(|file| file.results.get(&l.line))
-                    .cloned()
-            });
-            exposures.push(Exposure {
-                request: r.id.clone(),
-                view,
-                results,
-            });
-        }
-        drop(views);
-        drop(lists);
-
-        // Uses belong to their sessions' resolved owners, which T3 ownership can narrow
-        // below the profiles sharing the transcript's home. Earlier requests count, since a
-        // session's use can fall inside the window after its last request.
-        let mut owners: HashMap<(Harness, &str), Vec<&str>> = HashMap::default();
-        for r in context.iter().chain(requests) {
-            let owner = owners.entry((r.harness, &r.session)).or_default();
-            for p in r.profiles.iter() {
-                if !owner.contains(&p.as_str()) {
-                    owner.push(p);
-                }
-            }
-        }
-        // A session without requests keeps the profiles of the transcripts it was copied into.
-        let owned = |harness: Harness, copies: &Copies| {
-            let mut profiles: Vec<String> = vec![];
-            for (session, fallback) in copies.iter() {
-                let mut add = |p: &str| {
-                    if !profiles.iter().any(|q| q == p) {
-                        profiles.push(p.to_string());
-                    }
-                };
-                match owners.get(&(harness, &**session)) {
-                    Some(owner) => owner.iter().for_each(|p| add(p)),
-                    None => fallback.iter().for_each(|p| add(p)),
-                }
-            }
-            profiles
-        };
-        let calls = calls.into_values().map(|c| {
-            let profiles = owned(c.harness, &c.copies);
-            (c, profiles)
-        });
-        let results = results.into_values().map(|r| {
-            let profiles = owned(r.harness, &r.copies);
-            (r, profiles)
-        });
-        let memory = memory_uses(
-            memory.into_values().map(|m| {
-                let profiles = owned(m.use_.harness, &m.copies);
-                (m, profiles)
-            }),
-            requests,
-        );
-        let invocations: Vec<Invocation> = invocations
-            .into_values()
-            .map(|(mut i, copies)| {
-                i.profiles = owned(i.harness, &copies);
-                i.sessions = copies.iter().map(|(s, _)| s.to_string()).collect();
-                i
-            })
-            .collect();
-
-        let mut used = vec![false; components.len()];
-        let mut queue = vec![];
-        // Lists are interned, so each distinct one is visited once.
-        let mut seen = HashSet::default();
-        for e in &exposures {
-            let v = &e.view;
-            let lists = [
-                &v.components,
-                &v.candidates,
-                &v.removed,
-                &v.inherited,
-                &v.deferred,
-            ];
-            for id in lists
-                .into_iter()
-                .filter(|list| seen.insert(list.address()))
-                .flat_map(|list| list.iter())
-            {
-                let index = components.get_index_of(&**id).expect("observed component");
-                if !std::mem::replace(&mut used[index], true) {
-                    queue.push(index);
-                }
-            }
-        }
-        while let Some(index) = queue.pop() {
-            for member in &components[index].members {
-                let index = components.get_index_of(member.as_str()).expect("member");
-                if !std::mem::replace(&mut used[index], true) {
-                    queue.push(index);
-                }
-            }
-        }
-        ExposureScan {
-            components: components
-                .into_values()
-                .zip(used)
-                .filter(|&(_, used)| used)
-                .map(|(c, _)| c)
-                .collect(),
-            requests: exposures,
-            invocations: invocations
-                .into_iter()
-                .filter(|i| since.is_none_or(|s| i.time >= s))
-                .map(|mut i| {
-                    if let Some(recorded) = i.turn.as_ref().and_then(|turn| turn_aliases.get(turn))
-                    {
-                        i.turn = Some(recorded.clone());
-                    }
-                    i
-                })
-                .collect(),
-            tool_calls: tool_calls(calls),
-            tool_results: tool_results(results),
-            memory,
-            project_files,
-            antigravity: vec![],
-        }
-    }
-
     /// Start a new conversation with no tool output, as after a compaction or in another file.
     fn forget_results(&mut self) {
         self.held.clear();
-        self.epochs += 1;
-        self.held_epoch = self.epochs;
         self.held_snapshot = None;
+        self.effects.push(Effect::Epoch);
     }
 
     /// The tool output the conversation holds now, shared while it is unchanged.
-    fn held_results(&mut self) -> Arc<ResultTotals> {
-        let epoch = self.held_epoch;
+    fn held_results(&mut self) -> Arc<[(Text, i64, bool)]> {
         let held = &self.held;
         self.held_snapshot
             .get_or_insert_with(|| {
-                Arc::new(ResultTotals {
-                    epoch,
-                    tools: held
-                        .iter()
-                        .map(|(tool, &(characters, opaque))| (tool.clone(), characters, opaque))
-                        .collect(),
-                })
+                held.iter()
+                    .map(|(tool, &(characters, opaque))| (tool.clone(), characters, opaque))
+                    .collect()
             })
             .clone()
+    }
+
+    /// The shape recorded under `hash`, in this transcript or an earlier one.
+    fn shape(&mut self, hash: String, shared: &ExposureCollector) -> Option<Arc<Shape>> {
+        if let Some(shape) = self.shapes.get(&hash) {
+            return Some(shape.clone());
+        }
+        let found = shared.shapes.get(&hash).cloned();
+        let fingerprint = found.as_ref().map(|s| s.fingerprint());
+        self.lookups.shapes.push((hash, fingerprint));
+        found
+    }
+
+    /// The turn an inferred turn is an alias of, in this transcript or an earlier one.
+    fn turn_alias(&mut self, turn: &str, shared: &ExposureCollector) -> Option<String> {
+        if let Some(recorded) = self.turn_aliases.get(turn) {
+            return Some(recorded.clone());
+        }
+        let found = shared.turn_aliases.get(turn).cloned();
+        self.lookups
+            .turn_aliases
+            .push((turn.to_string(), found.clone()));
+        found
+    }
+
+    fn alias(&mut self, inferred: String, recorded: String) {
+        self.turn_aliases.insert(inferred.clone(), recorded.clone());
+        self.effects.push(Effect::TurnAlias(inferred, recorded));
+    }
+
+    /// This record's session and the profiles of its transcript, for a use copied across files.
+    fn copy(&self) -> (Text, Profiles) {
+        (self.session.clone(), self.file().profiles.clone())
     }
 
     /// Count a call to `name`, once per call id across copied files.
@@ -948,23 +839,13 @@ impl ExposureCollector {
         let Some(time) = time.filter(|&t| self.since.is_none_or(|s| t >= s)) else {
             return;
         };
-        let file = self.file.as_ref().expect("observing a file");
-        let entry = match self.calls.entry(call_key(id)) {
-            indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
-            indexmap::map::Entry::Vacant(entry) => entry.insert(ToolCall {
-                name: self.interner.text(name),
-                harness: file.harness,
-                copies: Copies::from([]),
-                time,
-            }),
-        };
-        entry.copies = copy(
-            &mut self.copies,
-            &mut self.interner,
-            &entry.copies,
-            &self.session,
-            &file.profiles,
-        );
+        self.effects.push(Effect::Call {
+            key: call_key(id),
+            name: name.into(),
+            harness: self.file().harness,
+            time,
+            copy: self.copy(),
+        });
     }
 
     /// Add one tool result to the conversation, and to its tool's window totals.
@@ -981,25 +862,14 @@ impl ExposureCollector {
         if time.is_none_or(|t| self.since.is_some_and(|s| t < s)) {
             return;
         }
-        let file = self.file.as_ref().expect("observing a file");
-        let entry = match self.results.entry(call_key(id)) {
-            indexmap::map::Entry::Occupied(entry) => entry.into_mut(),
-            indexmap::map::Entry::Vacant(entry) => entry.insert(ToolResult {
-                tool,
-                harness: file.harness,
-                copies: Copies::from([]),
-                characters,
-            }),
-        };
-        entry.copies = copy(
-            &mut self.copies,
-            &mut self.interner,
-            &entry.copies,
-            &self.session,
-            &file.profiles,
-        );
+        self.effects.push(Effect::Result {
+            key: call_key(id),
+            tool,
+            harness: self.file().harness,
+            characters,
+            copy: self.copy(),
+        });
     }
-
     /// Whether a file belongs to the current profile's auto memory: Claude's
     /// `projects/<project>/memory/` under its root or a directory a loaded MEMORY.md
     /// came from, or Codex's `memories/` or `memories_v2/` under its home.
@@ -1042,30 +912,19 @@ impl ExposureCollector {
         let Some(time) = line.time.filter(|&t| self.since.is_none_or(|s| t >= s)) else {
             return;
         };
-        let file = self.file.as_ref().expect("observing a file");
-        let record = self
-            .memory
-            .entry(call_key(call))
-            .or_insert_with(|| MemoryRecord {
-                use_: MemoryUse {
-                    harness: file.harness,
-                    access,
-                    profiles: vec![],
-                    time,
-                    characters,
-                    request: None,
-                },
-                copies: Copies::from([]),
-                file: line.location.file.clone(),
-                line: line.location.line,
-            });
-        record.copies = copy(
-            &mut self.copies,
-            &mut self.interner,
-            &record.copies,
-            &self.session,
-            &file.profiles,
-        );
+        self.effects.push(Effect::Memory {
+            key: call_key(call),
+            use_: MemoryUse {
+                harness: self.file().harness,
+                access,
+                profiles: vec![],
+                time,
+                characters,
+                request: None,
+            },
+            line: line.location.line,
+            copy: self.copy(),
+        });
     }
 
     /// Place the system prompt's memory section, or retire the last one when this prompt has none.
@@ -1142,7 +1001,7 @@ impl ExposureCollector {
                         };
                         members.push(self.component(new, Content::Text(entry), at).to_string());
                     }
-                    self.components[&*aggregate].members = members;
+                    self.effects.push(Effect::Members(aggregate, members));
                 }
                 for (name, text) in &context.namespaces {
                     self.component(
@@ -1163,10 +1022,8 @@ impl ExposureCollector {
             self.uncertain = false;
             for &line in lines.get(&session.key).into_iter().flatten() {
                 let view = self.chronological();
-                let held = self.held_results();
-                let observed = self.observations.entry(file.clone()).or_default();
-                observed.lines.insert(line, view);
-                observed.results.insert(line, held);
+                let tools = self.held_results();
+                self.effects.push(Effect::Line { line, view, tools });
                 self.pending_removed.clear();
             }
             for call in calls.get(&session.key).into_iter().flatten() {
@@ -1229,6 +1086,11 @@ impl ExposureCollector {
     }
 
     fn switch(&mut self, snapshot: &Snapshot) {
+        self.placed.clear();
+        self.refs.clear();
+        self.turn_aliases.clear();
+        self.shapes.clear();
+        self.views.clear();
         self.file = Some(File {
             name: snapshot.file.clone(),
             harness: snapshot.harness,
@@ -1350,17 +1212,22 @@ impl ExposureCollector {
         };
         let description = content.description(new.category);
         let id = self.place(new, &key, &revision, &size, at);
-        let component = &mut self.components[&*id];
-        component.instruction_size = instruction_size;
-        component.description = description;
+        self.effects
+            .push(Effect::InstructionSize(id.clone(), instruction_size));
+        self.effects.push(Effect::Describe(id.clone(), description));
         id
     }
 
     fn place(&mut self, new: New<'_>, key: &Text, revision: &str, size: &Size, at: Millis) -> Text {
-        let revision = match self.components.get_full_mut(revision) {
-            Some((_, id, existing)) => {
-                existing.first_seen = existing.first_seen.min(at);
-                id.clone()
+        let revision = match self.placed.get_key_value(revision) {
+            Some((id, _)) => {
+                let id = id.clone();
+                self.effects.push(Effect::Place {
+                    revision: id.clone(),
+                    component: None,
+                    at,
+                });
+                id
             }
             None => {
                 let revision = Text::from(revision);
@@ -1383,7 +1250,7 @@ impl ExposureCollector {
                         Grouping::Name => group(new.name),
                         Grouping::Fixed(g) => g.map(str::to_string),
                     },
-                    provenance: self.interner.text(new.provenance),
+                    provenance: new.provenance.into(),
                     first_seen: at,
                     current: crate::model::Current::Unresolved,
                     scope: if !member
@@ -1406,7 +1273,13 @@ impl ExposureCollector {
                         }
                     }),
                 };
-                self.components.insert(revision.clone(), component);
+                self.placed
+                    .insert(revision.clone(), (component.key.clone(), category));
+                self.effects.push(Effect::Place {
+                    revision: revision.clone(),
+                    component: Some(Box::new(component)),
+                    at,
+                });
                 revision
             }
         };
@@ -1438,7 +1311,8 @@ impl ExposureCollector {
             targets: None,
         };
         let id = self.place(new, &placed.key, &placed.revision, &placed.size, at);
-        self.components[&*id].description = placed.description.clone();
+        self.effects
+            .push(Effect::Describe(id.clone(), placed.description.clone()));
         id
     }
 
@@ -1508,15 +1382,17 @@ impl ExposureCollector {
                 let size = Content::Text(span).measure();
                 let revision = identity(&format!("{key}:{}", size.fingerprint));
                 let member = self.place(new, &key, &revision, &size, at);
-                self.components[&*member].skill_path = path;
+                self.effects.push(Effect::SkillPath(member.clone(), path));
                 member
             } else {
                 self.component(new, Content::Text(span), at)
             };
-            self.components[&*member].description = description;
+            self.effects
+                .push(Effect::Describe(member.clone(), description));
             members.push(member.to_string());
         }
-        self.components[&*aggregate].members = members;
+        self.effects
+            .push(Effect::Members(aggregate.clone(), members));
         aggregate
     }
 
@@ -1580,35 +1456,15 @@ impl ExposureCollector {
     }
 
     fn invocation(&mut self, target: String, input: Invoke, time: Millis) {
-        let file = self.file.as_ref().expect("observing a file");
+        let file = self.file();
         let id = identity(&format!(
             "{}:{}:{}",
             file.harness.as_str(),
             input.call,
             kind_name(input.kind)
         ));
-        if let Some((prior, copies)) = self.invocations.get_mut(&id) {
-            if input.via == Via::Typed {
-                prior.target = target;
-                prior.via = input.via;
-            }
-            *copies = copy(
-                &mut self.copies,
-                &mut self.interner,
-                copies,
-                &self.session,
-                &file.profiles,
-            );
-            if matches!(
-                input.status,
-                InvocationStatus::Completed | InvocationStatus::Failed
-            ) {
-                prior.status = input.status;
-            }
-            return;
-        }
         let invocation = Invocation {
-            id: id.clone(),
+            id,
             target,
             group: input.group,
             kind: input.kind,
@@ -1625,14 +1481,10 @@ impl ExposureCollector {
             time,
             profiles: vec![],
         };
-        let copies = copy(
-            &mut self.copies,
-            &mut self.interner,
-            &Copies::from([]),
-            &self.session,
-            &file.profiles,
-        );
-        self.invocations.insert(id, (invocation, copies));
+        self.effects.push(Effect::Invocation {
+            invocation: Box::new(invocation),
+            copy: self.copy(),
+        });
     }
 
     fn view(&mut self, view: ExposureView) -> Arc<ExposureView> {
@@ -1753,7 +1605,8 @@ impl ExposureCollector {
                 };
                 let id = self.component(New::active(category, name, provenance), content, at);
                 if field == "tools" {
-                    self.components[&*id].description = crate::descriptions::sentence(body);
+                    self.effects
+                        .push(Effect::Describe(id, crate::descriptions::sentence(body)));
                 }
             }
         }
@@ -1840,10 +1693,8 @@ impl ExposureCollector {
                 // A component is shared by every session that loaded the same text, so the
                 // project's type is kept with the session that recorded it.
                 if is(f, "type", "Project") {
-                    self.project_files
-                        .entry(self.session.clone())
-                        .or_default()
-                        .insert(path.to_string());
+                    self.effects
+                        .push(Effect::ProjectFile(self.session.clone(), path.to_string()));
                 }
                 self.component(
                     New::active(category, path, "instruction-attachment"),
@@ -1926,9 +1777,11 @@ impl ExposureCollector {
                     let same = self.surfaced.get(&reference).cloned().ok_or_else(|| {
                         ScanError::new("unresolved surfaced definition reference")
                     })?;
-                    let component = &self.components[&*same];
-                    let key = Text::from(component.key.to_string());
-                    let category = component.category;
+                    let (key, category) = self
+                        .placed
+                        .get(&same)
+                        .expect("a surfaced definition is placed in its transcript");
+                    let (key, category) = (Text::from(key.to_string()), *category);
                     if let Some((prior, _)) = self.active.get(&key)
                         && *prior != same
                     {
@@ -2003,7 +1856,11 @@ impl ExposureCollector {
     }
 
     /// Full Messages API parameters or a recorded request shape prove wire exposure.
-    fn api_request(&mut self, line: &Line<'_>) -> Result<(), ScanError> {
+    fn api_request(
+        &mut self,
+        line: &Line<'_>,
+        shared: &ExposureCollector,
+    ) -> Result<(), ScanError> {
         let raw = line.raw;
         let at = line.at();
         let params = object(field(raw, "params"));
@@ -2042,7 +1899,7 @@ impl ExposureCollector {
                 .insert(id(raw.get("requestDigest"))?, items.clone());
         }
         let shape = match raw.get("shapeHash") {
-            Some(Value::String(_)) if !full => self.shapes.get(&id(raw.get("shapeHash"))?).cloned(),
+            Some(Value::String(_)) if !full => self.shape(id(raw.get("shapeHash"))?, shared),
             _ => None,
         };
         let mut components = vec![];
@@ -2158,16 +2015,13 @@ impl ExposureCollector {
         };
         let reference = id(raw.get("id"))?;
         let view = self.view(view);
-        self.observations
-            .entry(line.location.file.clone())
-            .or_default()
-            .refs
-            .insert(reference, view);
+        self.refs.insert(reference.clone(), view.clone());
+        self.effects.push(Effect::Ref(reference, view));
         Ok(())
     }
 
     /// Message content blocks: requested skills, tool calls and their results.
-    fn contents(&mut self, line: &Line<'_>) -> Result<(), ScanError> {
+    fn contents(&mut self, line: &Line<'_>, shared: &ExposureCollector) -> Result<(), ScanError> {
         let (raw, p, kind) = (line.raw, line.payload, line.kind);
         let message = object(field(raw, "message"));
         let item = if kind == Some("event_msg") && is(p, "type", "item_completed") {
@@ -2269,11 +2123,10 @@ impl ExposureCollector {
             let inferred = boundary.map(|call| identity(call));
             let recorded = inferred
                 .as_ref()
-                .and_then(|turn| self.turn_aliases.get(turn))
-                .cloned()
+                .and_then(|turn| self.turn_alias(turn, shared))
                 .or_else(|| self.turn_available.then(|| self.turn.clone()).flatten());
             if let (Some(inferred), Some(recorded)) = (&inferred, &recorded) {
-                self.turn_aliases.insert(inferred.clone(), recorded.clone());
+                self.alias(inferred.clone(), recorded.clone());
             }
             self.turn_from_user = recorded.is_none();
             self.turn_available = false;
@@ -2643,6 +2496,424 @@ impl ExposureCollector {
     }
 }
 
+impl ExposureCollector {
+    /// A collector with nothing applied yet.
+    pub fn new() -> Self {
+        Self {
+            calls: IndexMap::default(),
+            results: IndexMap::default(),
+            memory: IndexMap::default(),
+            project_files: IndexMap::default(),
+            interner: Interner::default(),
+            copies: HashSet::default(),
+            epochs: 0,
+            held: None,
+            components: IndexMap::default(),
+            invocations: IndexMap::default(),
+            observations: HashMap::default(),
+            turn_aliases: HashMap::default(),
+            shapes: HashMap::default(),
+            lists: HashSet::default(),
+            views: HashSet::default(),
+            reasons: HashMap::default(),
+        }
+    }
+
+    /// Whether what a transcript's effects read from earlier transcripts still holds.
+    pub(crate) fn holds(&self, lookups: &Lookups) -> bool {
+        lookups
+            .shapes
+            .iter()
+            .all(|(hash, found)| self.shapes.get(hash).map(|s| s.fingerprint()) == *found)
+            && lookups
+                .turn_aliases
+                .iter()
+                .all(|(turn, found)| self.turn_aliases.get(turn) == found.as_ref())
+    }
+
+    /// Apply one effect of a record in `file`.
+    pub(crate) fn apply(&mut self, file: &Text, effect: Effect) {
+        match effect {
+            Effect::Epoch => self.epochs += 1,
+            Effect::Call {
+                key,
+                name,
+                harness,
+                time,
+                copy: (session, profiles),
+            } => {
+                let entry = self.calls.entry(key).or_insert_with(|| ToolCall {
+                    name: self.interner.text(&name),
+                    harness,
+                    copies: Copies::from([]),
+                    time,
+                });
+                entry.copies = copy(
+                    &mut self.copies,
+                    &mut self.interner,
+                    &entry.copies,
+                    &session,
+                    &profiles,
+                );
+            }
+            Effect::Result {
+                key,
+                tool,
+                harness,
+                characters,
+                copy: (session, profiles),
+            } => {
+                let entry = self.results.entry(key).or_insert_with(|| ToolResult {
+                    tool: self.interner.text(&tool),
+                    harness,
+                    copies: Copies::from([]),
+                    characters,
+                });
+                entry.copies = copy(
+                    &mut self.copies,
+                    &mut self.interner,
+                    &entry.copies,
+                    &session,
+                    &profiles,
+                );
+            }
+            Effect::Memory {
+                key,
+                use_,
+                line,
+                copy: (session, profiles),
+            } => {
+                let record = self.memory.entry(key).or_insert_with(|| MemoryRecord {
+                    use_,
+                    copies: Copies::from([]),
+                    file: file.clone(),
+                    line,
+                });
+                record.copies = copy(
+                    &mut self.copies,
+                    &mut self.interner,
+                    &record.copies,
+                    &session,
+                    &profiles,
+                );
+            }
+            Effect::Place {
+                revision,
+                component,
+                at,
+            } => match self.components.get_mut(&revision) {
+                Some(existing) => existing.first_seen = existing.first_seen.min(at),
+                None => {
+                    let mut component = *component.expect("a transcript's first placement");
+                    component.first_seen = at;
+                    component.provenance = self.interner.text(&component.provenance);
+                    self.components.insert(revision, component);
+                }
+            },
+            Effect::Describe(id, description) => self.components[&*id].description = description,
+            Effect::InstructionSize(id, size) => self.components[&*id].instruction_size = size,
+            Effect::SkillPath(id, path) => self.components[&*id].skill_path = path,
+            Effect::Members(id, members) => self.components[&*id].members = members,
+            Effect::Invocation {
+                invocation,
+                copy: (session, profiles),
+            } => {
+                let invocation = *invocation;
+                if let Some((prior, copies)) = self.invocations.get_mut(&invocation.id) {
+                    if invocation.via == Via::Typed {
+                        prior.target = invocation.target;
+                        prior.via = invocation.via;
+                    }
+                    *copies = crate::exposure::copy(
+                        &mut self.copies,
+                        &mut self.interner,
+                        copies,
+                        &session,
+                        &profiles,
+                    );
+                    if matches!(
+                        invocation.status,
+                        InvocationStatus::Completed | InvocationStatus::Failed
+                    ) {
+                        prior.status = invocation.status;
+                    }
+                    return;
+                }
+                let copies = copy(
+                    &mut self.copies,
+                    &mut self.interner,
+                    &Copies::from([]),
+                    &session,
+                    &profiles,
+                );
+                self.invocations
+                    .insert(invocation.id.clone(), (invocation, copies));
+            }
+            Effect::ProjectFile(session, path) => {
+                self.project_files.entry(session).or_default().insert(path);
+            }
+            Effect::Line { line, view, tools } => {
+                let view = share_view(&mut self.views, view);
+                let held = match &self.held {
+                    Some(held) if held.epoch == self.epochs && *held.tools == *tools => {
+                        held.clone()
+                    }
+                    _ => {
+                        let held = Arc::new(ResultTotals {
+                            epoch: self.epochs,
+                            tools: tools.to_vec(),
+                        });
+                        self.held = Some(held.clone());
+                        held
+                    }
+                };
+                let observed = self.observations.entry(file.clone()).or_default();
+                observed.lines.insert(line, view);
+                observed.results.insert(line, held);
+            }
+            Effect::Ref(reference, view) => {
+                let view = share_view(&mut self.views, view);
+                let observed = self.observations.entry(file.clone()).or_default();
+                observed.refs.insert(reference, view);
+            }
+            Effect::TurnAlias(inferred, recorded) => {
+                self.turn_aliases.insert(inferred, recorded);
+            }
+            Effect::Shape(hash, shape) => {
+                self.shapes.insert(hash, shape);
+            }
+        }
+    }
+
+    /// Link derived views to deduplicated requests, retaining conflicts instead of choosing a copy.
+    pub fn finish(
+        self,
+        requests: &[Request],
+        context: &[Request],
+        since: Option<Millis>,
+    ) -> ExposureScan {
+        let ExposureCollector {
+            calls,
+            results,
+            memory,
+            project_files,
+            components,
+            invocations,
+            observations,
+            mut lists,
+            mut views,
+            reasons: mut reason_lists,
+            turn_aliases,
+            ..
+        } = self;
+        let mut previous: Option<Ids> = None;
+        let mut inherited = |lists: &mut HashSet<Ids>, view: &ExposureView| {
+            let ids = view
+                .components
+                .iter()
+                .chain(view.candidates.iter())
+                .filter(|id| since.is_some_and(|s| components[&***id].first_seen < s))
+                .cloned()
+                .collect();
+            let ids = intern_list(lists, previous.as_ref(), ids);
+            previous = Some(ids.clone());
+            ids
+        };
+        // Final views by the one observed view they derive from.
+        let mut settled: HashMap<usize, Arc<ExposureView>> = HashMap::default();
+        let mut exposures = Vec::with_capacity(requests.len());
+        for r in requests {
+            let found: Vec<&Arc<ExposureView>> = r
+                .locations
+                .iter()
+                .filter_map(|l| {
+                    let file = observations.get(&*l.file)?;
+                    let observed = r.reference.as_ref().and_then(|x| file.refs.get(&**x));
+                    observed.or_else(|| file.lines.get(&l.line))
+                })
+                .collect();
+            let first = found.first().copied();
+            let view = match first {
+                Some(first) if found.iter().all(|v| Arc::ptr_eq(v, first)) => settled
+                    .entry(Arc::as_ptr(first) as usize)
+                    .or_insert_with(|| {
+                        let view = ExposureView {
+                            inherited: inherited(&mut lists, first),
+                            ..(**first).clone()
+                        };
+                        intern_view(&mut views, view)
+                    })
+                    .clone(),
+                Some(first) if found.iter().all(|v| equivalent(v, first)) => {
+                    let removed = unique(found.iter().flat_map(|v| v.removed.iter()));
+                    let view = ExposureView {
+                        removed: intern_list(&mut lists, None, removed),
+                        inherited: inherited(&mut lists, first),
+                        ..(**first).clone()
+                    };
+                    intern_view(&mut views, view)
+                }
+                _ => {
+                    let candidates = unique(
+                        found
+                            .iter()
+                            .flat_map(|v| v.components.iter().chain(v.candidates.iter())),
+                    );
+                    let removed = unique(found.iter().flat_map(|v| v.removed.iter()));
+                    let deferred = unique(found.iter().flat_map(|v| v.deferred.iter()));
+                    let mut view = ExposureView {
+                        components: intern_list(&mut lists, None, vec![]),
+                        candidates: intern_list(&mut lists, None, candidates),
+                        removed: intern_list(&mut lists, None, removed),
+                        inherited: intern_list(&mut lists, None, vec![]),
+                        deferred: intern_list(&mut lists, None, deferred),
+                        linkage: Linkage::Unknown,
+                        coverage: TextCoverage::Unknown,
+                        references: None,
+                        complete_characters: None,
+                        prefix: 0,
+                        wire_model: None,
+                        reasons: reasons(
+                            &mut reason_lists,
+                            &[if found.is_empty() {
+                                "no observed request context"
+                            } else {
+                                "copied/inherited histories disagree on exposure"
+                            }],
+                        ),
+                    };
+                    view.inherited = inherited(&mut lists, &view);
+                    intern_view(&mut views, view)
+                }
+            };
+            // Copies hold the same conversation, so the first location's output stands for all.
+            let results = r.locations.iter().find_map(|l| {
+                observations
+                    .get(&*l.file)
+                    .and_then(|file| file.results.get(&l.line))
+                    .cloned()
+            });
+            exposures.push(Exposure {
+                request: r.id.clone(),
+                view,
+                results,
+            });
+        }
+        drop(views);
+        drop(lists);
+
+        // Uses belong to their sessions' resolved owners, which T3 ownership can narrow
+        // below the profiles sharing the transcript's home. Earlier requests count, since a
+        // session's use can fall inside the window after its last request.
+        let mut owners: HashMap<(Harness, &str), Vec<&str>> = HashMap::default();
+        for r in context.iter().chain(requests) {
+            let owner = owners.entry((r.harness, &r.session)).or_default();
+            for p in r.profiles.iter() {
+                if !owner.contains(&p.as_str()) {
+                    owner.push(p);
+                }
+            }
+        }
+        // A session without requests keeps the profiles of the transcripts it was copied into.
+        let owned = |harness: Harness, copies: &Copies| {
+            let mut profiles: Vec<String> = vec![];
+            for (session, fallback) in copies.iter() {
+                let mut add = |p: &str| {
+                    if !profiles.iter().any(|q| q == p) {
+                        profiles.push(p.to_string());
+                    }
+                };
+                match owners.get(&(harness, &**session)) {
+                    Some(owner) => owner.iter().for_each(|p| add(p)),
+                    None => fallback.iter().for_each(|p| add(p)),
+                }
+            }
+            profiles
+        };
+        let calls = calls.into_values().map(|c| {
+            let profiles = owned(c.harness, &c.copies);
+            (c, profiles)
+        });
+        let results = results.into_values().map(|r| {
+            let profiles = owned(r.harness, &r.copies);
+            (r, profiles)
+        });
+        let memory = memory_uses(
+            memory.into_values().map(|m| {
+                let profiles = owned(m.use_.harness, &m.copies);
+                (m, profiles)
+            }),
+            requests,
+        );
+        let invocations: Vec<Invocation> = invocations
+            .into_values()
+            .map(|(mut i, copies)| {
+                i.profiles = owned(i.harness, &copies);
+                i.sessions = copies.iter().map(|(s, _)| s.to_string()).collect();
+                i
+            })
+            .collect();
+
+        let mut used = vec![false; components.len()];
+        let mut queue = vec![];
+        // Lists are interned, so each distinct one is visited once.
+        let mut seen = HashSet::default();
+        for e in &exposures {
+            let v = &e.view;
+            let lists = [
+                &v.components,
+                &v.candidates,
+                &v.removed,
+                &v.inherited,
+                &v.deferred,
+            ];
+            for id in lists
+                .into_iter()
+                .filter(|list| seen.insert(list.address()))
+                .flat_map(|list| list.iter())
+            {
+                let index = components.get_index_of(&**id).expect("observed component");
+                if !std::mem::replace(&mut used[index], true) {
+                    queue.push(index);
+                }
+            }
+        }
+        while let Some(index) = queue.pop() {
+            for member in &components[index].members {
+                let index = components.get_index_of(member.as_str()).expect("member");
+                if !std::mem::replace(&mut used[index], true) {
+                    queue.push(index);
+                }
+            }
+        }
+        ExposureScan {
+            components: components
+                .into_values()
+                .zip(used)
+                .filter(|&(_, used)| used)
+                .map(|(c, _)| c)
+                .collect(),
+            requests: exposures,
+            invocations: invocations
+                .into_iter()
+                .filter(|i| since.is_none_or(|s| i.time >= s))
+                .map(|mut i| {
+                    if let Some(recorded) = i.turn.as_ref().and_then(|turn| turn_aliases.get(turn))
+                    {
+                        i.turn = Some(recorded.clone());
+                    }
+                    i
+                })
+                .collect(),
+            tool_calls: tool_calls(calls),
+            tool_results: tool_results(results),
+            memory,
+            project_files,
+            antigravity: vec![],
+        }
+    }
+}
+
 /// A Codex tool's full name from its bare name and namespace.
 pub(crate) fn codex_tool_name(bare: &str, namespace: Option<&str>) -> String {
     if bare.starts_with("mcp__") {
@@ -2862,6 +3133,18 @@ fn intern_view(views: &mut HashSet<Arc<ExposureView>>, view: ExposureView) -> Ar
         return found.clone();
     }
     let view = Arc::new(view);
+    views.insert(view.clone());
+    view
+}
+
+/// The shared copy of a view another reader made.
+fn share_view(
+    views: &mut HashSet<Arc<ExposureView>>,
+    view: Arc<ExposureView>,
+) -> Arc<ExposureView> {
+    if let Some(found) = views.get(&*view) {
+        return found.clone();
+    }
     views.insert(view.clone());
     view
 }
@@ -3652,6 +3935,47 @@ mod tests {
     use crate::test_support::make_request;
     use serde_json::json;
 
+    /// A reader and the collector it applies to, as the scan pairs them.
+    struct Collector {
+        reader: ExposureReader,
+        shared: ExposureCollector,
+    }
+
+    impl Collector {
+        fn new(since: Option<Millis>) -> Self {
+            Self {
+                reader: ExposureReader::new(since),
+                shared: ExposureCollector::new(),
+            }
+        }
+
+        fn observe(
+            &mut self,
+            raw: &Map<String, Value>,
+            snapshot: &Snapshot,
+            location: &Location,
+        ) -> Result<(), ScanError> {
+            let observed = self.reader.observe(raw, snapshot, location, &self.shared);
+            for effect in self.reader.effects.drain(..) {
+                self.shared.apply(&location.file, effect);
+            }
+            observed
+        }
+
+        fn invalidate(&mut self) {
+            self.reader.invalidate();
+        }
+
+        fn finish(
+            self,
+            requests: &[Request],
+            context: &[Request],
+            since: Option<Millis>,
+        ) -> ExposureScan {
+            self.shared.finish(requests, context, since)
+        }
+    }
+
     fn at(second: u32) -> String {
         format!("2026-11-01T00:00:{second:02}.000Z")
     }
@@ -3686,7 +4010,7 @@ mod tests {
                 line: 0,
             }
         }
-        fn push(&mut self, c: &mut ExposureCollector, raw: Value) -> Result<(), ScanError> {
+        fn push(&mut self, c: &mut Collector, raw: Value) -> Result<(), ScanError> {
             self.line += 1;
             let location = Location {
                 file: self.file.clone(),
@@ -3694,7 +4018,7 @@ mod tests {
             };
             c.observe(raw.as_object().unwrap(), &self.snapshot, &location)
         }
-        fn all(&mut self, c: &mut ExposureCollector, records: Vec<Value>) {
+        fn all(&mut self, c: &mut Collector, records: Vec<Value>) {
             for raw in records {
                 self.push(c, raw).unwrap();
             }
@@ -3767,7 +4091,7 @@ mod tests {
         ]);
         let system = json!([{ "type": "text", "text": "system" }]);
         let message = json!({ "role": "user", "content": "hello" });
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -3854,7 +4178,7 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             r
         };
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -3891,7 +4215,7 @@ mod tests {
         assert_eq!(scan.requests[0].view.linkage, Linkage::Unknown);
         assert!(scan.requests[0].view.reasons[0].starts_with("request digest"));
 
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         let first = request(1, json!({ "keep": 0, "tail": [], "requestDigest": "d" }));
         feed.push(&mut c, first).unwrap();
@@ -3914,7 +4238,7 @@ mod tests {
         // Session a loads the file untyped, then typed, and the user's copy in session b
         // shares its component but not its type, in either order.
         for kinds in [[None, Some("Project")], [Some("Project"), None]] {
-            let mut c = ExposureCollector::new(None);
+            let mut c = Collector::new(None);
             let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
             feed.all(
                 &mut c,
@@ -3948,7 +4272,7 @@ mod tests {
                         "files": [{ "path": "/repo/CLAUDE.md", "content": content }] }),
             )
         };
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -4011,7 +4335,7 @@ mod tests {
     #[test]
     fn world_state_tracks_opaque_identities_and_compaction() {
         let token = |second: u32| json!({ "type": "token_usage_record", "timestamp": at(second) });
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
         feed.all(
             &mut c,
@@ -4050,7 +4374,7 @@ mod tests {
             identity("\"0123456789\"")
         );
 
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
         let invalid = json!({ "type": "world_state", "payload": { "state": { "tools": [] } } });
         let error = feed.push(&mut c, invalid).unwrap_err();
@@ -4094,7 +4418,7 @@ mod tests {
     #[test]
     fn tool_calls_count_once_across_files() {
         let call = |id: &str, name: &str| json!([tool_use(id, name, json!({}))]);
-        let mut c = ExposureCollector::new(Some(millis(1)));
+        let mut c = Collector::new(Some(millis(1)));
         let mut a = Feed::new("/p/a.jsonl", Harness::Claude, &["work"]);
         let mut b = Feed::new("/q/b.jsonl", Harness::Claude, &["home"]);
         a.all(
@@ -4139,7 +4463,7 @@ mod tests {
 
     #[test]
     fn uses_follow_every_copying_sessions_owners() {
-        let mut c = ExposureCollector::new(Some(millis(1)));
+        let mut c = Collector::new(Some(millis(1)));
         let call = |id: &str, session: &str, second: u32| {
             json!({ "type": "assistant", "timestamp": at(second), "sessionId": session,
                     "message": { "content": [tool_use(id, "Bash", json!({}))] } })
@@ -4173,7 +4497,7 @@ mod tests {
     #[test]
     fn tool_output_is_held_by_tool_until_compaction() {
         let result = |id: &str, content: Value| json!([{ "type": "tool_result", "tool_use_id": id, "content": content }]);
-        let mut c = ExposureCollector::new(Some(millis(2)));
+        let mut c = Collector::new(Some(millis(2)));
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -4224,7 +4548,7 @@ mod tests {
     #[test]
     fn codex_outputs_calls_and_provided_tools() {
         let item = |second: u32, payload: Value| json!({ "type": "response_item", "timestamp": at(second), "payload": payload });
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/rollout.jsonl", Harness::Codex, &["codex"]);
         feed.all(
             &mut c,
@@ -4275,7 +4599,7 @@ mod tests {
     #[test]
     fn skill_calls_differ_from_requests_references_and_loads() {
         let result = |id: &str, error: bool| json!({ "type": "tool_result", "tool_use_id": id, "content": "body", "is_error": error });
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -4346,7 +4670,7 @@ mod tests {
     #[test]
     fn a_short_name_reaches_a_synced_skill_unless_another_skill_owns_it() {
         let resolved = |names: Value| {
-            let mut c = ExposureCollector::new(None);
+            let mut c = Collector::new(None);
             let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
             feed.all(
                 &mut c,
@@ -4401,7 +4725,7 @@ mod tests {
 
     #[test]
     fn codex_skill_names_do_not_gain_claude_aliases() {
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/rollout.jsonl", Harness::Codex, &["codex"]);
         feed.all(
             &mut c,
@@ -4451,7 +4775,7 @@ mod tests {
             ("research", false),
         ] {
             let full = format!("anthropic-skills:{name}");
-            let mut c = ExposureCollector::new(None);
+            let mut c = Collector::new(None);
             let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
             feed.all(&mut c, vec![
                 attachment(0, json!({ "type": "skill_listing", "content": "synced listing", "names": [full] })),
@@ -4484,7 +4808,7 @@ mod tests {
 
     #[test]
     fn replacing_a_catalog_refreshes_synced_aliases() {
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -4531,7 +4855,7 @@ mod tests {
 
     #[test]
     fn explicit_typed_names_are_evidence_separate_from_the_catalog() {
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -4574,7 +4898,7 @@ mod tests {
             ]
         };
         let scan = |second: &str| {
-            let mut c = ExposureCollector::new(None);
+            let mut c = Collector::new(None);
             let mut a = Feed::new("/s/a.jsonl", Harness::Codex, &["codex"]);
             let mut b = Feed::new("/s/b.jsonl", Harness::Codex, &["codex"]);
             a.all(&mut c, records("listing"));
@@ -4597,7 +4921,7 @@ mod tests {
 
     #[test]
     fn invalidated_context_is_disclosed() {
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         let bad = attachment(0, json!({ "type": "skill_listing", "content": { "x": 1 } }));
         let error = feed.push(&mut c, bad).unwrap_err();
@@ -4683,7 +5007,7 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             r
         };
-        let mut c = ExposureCollector::new(None);
+        let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/main.jsonl", Harness::Claude, &["profile"]);
         feed.all(
             &mut c,
@@ -4796,7 +5120,7 @@ mod tests {
     #[test]
     fn malformed_optional_codex_turn_ids_do_not_discard_exposure_records() {
         for turn_id in [json!(""), json!(42)] {
-            let mut c = ExposureCollector::new(None);
+            let mut c = Collector::new(None);
             let mut feed = Feed::new("/p/rollout.jsonl", Harness::Codex, &["codex"]);
             feed.all(&mut c, vec![
                 json!({"type":"session_meta", "timestamp":at(0), "payload":{"id":"s"}}),

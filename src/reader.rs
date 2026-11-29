@@ -19,7 +19,7 @@ use crate::discovery::{
     Discovery, DiscoveryOptions, discover, discover_claude_controls, discover_codex_controls,
     structural_settings,
 };
-use crate::exposure::{ExposureCollector, is_subagent, js_entries, js_space};
+use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
     Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
     IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
@@ -1189,6 +1189,7 @@ struct Normalizer {
     replay: bool,
     /// Whether T3 joins its metadata on native ids, which are read only then.
     t3: bool,
+    exposure: ExposureReader,
     /// Shares each transcript's profiles among its records.
     strings: Interner,
     effects: Vec<Effect>,
@@ -1213,6 +1214,7 @@ enum Effect {
     Legacy(Request, String),
     Session(crate::sessions::Record),
     Native(crate::t3::Native),
+    Exposure(crate::exposure::Effect),
 }
 
 impl Reader {
@@ -1246,7 +1248,10 @@ impl Reader {
                 }
             },
             Effect::NoticeParent(notice, parent) => {
-                self.notice_parents.entry(notice).or_default().insert(parent);
+                self.notice_parents
+                    .entry(notice)
+                    .or_default()
+                    .insert(parent);
             }
             Effect::ModernTotal(total) => {
                 if let Some(tally) = &mut self.requests.tally {
@@ -1264,6 +1269,7 @@ impl Reader {
             }
             Effect::Session(record) => self.sessions.observe(file, record),
             Effect::Native(native) => self.native_ids.apply(native),
+            Effect::Exposure(effect) => self.exposure.apply(file, effect),
         }
     }
 }
@@ -1314,6 +1320,7 @@ impl Reader {
         profiles: &mut [Profile],
         options: &crate::discovery::DiscoveryOptions,
         native: &mut crate::t3::NativeIds,
+        exposure: &mut ExposureReader,
     ) -> Result<(), ScanError> {
         let mut databases: IndexMap<String, Vec<String>> = IndexMap::default();
         for p in profiles.iter().filter(|p| p.harness == Harness::OpenCode) {
@@ -1448,7 +1455,10 @@ impl Reader {
                     (s.key.clone(), kept.chain(enabled).collect())
                 })
                 .collect();
-            self.exposure.opencode(&file, &ids, &servers, &history);
+            exposure.opencode(&file, &ids, &servers, &history);
+            for effect in exposure.effects.drain(..) {
+                self.exposure.apply(&file, effect);
+            }
             for subagent in history.subagents {
                 self.spawned(subagent);
             }
@@ -1578,7 +1588,7 @@ impl Normalizer {
 
     fn consume(
         &mut self,
-        exposure: &mut ExposureCollector,
+        shared: &ExposureCollector,
         snapshot: &Snapshot,
         file: &mut FileState,
         raw: &Map<String, Value>,
@@ -1589,11 +1599,14 @@ impl Normalizer {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        if let Err(error) = exposure.observe(raw, snapshot, location) {
+        let observed = self.exposure.observe(raw, snapshot, location, shared);
+        self.effects
+            .extend(self.exposure.effects.drain(..).map(Effect::Exposure));
+        if let Err(error) = observed {
             if selected {
                 return Err(error);
             }
-            exposure.invalidate();
+            self.exposure.invalidate();
             self.effects.push(Effect::Issue(
                 "invalid pre-window component metadata; subsequent exposure is incomplete".into(),
             ));
@@ -2626,12 +2639,13 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         since,
         replay: options.reach == Reach::Replay,
         t3: profiles.iter().any(|p| p.t3.is_some()),
+        exposure: ExposureReader::new(since),
         strings: Interner::default(),
         effects: vec![],
     };
     let mut reader = Reader {
         since,
-        exposure: ExposureCollector::new(since),
+        exposure: ExposureCollector::new(),
         native_ids: NativeIds::default(),
         strings: Interner::default(),
         requests: Requests {
@@ -2651,7 +2665,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         sessions: Sessions::default(),
         antigravity: vec![],
     };
-    reader.exposure.roots(&profiles);
+    normalizer.exposure.roots(&profiles);
     // Bytes in the transcripts already read.
     let mut finished = 0;
     let mut pace = Pace::new(Instant::now());
@@ -2664,7 +2678,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         while let Some(record) = records.next() {
             let (raw, location) = record?;
             normalizer
-                .consume(&mut reader.exposure, &view, &mut file, &raw, &location)
+                .consume(&reader.exposure, &view, &mut file, &raw, &location)
                 .map_err(|error| ScanError::at(error.message, location.clone()))?;
             for effect in normalizer.effects.drain(..) {
                 reader.apply(&location.file, effect);
@@ -2706,7 +2720,12 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         {
             reading.step(Some("Reading OpenCode's database"));
         }
-        reader.opencode(&mut profiles, &options.discovery, &mut native_ids)?;
+        reader.opencode(
+            &mut profiles,
+            &options.discovery,
+            &mut native_ids,
+            &mut normalizer.exposure,
+        )?;
         if let Some(reading) = &options.reading
             && any(&profiles, Harness::Antigravity)
         {

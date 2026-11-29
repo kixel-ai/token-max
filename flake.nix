@@ -17,6 +17,7 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       flake-utils,
       quest,
@@ -49,6 +50,9 @@
           # the build needs it and pkg-config, bundled feature or not.
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.sqlite ];
+          # The commit this build names when `--ssh` cannot run it on another platform, which
+          # `build.rs` reads from git elsewhere. A dirty tree has none.
+          TOKEN_MAX_REVISION = self.rev or "";
           # CI runs the tests; running the tool should not.
           doCheck = false;
           meta.mainProgram = "token-max";
@@ -58,6 +62,9 @@
 
         devShells.default = pkgs.mkShell {
           packages = [
+            # mkShell's darwin stdenv sets DEVELOPER_DIR to its Apple SDK, which
+            # breaks macOS's /usr/bin/git xcrun shim; the shell's own git wins on PATH.
+            pkgs.git
             pkgs.cargo
             pkgs.rustc
             pkgs.clippy

@@ -1750,16 +1750,25 @@ connection that then runs the audit:
   one, token-max copies itself there over SSH, checked by its SHA-256. An
   installed token-max is not used, since every build after a release reports
   that release's version.
-- **On another platform**, it runs this version's release. Failing that, it
-  runs the first installed `token-max` whose `--version` matches, on the
-  non-interactive `PATH`, then in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin`
-  and `~/.local/bin`, where crabx's installers and 0.0.1's put it,
-  then in `$CARGO_HOME/bin` (default `~/.cargo/bin`). With neither, the
-  destination downloads the release from GitHub, which needs `curl`, `tar` and
-  `gzip` there. Matching the version is not matching the build, so a destination whose build differs from this one fails,
-  naming the binary that ran there: run a released token-max here, or delete
-  that binary there and build this commit with the `cargo install` command it
-  gives, since the first binary of this version found is the one that runs.
+- **On another platform**, a binary there runs only when it is this build,
+  which `token-max --ssh-build` tells by a fingerprint of the analyzer: every
+  source file, the manifest and `Cargo.lock`, the same for a crates.io build
+  and a checkout of one commit, and not the version, which every build after a
+  release shares. It asks this version's cached release, then each installed
+  `token-max` on the non-interactive `PATH`, in `$XDG_BIN_HOME`,
+  `$XDG_DATA_HOME/../bin` and `~/.local/bin` (where crabx's installers and
+  0.0.1's put it), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
+  the first that matches. One that answers another fingerprint or none, such
+  as a release before `--ssh-build`, is skipped. With no match and no release
+  cached there, the destination downloads this version's release from GitHub,
+  which needs `curl`, `tar` and `gzip` there, and runs it if it is this build.
+  Otherwise the run fails naming each
+  binary it skipped and the build each reported, with the command that
+  installs this build there: `cargo install --locked --git ... --rev <commit>`,
+  pinned to the commit this build was made from. A build cannot know whether
+  that commit was pushed, so the error also says to copy a checkout of it there
+  and run `cargo install --locked --path .` from its root. A build from a
+  modified tree, or without git, has no commit to name and says so.
 
 Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
 `$XDG_CACHE_HOME`): a copy named by its digest, a release by version and

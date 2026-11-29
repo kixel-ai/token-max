@@ -1335,7 +1335,8 @@ fn message(raw: &Map<String, Value>) -> Option<(String, Vec<String>)> {
     Some((name.into(), keys))
 }
 
-/// Private native keys exist only until metadata has been joined; all exported identities stay hashed.
+/// Private native keys are joined with T3 metadata and never exported; all exported identities
+/// stay hashed. When T3 is configured, the scan cache keeps the ids each transcript names.
 #[derive(Default)]
 pub(crate) struct NativeIds {
     ids: HashMap<String, String>,
@@ -3129,6 +3130,33 @@ mod tests {
             ),
         );
     }
+    #[test]
+    fn cached_scans_match_fresh_scans_as_t3_comes_and_goes() {
+        use crate::reader::cache_tests::{date, same};
+        let w = Workspace::new();
+        native(&w);
+        date(&w.codex.join("sessions/test.jsonl"), 0);
+        let cache = w.home.join("cache");
+        assert_eq!(same(&w, &cache), 1);
+        let settings =
+            json!({"providerInstances":{"codex":{"driver":"codex","config":{"homePath":w.codex}}}});
+        let root = state(&w, settings.clone());
+        seed(&db(&root), "codex", "codex");
+        // Native ids are read only for T3, so turning it on rereads the transcript.
+        assert_eq!(same(&w, &cache), 1);
+        let scan = scan(&w.scan_options()).unwrap();
+        assert!(scan.requests[0].t3.is_some(), "T3 attributes the request");
+        for entry in fs::read_dir(&cache).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(
+                !bytes.windows(7).any(|w| w == b"PRIVATE"),
+                "no private text"
+            );
+        }
+        fs::remove_file(root.join("settings.json")).unwrap();
+        assert_eq!(same(&w, &cache), 1);
+    }
+
     #[test]
     fn native_history_is_shared_and_exact_run_evidence_never_fills_billed_tiers() {
         let w = Workspace::new();

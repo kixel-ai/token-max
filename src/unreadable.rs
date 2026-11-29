@@ -5,7 +5,7 @@
 //! written. A record a crash cut off can lose its name, so a transcript with an
 //! unreadable line also counts the tool results whose call it never parsed: every call
 //! that ran leaves a result, so such a result shows a call is missing. Only hashes of
-//! the names and ids survive, in memory, and never in output.
+//! the names and ids survive, in memory and in the scan cache, and never in output.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 

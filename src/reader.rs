@@ -4684,7 +4684,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod cache_tests {
+pub(crate) mod cache_tests {
     use super::*;
     use crate::test_support::Workspace;
     use std::path::{Path, PathBuf};
@@ -4698,7 +4698,7 @@ mod cache_tests {
         date(path, step);
     }
 
-    fn date(path: &Path, step: u64) {
+    pub(crate) fn date(path: &Path, step: u64) {
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + step))
             .unwrap();
@@ -4708,12 +4708,16 @@ mod cache_tests {
     fn timeless(mut scan: Scan) -> Scan {
         scan.snapshot_started_at.clear();
         scan.snapshot_finished_at.clear();
+        for state in &mut scan.t3 {
+            state.snapshot_started_at = None;
+            state.snapshot_finished_at = None;
+        }
         scan
     }
 
     /// Scan with and without `cache`, twice with it, and require the same scan each time;
     /// returns how many transcripts the second cached scan reused.
-    fn same(w: &Workspace, cache: &Path) -> u64 {
+    pub(crate) fn same(w: &Workspace, cache: &Path) -> u64 {
         let fresh = timeless(scan(&w.scan_options()).unwrap());
         let options = ScanOptions {
             cache: Some(cache.to_path_buf()),
@@ -4760,6 +4764,38 @@ mod cache_tests {
         put(&user, &uses.replace("session-a", "session-b"), 0);
         let total = 4;
         assert_eq!(same(&w, &cache), total, "unchanged transcripts are reused");
+        let entries = || -> Vec<PathBuf> {
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect()
+        };
+        for entry in entries() {
+            let bytes = std::fs::read(&entry).unwrap();
+            assert!(
+                !bytes.windows(17).any(|w| w == b"SYNTHETIC_PRIVATE"),
+                "an entry holds no prompt or reply text"
+            );
+        }
+
+        // An entry cut short anywhere is no entry.
+        let smallest = entries()
+            .into_iter()
+            .min_by_key(|p| std::fs::metadata(p).unwrap().len())
+            .unwrap();
+        let whole = std::fs::read(&smallest).unwrap();
+        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let options = ScanOptions {
+            cache: Some(cache.clone()),
+            ..w.scan_options()
+        };
+        for length in (0..whole.len()).step_by(whole.len().div_ceil(300)) {
+            std::fs::write(&smallest, &whole[..length]).unwrap();
+            assert!(
+                timeless(scan(&options).unwrap()) == fresh,
+                "cut at {length}"
+            );
+        }
 
         // An append rereads only its transcript.
         let mut appended = lines("claude.jsonl");

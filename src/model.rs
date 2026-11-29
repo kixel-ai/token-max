@@ -394,7 +394,8 @@ pub struct Location {
 }
 
 /// Normalized counts: reads and writes are subsets of input, reasoning of output. It
-/// serializes only for the reader to key and identify Codex's cumulative totals.
+/// serializes for the reader to key and identify Codex's cumulative totals, and for the scan
+/// cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: Option<i64>,

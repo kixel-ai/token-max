@@ -408,7 +408,7 @@ pub(crate) struct Entry {
 impl Entry {
     /// Its effects, in record order; None when any fails to read.
     pub(crate) fn effects<T: DeserializeOwned>(&self) -> Option<Vec<T>> {
-        let mut decoder = Decoder::new(&self.bytes[self.effects..]);
+        let mut decoder = Decoder::new(&self.bytes[self.effects..self.bytes.len() - 8]);
         let mut effects = vec![];
         while !decoder.is_empty() {
             effects.push(decoder.next().ok()?);
@@ -447,14 +447,19 @@ impl Cache {
         let name = key.name();
         self.used.insert(name.clone());
         let bytes = std::fs::read(self.dir.join(&name)).ok()?;
-        let body = bytes.strip_prefix(MAGIC)?;
+        // A whole entry ends with its checksum; anything less is no entry.
+        let (body, sum) = bytes.split_last_chunk::<8>()?;
+        if checksum(body) != u64::from_le_bytes(*sum) {
+            return None;
+        }
+        let body = body.strip_prefix(MAGIC)?;
         let (stored, rest) = postcard::take_from_bytes::<Key>(body).ok()?;
         if stored != *key {
             return None;
         }
         let (counts, rest) = postcard::take_from_bytes::<Counts>(rest).ok()?;
         let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
-        let effects = bytes.len() - rest.len();
+        let effects = bytes.len() - 8 - rest.len();
         self.read += bytes.len() as u64;
         Some(Entry {
             counts,
@@ -481,6 +486,8 @@ impl Cache {
             .and_then(|bytes| postcard::to_extend(lookups, bytes));
         let Ok(mut header) = header else { return };
         header.extend_from_slice(&effects.finish());
+        let sum = checksum(&header);
+        header.extend_from_slice(&sum.to_le_bytes());
         bytes = header;
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -517,4 +524,10 @@ impl Cache {
 thread_local! {
     /// Transcripts this thread's scans read from the cache.
     pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A checksum of an entry's bytes, which a build computes the same every time.
+fn checksum(bytes: &[u8]) -> u64 {
+    use std::hash::BuildHasher;
+    foldhash::fast::FixedState::with_seed(0).hash_one(bytes)
 }

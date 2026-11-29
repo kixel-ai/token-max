@@ -177,6 +177,7 @@ impl Workspace {
     pub fn scan_options(&self) -> ScanOptions {
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         ScanOptions {
+            cache: None,
             discovery: DiscoveryOptions {
                 home: text(self.home.clone()),
                 env: Env::default(),

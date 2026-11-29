@@ -47,6 +47,9 @@ pub struct ScanOptions {
     pub reach: Reach,
     /// Where the scan counts the transcript bytes it has read, for a progress line.
     pub reading: Option<Arc<Reading>>,
+    /// The directory where the scan keeps what it read from each transcript, to reuse while
+    /// the transcript is unchanged; None reads every transcript.
+    pub cache: Option<std::path::PathBuf>,
 }
 
 /// Which transcripts a scan reads.
@@ -1031,7 +1034,7 @@ fn line_key(snapshot: &Snapshot, location: &Location) -> String {
 }
 
 /// A compaction lineage link; conflicting copies leave the record unlinked.
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Link {
     parent: Option<Key>,
     boundary: Option<Id>,
@@ -1198,6 +1201,7 @@ struct Normalizer {
 /// One change a transcript's records make to what the scan holds across transcripts, in
 /// record order. A transcript's effects come from its own bytes alone, so applying them
 /// again in discovery order rebuilds what reading it would have.
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Effect {
     Issue(Text),
     Request(Request),

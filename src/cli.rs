@@ -2217,6 +2217,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let mut inline = None;
     {
         let options = ScanOptions {
+            cache: None,
             discovery,
             since,
             reach: scope.reach(),

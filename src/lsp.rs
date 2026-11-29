@@ -112,7 +112,9 @@ pub const SERVERS: [Server; 8] = [
 ];
 
 /// A language of [`SERVERS`], by its index there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Lsp(u8);
 
 impl Lsp {
@@ -148,7 +150,7 @@ fn official(id: &str) -> bool {
 }
 
 /// What a tool event says for code intelligence and `audit`, never a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum File {
     /// The language of the file a Claude `Read`, `Edit`, `MultiEdit` or `Write` call named.
     Language(Lsp),

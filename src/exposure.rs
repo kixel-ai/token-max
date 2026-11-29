@@ -7,6 +7,7 @@
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 
@@ -124,6 +125,7 @@ pub struct ExposureCollector {
 /// One change a transcript's records make to what [`ExposureCollector`] holds, in record
 /// order. A transcript's effects depend only on its own records, apart from the
 /// [`Lookups`] it made.
+#[derive(Serialize, Deserialize)]
 pub(crate) enum Effect {
     /// The conversation's tool output started over, in another transcript or at a compaction.
     Epoch,
@@ -166,18 +168,23 @@ pub(crate) enum Effect {
     /// The exposure and tool output a request record at this line saw.
     Line {
         line: u64,
+        #[serde(with = "crate::evidence::shared")]
         view: Arc<ExposureView>,
+        #[serde(with = "crate::evidence::shared")]
         tools: Arc<[(Text, i64, bool)]>,
     },
     /// The exposure an API request record named by this reference saw.
-    Ref(String, Arc<ExposureView>),
+    Ref(
+        String,
+        #[serde(with = "crate::evidence::shared")] Arc<ExposureView>,
+    ),
     TurnAlias(String, String),
     Shape(String, Arc<Shape>),
 }
 
 /// What a transcript read from what earlier transcripts left, by key, with what it found:
 /// its effects hold only while those lookups find the same again.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Lookups {
     /// Shape fingerprints by hash.
     pub shapes: Vec<(String, Option<String>)>,
@@ -356,6 +363,7 @@ struct PendingTool {
 }
 
 /// A recorded request shape, measured once and placed on every request that uses it.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Shape {
     system: Placed,
     /// The system prompt's auto memory section, measured apart from the rest.
@@ -374,6 +382,7 @@ impl Shape {
 }
 
 /// A component whose identity and size are computed once.
+#[derive(Serialize, Deserialize)]
 struct Placed {
     category: Category,
     name: String,

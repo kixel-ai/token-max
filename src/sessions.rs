@@ -17,11 +17,14 @@ use crate::safe::{ScanError, iso, label};
 
 /// What one transcript record says about its session, taken from the record so the raw
 /// record need not outlive its line.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Record {
     /// The reader's key for the record's session.
+    #[serde(with = "crate::evidence::shared")]
     pub session: Text,
     /// Whether the file is a nested Claude subagent transcript.
     pub subagent: bool,
+    #[serde(with = "crate::evidence::shared_option")]
     pub cwd: Option<Text>,
     pub time: Option<Millis>,
     /// Whether the record falls in the selected window.
@@ -30,6 +33,7 @@ pub(crate) struct Record {
 }
 
 /// The native IDs and branch a record names.
+#[derive(Serialize, Deserialize)]
 pub(crate) enum Names {
     Claude {
         session: Option<String>,
@@ -41,6 +45,7 @@ pub(crate) enum Names {
 }
 
 /// What a Codex `session_meta` names.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct CodexMeta {
     id: Option<String>,
     parent: Option<String>,

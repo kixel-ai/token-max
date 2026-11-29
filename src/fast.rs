@@ -741,6 +741,7 @@ mod tests {
 
         fn scanned(discovery: DiscoveryOptions) -> Scan {
             scan(&ScanOptions {
+                cache: None,
                 discovery,
                 since: None,
                 reach: crate::reader::Reach::History,

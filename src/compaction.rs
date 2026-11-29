@@ -5577,6 +5577,7 @@ mod tests {
         fn scan_options(w: &Workspace) -> ScanOptions {
             let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
             ScanOptions {
+                cache: None,
                 discovery: DiscoveryOptions {
                     home: text(&w.home),
                     env: Env::default(),

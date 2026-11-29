@@ -31,6 +31,7 @@ unicode-width = "0.2.3"
 ureq = "3.5.2"
 mimalloc = "0.1.52"
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 
 [build-dependencies]
 sha2 = "0.11.2"

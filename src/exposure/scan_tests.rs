@@ -124,6 +124,7 @@ fn length(value: &Value) -> usize {
 fn options(w: &Workspace, since: Option<Millis>) -> ScanOptions {
     let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
     ScanOptions {
+        cache: None,
         discovery: DiscoveryOptions {
             home: text(&w.home),
             env: Env::default(),

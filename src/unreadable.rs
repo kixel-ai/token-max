@@ -18,7 +18,7 @@ use crate::model::{ContextKind, Harness};
 const LONGEST_NAME: usize = 256;
 
 /// What one transcript's unreadable lines mention and which tool results lack a call.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Unreadable {
     /// Hashes of the names, MCP servers and ids in the unreadable lines' bytes.
     names: HashSet<u64>,

@@ -1224,6 +1224,7 @@ pub(crate) fn attribute_compactions(scan: &mut Scan, charges: &[CompactionCharge
 }
 
 /// What one transcript record names natively, which T3 metadata joins on.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Native {
     /// The reader's key for the record's session.
     session: String,

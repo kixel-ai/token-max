@@ -1,25 +1,26 @@
-# [L] Shorten the first noninteractive doctor scan
+# [L] Shorten the first doctor scan
 
 ## Goal
 
-A large history produces the same full report, evidence, and exit status
-sooner on the first noninteractive run. Preserve the gain in time to
-recommendations on a terminal.
+A large history produces the same measured recommendations, evidence and
+exit status sooner on the first run. Measure both the full noninteractive
+report and time to recommendations in the terminal.
 
 ## Plan
 
 The epic's noninteractive baseline was 272 s wall, 176 s user CPU, 67 s
-system CPU, and 6.0 GiB peak RSS. On Fedora, overlapping transcript decoding
-and normalization cut median time to terminal recommendations from 97.6 s
-to 64.4 s over 13.62 GB and 471,001 requests. Noninteractive wall times
-varied with filesystem cache residency and host paging. The largest phase
-in the initial Fedora baseline was transcript reading and normalization.
-The measurements and implementation are in [the terminal scan PR](https://github.com/kixel-ai/token-max/pull/313).
+system CPU, and 6.0 GiB peak RSS. The Fedora comparison used 13.61 GB of
+transcripts and 470,968 requests. It kept the reused read buffer, parsed
+timestamps, and context pricing work from the first round. Moving fully
+decoded JSON between threads increased CPU in reading and normalization.
+The wall-time gains varied with filesystem cache residency and host paging.
+See [the first-round measurements](https://github.com/kixel-ai/token-max/pull/313).
 
-Profile the remaining full scan on a representative large history. Time
-discovery, transcript reading, T3 attribution, and replay, then target the
-largest remaining cost. Compare release builds on the same inputs and
-catalog with no derived scan cache. Record filesystem cache conditions and
-aggregate paging alongside wall time, CPU, peak RSS, and bytes read so host
-pressure is visible. Compare reports and exit statuses on fixed synthetic
-histories, and check the terminal walk with the same billing answers.
+Profile the scan on a representative large history. Time discovery,
+transcript reading and normalization, T3 attribution, and replay, then
+target the largest remaining cost. Compare release builds on fixed inputs
+and a pinned catalog without a derived scan cache. Discard a warm-up for
+each binary and alternate their order. Record wall time, CPU, peak RSS,
+bytes read, major faults, and host paging. Compare the full report,
+evidence, and exits on synthetic histories, and use the same billing
+answers when timing the terminal walk.

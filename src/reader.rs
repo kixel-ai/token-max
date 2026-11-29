@@ -1,14 +1,13 @@
 //! Stream frozen transcript snapshots into deduplicated requests and structural events.
 //!
-//! Decoded lines pass directly from the reader to the normalizer in bounded batches. The
-//! scan retains counts, opaque identities, times and whitelisted structural metadata.
+//! Raw records live only while one line is normalized; retained data holds counts, opaque
+//! identities, times and whitelisted structural metadata.
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use std::fs::File;
 use std::hash::BuildHasher;
 use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -743,78 +742,6 @@ pub(crate) fn parse(line: &[u8]) -> Option<Map<String, Value>> {
     }
 }
 
-struct DecodedLine {
-    raw: Map<String, Value>,
-    location: Location,
-    read: u64,
-}
-
-struct Decoded {
-    view: Option<Snapshot>,
-    lines: Vec<DecodedLine>,
-    last: bool,
-}
-
-/// Read and decode while normalization works on the previous batch, in discovery order.
-fn decode(snapshots: &mut [Snapshot], send: SyncSender<Decoded>) -> Result<(), ScanError> {
-    let mut buffer = Vec::new();
-    for snapshot in snapshots {
-        let harness = snapshot.harness;
-        let mut view = Some(snapshot.clone());
-        let mut records = read_lines(snapshot, parse, buffer)?;
-        let mut ids = ToolIds::default();
-        let mut batch = Vec::new();
-        let mut sent = 0;
-        let end = loop {
-            let Some(record) = records.next() else {
-                break Ok(());
-            };
-            let (raw, location) = match record {
-                Ok(value) => value,
-                Err(error) => break Err(error),
-            };
-            ids.observe(&raw, harness);
-            batch.push(DecodedLine {
-                raw,
-                location,
-                read: records.position,
-            });
-            let complete = records.position - (records.end - records.start) as u64;
-            // A line that crosses the boundary belongs to this batch in full.
-            if complete - sent >= CHUNK as u64 {
-                if send
-                    .send(Decoded {
-                        view: view.take(),
-                        lines: std::mem::take(&mut batch),
-                        last: false,
-                    })
-                    .is_err()
-                {
-                    return Ok(());
-                }
-                sent = complete;
-            }
-        };
-        // A final batch can just mark the end of an empty or entirely unreadable file.
-        if (end.is_ok() || !batch.is_empty())
-            && send
-                .send(Decoded {
-                    view,
-                    lines: batch,
-                    last: end.is_ok(),
-                })
-                .is_err()
-        {
-            return Ok(());
-        }
-        // Normalize preceding lines before reporting a late read error.
-        end?;
-        buffer = records.into_buffer();
-        snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
-    }
-    Ok(())
-}
-
 /// Replace `\uD800`-`\uDFFF` escapes that are not part of a pair, or None when there are none.
 fn replace_lone_surrogates(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -1541,67 +1468,6 @@ impl Reader {
                 self.events.push(e);
             }
         }
-    }
-
-    fn read_decoded(
-        &mut self,
-        snapshots: &mut [Snapshot],
-        profiles: &[Profile],
-        reading: Option<&Reading>,
-        mut native_ids: Option<&mut crate::t3::NativeIds>,
-    ) -> Result<(), ScanError> {
-        let mut opened = None;
-        let mut finished = 0;
-        let mut pace = Pace::new(Instant::now());
-        std::thread::scope(|scope| {
-            // The decoder and normalizer can each hold one batch. Dropping the receiver
-            // when normalization fails also releases a decoder blocked on sending.
-            let (send, receive) = sync_channel(0);
-            let worker = scope.spawn(move || decode(snapshots, send));
-            for Decoded { view, lines, last } in receive {
-                if let Some(view) = view {
-                    let file = FileState::new(&view, &mut self.strings);
-                    opened = Some((view, file));
-                }
-                let (view, file) = opened.as_mut().expect("lines belong to an open file");
-                for DecodedLine {
-                    raw,
-                    location,
-                    read,
-                } in lines
-                {
-                    self.consume(view, file, &raw, &location)
-                        .map_err(|error| ScanError::at(error.message, location))?;
-                    if let Some(ids) = native_ids.as_deref_mut() {
-                        ids.observe(&raw, view.harness, &file.context.session);
-                    }
-                    // Count the consumer's position so the bar and tally advance together.
-                    if let Some(reading) = reading {
-                        reading.read.store(finished + read, Ordering::Relaxed);
-                        let now = Instant::now();
-                        let catalog = reading.catalog.get();
-                        #[cfg(not(test))]
-                        let every_record = false;
-                        #[cfg(test)]
-                        let every_record = reading.every_record;
-                        if every_record || pace.due(now, catalog.is_some()) {
-                            self.count(reading, catalog, profiles);
-                            pace.counted(now, Instant::now(), catalog.is_some());
-                        }
-                    }
-                }
-                if last {
-                    finished += view.bytes;
-                    opened = None;
-                    if let Some(reading) = reading {
-                        reading.read.store(finished, Ordering::Relaxed);
-                    }
-                }
-            }
-            worker
-                .join()
-                .unwrap_or_else(|error| std::panic::resume_unwind(error))
-        })
     }
 
     fn consume(
@@ -2685,12 +2551,49 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         antigravity: vec![],
     };
     reader.exposure.roots(&profiles);
-    reader.read_decoded(
-        &mut snapshots,
-        &profiles,
-        options.reading.as_deref(),
-        has_t3.then_some(&mut native_ids),
-    )?;
+    // Bytes in the transcripts already read.
+    let mut finished = 0;
+    let mut buffer = Vec::new();
+    let mut pace = Pace::new(Instant::now());
+    for snapshot in &mut snapshots {
+        // Records update the snapshot's counters while records are consumed against its metadata.
+        let view = snapshot.clone();
+        let mut file = FileState::new(&view, &mut reader.strings);
+        let mut ids = ToolIds::default();
+        let mut records = read_lines(snapshot, parse, buffer)?;
+        while let Some(record) = records.next() {
+            let (raw, location) = record?;
+            reader
+                .consume(&view, &mut file, &raw, &location)
+                .map_err(|error| ScanError::at(error.message, location))?;
+            ids.observe(&raw, view.harness);
+            if has_t3 {
+                native_ids.observe(&raw, view.harness, &file.context.session);
+            }
+            // Counted by the chunk, so one large transcript still moves the bar.
+            if let Some(reading) = &options.reading {
+                let read = finished + records.position;
+                reading.read.store(read, Ordering::Relaxed);
+                let now = Instant::now();
+                let catalog = reading.catalog.get();
+                #[cfg(not(test))]
+                let every_record = false;
+                #[cfg(test)]
+                let every_record = reading.every_record;
+                if every_record || pace.due(now, catalog.is_some()) {
+                    reader.count(reading, catalog, &profiles);
+                    pace.counted(now, Instant::now(), catalog.is_some());
+                }
+            }
+        }
+        buffer = records.into_buffer();
+        snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
+        finished += snapshot.bytes;
+        if let Some(reading) = &options.reading {
+            reading.read.store(finished, Ordering::Relaxed);
+        }
+    }
+    drop(buffer);
     // The transcript audit, the only replay-reach scan, covers Claude Code and Codex alone.
     let unreplayed = options.reach != Reach::Replay;
     let any = |profiles: &[Profile], harness| {

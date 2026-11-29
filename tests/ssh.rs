@@ -99,18 +99,20 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
         script(&cache.join(copy_name()), body);
     }
 
-    /// A destination whose `uname` names another platform than this one.
-    fn elsewhere(&self, host: &str) {
-        let (os, arch) = if cfg!(target_os = "linux") {
-            ("Darwin", "arm64")
+    /// A destination whose `uname` names another platform than this one, and the release
+    /// target the coordinator names it by.
+    fn elsewhere(&self, host: &str) -> &'static str {
+        let (os, arch, target) = if cfg!(target_os = "linux") {
+            ("Darwin", "arm64", "aarch64-apple-darwin")
         } else {
-            ("Linux", "x86_64")
+            ("Linux", "x86_64", "x86_64-unknown-linux-musl")
         };
         self.replace(
             host,
             "uname",
             &format!(r#"case "$1" in -s) echo {os} ;; -m) echo {arch} ;; esac"#),
         );
+        target
     }
 
     fn home(&self, name: &str) -> PathBuf {
@@ -205,6 +207,7 @@ fn copy_name() -> String {
 }
 
 fn script(path: &Path, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -1169,6 +1172,128 @@ fn another_platform_runs_its_installed_build() {
     assert!(!hosts.cache("installed").exists());
 }
 
+/// This build's analyzer fingerprint, which a destination's binary must report to stand in.
+const ANALYZER: &str = env!("TOKEN_MAX_ANALYZER");
+
+/// The tail of the error for a destination without this build, whichever way this build was made.
+fn install() -> String {
+    match option_env!("TOKEN_MAX_BUILD_REVISION").filter(|revision| !revision.is_empty()) {
+        Some(revision) => format!(
+            "install it there with `cargo install --locked --git https://github.com/kixel-ai/token-max --rev {revision}`; if that commit is not pushed, copy a checkout of it there and run `cargo install --locked --path .` from its root"
+        ),
+        None => "it was built without a clean git revision, so no command installs it there; run a clean checkout of a pushed commit, or a release".into(),
+    }
+}
+
+#[test]
+fn another_platform_skips_a_cached_release_that_is_not_this_build() {
+    let version = env!("CARGO_PKG_VERSION");
+    // Each names this version, which was all the run script used to ask.
+    for (host, release) in [
+        // A newer commit after the release, which reports the same version.
+        (
+            "newer",
+            format!(
+                r#"case "$1" in --ssh-build) echo 0123456789ab ;; *) echo '{version}' ;; esac"#
+            ),
+        ),
+        // The release itself, from before `--ssh-build` and `--ssh-scan`, which exits on them.
+        (
+            "before",
+            format!(r#"[ "$1" = --version ] && echo {version} && exit; exit 2"#),
+        ),
+    ] {
+        let hosts = Hosts::new();
+        let home = hosts.home(host);
+        let target = hosts.elsewhere(host);
+        let cache = hosts.cache(host);
+        let stale = cache.join(format!("token-max-v{version}-{target}"));
+        script(&stale, &release);
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        symlink(BIN, bin.join("token-max")).unwrap();
+        let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
+        assert_eq!(status, 0, "{host}: {stderr}");
+        assert!(
+            stdout.starts_with("token-max: total over 2 hosts  "),
+            "{host}: {stdout}"
+        );
+        // Neither is downloaded over nor removed.
+        assert!(stale.exists(), "{host}");
+    }
+}
+
+#[test]
+fn another_platform_without_this_build_fails_with_the_command_to_get_it() {
+    let hosts = Hosts::new();
+    let home = hosts.home("stale");
+    let target = hosts.elsewhere("stale");
+    let version = env!("CARGO_PKG_VERSION");
+    // The cached release is another build, so nothing is downloaded over it, and an installed
+    // one is from before `--ssh-build`; both report this version.
+    let cached = hosts
+        .cache("stale")
+        .join(format!("token-max-v{version}-{target}"));
+    script(
+        &cached,
+        r#"case "$1" in --ssh-build) echo 0123456789ab ;; *) exit 2 ;; esac"#,
+    );
+    let old = home.join(".cargo/bin/token-max");
+    script(
+        &old,
+        &format!(r#"[ "$1" = --version ] && echo {version} && exit; exit 2"#),
+    );
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "stale"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    let expected = format!(
+        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {}: build 0123456789ab, {}: it did not report its build); {}
+",
+        cached.display(),
+        old.display(),
+        install()
+    );
+    assert_eq!(stderr, expected);
+}
+
+#[test]
+fn a_stand_in_that_fails_before_its_header_is_not_this_build() {
+    let hosts = Hosts::new();
+    for (host, body, expected) in [
+        // It reports this build's fingerprint but exits on the job, as one with another
+        // `--ssh-scan` would.
+        (
+            "exits",
+            "exit 2".to_string(),
+            format!("the token-max {} there, ", env!("CARGO_PKG_VERSION")),
+        ),
+        // Or it says it is another build in its header.
+        (
+            "header",
+            r#"echo '{"tokenMaxScan":"0.0.0+other"}'; sleep 5"#.to_string(),
+            "is build 0.0.0+other, not this build ".to_string(),
+        ),
+    ] {
+        hosts.home(host);
+        hosts.elsewhere(host);
+        hosts.replace(
+            host,
+            "token-max",
+            &format!(r#"[ "$1" = --ssh-build ] && echo {ANALYZER} && exit; {body}"#),
+        );
+        let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
+        assert_eq!((status, stdout.as_str()), (2, ""), "{host}: {stderr}");
+        assert!(stderr.contains(&expected), "{host}: {stderr}");
+        assert!(
+            stderr.ends_with(&format!("; {}\n", install())),
+            "{host}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("did not start an SSH audit"),
+            "{host}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn any_failed_destination_fails_the_whole_report() {
     let hosts = Hosts::new();
@@ -1206,8 +1331,11 @@ fn any_failed_destination_fails_the_whole_report() {
     } else {
         "x86_64-unknown-linux-musl"
     };
+    // The release is what a destination downloads without this build, so a failure to also names
+    // how to install this build.
     let bare = format!(
-        "bare: needs curl and tar to download the token-max {version} release for {target}\n"
+        "bare: needs curl and tar to download the token-max {version} release for {target}; or {}\n",
+        install()
     );
     let other = format!(
         "other: the token-max {version} there, {}, is build 9.9.9+",
@@ -1245,9 +1373,9 @@ fn any_failed_destination_fails_the_whole_report() {
             "{host}: {stderr}"
         );
         assert!(!stderr.contains("SYNTHETIC_PRIVATE") && !stderr.contains("noise"));
-        // The binary that ran is the one to replace.
+        // A stream of another build says how to install this one.
         if host == "other" {
-            assert!(stderr.contains("; run a released token-max here, or delete it there and build this one with `cargo install"), "{stderr}");
+            assert!(stderr.ends_with(&format!("; {}\n", install())), "{stderr}");
         }
     }
     // A failed copy leaves nothing behind.

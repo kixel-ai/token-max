@@ -35,35 +35,42 @@ maintainer's host):
   `/compact` writes one too (one here follows a `USER_INPUT` step), an
   override set in the shell when it fired left no record, and agy 1.5.19
   changed the default for Gemini API-key sessions. Keep a table of the
-  unset default per model and sign-in mode (`modelProvider` in
-  `settings.json`, or a `GEMINI_API_KEY`), each verified with `/context`, as
-  Claude Code's documented default is a constant. Use recorded automatic
-  checkpoints only to confirm it. A model or sign-in mode missing from the
-  table leaves the line advisory.
+  unset default per model, sign-in mode (`modelProvider` in
+  `settings.json`, or a `GEMINI_API_KEY`) and agy release range, each
+  verified with `/context`, as Claude Code's documented default is a
+  constant. Use recorded automatic checkpoints only to confirm it. A request
+  whose model, sign-in mode or version has no verified entry leaves the
+  line advisory.
 - A `CHECKPOINT` records no model; the reader already prices it at its
   conversation's model. Each one gives a summary size, and the request after
   it gives the resumed prefix, which together are the replay's calibration
   samples. After each of the 13 checkpoints here, the first resumed request
   read its 8K-15K prefix with no cache read, and the next one read it from
   cache. Price a replayed compaction the same way: its first resumed request
-  pays for the prefix uncached. Each later request hits or misses the cache
-  as its recorded counterpart did, since Gemini's implicit cache lifetime is
-  undocumented and the record is the only evidence of it. State that
-  assumption on the line. A model or sign-in mode with no recorded
-  post-compaction requests leaves its candidates unpriced.
+  pays for the prefix uncached. The evidence doesn't carry over to a later
+  request whose recorded hit could rest on warming the replacement prefix
+  never got, such as a hit after an idle gap or on a prefix another
+  conversation warmed. Gemini's implicit cache lifetime is undocumented, so
+  price each such request both as a hit and as a miss. Give a verdict only
+  where both outcomes agree; otherwise leave the comparison unpriced and
+  say why. A model or sign-in mode with no recorded post-compaction
+  requests leaves its candidates unpriced.
 - No Gemini 4 model in models.dev has a long-context price tier, so the
   saving is cached input that is no longer re-read, against the summaries
   added. The replay already handles tiers if the catalog adds them.
 - Transcripts record no agy version, but each CLI run's log,
   `log/cli-<start time>.log` in the profile's root, opens with
   `Language server version: <version>`. This host's 660 logs show 1.5.14 and
-  1.5.17. Read only that line from each log, and give each request the
-  version of the latest log started before it. Check whether a T3
-  instance's `antigravity-acp` root keeps the same logs. A request with no
-  such log has an unknown version, which holds the line advisory with no
+  1.5.17. Runs can overlap, so start order alone can't date a request. Tie
+  each conversation to the run that served it through a line the run's log
+  writes when it opens or resumes that conversation (find one; read only
+  that line and the version). Check whether a T3 instance's
+  `antigravity-acp` root keeps the same logs. A conversation no log ties to
+  a run has an unknown version, which holds the line advisory with no
   upgrade advice under the
-  [harness upgrade](/docs/reference.md#harness-upgrades) rules. Where every
-  request ran 1.5.15 or later, the change is offered.
+  [harness upgrade](/docs/reference.md#harness-upgrades) rules. The change
+  is offered only when the profile's newest run, the one that will read the
+  variable, and every request it affects ran 1.5.15 or later.
 
 Implementation:
 

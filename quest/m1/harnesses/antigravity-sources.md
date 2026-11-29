@@ -46,7 +46,9 @@ leaves out:
   `mcp.json`, not `mcp_config.json`, which token-max alone reads today. agy
   1.5.x fixed its own listing of such plugins, which had read the wrong
   file. A plugin can also declare skills, agents, rules and hooks in its
-  manifest or under `extensions["com.google.antigravity"]`. Build one
+  manifest, under `extensions["com.google.antigravity"]`, or in a
+  plugin-root `skills.json`, `rules.json` or `agents.json` where its format
+  supports one. Build one
   inventory of plugin components, servers and agents included, for
   configured, built-in and workspace plugins alike.
 - Per-server `tools.eager` and `enabledTools` in each `mcp_config.json`. An

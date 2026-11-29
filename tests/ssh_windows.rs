@@ -201,8 +201,8 @@ mod windows {
             }
         }
 
-        /// A Linux destination with the synthetic transcript and this build installed, as the
-        /// release installers put it.
+        /// A Linux destination with the synthetic transcript and this build installed, as crabx's
+        /// installers put it.
         fn host(&self, name: &str) -> PathBuf {
             let home = self.home(name);
             let bin = home.join(".local/bin");

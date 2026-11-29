@@ -3,9 +3,10 @@
 #   irm https://max.kixel.me/run.ps1 | iex
 #   & ([scriptblock]::Create((irm https://max.kixel.me/run.ps1))) --since 2026-11-01
 #
-# The binary is checked against its release checksum, cached under
-# $env:XDG_CACHE_HOME or ~\.cache, in token-max\run, and reused while it is the latest.
-# Each release's binary stays there until deleted, so no run removes one another is about to start.
+# The binary is cached under $env:XDG_CACHE_HOME or ~\.cache, in token-max\run, and reused
+# while it is the latest. Each release's binary stays there until deleted, so no run removes
+# one another is about to start. crabx (https://crabx.kixel.me) checks a release's attestation
+# instead; this script trusts GitHub's HTTPS, as an irm-to-iex install does.
 # TOKEN_MAX_RELEASES points at another copy of the releases, for tests.
 #
 # Run through iex, `exit` would close the user's window: errors throw, and doctor's exit code
@@ -42,29 +43,18 @@
 		$tmp = Join-Path $cache ('.download.' + [guid]::NewGuid())
 		New-Item -ItemType Directory -Path $tmp | Out-Null
 		try {
-			$archive = "token-max-$target.zip"
+			# crabx's pipeline names each archive and the directory in it this way.
+			$folder = "token-max-$target-$tag"
+			$archive = "$folder.tgz"
 			[Console]::Error.WriteLine("token-max: downloading $tag for $target")
-			$zip = Join-Path $tmp $archive
-			Invoke-WebRequest -UseBasicParsing -Uri "$releases/download/$tag/$archive" -OutFile $zip
-			Invoke-WebRequest -UseBasicParsing -Uri "$releases/download/$tag/$archive.sha256" -OutFile "$zip.sha256"
-			$expected = ([IO.File]::ReadAllText("$zip.sha256").Trim() -split '\s+')[0]
-			if ($expected -notmatch '^[0-9a-fA-F]{64}$') { throw "token-max: $archive.sha256 holds no SHA-256" }
-			# .NET rather than Get-FileHash and Expand-Archive: Windows PowerShell started from
-			# PowerShell 7 inherits a PSModulePath whose script modules it cannot load.
-			$stream = [IO.File]::OpenRead($zip)
+			$tgz = Join-Path $tmp $archive
+			Invoke-WebRequest -UseBasicParsing -Uri "$releases/download/$tag/$archive" -OutFile $tgz
+			# Windows' own tar, from Windows 10 1803, rather than whichever a toolchain put first on
+			# PATH.
+			& (Join-Path $env:SystemRoot 'System32\tar.exe') -xzf $tgz -C $tmp "$folder/token-max.exe"
+			if ($LASTEXITCODE) { throw "token-max: could not unpack $archive; nothing was run" }
 			try {
-				$actual = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($stream)) -replace '-', ''
-			} finally {
-				$stream.Dispose()
-			}
-			if ($actual -ne $expected) {
-				throw "token-max: $archive does not match its checksum; nothing was run"
-			}
-			Add-Type -AssemblyName System.IO.Compression.FileSystem
-			$unpacked = Join-Path $tmp 'unpacked'
-			[IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
-			try {
-				[IO.File]::Move((Join-Path $unpacked 'token-max.exe'), $exe)
+				[IO.File]::Move((Join-Path (Join-Path $tmp $folder) 'token-max.exe'), $exe)
 			} catch {
 				# Another run placed the same verified release first, and may be running it.
 				if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw }

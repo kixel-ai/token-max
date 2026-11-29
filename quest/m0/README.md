@@ -194,7 +194,7 @@ sectioned by kind of claim, Measured, Official and Opinion
 ([kixelated/token-max#82](https://github.com/kixelated/token-max/pull/82)). The epic's end-to-end validation also runs both curl lines
 against the published release. The page moved to max.kixel.me on 2026-11-23,
 and on 2026-11-25 the maintainer chose
-[crabx's pipeline](/quest/m1/crabx-pipeline.md) over cargo-dist for 0.1.0's
+crabx's pipeline over cargo-dist for 0.1.0's
 binaries; those entries hold.
 
 Decided 2026-11-13 (maintainer, /quest-plan after Anthropic's

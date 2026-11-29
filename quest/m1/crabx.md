@@ -28,7 +28,7 @@ Decided 2026-11-24 (maintainer, /quest-plan):
   anything). The 0.1.0 release doesn't wait for it.
 
 Decided 2026-11-25 (maintainer, /quest-plan): ✅ token-max moves to crabx's pipeline
-([the switch](/quest/m1/crabx-pipeline.md)) before 0.1.0, the first release crabx runs. The
+(the switch) before 0.1.0, the first release crabx runs. The
 crabx release this quest waited on (musl fallback and `crabx install`) shipped as crabx 0.2.0,
 which also refuses an author attestation signed from a branch, as 0.0.1's is. The run-script tabs stay, but their "Or install it" lines become max.kixel.me's
 `/install.sh` and `/install.ps1`, which now install through crabx's installers, so their

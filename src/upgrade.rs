@@ -38,6 +38,8 @@ const TARGET: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86
     Some("aarch64-apple-darwin")
 } else if cfg!(all(windows, target_arch = "x86_64")) {
     Some("x86_64-pc-windows-msvc")
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    Some("aarch64-pc-windows-msvc")
 } else {
     None
 };

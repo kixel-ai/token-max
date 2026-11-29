@@ -41,7 +41,9 @@ checks. Also:
   point `_redirects` at `/releases/download/v0.0.1/`, and deploy that without committing it. Once
   the pipeline has uploaded every 0.1.0 archive, the Release run's `binaries` job marks the release
   latest, since the pipeline creates releases with `make_latest` false and 0.0.1 is latest today.
-  Check that `/releases/latest` redirects to `v0.1.0`, then deploy main's `site/`; Decided 2026-11-25 (maintainer, this quest's planning review): ✅ mark it
+  Check that `/releases/latest` redirects to `v0.1.0`. Deploy main's `site/` only once an
+  unpinned `crabx install token-max` picks 0.1.0: crabx waits a day after a release before an
+  unpinned run takes it, and refuses 0.0.1, so main's `/install.sh` fails until then; Decided 2026-11-25 (maintainer, this quest's planning review): ✅ mark it
   latest here (rejected: accepting the risk);
 - check that `gh attestation verify` on each archive names crabx's pipeline workflow as signer;
 - run `npx @kixel/crabx token-max@0.1.0 --version` on x86_64 glibc Linux, on macOS and on Windows

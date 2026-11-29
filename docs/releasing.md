@@ -1,9 +1,10 @@
 # Release preparation
 
 token-max ships as the `token-max` crate on crates.io and as prebuilt
-binaries on a GitHub Release with the same `v<version>` tag. Nothing is
-published by a PR, tag, or merge. `Cargo.toml` is the only version source
-and `--version` reports it.
+binaries on a GitHub Release with the same `v<version>` tag. No PR, tag, or
+merge publishes a version; a push to `main` only lets the pipeline fill in
+archives missing from versions crates.io already has. `Cargo.toml` is the
+only version source and `--version` reports it.
 
 The read-only `Check` workflow runs `just check` (formatting, clippy with
 warnings as errors, the synthetic tests and `quest check`) on Linux, and the
@@ -136,7 +137,7 @@ The flake's default package builds from source and needs no release:
 Two GitHub environments hold the release's write access, each restricted to
 **only the branch `main`**:
 
-- `github-releases` creates the GitHub Release, dispatches the pipeline and
+- `github-releases` tags the release, creates it, dispatches the pipeline and
   marks the release latest (`contents: write` and `actions: write`). It holds
   no secrets.
 - `crates-io` publishes the crate. Publication credentials live only in this
@@ -167,21 +168,26 @@ host. Redeploy the site once the release is public if that PR changed
 
 Dispatch **Release** on protected `main` with that exact version. Preflight
 refuses 0.0.0, a prerelease (the release is marked latest, which the run
-scripts and the upgrade offer fetch), a mismatched version, and a version
-crates.io already has. Then, in order:
+scripts and the upgrade offer fetch), a mismatched version, a version
+crates.io already has, a `v<version>` tag on another commit, and any
+`token-max-v<version>` tag, which the pipeline would put the archives on
+instead. Then, in order:
 
 1. The complete Check workflow runs, and `check`, crabx's consumer dry run,
    builds every target from this commit as the pipeline will once the version
    is on crates.io. It uploads nothing.
-2. `publish` runs `cargo publish --locked` from the restricted environment.
-3. `binaries` creates the `v<version>` release at the dispatched commit,
-   Cargo's recorded one, not yet latest, which creates the tag the pipeline
-   then uses (without it, the pipeline makes `token-max-v<version>`). It
-   refuses an existing tag on another commit. It dispatches `binaries.yml`
-   rather than waiting for its daily run, waits for that run, and marks the
-   release latest once it has every archive token-max fetches.
+2. `tag` tags the dispatched commit `v<version>`, so any pipeline run that
+   finds the version once it is published, including one on a push or its
+   schedule, puts the archives there rather than making
+   `token-max-v<version>`.
+3. `publish` runs `cargo publish --locked` from the restricted environment.
+4. `binaries` creates the `v<version>` release on that tag, not yet latest,
+   unless a pipeline run already did. It dispatches `binaries.yml` rather than
+   waiting for its daily run, waits for that run, and marks the release latest
+   once it has every archive token-max fetches.
 
-A failure before step 2 leaves nothing public. crates.io cannot be undone,
+A failure before step 2 leaves nothing public, and one before step 3 only the
+tag: a retry from another commit needs it deleted. crates.io cannot be undone,
 so it goes after everything that can fail is checked; if `binaries` fails,
 rerun it in the same run, since preflight refuses a new run for a version
 crates.io has. A pipeline build that fails reruns alone in the pipeline's run,

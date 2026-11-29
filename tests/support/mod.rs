@@ -21,8 +21,10 @@ pub const TARGET: &str = "aarch64-unknown-linux-musl";
 pub const TARGET: &str = "aarch64-apple-darwin";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub const TARGET: &str = "x86_64-apple-darwin";
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub const TARGET: &str = "x86_64-pc-windows-msvc";
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const TARGET: &str = "aarch64-pc-windows-msvc";
 
 /// `command` without this process's environment, except what Windows needs to run one
 /// (without `SystemRoot`, Winsock cannot open a socket) and where a coverage run keeps its

@@ -18,5 +18,5 @@ Workflows use read-only credentials and GitHub-hosted runners. The
 exceptions run no repository code: the `macOS` workflow's report job, which
 may write issues after a push to `main`, and the `Binaries` workflow's
 publishing job (crabx's pipeline), which attests and uploads archives of
-versions crates.io already has. Publication credentials belong only to the
-separate protected release path.
+versions crates.io already has. crates.io publication credentials belong
+only to the separate protected release path.

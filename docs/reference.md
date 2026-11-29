@@ -37,7 +37,10 @@ in PowerShell,
 `install.sh` and `install.ps1` run [crabx](https://crabx.kixel.me)'s installers
 for `token-max`: they install `crabx` and then `crabx install token-max`, which
 checks each release's attestation and puts a `token-max` launcher in
-`~/.local/bin` (or `CRABX_INSTALL_DIR`).
+`~/.local/bin` (or `CRABX_INSTALL_DIR`). crabx won't replace a `token-max`
+there that it didn't install, such as 0.0.1's installer put there; delete
+that one first. crabx installs only on glibc Linux, so on musl, such as
+Alpine, use `run.sh` or `cargo install`.
 
 ### Newer releases
 
@@ -1749,8 +1752,8 @@ connection that then runs the audit:
   that release's version.
 - **On another platform**, it runs this version's release. Failing that, it
   runs the first installed `token-max` whose `--version` matches, on the
-  non-interactive `PATH`, then in the release installers' directory (the
-  first of `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`),
+  non-interactive `PATH`, then in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin`
+  and `~/.local/bin`, where crabx's installers and 0.0.1's put it,
   then in `$CARGO_HOME/bin` (default `~/.cargo/bin`). With neither, the
   destination downloads the release from GitHub, which needs `curl`, `tar` and
   `gzip` there. Matching the version is not matching the build, so a destination whose build differs from this one fails,

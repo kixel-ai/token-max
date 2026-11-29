@@ -39,6 +39,8 @@ jobs:
       - name: Require the requested version in Cargo.toml
         id: version
         env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
@@ -61,6 +63,22 @@ jobs:
             200) echo "::error::crates.io already has token-max $version; rerun binaries in its original run"; exit 1 ;;
             *) echo "::error::crates.io answered $status, so whether $version is published is unknown; dispatch again"; exit 1 ;;
           esac
+          # The pipeline puts the archives on `token-max-v<version>` when that tag
+          # exists, and on `v<version>` only where it names Cargo's recorded
+          # commit, this one, so both are checked before the irreversible publish.
+          tag() {
+            gh api "repos/$GH_REPO/git/matching-refs/tags/$1" \
+              --jq "map(select(.ref == \"refs/tags/$1\")) | length"
+          }
+          if [ "$(tag "token-max-v$version")" != 0 ]; then
+            echo "::error::delete the tag token-max-v$version, which the pipeline would take over v$version"; exit 1
+          fi
+          if [ "$(tag "v$version")" != 0 ]; then
+            tagged=$(gh api "repos/$GH_REPO/commits/v$version" --jq .sha)
+            if [ "$tagged" != "$GITHUB_SHA" ]; then
+              echo "::error::v$version tags $tagged, not $GITHUB_SHA; delete it if nothing was published from it"; exit 1
+            fi
+          fi
 
   validate:
     needs: preflight
@@ -73,9 +91,33 @@ jobs:
     needs: preflight
     uses: kixel-ai/crabx/.github/workflows/crabx-dry-run.yml@2f3208aa4695fd1517a12f7a8891980f67d039d3 # pipeline-v1.1.0
 
-  publish:
-    needs: [validate, check]
+  # The tag goes up before the publish, so a pipeline run that finds the new
+  # version at once, on a push, its schedule or a dispatch, already puts its
+  # archives on `v<version>`. A publish that then fails leaves only the tag;
+  # a retry from another commit needs it deleted first.
+  tag:
+    needs: [preflight, validate, check]
     if: ${{ !inputs.dry-run && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: github-releases
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.preflight.outputs.tag }}
+    steps:
+      - name: Tag the dispatched commit
+        run: |
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" --silent
+          fi
+          tagged=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          test "$tagged" = "$GITHUB_SHA"
+
+  publish:
+    needs: tag
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: crates-io
     permissions:
@@ -95,9 +137,8 @@ jobs:
         run: cargo publish --locked
 
   # The pipeline (binaries.yml) builds and attests every target's archive and
-  # uploads it to the release on the tag on Cargo's recorded commit, this one.
-  # Without a `v<version>` tag there it would make its own `token-max-v<version>`,
-  # which the run scripts, `doctor --ssh` and the upgrade offer don't look for.
+  # uploads it to the release on `v<version>`, which the run scripts,
+  # `doctor --ssh` and the upgrade offer fetch from.
   binaries:
     needs: [preflight, publish]
     if: github.ref == 'refs/heads/main'
@@ -112,19 +153,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.preflight.outputs.tag }}
     steps:
-      - name: Create the release, not yet latest, which creates the tag
+      - name: Create the release on the tag, not yet latest
         run: |
-          # GitHub ignores --target for a tag that exists, so refuse one on
-          # another commit rather than release this version under it.
-          tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" \
-            --jq "map(select(.ref == \"refs/tags/$TAG\")) | length")
-          if [ "$tags" != 0 ]; then
-            tagged=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
-            test "$tagged" = "$GITHUB_SHA"
-          fi
-          # A rerun keeps the release an earlier attempt created.
+          # A rerun, or a pipeline run that found the version first, already made it.
           if ! gh api "repos/$GH_REPO/releases/tags/$TAG" --silent; then
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest=false
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --latest=false
           fi
       - name: Run the pipeline now rather than on its daily schedule
         run: |

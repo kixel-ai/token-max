@@ -84,7 +84,8 @@ Each GitHub release has prebuilt binaries, built and attested by
 arm64, glibc and statically linked musl), macOS (Apple silicon and Intel) and
 Windows (x86_64 and arm64). `install.sh` and `install.ps1` run crabx's
 installers, which install `crabx` and then `token-max`, checking the release's
-attestation, in `~/.local/bin` by default. `npx @kixel/crabx token-max doctor`
+attestation, in `~/.local/bin` by default; crabx needs glibc, so on Alpine
+use `run.sh` or Cargo. `npx @kixel/crabx token-max doctor`
 runs it without installing either. `run.sh` and `run.ps1` download the binary
 to a cache instead and run `token-max doctor`; the
 [reference](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#running-it)

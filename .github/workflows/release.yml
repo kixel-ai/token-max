@@ -155,9 +155,11 @@ jobs:
     steps:
       - name: Create the release on the tag, not yet latest
         run: |
-          # A rerun, or a pipeline run that found the version first, already made it.
+          # A rerun, or a pipeline run that found the version first, may already
+          # have made it, even between these two requests.
           if ! gh api "repos/$GH_REPO/releases/tags/$TAG" --silent; then
-            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --latest=false
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes --latest=false ||
+              gh api "repos/$GH_REPO/releases/tags/$TAG" --silent
           fi
       - name: Run the pipeline now rather than on its daily schedule
         run: |
@@ -171,7 +173,8 @@ jobs:
         run: |
           assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-            x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            x86_64-apple-darwin aarch64-apple-darwin x86_64-pc-windows-msvc \
+            aarch64-pc-windows-msvc; do
             archive=token-max-$target-$TAG.tgz
             if ! grep -qxF "$archive" <<< "$assets"; then
               echo "::error::$TAG has no $archive"

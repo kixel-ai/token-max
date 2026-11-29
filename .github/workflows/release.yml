@@ -129,7 +129,7 @@ jobs:
       - name: Run the pipeline now rather than on its daily schedule
         run: |
           run=$(gh api --method POST "repos/$GH_REPO/actions/workflows/binaries.yml/dispatches" \
-            -f ref=main --jq .workflow_run_id)
+            -f ref=main -F return_run_details=true --jq .workflow_run_id)
           test -n "$run"
           gh run watch "$run" --exit-status --interval 30
       # A successful pipeline run may have found nothing to build, so the

@@ -231,3 +231,36 @@ fn serve(stream: TcpStream, files: &Path, state: &Mutex<Server>, base: &str) {
         let _ = out.write_all(&body);
     }
 }
+
+/// The price catalog `catalog` with every price ten thousand times its own, written in `dir`,
+/// so a fixture's saving reaches what a walk asks about: it leaves out a change saving under
+/// $1/mo.
+pub fn costly_prices(catalog: &Path, dir: &Path) -> PathBuf {
+    use serde_json::{Value, json};
+    fn scale(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map.iter_mut() {
+                    match value {
+                        Value::Number(n) if key != "size" => {
+                            *value = json!(n.as_f64().unwrap() * 1e4);
+                        }
+                        _ => scale(value),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(scale),
+            _ => {}
+        }
+    }
+    let mut prices: Value =
+        serde_json::from_str(&std::fs::read_to_string(catalog).unwrap()).unwrap();
+    for provider in prices.as_object_mut().unwrap().values_mut() {
+        for model in provider["models"].as_object_mut().unwrap().values_mut() {
+            scale(&mut model["cost"]);
+        }
+    }
+    let costly = dir.join("costly-prices.json");
+    std::fs::write(&costly, prices.to_string()).unwrap();
+    costly
+}

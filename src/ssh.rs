@@ -29,7 +29,9 @@ use crate::audit::{Audit, Options, audit};
 use crate::build_info::VERSION;
 use crate::cli::{Printed, Render, Rendered, render};
 use crate::discovery::{DiscoveryOptions, discover};
-use crate::doctor::{Event, Offers, Owner, Plan, Style, Written, preview, write as write_plan};
+use crate::doctor::{
+    Event, Failed, Offers, Owner, Plan, Style, Written, preview, write as write_plan,
+};
 use crate::model::Millis;
 use crate::reader::{Reach, ScanOptions, scan};
 use crate::safe::{ScanError, iso, terminal_text};
@@ -785,7 +787,7 @@ pub fn connect(
     let profiles = match scope {
         Scope::Report { .. } => match stream.value::<Outcome>(Limit::PROFILES) {
             Ok(Outcome::Profiles { home, roots }) => Some(Profiles { home, roots }),
-            Ok(Outcome::Error(error)) => return Err(session.remote_error(error)),
+            Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
             Ok(_) => return Err(session.wrong_result(None)),
             Err(error) => {
                 return Err(session.fail(true, |status| match status {
@@ -920,7 +922,7 @@ impl Connected {
             Ok(Outcome::Profiles { .. } | Outcome::Reviewed(_) | Outcome::Wrote { .. }) => {
                 return Err(session.wrong_result(None));
             }
-            Ok(Outcome::Error(error)) => return Err(session.remote_error(error)),
+            Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
             Err(error) => return Err(invalid(&mut session, error)),
         };
         if scanned != since {
@@ -998,13 +1000,22 @@ pub struct Remote {
 
 impl Remote {
     /// Send `answer` and read the destination's reply to it, failing with what `doing` was
-    /// cut short when the stream breaks.
+    /// cut short when the stream breaks, or with the destination's own failure.
     fn exchange(
         &mut self,
         answer: &Answer,
         limit: Limit,
         doing: &str,
     ) -> Result<Outcome, ScanError> {
+        match self.reply(answer, limit, doing)? {
+            Outcome::Error(failed) => Err(self.session.remote_error(failed.error)),
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// Send `answer` and read the destination's reply to it, its failure included, failing
+    /// with what `doing` was cut short when the stream breaks.
+    fn reply(&mut self, answer: &Answer, limit: Limit, doing: &str) -> Result<Outcome, ScanError> {
         let sent = self
             .session
             .stdin
@@ -1019,7 +1030,6 @@ impl Remote {
             }
         };
         match outcome {
-            Ok(Outcome::Error(error)) => Err(self.session.remote_error(error)),
             Ok(outcome) => Ok(outcome),
             // Cancelled from the terminal, which stopped this client.
             Err(_) if cancelled() => Err(self.session.fail(true, |_| format!("cancelled {doing}"))),
@@ -1048,13 +1058,19 @@ impl Remote {
         }
     }
 
-    /// Write the reviewed changes there, returning each file it reported written. The audit
-    /// stays open for [`Remote::vibes`] or [`Remote::end`].
-    pub fn write(&mut self) -> Result<Vec<Written>, ScanError> {
+    /// Write the reviewed changes there, returning each file it reported written. A failure
+    /// the destination reports names what it wrote first; one whose reply was lost or wrong
+    /// may have made any change. The audit stays open for [`Remote::vibes`] or [`Remote::end`].
+    pub fn write(&mut self) -> Result<Vec<Written>, Failed> {
         self.wrote = true;
-        match self.exchange(&Answer::Write, Limit::WROTE, WRITING)? {
-            Outcome::Wrote { written } => Ok(written),
-            _ => Err(self.session.wrong_result(Some(WRITING))),
+        match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
+            Ok(Outcome::Wrote { written }) => Ok(written),
+            Ok(Outcome::Error(failed)) => Err(Failed {
+                error: self.session.remote_error(failed.error),
+                ..failed
+            }),
+            Ok(_) => Err(Failed::unknown(self.session.wrong_result(Some(WRITING)))),
+            Err(error) => Err(Failed::unknown(error)),
         }
     }
 
@@ -1382,7 +1398,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
     .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
     let (outcome, walked) = match result {
         Ok((outcome, walked)) => (outcome, walked),
-        Err(error) => (Outcome::Error(error), None),
+        Err(error) => (Outcome::Error(error.into()), None),
     };
     let failed = matches!(outcome, Outcome::Error(_));
     if wire::write(&mut stdout, &outcome).is_err() || failed {
@@ -1432,7 +1448,8 @@ fn walk_here(
                 }),
                 None => Err(ScanError::new(
                     "the walk confirmed changes it had not reviewed; no settings were changed",
-                )),
+                )
+                .into()),
             },
             Answer::Vibes => {
                 plan = None;
@@ -1440,11 +1457,11 @@ fn walk_here(
             }
         }))
         .unwrap_or_else(|_| {
-            Err(ScanError::new(if write {
-                "token-max failed while applying changes"
-            } else {
-                "token-max failed while reviewing changes"
-            }))
+            // A write that panicked may have written any of its files.
+            Err(match write {
+                true => Failed::unknown(ScanError::new("token-max failed while applying changes")),
+                false => ScanError::new("token-max failed while reviewing changes").into(),
+            })
         });
         let outcome = match outcome {
             Ok(None) => return 0,

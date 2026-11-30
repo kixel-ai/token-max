@@ -1228,6 +1228,9 @@ impl Hosts {
             &format!(
                 r#"echo "$*" >> "$TEST_ROOT/{host}.fetch"
 [ "$1" = -y ] && shift; [ "$1" = @kixel/crabx ] && shift
+# Attestation is required of every fetch, so a release without one is refused.
+[ "$1" = --require-attestation ] || exit 2
+shift
 case "$2" in --ssh-build) echo {build} ;; *) shift; exec "{BIN}" "$@" ;; esac"#
             ),
         );
@@ -1266,9 +1269,9 @@ fn another_platform_fetches_this_build_with_crabx_or_else_npx() {
         assert_eq!(fetched.len(), 4, "{host}: {fetched:?}");
         for line in &fetched {
             let expected = if tool == "npx" {
-                format!("-y @kixel/crabx {pinned} ")
+                format!("-y @kixel/crabx --require-attestation {pinned} ")
             } else {
-                format!("{pinned} ")
+                format!("--require-attestation {pinned} ")
             };
             assert!(line.starts_with(&expected), "{host}: {line}");
         }
@@ -1295,7 +1298,7 @@ fn a_fetched_build_that_is_not_this_one_fails_naming_it() {
     assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
     let crabx = hosts.root.join("remote/stale/crabx");
     let expected = format!(
-        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {} token-max@{}: build 0123456789ab); {}\n",
+        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {} --require-attestation token-max@{}: build 0123456789ab); {}\n",
         crabx.display(),
         env!("CARGO_PKG_VERSION"),
         install()
@@ -1336,10 +1339,9 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
             "{host}"
         );
         assert!(
-            hosts
-                .fetched(host)
-                .iter()
-                .all(|line| line.starts_with(&format!("token-max@{version} "))),
+            hosts.fetched(host).iter().all(
+                |line| line.starts_with(&format!("--require-attestation token-max@{version} "))
+            ),
             "{host}"
         );
         assert!(!hosts.cache(host).join(copy_name()).exists() || host == "cached");
@@ -1347,14 +1349,27 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
     // Without a fetcher the failure says the copy was rejected, and how to get a build.
     hosts.host("bare");
     hosts.missing_loader("bare");
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
-    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-    assert!(
-        stderr.starts_with(&format!(
-            "token-max: bare: a copy of this token-max does not run there, and no token-max there is this build {ANALYZER}; neither crabx nor npx"
-        )),
-        "{stderr}"
-    );
+    // The second run does not send the copy again, and says why it has none just the same.
+    for _ in 0..2 {
+        let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
+        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "token-max: bare: a copy of this token-max does not run there, and no token-max there is this build {ANALYZER}; neither crabx nor npx"
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("statically linked (musl) build"),
+            "{stderr}"
+        );
+    }
+    let sent = std::fs::read_to_string(hosts.root.join("ssh.args"))
+        .unwrap()
+        .matches(".copy.XXXXXX")
+        .count();
+    // The log holds the cached host's runs, which send none, and these two.
+    assert_eq!(sent, 1);
 }
 
 /// The tail of the error for a destination without this build, whichever way this build was made.
@@ -1536,12 +1551,13 @@ fn any_failed_destination_fails_the_whole_report() {
         let cache = hosts.cache(host);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "{host}");
     }
-    assert_eq!(
-        std::fs::read_dir(hosts.cache("static"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>(),
-        [format!("{}.rejected", copy_name())]
+    let left: Vec<_> = std::fs::read_dir(hosts.cache("static"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        matches!(&left[..], [one] if one.starts_with(&format!("{}.rejected-", copy_name()))),
+        "{left:?}"
     );
     let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);
     assert_eq!(status, 2);

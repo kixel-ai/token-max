@@ -72,8 +72,8 @@ Usage: token-max doctor [options]
   -h, --help              Show this help
 
 It prices requests with the models.dev prices bundled in this build, dated in the report, and
-makes no network request of its own: only --ssh connects, to each destination, which may
-download this version's release there.
+makes no network request of its own: only --ssh connects, to each destination, which has no
+binary of this build to run there, `crabx` fetches this version's release there.
 
 Prints which settings to change, with the evidence for each. When stdin and stdout are
 both a terminal, it then offers the changes it can make in sections, such as never-used
@@ -2033,6 +2033,7 @@ impl Asking<'_> {
                 };
                 // Dropping the meter clears its line.
                 let resume = waiting.take().map(|meter| meter.shared.clone());
+                self.questions.asked();
                 let host = self.hosts[at].as_deref().unwrap_or("this host");
                 let yes = confirm_install(
                     host,

@@ -2950,6 +2950,12 @@ impl BillingQuestions {
         }
     }
 
+    /// Count a question asked outside [`BillingQuestions::ask`], so the report still follows
+    /// as its own section.
+    pub fn asked(&mut self) {
+        self.asked = true;
+    }
+
     /// End the questions, so the report follows as its own section.
     pub fn finish(self, output: &mut impl Write) -> io::Result<()> {
         if self.asked {

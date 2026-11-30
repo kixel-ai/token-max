@@ -1818,9 +1818,10 @@ connection that then runs the audit:
 - **On this host's platform**, it prefers a copy of this exact binary. Without
   one cached there, token-max sends itself over SSH and the destination checks
   its SHA-256 and that it runs before caching it, so this needs no internet
-  there. A copy that does not run on Linux, for example because the destination
-  has an older glibc or uses musl, is not cached; the destination remembers that
-  and later runs skip sending it, and the next step applies.
+  there. A copy that does not run, for example because the destination has an
+  older glibc, is not cached; the destination remembers that for that machine
+  and kernel (a cache shared with another system does not skip sending it
+  there) and later runs skip sending it, and the next step applies.
 - **Where no copy runs, or on another platform**, a binary there runs only when
   it is this build, which `token-max --ssh-build` tells by a fingerprint of the
   analyzer: every source file, the manifest and `Cargo.lock`, the same for a
@@ -1828,20 +1829,25 @@ connection that then runs the audit:
   build after a release shares. It asks each installed `token-max` on the
   non-interactive `PATH` (absolute entries only; an empty or relative one names
   the directory the login shell started in), in `$CRABX_INSTALL_DIR` if set in
-  that shell, in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`
+  that shell (taken as set, even relative), in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`
   (where crabx's installers and 0.0.1's put it), and in `$CARGO_HOME/bin`
   (default `~/.cargo/bin`), and runs the first that matches. One that answers
   another fingerprint or none, such as a release before `--ssh-build`, is
   skipped. With no match, the destination runs `crabx token-max@<version>`
   from the same directories, or else `npx -y @kixel/crabx token-max@<version>`,
-  and runs what it fetched if it is this build. Pinning the version makes crabx
-  verify the release's GitHub Artifact Attestation and skip its 24-hour wait on
-  unpinned releases, and crabx falls back to the attested static musl build on
-  older glibc. token-max never downloads anything on its own.
+  each with `--require-attestation`, and runs what it fetched if it is this
+  build. Pinning the version makes crabx skip its 24-hour wait on unpinned
+  releases, and requiring the attestation makes it refuse a release without a
+  verified GitHub Artifact Attestation, rather than only one whose attestation
+  fails. crabx falls back to the attested static musl build on older glibc.
+  token-max never downloads anything on its own. crabx itself runs only on glibc
+  2.28 or later; for an older or musl Linux destination, run a statically linked
+  (musl) build of token-max here, which copies there and runs, or install this
+  build there with `cargo install`.
 - **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
   ask whether to install crabx on that destination, naming the command,
   `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
-  which installs crabx into that user's `~/.local/bin` (or
+  which installs only crabx into that user's `~/.local/bin` (or
   `$CRABX_INSTALL_DIR`), and carry on after a yes. After a no, at the end of
   input, off a terminal, and for `sessions` and `audit`, the run fails and
   names the `curl` command, `cargo install crabx`, and the command that installs

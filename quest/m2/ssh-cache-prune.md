@@ -10,7 +10,7 @@ is running.
 
 Provisioning through crabx stopped the copy script from deleting
 every other `token-max-*` file, which raced with concurrent audits of one
-destination, and left each build's copy and `.rejected` marker there.
+destination, and left each build's copy and its `.rejected-*` markers there.
 
 - Prune by age in the copy script, such as removing copies and markers not
   used for 30 days, and touch a copy each time the run script picks it, so a

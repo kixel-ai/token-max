@@ -1744,10 +1744,19 @@ mod unix {
             stderr.contains(&format!("found {amount} more")),
             "{amount}: {stderr}"
         );
-        let (status, _, narrow_stderr) =
-            tty_with(&mut command(&w, &args(&base, &[])), Some(200), 40);
+        let mut c = command(&w, &args(&base, &["--plain"]));
+        let (status, _, narrow_stderr) = tty_with(&mut c, Some(200), 40);
         assert_eq!(status, 1);
-        assert!(!narrow_stderr.contains("checks  "), "{narrow_stderr}");
+        assert!(
+            narrow_stderr.contains("Checking settings"),
+            "{narrow_stderr}"
+        );
+        assert!(
+            narrow_stderr
+                .split(['\r', '\n'])
+                .all(|line| line.len() < 40),
+            "{narrow_stderr}"
+        );
         let (status, stdout, stderr) = invoke(&[], &[("NO_COLOR", "1")]);
         assert_eq!(status, 1, "{stderr}");
         assert!(!stdout.contains('\x1b'));

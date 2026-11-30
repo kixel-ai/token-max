@@ -585,12 +585,13 @@ fn toml_item(item: &toml_edit::Item) -> Option<Value> {
 }
 
 fn toml_object(table: &dyn toml_edit::TableLike) -> Option<Value> {
-    Some(Value::Object(
-        table
-            .iter()
-            .map(|(key, item)| Some((key.to_owned(), toml_item(item)?)))
-            .collect::<Option<_>>()?,
-    ))
+    let mut map = table
+        .iter()
+        .map(|(key, item)| Some((key.to_owned(), toml_item(item)?)))
+        .collect::<Option<Map<_, _>>>()?;
+    // Settings consumers such as the MCP cleanup walk enumerate keys in this order.
+    map.sort_keys();
+    Some(Value::Object(map))
 }
 
 /// Convert TOML into JSON: a date becomes an empty object, a non-finite float null.
@@ -3348,6 +3349,24 @@ mod tests {
     }
     use crate::test_support::{Workspace, make_request, native_path};
     use std::path::Path;
+
+    #[test]
+    fn codex_toml_preserves_settings_order_and_scalar_rules() {
+        let config = parse_toml(
+            r#"
+            year = 2026-11-30
+            [[servers]]
+            port = 42
+            limits = { z = inf, a = true }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.to_string(),
+            r#"{"servers":[{"limits":{"a":true,"z":null},"port":42}],"year":{}}"#
+        );
+        assert!(parse_toml("options = [{ limit = 9_007_199_254_740_992 }]").is_none());
+    }
 
     #[test]
     fn project_instructions_sit_between_a_directory_and_its_checkout_root() {

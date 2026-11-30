@@ -1789,6 +1789,56 @@ fn lines(stdout: &str) -> Vec<Value> {
 }
 
 #[test]
+fn sessions_match_a_codex_forks_upstream_without_changing_recorded_evidence() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let checkout = home.join("checkout");
+    let query = hosts.root.join("upstream");
+    let upstream = "git@host:owner/project.git";
+    let fork = "https://host/fork/project.git";
+    for (dir, config) in [
+        (
+            &checkout,
+            format!("[remote \"origin\"]\nurl = {fork}\n[remote \"upstream\"]\nurl = {upstream}\n"),
+        ),
+        (&query, format!("[remote \"origin\"]\nurl = {upstream}\n")),
+    ] {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/config"), config).unwrap();
+    }
+    let history: String = std::fs::read_to_string(fixture("codex.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            if record["type"] == "session_meta" {
+                record["payload"]["cwd"] = checkout.to_str().unwrap().into();
+                record["payload"]["git"] = json!({"repository_url": fork});
+            }
+            format!("{record}\n")
+        })
+        .collect();
+    let sessions = home.join(".codex/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("rollout.jsonl"), history).unwrap();
+
+    let args = ["--repo", query.to_str().unwrap(), "--harness", "codex"];
+    let (status, stdout, stderr) = run(hosts.invoke("sessions", &args).env("HOME", &home));
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    let mut local = lines(&stdout);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["session"], "thread-a");
+    assert_eq!(local[0]["repositories"], json!([fork]));
+    assert_eq!(local[0]["repositoriesSource"], "recorded");
+
+    let args = [&args[..], &["--ssh", "devbox"]].concat();
+    let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &args));
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    local[0]["host"] = "devbox".into();
+    assert_eq!(lines(&stdout), local);
+}
+
+#[test]
 fn sessions_from_every_host_interleave_by_first_request() {
     let hosts = Hosts::new();
     let home = hosts.host("devbox");

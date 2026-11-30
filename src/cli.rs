@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::ser::Formatter;
 
-use crate::audit::{Audit, Filter};
+use crate::audit::Audit;
 use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
@@ -25,6 +25,7 @@ use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
 use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
+use crate::repository::Filter;
 use crate::safe::{ScanError, display};
 use crate::sessions::{Session, export};
 use crate::ssh::{self, Reply, Scope};
@@ -1804,13 +1805,12 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
-        job: Job::Sessions,
+        job: Job::Sessions { filter },
         home: None,
         progress: None,
         ask: None,
     })?;
     let mut sessions: Vec<(jiff::Timestamp, Session)> = vec![];
-    let mut common_dirs = std::collections::HashMap::new();
     for (host, reply) in replies {
         let Reply::Sessions(found) = reply else {
             unreachable!("a sessions job gets sessions");
@@ -1823,29 +1823,6 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
                 ))
             })?;
             if harness.is_some_and(|h| h != session.harness) {
-                continue;
-            }
-            let matches_repo = match &filter {
-                Filter::All => true,
-                Filter::Remotes(remotes) => session
-                    .repositories
-                    .iter()
-                    .flatten()
-                    .any(|url| remotes.contains(&crate::repository::canonical(url))),
-                Filter::Common(common) => {
-                    let Some(dir) = session.cwd.as_ref() else {
-                        continue;
-                    };
-                    if !common_dirs.contains_key(dir) {
-                        common_dirs.insert(
-                            dir.clone(),
-                            crate::repository::locate(dir)?.map(|c| c.common),
-                        );
-                    }
-                    common_dirs[dir].as_ref() == Some(common)
-                }
-            };
-            if !matches_repo {
                 continue;
             }
             session.host = host.clone();
@@ -2198,7 +2175,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let shown = progress.map(|look| Arc::new(Shown::new(look, reading.clone(), whose, tally)));
     let scope = match job {
         Job::Report { .. } => Scope::Report { defaults },
-        Job::Sessions => Scope::Sessions,
+        Job::Sessions { .. } => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
     let remote = !destinations.is_empty();
@@ -2218,8 +2195,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             walk: *walk,
             vibes: *vibes,
         },
-        Job::Sessions => Job::Sessions,
-        Job::Audit { .. } => job.clone(),
+        Job::Sessions { .. } | Job::Audit { .. } => job.clone(),
     };
     let (sender, results) = mpsc::channel();
     {
@@ -2390,7 +2366,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     phase(match job {
                         Job::Report { .. } => "Checking settings",
-                        Job::Sessions => "Pricing sessions",
+                        Job::Sessions { .. } => "Pricing sessions",
                         Job::Audit { .. } => "Auditing sessions",
                     });
                     catalog = Some(loaded);
@@ -2428,7 +2404,9 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 },
                             )?))
                         }
-                        Job::Sessions => Reply::Sessions(export(&scan, catalog)?),
+                        Job::Sessions { filter } => {
+                            Reply::Sessions(export(&scan, catalog, filter)?)
+                        }
                         Job::Audit {
                             filter,
                             limit,

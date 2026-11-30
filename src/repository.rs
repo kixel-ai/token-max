@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 
 use serde::{Deserialize, Serialize};
 
+use crate::collections::HashMap;
 use crate::discovery::{absent, error, git_dir, join, project_directories, realpath};
 use crate::safe::{MAX_CONFIG_BYTES, ScanError, read_regular_capped};
 
@@ -44,12 +45,82 @@ pub fn url(value: &str) -> Option<String> {
     }
 }
 
-/// The remote URLs of the Git checkout containing `cwd`, in the order its config lists them.
-///
-/// None when `cwd` no longer exists or cannot be read, is in no checkout, or the checkout has
-/// no remote or an unreadable config. Fails only on Git metadata Git itself would reject.
-pub fn checkout(cwd: &str) -> Result<Option<Vec<String>>, ScanError> {
-    Ok(locate(cwd)?.and_then(|found| (!found.urls.is_empty()).then_some(found.urls)))
+/// Which sessions a repository selection covers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Filter {
+    /// Every session.
+    All,
+    /// Sessions in a repository with one of these remotes, each [`canonical`].
+    Remotes(Vec<String>),
+    /// Sessions in a checkout sharing this resolved Git common directory, for a repository
+    /// with no remote; it names a directory on this host alone.
+    Common(String),
+}
+
+impl Filter {
+    /// The filter for the checkout containing `dir`; None when it is in no checkout.
+    pub fn of(dir: &str) -> Result<Option<Filter>, ScanError> {
+        Ok(locate(dir)?.map(|found| {
+            if found.urls.is_empty() {
+                Filter::Common(found.common)
+            } else {
+                Filter::Remotes(found.urls.iter().map(|u| canonical(u)).collect())
+            }
+        }))
+    }
+}
+
+/// Whether a session is in scope, from its directory and recorded repository.
+pub(crate) struct Scope<'a> {
+    filter: &'a Filter,
+    checkouts: HashMap<String, Option<Checkout>>,
+}
+
+impl<'a> Scope<'a> {
+    /// Reuse checkout lookups for sessions sharing a directory.
+    pub(crate) fn new(filter: &'a Filter) -> Self {
+        Self {
+            filter,
+            checkouts: HashMap::default(),
+        }
+    }
+
+    /// Resolve a session directory's checkout once per host.
+    pub(crate) fn checkout(&mut self, cwd: &str) -> Result<Option<&Checkout>, ScanError> {
+        if !self.checkouts.contains_key(cwd) {
+            self.checkouts.insert(cwd.to_string(), locate(cwd)?);
+        }
+        Ok(self.checkouts[cwd].as_ref())
+    }
+
+    /// Match the recorded remote or the session's current checkout.
+    pub(crate) fn covers(
+        &mut self,
+        cwd: Option<&str>,
+        recorded: Option<&str>,
+    ) -> Result<bool, ScanError> {
+        let filter = self.filter;
+        let remotes = match filter {
+            Filter::All => return Ok(true),
+            Filter::Remotes(remotes) => Some(remotes),
+            Filter::Common(_) => None,
+        };
+        if let (Some(remotes), Some(url)) = (remotes, recorded)
+            && remotes.contains(&canonical(url))
+        {
+            return Ok(true);
+        }
+        let Some(cwd) = cwd else { return Ok(false) };
+        let Some(found) = self.checkout(cwd)? else {
+            return Ok(false);
+        };
+        Ok(match filter {
+            Filter::All => true,
+            Filter::Remotes(remotes) => found.urls.iter().any(|u| remotes.contains(&canonical(u))),
+            Filter::Common(common) => &found.common == common,
+        })
+    }
 }
 
 /// A Git checkout found from a directory in it.
@@ -422,15 +493,19 @@ mod tests {
         )
         .unwrap();
         std::fs::write(main.join(".git/worktrees/branch/commondir"), "../..\n").unwrap();
-        let expected = Some(vec![
+        let expected = vec![
             "https://host/o/r.git".to_string(),
             "host:me/r.git".to_string(),
-        ]);
+        ];
         // A symlink resolves as Git resolves it, through the real path's parents.
         let alias = w.home.join("alias");
         std::os::unix::fs::symlink(main.join("src/deep"), &alias).unwrap();
         for cwd in [&main, &main.join("src/deep"), &work.join("sub"), &alias] {
-            assert_eq!(checkout(&text(cwd)).unwrap(), expected, "{cwd:?}");
+            assert_eq!(
+                locate(&text(cwd)).unwrap().unwrap().urls,
+                expected,
+                "{cwd:?}"
+            );
         }
         // A directory this user cannot enter, as under another user's home.
         let locked = w.home.join("locked");
@@ -438,7 +513,7 @@ mod tests {
         let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
         std::fs::set_permissions(&locked, mode(0o000)).unwrap();
         let entered = std::fs::read_dir(&locked).is_ok();
-        let found = checkout(&text(&locked.join("inside")));
+        let found = locate(&text(&locked.join("inside")));
         std::fs::set_permissions(&locked, mode(0o755)).unwrap();
         // Root reads it anyway.
         if !entered {
@@ -449,7 +524,7 @@ mod tests {
         for denied in [&work.join(".git"), &commondir] {
             std::fs::set_permissions(denied, mode(0o000)).unwrap();
             let readable = std::fs::read(denied).is_ok();
-            let found = checkout(&text(&work.join("sub")));
+            let found = locate(&text(&work.join("sub")));
             std::fs::set_permissions(denied, mode(0o644)).unwrap();
             if !readable {
                 assert_eq!(found.unwrap(), None, "{denied:?}");
@@ -457,7 +532,7 @@ mod tests {
         }
         let file = main.join("src/file");
         std::fs::write(&file, "").unwrap();
-        assert_eq!(checkout(&text(&file)).unwrap(), None);
+        assert_eq!(locate(&text(&file)).unwrap(), None);
 
         // A submodule's own directory, a checkout without remotes, outside any checkout, gone.
         let module = w.home.join("super/.git/modules/sub");
@@ -466,22 +541,19 @@ mod tests {
         let sub = w.home.join("super/sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
-        assert_eq!(
-            checkout(&text(&sub)).unwrap(),
-            Some(vec!["../sub".to_string()])
-        );
+        assert_eq!(locate(&text(&sub)).unwrap().unwrap().urls, ["../sub"]);
         let bare = w.home.join("bare");
         std::fs::create_dir_all(bare.join(".git")).unwrap();
         std::fs::write(bare.join(".git/config"), "[core]\nbare = false\n").unwrap();
-        assert_eq!(checkout(&text(&bare)).unwrap(), None);
+        assert!(locate(&text(&bare)).unwrap().unwrap().urls.is_empty());
         let outside = w.home.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        assert_eq!(checkout(&text(&outside)).unwrap(), None);
-        assert_eq!(checkout(&text(&main.join("gone"))).unwrap(), None);
-        assert_eq!(checkout("relative").unwrap(), None);
+        assert_eq!(locate(&text(&outside)).unwrap(), None);
+        assert_eq!(locate(&text(&main.join("gone"))).unwrap(), None);
+        assert_eq!(locate("relative").unwrap(), None);
 
         std::fs::write(main.join(".git/config"), "[remote \"o\"\n").unwrap();
-        let error = checkout(&text(&main)).unwrap_err();
+        let error = locate(&text(&main)).unwrap_err();
         assert_eq!(error.message, "invalid git config");
         assert_eq!(error.location.unwrap().line, 1);
     }

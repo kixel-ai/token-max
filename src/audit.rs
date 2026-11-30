@@ -16,7 +16,7 @@ use crate::model::{
     RequestEvidence, Scan, StructuralEvent, Ttl, Usd,
 };
 use crate::prices::{Catalog, prefix_spans, price_request, tier_name};
-use crate::repository::{self, Checkout};
+use crate::repository::{Filter, Scope};
 use crate::safe::ScanError;
 use crate::sessions::Owners;
 
@@ -49,38 +49,6 @@ pub const ASSUMPTIONS: [&str; 7] = [
     "A tool result sits in later prompts right after the request that called it, until a compaction or a prompt too short to hold it; a result whose span crosses from one price to another in a later prompt has no cost of its own, though its tool's total prices each part.",
     "A Codex session's tool errors are the commands, MCP calls and file edits Codex recorded as failed; it is null when Codex recorded none finishing.",
 ];
-
-/// Which sessions an audit covers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Filter {
-    /// Every session.
-    All,
-    /// Sessions in a repository with one of these remotes, each [`repository::canonical`].
-    Remotes(Vec<String>),
-    /// Sessions in a checkout sharing this resolved Git common directory, for a repository
-    /// with no remote; it names a directory on this host alone.
-    Common(String),
-}
-
-impl Filter {
-    /// The filter for the checkout containing `dir`; None when it is in no checkout.
-    pub fn of(dir: &str) -> Result<Option<Filter>, ScanError> {
-        Ok(repository::locate(dir)?.map(|found| {
-            if found.urls.is_empty() {
-                Filter::Common(found.common)
-            } else {
-                Filter::Remotes(
-                    found
-                        .urls
-                        .iter()
-                        .map(|u| repository::canonical(u))
-                        .collect(),
-                )
-            }
-        }))
-    }
-}
 
 /// Where a finding is in a transcript: the host, as given to `--ssh` or None for this one,
 /// and the file and 1-based line.
@@ -708,43 +676,6 @@ impl<'a> Events<'a> {
     }
 }
 
-/// Whether a session is in scope, from its directory and recorded repository.
-struct Scope<'a> {
-    filter: &'a Filter,
-    checkouts: HashMap<String, Option<Checkout>>,
-}
-
-impl Scope<'_> {
-    fn covers(&mut self, cwd: Option<&str>, recorded: Option<&str>) -> Result<bool, ScanError> {
-        let remotes = match self.filter {
-            Filter::All => return Ok(true),
-            Filter::Remotes(remotes) => Some(remotes),
-            Filter::Common(_) => None,
-        };
-        if let (Some(remotes), Some(url)) = (remotes, recorded)
-            && remotes.contains(&repository::canonical(url))
-        {
-            return Ok(true);
-        }
-        let Some(cwd) = cwd else { return Ok(false) };
-        if !self.checkouts.contains_key(cwd) {
-            let found = repository::locate(cwd)?;
-            self.checkouts.insert(cwd.to_string(), found);
-        }
-        let Some(found) = &self.checkouts[cwd] else {
-            return Ok(false);
-        };
-        Ok(match self.filter {
-            Filter::All => true,
-            Filter::Remotes(remotes) => found
-                .urls
-                .iter()
-                .any(|u| remotes.contains(&repository::canonical(u))),
-            Filter::Common(common) => &found.common == common,
-        })
-    }
-}
-
 /// The audit of one host's scan: its sessions in scope with a request since `since`.
 ///
 /// A Codex fork copies its source's records, so each session replays every request and
@@ -752,10 +683,7 @@ impl Scope<'_> {
 /// that owns it, as the session export bills it.
 pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit, ScanError> {
     let since = options.since;
-    let mut scope = Scope {
-        filter: options.filter,
-        checkouts: HashMap::default(),
-    };
+    let mut scope = Scope::new(options.filter);
     let owners = Owners::new(&scan.sessions);
     // Each session's requests, in the order read, which sorts below.
     let mut sessions: IndexMap<&str, Vec<&Request>> = IndexMap::default();
@@ -1944,6 +1872,8 @@ mod tests {
 
     #[test]
     fn a_repository_matches_by_remote_in_any_form_or_by_its_shared_git_directory() {
+        use crate::repository;
+
         let w = Workspace::new();
         let dir = |path: &str| {
             let path = w.home.join(path);
@@ -1985,10 +1915,7 @@ mod tests {
         );
         let https = Filter::Remotes(vec![repository::canonical("https://github.com/o/r/")]);
         assert_eq!(Filter::of(&sub).unwrap(), Some(https.clone()));
-        let mut scope = Scope {
-            filter: &https,
-            checkouts: HashMap::default(),
-        };
+        let mut scope = Scope::new(&https);
         assert!(scope.covers(Some(&remote), None).unwrap());
         assert!(!scope.covers(Some(&elsewhere), None).unwrap());
         assert!(!scope.covers(None, None).unwrap());
@@ -2001,10 +1928,7 @@ mod tests {
 
         let common = Filter::of(&linked).unwrap().unwrap();
         assert!(matches!(common, Filter::Common(_)), "{common:?}");
-        let mut scope = Scope {
-            filter: &common,
-            checkouts: HashMap::default(),
-        };
+        let mut scope = Scope::new(&common);
         assert!(scope.covers(Some(&local), None).unwrap());
         assert!(!scope.covers(Some(&remote), None).unwrap());
         assert_eq!(Filter::of(&elsewhere).unwrap(), None);

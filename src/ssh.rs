@@ -881,7 +881,7 @@ impl Connected {
             match arrived.recv() {
                 Ok(Step::Request(request)) => {
                     requested = Some(match request.job {
-                        Job::Sessions => None,
+                        Job::Sessions { .. } => None,
                         Job::Audit { limit, .. } => {
                             entries = limit;
                             None
@@ -1325,7 +1325,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         let asked = match request.job {
             Job::Report { .. } => matches!(scope, Scope::Report { .. }),
-            Job::Sessions => scope == Scope::Sessions,
+            Job::Sessions { .. } => scope == Scope::Sessions,
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
@@ -1340,8 +1340,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 walk,
                 vibes,
             } => (*max_cost_per_use_usd, format, *walk, *vibes),
-            Job::Sessions => {
-                let sessions = export(&scan, &request.catalog)?;
+            Job::Sessions { filter } => {
+                let sessions = export(&scan, &request.catalog, filter)?;
                 return Ok((Outcome::Sessions { since, sessions }, None));
             }
             Job::Audit {

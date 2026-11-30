@@ -12,7 +12,7 @@ use crate::collections::{HashMap, IndexMap};
 use crate::model::{Harness, Millis, Request, Scan, Text, Usd};
 use crate::prices::{Catalog, add_costs, price_part, request_evidence, server_cost};
 use crate::reader::CodexThread;
-use crate::repository::{self, Source};
+use crate::repository::{self, Filter, Scope, Source};
 use crate::safe::{ScanError, iso, label};
 
 /// What one transcript record says about its session.
@@ -389,9 +389,8 @@ impl<'s> Owners<'s> {
     }
 }
 
-/// Price each session with a selected request, ordered by its first request, and resolve
-/// its repositories on this host.
-pub fn export(scan: &Scan, catalog: &Catalog) -> Result<Vec<Session>, ScanError> {
+/// Export sessions matching the repository filter on this host, ordered by first request.
+pub fn export(scan: &Scan, catalog: &Catalog, filter: &Filter) -> Result<Vec<Session>, ScanError> {
     struct Totals<'a> {
         harness: Harness,
         start: Millis,
@@ -454,69 +453,63 @@ pub fn export(scan: &Scan, catalog: &Catalog) -> Result<Vec<Session>, ScanError>
         .iter()
         .map(|s| (s.file.as_str(), s))
         .collect();
-    // Sessions in one directory share its checkout.
-    let mut checkouts: HashMap<&str, Option<Vec<String>>> = HashMap::default();
-    let mut result: Vec<(Millis, Session)> = sessions
-        .into_iter()
-        .map(|(key, totals)| {
-            let facts = facts.get(key);
-            let cwd = facts.and_then(|f| f.cwd.as_deref());
-            let repositories = match (facts.and_then(|f| f.repository.clone()), cwd) {
-                (Some(recorded), _) => Some((vec![recorded], Source::Recorded)),
-                (None, Some(cwd)) => {
-                    let found = match checkouts.get(cwd) {
-                        Some(found) => found.clone(),
-                        None => {
-                            let found = repository::checkout(cwd)?;
-                            checkouts.insert(cwd, found.clone());
-                            found
-                        }
-                    };
-                    found.map(|urls| (urls, Source::Checkout))
-                }
-                (None, None) => None,
-            };
-            let files = facts.map_or(&[][..], |f| &f.files[..]);
-            let (skipped_lines, deferred) = files
+    let mut scope = Scope::new(filter);
+    let mut result = Vec::new();
+    for (key, totals) in sessions {
+        let facts = facts.get(key);
+        let cwd = facts.and_then(|f| f.cwd.as_deref());
+        let recorded = facts.and_then(|f| f.repository.as_deref());
+        if !scope.covers(cwd, recorded)? {
+            continue;
+        }
+        let repositories = match (recorded, cwd) {
+            (Some(recorded), _) => Some((vec![recorded.to_string()], Source::Recorded)),
+            (None, Some(cwd)) => scope
+                .checkout(cwd)?
+                .filter(|found| !found.urls.is_empty())
+                .map(|found| (found.urls.clone(), Source::Checkout)),
+            (None, None) => None,
+        };
+        let files = facts.map_or(&[][..], |f| &f.files[..]);
+        let (skipped_lines, deferred) = files
+            .iter()
+            .filter_map(|file| snapshots.get(&**file))
+            .fold((0, 0), |(lines, bytes), s| {
+                (lines + s.skipped_lines, bytes + s.deferred_bytes)
+            });
+        let models: Vec<ModelUsage> = totals.rows.into_values().collect();
+        let session = Session {
+            host: None,
+            harness: totals.harness,
+            session: facts.and_then(|f| f.id.clone()),
+            parent: facts.and_then(|f| f.parent.clone()),
+            review: facts.is_some_and(|f| f.review),
+            cwd: cwd.map(str::to_string),
+            repositories_source: repositories.as_ref().map(|(_, source)| *source),
+            repositories: repositories.map(|(urls, _)| urls),
+            branches: facts
+                .map(|f| match &f.before_window {
+                    Some(before) if f.branches.is_empty() => std::slice::from_ref(before),
+                    _ => &f.branches[..],
+                })
+                .unwrap_or_default()
                 .iter()
-                .filter_map(|file| snapshots.get(&**file))
-                .fold((0, 0), |(lines, bytes), s| {
-                    (lines + s.skipped_lines, bytes + s.deferred_bytes)
-                });
-            let models: Vec<ModelUsage> = totals.rows.into_values().collect();
-            let session = Session {
-                host: None,
-                harness: totals.harness,
-                session: facts.and_then(|f| f.id.clone()),
-                parent: facts.and_then(|f| f.parent.clone()),
-                review: facts.is_some_and(|f| f.review),
-                cwd: cwd.map(str::to_string),
-                repositories_source: repositories.as_ref().map(|(_, source)| *source),
-                repositories: repositories.map(|(urls, _)| urls),
-                branches: facts
-                    .map(|f| match &f.before_window {
-                        Some(before) if f.branches.is_empty() => std::slice::from_ref(before),
-                        _ => &f.branches[..],
-                    })
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|b| BranchSpan {
-                        name: b.name.clone(),
-                        first: iso(b.first),
-                        last: iso(b.last),
-                    })
-                    .collect(),
-                start: iso(totals.start),
-                end: iso(totals.end),
-                cost_usd: models.iter().map(|m| m.cost_usd).sum(),
-                complete: models.iter().all(|m| m.complete) && skipped_lines == 0 && deferred == 0,
-                models,
-                skipped_lines,
-                files: files.iter().map(|f| f.to_string()).collect(),
-            };
-            Ok((totals.start, session))
-        })
-        .collect::<Result<_, ScanError>>()?;
+                .map(|b| BranchSpan {
+                    name: b.name.clone(),
+                    first: iso(b.first),
+                    last: iso(b.last),
+                })
+                .collect(),
+            start: iso(totals.start),
+            end: iso(totals.end),
+            cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+            complete: models.iter().all(|m| m.complete) && skipped_lines == 0 && deferred == 0,
+            models,
+            skipped_lines,
+            files: files.iter().map(|f| f.to_string()).collect(),
+        };
+        result.push((totals.start, session));
+    }
     result.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.session.cmp(&b.1.session)));
     Ok(result.into_iter().map(|(_, session)| session).collect())
 }
@@ -594,7 +587,7 @@ mod tests {
         );
         let mut options = w.scan_options();
         options.since = Some(1_793_491_200_000);
-        let sessions = export(&scan(&options).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&options).unwrap(), &prices(), &Filter::All).unwrap();
         let ids: Vec<_> = sessions.iter().map(|s| s.session.as_deref()).collect();
         assert_eq!(ids, [Some("session-a"), Some("x1"), Some("session-b")]);
 
@@ -676,8 +669,8 @@ mod tests {
         assert_eq!((total, read), (bytes, bytes));
         assert_eq!(window.requests, history.requests);
         assert_eq!(
-            export(&window, &prices()).unwrap(),
-            export(&history, &prices()).unwrap()
+            export(&window, &prices(), &Filter::All).unwrap(),
+            export(&history, &prices(), &Filter::All).unwrap()
         );
         let mut read: Vec<_> = window
             .snapshots
@@ -775,7 +768,7 @@ mod tests {
                 "stream-old"
             ]
         );
-        let sessions = export(&scan(&options).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&options).unwrap(), &prices(), &Filter::All).unwrap();
         let resumed = sessions
             .iter()
             .find(|s| s.session.as_deref() == Some("resumed"))
@@ -829,7 +822,7 @@ mod tests {
         // The window opens after `session_meta`, the only record naming the branch.
         let mut options = w.scan_options();
         options.since = Some(1_793_491_200_500);
-        let sessions = export(&scan(&options).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&options).unwrap(), &prices(), &Filter::All).unwrap();
         let found: Vec<_> = sessions
             .iter()
             .map(|s| (s.session.as_deref(), s.parent.as_deref(), s.review))
@@ -886,7 +879,7 @@ mod tests {
         thread("mid", spawn("root"));
         thread("leaf", spawn("mid"));
         let scan = scan(&w.scan_options()).unwrap();
-        let mut found: Vec<_> = export(&scan, &prices())
+        let mut found: Vec<_> = export(&scan, &prices(), &Filter::All)
             .unwrap()
             .into_iter()
             .map(|s| (s.session, s.parent))
@@ -965,7 +958,8 @@ mod tests {
                 &[meta("root", "00:00", None)],
                 "",
             );
-            let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+            let sessions =
+                export(&scan(&w.scan_options()).unwrap(), &prices(), &Filter::All).unwrap();
             // A window after the copy still reads the source sharing it, and the root its
             // lineage names, which rank the copy's owner.
             let window = crate::reader::ScanOptions {
@@ -1005,7 +999,7 @@ mod tests {
             ],
             "",
         );
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices(), &Filter::All).unwrap();
         assert_eq!(sessions[0].models[0].effort.as_deref(), Some("max"));
     }
 
@@ -1032,7 +1026,7 @@ mod tests {
             &[reply],
             "",
         );
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices(), &Filter::All).unwrap();
         let rows: Vec<_> = sessions[0]
             .models
             .iter()
@@ -1081,7 +1075,7 @@ mod tests {
             &[reply],
             "",
         );
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices(), &Filter::All).unwrap();
         let advisor = sessions[0]
             .models
             .iter()
@@ -1118,7 +1112,7 @@ mod tests {
                 "input_tokens": 1000, "cached_input_tokens": 0,
                 "cache_write_input_tokens": 0, "output_tokens": 100}}});
         write(&w.codex.join("sessions/rollout.jsonl"), &[meta, usage], "");
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices(), &Filter::All).unwrap();
         let found: Vec<_> = sessions
             .iter()
             .map(|s| {

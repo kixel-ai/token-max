@@ -1292,13 +1292,14 @@ token-max sessions --ssh devbox
 token-max sessions --since 7d --repo . --harness codex --limit 20
 ```
 
-`--repo DIR` matches a Git checkout using its canonical remote URLs and the
-repositories each session exports. For a checkout with no remote, it matches by
-shared Git directory and is available on local-only runs.
+`--repo DIR` matches the checkout's canonical remote URLs against the remote
+recorded in the session or any remote in its current checkout. Each host
+matches its own sessions before sending them. For a checkout with no remote,
+it matches by shared Git directory and is available on local-only runs.
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
 `--limit N` prints the first N matching sessions in chronological order,
-counting across all hosts. The filters apply to the export, so hosts still scan
-their selected history and send their session rows to the coordinator.
+counting across all hosts. Hosts still scan their selected history. The
+coordinator applies the harness filter and the limit.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,

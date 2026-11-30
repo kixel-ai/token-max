@@ -4,6 +4,8 @@ A Rust CLI that reads this host's Claude Code and Codex transcripts and
 settings and tells a person which settings to change. Most advice about agent
 configuration is asserted, not measured; this tool shows its evidence.
 
+`src/main.rs` enters `src/cli.rs`, which chooses hosts and profiles through `discovery`. `reader::scan` normalizes transcript usage and settings. `prices` loads the catalog and `replay::analyze` computes the checks. `report`, `doctor`, and `vibes` present the evidence and confirmed edits. `sessions` and `audit` produce machine-readable output. See [Reference](docs/reference.md) for the command surface and [Replay semantics](docs/semantics.md) for the accounting.
+
 Every line of `doctor` is measured: replayed from the user's own transcripts at
 public API prices, naming what the replay holds constant and what it could not
 measure. Kixel's preferences never become a verdict. Advice the transcripts
@@ -37,14 +39,15 @@ offers a change it didn't measure; when its walk ends it asks whether to show
 offers an edit where its advice names the settings to change, and shows the
 rest with no question. Machine-readable output
 for other tools, such as quest's session export, lives in other commands and
-never shapes `doctor`. A change to `doctor`'s questions reruns
-`assets/demo/walk.tape` and `assets/demo/site.py`, since no check runs them.
+never shapes `doctor`.
 
 - Never edit a transcript, and never print or keep prompt or reply text.
 - The README is for someone deciding whether to run the tool. Per-check
   behavior and caveats go in `docs/`.
 - Tests use small synthetic transcripts checked into the repository, never
   real sessions.
-- `just check` runs everything CI runs on Linux.
+- Document public items to satisfy `#![warn(missing_docs)]`. For a deliberate lint exception, use `#[expect(lint, reason = "...")]` and explain why it is needed.
+- Run `nix develop -c just check` for the Linux CI checks. To focus a test run, use `nix develop -c just test --test cli`.
+- When doctor's questions change, rerun `assets/demo/walk.tape` with the synthetic demo home and `assets/demo/site.py` on the maintainer's real hosts. The regular checks run neither demo.
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.

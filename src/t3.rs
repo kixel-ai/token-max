@@ -1135,8 +1135,17 @@ fn opencode_instance(
         ..options.clone()
     };
     let key = profile_key(&state.path, id);
-    let mut profile =
-        crate::opencode::profile(&local, root.clone(), root, &key, secret.as_deref())?;
+    // The instance's entry in T3's settings owns its inline config.
+    let owner = format!(
+        "{}:providerInstances.{id}.environment.{}",
+        file.display(),
+        crate::opencode::CONFIG_CONTENT
+    );
+    let inline = crate::opencode::Inline {
+        owner: &owner,
+        secret: secret.as_deref(),
+    };
+    let mut profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
     let policy_unresolved = managed_policy_unresolved();
     profile.t3 = Some(T3Instance {
         state: state.path.clone(),
@@ -5375,10 +5384,19 @@ mod tests {
         let own = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT",
             "value": r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "1h"}}}}}"#}]));
         assert_eq!(own.value, Some(crate::model::Ttl::OneHour), "{own:?}");
-        assert!(own.owner.starts_with("OPENCODE_CONFIG_CONTENT:"), "{own:?}");
+        // Named by the instance's entry in T3's settings, where it is changed, not this shell's.
+        let entry = format!(
+            "{}:providerInstances.opencode.environment.OPENCODE_CONFIG_CONTENT",
+            w.home.join(".t3/userdata/settings.json").display()
+        );
+        assert_eq!(
+            own.owner,
+            format!("{entry}:providers.anthropic.settings.cache.ttl")
+        );
         // A secret value may set any lifetime.
         let secret = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT", "sensitive": true}]));
         assert_eq!(secret.value, None);
+        assert_eq!(secret.owner, entry);
         assert_eq!(
             secret.reason,
             "T3 instance opencode sets OPENCODE_CONFIG_CONTENT to a secret value, so the cache.ttl it may set is unknown"

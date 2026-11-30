@@ -721,6 +721,22 @@ fn cache_only(layer: &Layer) -> Layer {
     }
 }
 
+/// Where a profile's `OPENCODE_CONFIG_CONTENT` comes from.
+pub(crate) struct Inline<'a> {
+    /// The owner its settings are named under, such as a T3 instance's environment entry.
+    pub owner: &'a str,
+    /// Why its value can't be read, as a T3 instance's secret value can't.
+    pub secret: Option<&'a str>,
+}
+
+impl Inline<'_> {
+    /// The shell's own variable, as native OpenCode reads it.
+    pub(crate) const SHELL: Inline<'static> = Inline {
+        owner: CONFIG_CONTENT,
+        secret: None,
+    };
+}
+
 /// The layers a data directory's shell reads for the Anthropic prompt cache, around whichever
 /// project's files a session's directory adds.
 #[derive(Clone, Debug, PartialEq)]
@@ -729,28 +745,32 @@ pub(crate) struct CacheStack {
     /// `OPENCODE_CONFIG_CONTENT`'s layer, read after every file, or why what it sets is
     /// unknown.
     inline: Result<Vec<Layer>, String>,
+    /// The owner that names the inline layer's settings.
+    inline_owner: String,
     settings_file: String,
 }
 
 impl CacheStack {
-    /// The stack `files` and `env`'s inline config make, with user settings in `settings_file`.
-    /// `secret` says why the inline config can't be read, as a T3 instance's secret value can't.
-    fn of(files: &[Layer], env: &Env, settings_file: &str, secret: Option<&str>) -> Self {
+    /// The stack `files` and `env`'s inline config, from `source`, make, with user settings in
+    /// `settings_file`.
+    fn of(files: &[Layer], env: &Env, settings_file: &str, source: &Inline<'_>) -> Self {
         let content = env.get(CONFIG_CONTENT).filter(|c| !c.is_empty());
-        let inline = match (secret, content.map(|c| parse_config(c))) {
+        let inline = match (source.secret, content.map(|c| parse_config(c))) {
             (Some(why), _) => Err(format!("{why}, so the cache.ttl it may set is unknown")),
             (None, Some(Some(Value::Object(config)))) => Ok(vec![cache_only(&Layer {
-                file: CONFIG_CONTENT.into(),
+                file: source.owner.into(),
                 config,
             })]),
             (None, Some(_)) => Err(format!(
-                "{CONFIG_CONTENT} is not a JSONC object, so the cache.ttl it may set is unknown"
+                "{} is not a JSONC object, so the cache.ttl it may set is unknown",
+                source.owner
             )),
             (None, None) => Ok(vec![]),
         };
         Self {
             files: files.iter().map(cache_only).collect(),
             inline,
+            inline_owner: source.owner.into(),
             settings_file: settings_file.into(),
         }
     }
@@ -774,7 +794,7 @@ impl CacheStack {
             Ok(layers) => anthropic_ttl(&layers, &self.settings_file),
             Err(reason) => TtlControl {
                 value: None,
-                owner: CONFIG_CONTENT.into(),
+                owner: self.inline_owner.clone(),
                 reason: reason.into(),
                 varies: false,
             },
@@ -843,14 +863,14 @@ fn anthropic_ttl(layers: &[Layer], settings_file: &str) -> TtlControl {
     }
 }
 
-/// One OpenCode data directory's current settings, without reading its history. `secret`
-/// says why its `OPENCODE_CONFIG_CONTENT` can't be read, as a T3 instance's secret value can't.
+/// One OpenCode data directory's current settings, without reading its history, with its
+/// `OPENCODE_CONFIG_CONTENT` from `inline`.
 pub(crate) fn profile(
     options: &crate::discovery::DiscoveryOptions,
     canonical: String,
     alias: String,
     key: &str,
-    secret: Option<&str>,
+    inline: &Inline<'_>,
 ) -> Result<Profile, ScanError> {
     let env = &shell_env(options, &canonical);
     let layers = layers(options, env)?;
@@ -877,7 +897,7 @@ pub(crate) fn profile(
         }
     };
     // `OPENCODE_CONFIG_CONTENT` is read after every file, so it outranks them.
-    let cache = CacheStack::of(&layers, env, &settings_file, secret);
+    let cache = CacheStack::of(&layers, env, &settings_file, inline);
     // One lifetime covers every agent, so both buckets hold it; the TTL line reads the main.
     let ttl = cache.ttl(&[]);
     let warms = cache.warms(&[]);
@@ -2040,9 +2060,15 @@ mod tests {
         let histories = |database: &str| {
             let mut options = w.scan_options().discovery;
             options.env.insert("OPENCODE_DB".into(), database.into());
-            profile(&options, canonical.clone(), canonical.clone(), "k", None)
-                .unwrap()
-                .histories
+            profile(
+                &options,
+                canonical.clone(),
+                canonical.clone(),
+                "k",
+                &Inline::SHELL,
+            )
+            .unwrap()
+            .histories
         };
         assert_eq!(
             histories("other.db"),

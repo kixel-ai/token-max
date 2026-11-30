@@ -3767,7 +3767,8 @@ mod tests {
         };
         // The row of a TTL section changing `here` on this host and `there` on devbox.
         let rows = |here: &str, there: &str, width: usize| {
-            let owners = [here, there].map(|v| Owner::new(vec![ttl(v)], vec![], None, 100.0));
+            let owners =
+                [here, there].map(|v| Owner::new(vec![ttl(v)], vec![], None, 100.0.into()));
             let hosts: Vec<Walking> = owners
                 .iter()
                 .zip([None, Some("devbox")])

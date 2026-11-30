@@ -3613,7 +3613,7 @@ mod tests {
             home: Some(w.home.to_string_lossy().into_owned()),
             host: None,
         };
-        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0);
+        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0.into());
         let mut selection = Selection::default();
         for offer in 0..2 {
             let yes = Event::Choose { offer, yes: true };
@@ -3623,7 +3623,7 @@ mod tests {
             label: None,
             side: Side::Here {
                 owner,
-                monthly: 100.0,
+                monthly: 100.0.into(),
                 written: vec![],
             },
             style: style.clone(),

@@ -5680,7 +5680,7 @@ mod tests {
                 vec![edit("mcp_servers.x.enabled", false, false)],
             )
         };
-        let owner = Owner::new(vec![fix], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix], vec![], None, 0.0.into());
         let events = [
             Event::Choose {
                 offer: 0,
@@ -6533,7 +6533,7 @@ mod tests {
             )
         };
         let owners = [(&here, "5m (default) -> 1h"), (&there, "unset -> 1h")]
-            .map(|(w, value)| Owner::new(vec![ttl(w, value)], vec![], style(w).home, 100.0));
+            .map(|(w, value)| Owner::new(vec![ttl(w, value)], vec![], style(w).home, 100.0.into()));
         let styles = [
             style(&here),
             Style {

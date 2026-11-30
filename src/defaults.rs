@@ -115,6 +115,9 @@ pub fn check(result: &CheckResult, profile: Option<&Profile>) -> Option<Baseline
             if profile.harness == Harness::Codex {
                 return baseline("Codex's per-model limit", Saving::NotMeasured);
             }
+            if profile.harness == Harness::Antigravity {
+                return baseline("the threshold agy's server sends", Saving::NotMeasured);
+            }
             // Each model's tuned window; a smaller current window can't replay the larger
             // default, since the detail its summaries dropped is gone.
             let tuned: Vec<Option<i64>> = c

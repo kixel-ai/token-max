@@ -79,7 +79,8 @@ fn unmeasured(
     if control.unset {
         return None;
     }
-    let mut base = CheckBase::unmeasured(group, control.percent, control.owner.clone(), since);
+    let mut base =
+        CheckBase::unmeasured(group, Some(control.percent), control.owner.clone(), since);
     base.sources = SOURCES.iter().map(|s| s.to_string()).collect();
     base.uncertainty.extend(control.unresolved.clone());
     Some(TurnEndCheck {
@@ -173,6 +174,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
             main: None,
             subagent: None,
         },
+        fresh: Default::default(),
     };
 
     let inputs = history.lockstep_inputs(&selected, since, options.summaries);

@@ -19,10 +19,12 @@ Gemini settings token-max misses):
   This lifts the harness epic's "no Antigravity cards yet" boundary for
   these cards.
 - ✅ A 400K cap (rejected: 240K like Codex's; no cap card). That is below the
-  default near 512K observed here, so an unset threshold whose default in
-  the compaction quest's table is above the cap is advised the cap, through
-  the same step by hand the compaction line uses. One token-max can't
-  resolve gets a card that advises nothing, as an unset Codex limit does. Gemini 4's 1M
+  default near 512K observed here. A threshold set above the cap is
+  advised the cap, through the same step by hand the compaction line uses
+  (`doctor::agy_window`). An unset one compacts at a default agy's server
+  sends, which no record shows, so it gets a card that advises nothing, as
+  an unset Codex limit does; so does a percentage the catalog can't resolve.
+  `vibes::window_cap` returns None for Antigravity until this quest. Gemini 4's 1M
   window matches Claude Code's native-1M models, whose cap is 400K. Cite
   Google's long-context guidance if it says how output quality changes with
   context length; otherwise the card rests on Kixel's pick alone and says so,
@@ -35,8 +37,3 @@ silently cut off on every turn". `agy plugin validate` warns about a
 and skills. A card names whose advice it is, so a limit with no public
 source gets no card. Card text names the file and its size, never its
 contents.
-
-## Required
-
-- [Compaction](/quest/m1/harnesses/antigravity-compaction.md) - the line the
-  cap card goes beside

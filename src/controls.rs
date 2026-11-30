@@ -839,6 +839,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
             contexts: IndexMap::default(),
             percent: None,
             layers: None,
+            antigravity: None,
         });
     }
     let env_key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
@@ -951,6 +952,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
             shell: window_environment(env),
             instance: None,
         })),
+        antigravity: None,
     };
     date_percent(&mut controls);
     Ok(controls)

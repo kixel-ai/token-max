@@ -1503,7 +1503,7 @@ impl Reader {
     /// T3 instance's root is its own, so its sessions need no join to T3's threads.
     fn antigravity(
         &mut self,
-        profiles: &[Profile],
+        profiles: &mut [Profile],
         home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
@@ -1526,9 +1526,12 @@ impl Reader {
             entry.1.extend(homes);
             entry.2.push(p.id.clone());
         }
+        // Each root's newest run version, for its profiles once the roots are read.
+        let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
-            let history = crate::antigravity::read(root, files, &ids)?;
+            let history = crate::antigravity::read(root, files, &ids, report.is_some())?;
+            newest.push((root.to_string(), history.newest.clone()));
             // Only a report lists the features; a session export reads no settings.
             if let Some(defaults) = report {
                 let at = crate::antigravity::Inventory {
@@ -1551,7 +1554,17 @@ impl Reader {
             for r in history.requests {
                 self.add(r);
             }
+            for e in history.events {
+                self.add_event(e);
+            }
             snapshots.extend(history.snapshots);
+        }
+        for p in profiles.iter_mut() {
+            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root)
+                && let Some(agy) = p.compaction.antigravity.as_mut()
+            {
+                agy.newest = version.clone();
+            }
         }
         Ok(())
     }
@@ -2733,7 +2746,12 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         }
         // A report reads every transcript; its features read `--defaults`.
         let report = (options.reach == Reach::History).then_some(options.discovery.defaults);
-        reader.antigravity(&profiles, &options.discovery.home, &mut snapshots, report)?;
+        reader.antigravity(
+            &mut profiles,
+            &options.discovery.home,
+            &mut snapshots,
+            report,
+        )?;
     }
     if let Some(reading) = &options.reading {
         reading.step(None);
@@ -2979,7 +2997,10 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
     }
-    if events.iter().any(|e| e.kind == EventKind::Compaction) {
+    if events
+        .iter()
+        .any(|e| e.kind == EventKind::Compaction && e.harness != Harness::Antigravity)
+    {
         issues.insert(
             "only native informational idle notices attribute applied idle compaction; precomputed alone and final missing boundaries do not establish summary generation or absence"
                 .into(),

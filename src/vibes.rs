@@ -177,11 +177,49 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
 /// replaces its own. The cards that wait on `vibes`' own walk are kept for it, renumbered
 /// to the cards that remain.
 pub fn settled(items: Vec<Item>, written: &[Origin]) -> Vec<Item> {
-    let done = |index: usize| {
-        written
+    // Each card written, as itself or as a rebuilt version that applies: one written on a
+    // card it waits on. A rebuilt edit another card's own shares is written with that card
+    // even when the one it waits on is not, which leaves its card's own advice standing.
+    let mut written_cards = vec![false; items.len()];
+    for origin in written {
+        if let Origin::Vibe(i) = origin
+            && let Some(done) = written_cards.get_mut(*i)
+        {
+            *done = true;
+        }
+    }
+    // A rebuilt version can wait on a card itself written as rebuilt, so this repeats until
+    // no card is added, at most once per card.
+    loop {
+        let applies = |i: usize, n: usize| {
+            items
+                .get(i)
+                .and_then(|item| item.after.get(n))
+                .is_some_and(|a| {
+                    a.origins.iter().any(
+                        |o| matches!(o, Origin::Vibe(k) if written_cards.get(*k) == Some(&true)),
+                    )
+                })
+        };
+        let added: Vec<usize> = written
             .iter()
-            .any(|o| matches!(o, Origin::Vibe(i) | Origin::Walked(i, _) if *i == index))
-    };
+            .filter_map(|o| match o {
+                Origin::Walked(i, n)
+                    if written_cards.get(*i) == Some(&false) && applies(*i, *n) =>
+                {
+                    Some(*i)
+                }
+                _ => None,
+            })
+            .collect();
+        if added.is_empty() {
+            break;
+        }
+        for i in added {
+            written_cards[i] = true;
+        }
+    }
+    let done = |index: usize| written_cards[index];
     // Each card's index once the written ones are gone.
     let kept: Vec<Option<usize>> = (0..items.len())
         .scan(0, |next, index| {
@@ -842,6 +880,11 @@ mod tests {
         let written = settled(items.clone(), &[Origin::Walked(1, 0), Origin::Vibe(0)]);
         assert_eq!(names(&written), ["Waiting", "Later"]);
         assert_eq!(written[0].after[0].origins, [Origin::Vibe(1)]);
+        // A card whose rebuilt edit is written only as another card's shared one, with the
+        // card it waits on unwritten, keeps its own advice and its wait.
+        let shared = settled(items.clone(), &[Origin::Vibe(3), Origin::Walked(1, 0)]);
+        assert_eq!(names(&shared), ["Default", "Advisor", "Waiting, rebuilt"]);
+        assert_eq!(shared[1].after[0].origins, [Origin::Vibe(0)]);
         // A card waiting on one written only as rebuilt reads as built on it.
         let mut items = items;
         items[2].after[0].origins = vec![Origin::Vibe(1)];

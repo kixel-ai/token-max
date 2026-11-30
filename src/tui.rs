@@ -1485,10 +1485,11 @@ impl App {
         // Where the value starts, after " {rail} {box} {dot} {name}  ".
         let val_col = 9 + cells(&name_fit) + 2;
         let rest_budget = w.saturating_sub(val_col + 1);
-        // Changes on several hosts that overflow the row continue under it, each whole, so
-        // every host's change shows without splitting the group; when even the first does not
-        // fit the row, they all start under it.
-        let lines = if spans && cells(&value) > val_budget {
+        // A TTL section's changes on several hosts that overflow the row continue under it,
+        // each whole, so every host's change shows without splitting the group; when even the
+        // first does not fit the row, they all start under it.
+        let ttl = g.members[0].fix.section.kind == Kind::CacheTtl;
+        let lines = if ttl && spans && cells(&value) > val_budget {
             // The row's own value, then each line under it.
             let mut lines = vec![String::new()];
             for part in value.split(", ") {

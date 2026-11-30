@@ -3649,13 +3649,14 @@ fn settle(
         finish(&done, style)
     };
     // Every edit not written, declined at its card or at the confirm or left by a failed
-    // write, so it can still be made by hand, and every one a failed write may have made.
+    // write, so it can still be made by hand, and every one a failed write may have made,
+    // listed first so a host's steps by hand close its sections.
     if let Some(options) = settling.left {
         for ((host, selection), landed) in hosts.iter().zip(selections).zip(&landed) {
-            let left = selection.unwritten(host.offers(), landed, &host.style);
-            closing += &crate::report::closing(&left, "NOT WRITTEN", options);
             let unknown = selection.unconfirmed(host.offers(), landed, &host.style);
             closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
+            let left = selection.unwritten(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&left, "NOT WRITTEN", options);
         }
     }
     // The settings are written, so a failure to say so must not read as nothing changed;

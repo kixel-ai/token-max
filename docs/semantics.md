@@ -1298,7 +1298,8 @@ Markdown file. A call named `mcp_<server>_<tool>` is credited to the one server
 whose name it starts with; when two could own it, such as `a` and `a_b` for
 `mcp_a_b_x`, it goes to the one whose cached tools include it, else to
 neither. A server turned off still competes for its tools' names, so its calls
-aren't credited to another, though they credit nothing. A read of a `SKILL.md` credits the skill found at that path, or, for
+aren't credited to another, though they credit nothing; one setting turning a
+server off while another turns it on leaves it on. A read of a `SKILL.md` credits the skill found at that path, or, for
 any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
 no longer exists, the skill its directory names. Skills are named by their directory, so one skill in many
 workspaces is one line.

@@ -1137,8 +1137,9 @@ struct Finder<'a> {
     found: Found,
     /// Each rule file's key by its resolved path, so one reached twice is one rule.
     real: HashMap<String, String>,
-    /// The rule files each plugin bundles, by its resolved directory, once it was read.
-    plugins: HashMap<String, Vec<String>>,
+    /// The rule files each plugin bundles, by the bound it was read in and its resolved
+    /// directory, once it was read.
+    plugins: HashMap<(Option<String>, String), Vec<String>>,
 }
 
 impl Finder<'_> {
@@ -1277,11 +1278,6 @@ impl Finder<'_> {
         if chosen == Some(false) {
             return Ok(());
         }
-        let real = crate::discovery::realpath(dir).unwrap_or_else(|_| dir.into());
-        if let Some(rules) = self.plugins.get(&real) {
-            scope.extend(rules.iter().cloned());
-            return Ok(());
-        }
         let bound = self.bound.clone();
         let place = Place {
             base: dir,
@@ -1303,6 +1299,13 @@ impl Finder<'_> {
         if !on {
             return Ok(());
         }
+        // Read once per bound: another workspace may reach the same plugin but not its files.
+        let real = crate::discovery::realpath(dir).unwrap_or_else(|_| dir.into());
+        let key = (bound.clone(), real);
+        if let Some(rules) = self.plugins.get(&key) {
+            scope.extend(rules.iter().cloned());
+            return Ok(());
+        }
         let mut rules = vec![];
         let spec = manifest
             .get("$schema")
@@ -1317,7 +1320,7 @@ impl Finder<'_> {
             false => self.servers(&join(&[dir, "mcp_config.json"]), None, &place)?,
         }
         self.root(dir, &place, Some(&file), &mut rules)?;
-        self.plugins.insert(real, rules.clone());
+        self.plugins.insert(key, rules.clone());
         scope.extend(rules);
         Ok(())
     }
@@ -1595,9 +1598,15 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
     // A project skill read from a workspace that no longer exists is still its skill.
     let mut read: Vec<(String, String)> = vec![];
     // A server turned off still owns its tools' names, so another server's that share its
-    // prefix aren't credited with them.
+    // prefix aren't credited with them. A name one config enables and another disables is
+    // one candidate.
     let servers: Vec<&str> = (found.servers.keys())
-        .chain(&found.disabled)
+        .chain(
+            found
+                .disabled
+                .iter()
+                .filter(|d| !found.servers.contains_key(*d)),
+        )
         .map(String::as_str)
         .collect();
     for call in history.calls.iter().filter(|c| windowed(c.time)) {
@@ -2121,6 +2130,7 @@ mod tests {
                 "search": {"eager": true}, "fetch": {"eager": true}, "list": {"eager": false}}},
             "off": {"command": "x", "disabled": true},
             "docs_old": {"command": "x", "disabled": true},
+            "twice": {"command": "x", "disabled": true},
         }});
         // Comments and trailing commas parse, as Antigravity's own parser takes them.
         write(
@@ -2221,10 +2231,12 @@ mod tests {
             &[&plugin, "plugin.json"],
             &json!({"$schema": schema, "name": "kit2"}).to_string(),
         );
-        write(
-            &[&plugin, "mcp.json"],
-            &json!({"mcpServers": {"spec-server": {"type": "stdio", "command": "x"}}}).to_string(),
-        );
+        // `twice` is on here though the config turns it off, so its calls are still its own.
+        let spec_servers = json!({"mcpServers": {
+            "spec-server": {"type": "stdio", "command": "x"},
+            "twice": {"type": "stdio", "command": "x"},
+        }});
+        write(&[&plugin, "mcp.json"], &spec_servers.to_string());
         write(
             &[&plugin, "mcp_config.json"],
             &json!({"mcpServers": {"unread": {"command": "x"}}}).to_string(),
@@ -2247,14 +2259,15 @@ mod tests {
         write(&[&repo, ".agents", "plugins", "broken", "plugin.json"], "{");
         write(
             &[&repo, ".agents", "plugins", "broken", "rules", "b.md"],
-            "SYNTHETIC_PRIVATE",
+            &front("always_on"),
         );
         let chosen = join(&[&config, "rules", "chosen.md"]);
         let step = json!({"type": "PLANNER_RESPONSE", "created_at": "2026-01-04T00:00:00Z",
             "model": "gemini-4-neon-high", "input_tokens": 10, "cache_read_tokens": 0,
             "output_tokens": 1, "tool_calls": [
                 {"name": "read_file", "args": {"Path": json!(chosen).to_string()}},
-                {"name": "mcp_docs_old_t", "args": {}}]});
+                {"name": "mcp_docs_old_t", "args": {}},
+                {"name": "mcp_twice_go", "args": {}}]});
         let transcript = join(&[
             &root,
             "brain",
@@ -2338,6 +2351,7 @@ mod tests {
         assert!(server("off").is_none());
         assert!(server("docs_old").is_none());
         assert!(server("away").is_none());
+        assert_eq!(server("twice").unwrap().uses, 1);
         assert_eq!(docs.uses, 2);
         let spec = server("spec-server").unwrap();
         assert_eq!(
@@ -2432,6 +2446,61 @@ mod tests {
             .collect();
         assert!(names.contains(&"off".to_string()));
         assert!(names.contains(&"kit-server".to_string()));
+    }
+
+    /// A plugin two workspaces reach is read again for each: one whose bound it leaves, or
+    /// that names it where its manifest's `disabled` default applies, gets none of its rules.
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_read_for_one_workspace_is_judged_again_for_another() {
+        let w = crate::test_support::Workspace::new();
+        let home = w.home.to_string_lossy().into_owned();
+        let write = |parts: &[&str], text: &str| {
+            let file = join(parts);
+            std::fs::create_dir_all(crate::discovery::dirname(&file)).unwrap();
+            std::fs::write(&file, text).unwrap();
+        };
+        let link = |target: &str, parts: &[&str]| {
+            let file = join(parts);
+            std::fs::create_dir_all(crate::discovery::dirname(&file)).unwrap();
+            std::os::unix::fs::symlink(target, file).unwrap();
+        };
+        let repo = |name: &str| {
+            let repo = join(&[&home, name]);
+            std::fs::create_dir_all(join(&[&repo, ".git"])).unwrap();
+            repo
+        };
+        // `p` sits in `mine`; `theirs` links to it from outside its own repository.
+        let (mine, theirs) = (repo("mine"), repo("theirs"));
+        let p = join(&[&mine, ".agents", "plugins", "p"]);
+        write(&[&p, "plugin.json"], "{}");
+        write(&[&p, "rules", "AGENTS.md"], "x");
+        link(&p, &[&theirs, ".agents", "plugins", "p"]);
+        // `shared` ships off; `on` turns it on for workspace `a`, while `b` names it `plain`.
+        let both = repo("both");
+        let shared = join(&[&both, "shared"]);
+        write(&[&shared, "plugin.json"], r#"{"disabled": true}"#);
+        write(&[&shared, "rules", "AGENTS.md"], "x");
+        link(&shared, &[&both, "a", ".agents", "plugins", "on"]);
+        link(&shared, &[&both, "b", ".agents", "plugins", "plain"]);
+        let Value::Object(choices) = serde_json::json!({"on": {"enabled": true}}) else {
+            unreachable!()
+        };
+        let mut finder = Finder {
+            user_home: &home,
+            defaults: false,
+            bound: None,
+            choices,
+            found: Found::default(),
+            real: HashMap::default(),
+            plugins: HashMap::default(),
+        };
+        let (a, b) = (join(&[&both, "a"]), join(&[&both, "b"]));
+        for cwd in [&mine, &theirs, &a, &b] {
+            finder.workspace(cwd).unwrap();
+        }
+        let rules = |cwd: &str| finder.found.workspaces[cwd].len();
+        assert_eq!([&mine, &theirs, &a, &b].map(|cwd| rules(cwd)), [1, 0, 1, 0]);
     }
 
     /// A root selected through a symlink reads the settings of the home it was selected in,

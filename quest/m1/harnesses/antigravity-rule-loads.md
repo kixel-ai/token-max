@@ -26,7 +26,9 @@ on the maintainer's host has loaded a conditional rule yet.
 - `agy` 1.5.17's validator ignores `skills`, `agents`, `rules` and `hooks`
   under `extensions["com.google.antigravity"]` in an Agent Plugins
   `plugin.json`, and rejects the 1.1.0 `$schema`. Read them once a release's
-  `agy plugin validate` accepts them.
+  `agy plugin validate` accepts them. Decided 2026-11-29 (maintainer,
+  /quest-run): ✅ defer until a shipped agy reads them (rejected: implement
+  now; drop)
 
 ## Waiting
 

@@ -8,8 +8,9 @@ check:
     just test
     if [ "$(uname)" = Linux ] && sudo -n true 2>/dev/null; then just zero-network; else echo "zero-network: skipped, it needs Linux and passwordless sudo"; fi
 
+[positional-arguments]
 test *args:
-    cargo test --locked {{args}}
+    cargo test --locked "$@"
 
 run *args:
     cargo run --release --locked -- {{args}}

@@ -31,8 +31,5 @@ unknown once `orchestrator` is set.
   for each role, then run `jq -c '.orchestrator | paths(scalars)' ~/.gemini/antigravity-cli/settings.json`
   and paste the key paths it prints (no values needed) into this quest's Plan.
   A scratch `HOME` doesn't work: agy keeps its sign-in in the macOS keychain
-  under the real home, and agy 1.5.17 ignores `GEMINI_HOME`.
-
-## Related
-
-- [Antigravity's GEMINI_HOME](/quest/m1/harnesses/antigravity-gemini-home.md) - why a scratch profile can't be used
+  under the real home, and agy ignores `GEMINI_HOME` (1.5.17 and 1.5.20; see
+  `docs/reference.md`'s Antigravity section).

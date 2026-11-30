@@ -1,8 +1,9 @@
 //! Antigravity: where its CLI (`agy`) and its ACP server keep their history, the requests
 //! their transcripts record, and the MCP servers, skills and rule files it offers.
 //!
-//! Both keep their state under `GEMINI_HOME` (`~/.gemini`): the CLI in `antigravity-cli/`,
-//! the ACP server T3 Code runs in `antigravity-acp/`. Each conversation keeps a transcript of
+//! Both keep their state under a Gemini directory: the CLI in `~/.gemini/antigravity-cli/`, and
+//! the ACP server T3 Code runs in `antigravity-acp/` under the `--gemini-dir` T3 gives it. agy
+//! ignores the `GEMINI_HOME` variable (1.5.17 and 1.5.20 write to `~/.gemini` with it set). Each conversation keeps a transcript of
 //! its steps, `brain/<id>/.system_generated/logs/transcript.jsonl`, and every step that called
 //! a model records its model and token counts there. Only each step's type, index, time, model,
 //! counts and tool names, with the path of a Markdown file it read, are read; its prompt,
@@ -18,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::Env;
-use crate::discovery::{absent, error, join, resolve};
+use crate::discovery::{absent, error, join};
 use crate::model::{
     Agent, AgentControls, AgentDefinition, AgyCompaction, Api, BillingPart, CompactionControls,
     ContextKind, EffortControl, EventKind, EventMeta, Few, Harness, IdleAttribution, Location,
@@ -29,14 +30,13 @@ use crate::safe::{ScanError, count, digest, identity, label, parse_instant};
 use crate::sessions::Native;
 use crate::version::Needs;
 
-/// The CLI's directory under `GEMINI_HOME`.
+/// The CLI's directory under the Gemini directory.
 pub(crate) const CLI: &str = "antigravity-cli";
 
-/// The environment variables Antigravity discovery reads by name: its home and the
-/// compaction threshold.
-pub(crate) const VARIABLES: &[&str] = &["GEMINI_HOME", OVERRIDE];
+/// The environment variables Antigravity discovery reads by name: the compaction threshold.
+pub(crate) const VARIABLES: &[&str] = &[OVERRIDE];
 
-/// The ACP server's directory under its `GEMINI_HOME`, which T3 Code gives each instance.
+/// The ACP server's directory under the `--gemini-dir` T3 Code gives each instance.
 pub(crate) const ACP: &str = "antigravity-acp";
 
 /// The models.dev provider Antigravity's Gemini models are priced under.
@@ -83,17 +83,10 @@ const STANDARD_TIER: &str =
 /// Why a request with no recorded model is priced at its conversation's.
 const CACHED_MODEL: &str = "Antigravity recorded no model for this request; it read the conversation's cache, which Gemini keeps per model, and every earlier request in the conversation ran one model, so it is priced at that model";
 
-/// `$GEMINI_HOME`, else `~/.gemini`.
-pub(crate) fn gemini_home(home: &str, env: &Env) -> String {
-    match env.get("GEMINI_HOME").filter(|d| !d.is_empty()) {
-        Some(dir) => resolve(dir),
-        None => join(&[home, ".gemini"]),
-    }
-}
-
-/// The CLI's root, which holds its conversations.
-pub(crate) fn cli_root(home: &str, env: &Env) -> String {
-    join(&[&gemini_home(home, env), CLI])
+/// The CLI's root, which holds its conversations: `~/.gemini/antigravity-cli`, whatever
+/// `GEMINI_HOME` says, since agy reads only its `--gemini-dir` flag, which `agy acp` takes.
+pub(crate) fn cli_root(home: &str) -> String {
+    join(&[home, ".gemini", CLI])
 }
 
 /// Every conversation's transcript under `root`, in path order.
@@ -1297,7 +1290,7 @@ pub struct Feature {
 pub(crate) struct Inventory<'a> {
     /// The root, as its profiles read it.
     pub root: &'a str,
-    /// Each `GEMINI_HOME` the root was selected under: the parent of each path that names it,
+    /// Each Gemini directory the root was selected under: the parent of each path that names it,
     /// before any symlink is resolved.
     pub homes: &'a [String],
     /// The user's home directory, which holds `~/.agents/skills` and which a manifest's `~/`
@@ -1789,7 +1782,7 @@ struct Finder<'a> {
     user_home: &'a str,
     /// `--defaults`, which reads every server as on.
     defaults: bool,
-    /// The resolved root a workspace being read must stay inside; none for `GEMINI_HOME`.
+    /// The resolved root a workspace being read must stay inside; none for the Gemini directory.
     bound: Option<String>,
     /// Each plugin's choice in `config.json`, by its directory's name.
     choices: Map<String, Value>,
@@ -2003,7 +1996,7 @@ impl Finder<'_> {
         Ok(())
     }
 
-    /// Record what `GEMINI_HOME` offers every conversation, and the root's built-in skills and
+    /// Record what the Gemini directory offers every conversation, and the root's built-in skills and
     /// plugins.
     fn global(&mut self, home: &str, root: &str) -> Result<(), ScanError> {
         let config_dir = join(&[home, "config"]);
@@ -2177,7 +2170,7 @@ fn server_of<'a>(
     }
 }
 
-/// Everything `at` offers: what each `GEMINI_HOME` and the root offer every conversation, and
+/// Everything `at` offers: what each Gemini directory and the root offer every conversation, and
 /// what each conversation's workspace offers its own.
 fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
     // Each home's plugin choices in its `config.json`, which holds credentials too; only
@@ -2219,7 +2212,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
                 .or_insert_with(|| choice.clone());
         }
     }
-    // The user's cross-tool skills, unless `GEMINI_HOME` or the root, which is all that was
+    // The user's cross-tool skills, unless the Gemini directory or the root, which is all that was
     // read so far, offers one by the name, wherever its manifest lists it from.
     let shared = join(&[at.user_home, ".agents", "skills"]);
     let place = Place {
@@ -2252,7 +2245,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
 ///
 /// Servers are those the config's `mcp_config.json` and each enabled plugin's declare, and
 /// those whose tools Antigravity cached under the root's `mcp/`, as the server T3 Code
-/// supplies is. Skills, rule files and plugins are those in `GEMINI_HOME` and its `config`,
+/// supplies is. Skills, rule files and plugins are those in the Gemini directory and its `config`,
 /// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
 /// root and manifest in each directory from a conversation's workspace up to its repository's
 /// root, with the rule files `GEMINI.md` and `AGENTS.md` there. Beside them, each custom
@@ -3797,10 +3790,12 @@ mod tests {
     }
 
     #[test]
-    fn gemini_home_moves_the_cli_and_a_missing_one_is_skipped() {
+    fn the_cli_is_read_from_the_users_gemini_directory() {
         let w = crate::test_support::Workspace::new();
         let moved = w.home.join("gemini");
         crate::test_support::antigravity_root(&moved.join(CLI));
+        let default = w.home.join(".gemini").join(CLI);
+        crate::test_support::antigravity_root(&default);
         let antigravity = |options: &crate::discovery::DiscoveryOptions| -> Vec<String> {
             crate::discovery::discover(options)
                 .unwrap()
@@ -3810,57 +3805,40 @@ mod tests {
                 .map(|p| p.root)
                 .collect()
         };
+        // agy ignores `GEMINI_HOME`, so no reader takes it and the directory it would name
+        // holds no CLI history.
+        assert!(!crate::controls::readable("GEMINI_HOME"));
         let mut options = w.scan_options().discovery;
-        options
-            .env
-            .insert("GEMINI_HOME".into(), moved.to_string_lossy().into_owned());
-        assert_eq!(
-            antigravity(&options),
-            [moved.join(CLI).to_string_lossy().into_owned()]
-        );
-        // Gemini's other tools set it too, so a home without the CLI fails nothing.
-        options.env.insert(
-            "GEMINI_HOME".into(),
-            w.home.join("absent").to_string_lossy().into_owned(),
-        );
-        assert!(antigravity(&options).is_empty());
-        // `--defaults` still finds the history the moved home holds.
-        options
-            .env
-            .insert("GEMINI_HOME".into(), moved.to_string_lossy().into_owned());
-        let mut defaults = options.clone();
-        defaults.pretend_defaults();
-        assert_eq!(antigravity(&defaults), antigravity(&options));
+        let default = crate::discovery::realpath(&default.to_string_lossy()).unwrap();
+        assert_eq!(antigravity(&options), [default]);
         // The audit reads no Antigravity history.
         options.unreplayed = false;
         assert!(antigravity(&options).is_empty());
     }
 
     #[test]
-    fn the_shell_override_reaches_only_the_root_gemini_home_selects() {
+    fn the_shell_override_reaches_only_the_users_gemini_directory() {
         let w = crate::test_support::Workspace::new();
-        let moved = w.home.join("gemini");
-        crate::test_support::antigravity_root(&moved.join(CLI));
-        crate::test_support::antigravity_root(&w.home.join(".gemini").join(CLI));
+        let other = w.home.join("gemini").join(CLI);
+        let default = w.home.join(".gemini").join(CLI);
+        crate::test_support::antigravity_root(&other);
+        crate::test_support::antigravity_root(&default);
         let mut options = w.scan_options().discovery;
-        options
-            .env
-            .insert("GEMINI_HOME".into(), moved.to_string_lossy().into_owned());
+        options.antigravity_dirs = [&other, &default]
+            .map(|d| d.to_string_lossy().into_owned())
+            .into();
         options.env.insert(OVERRIDE.into(), "25K".into());
-        let moved = crate::discovery::realpath(&moved.to_string_lossy()).unwrap();
+        let other = crate::discovery::realpath(&other.to_string_lossy()).unwrap();
         let thresholds: Vec<(bool, Option<i64>)> = crate::discovery::discover(&options)
             .unwrap()
             .profiles
             .iter()
             .filter(|p| p.harness == Harness::Antigravity)
-            .map(|p| {
-                let moved = p.root.starts_with(&moved);
-                (moved, p.compaction.default.value)
-            })
+            .map(|p| (p.root == other, p.compaction.default.value))
             .collect();
         assert_eq!(thresholds.len(), 2, "{thresholds:?}");
-        for (moved, value) in thresholds {
-            assert_eq!(value, moved.then_some(25_000));
+        for (other, value) in thresholds {
+            assert_eq!(value, (!other).then_some(25_000));
         }
     }
 

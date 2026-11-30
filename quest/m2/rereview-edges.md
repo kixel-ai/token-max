@@ -59,7 +59,7 @@ T3 ownership:
   reads a T3 instance's injected `CODEX_HOME` as the installer's home.
 - [#298](https://github.com/kixel-ai/token-max/pull/298):
   `antigravity_instance` passes the resolved root as an alias, so a
-  symlinked `antigravity-acp` reads its target's parent as `GEMINI_HOME`.
+  symlinked `antigravity-acp` reads its target's parent as its Gemini directory.
 
 OpenCode and Antigravity:
 

@@ -25,7 +25,6 @@ use crate::safe::{ScanError, identity, label};
 pub(crate) const VARIABLES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
-    "GEMINI_HOME",
     "OPENCODE_DB",
     "T3CODE_HOME",
     "XDG_CONFIG_HOME",
@@ -118,7 +117,6 @@ impl DiscoveryOptions {
                     | "XDG_DATA_HOME"
                     | "XDG_CONFIG_HOME"
                     | "OPENCODE_DB"
-                    | "GEMINI_HOME"
             ) || CLAUDE_PROVIDERS.iter().any(|p| p.variable == k)
         });
     }
@@ -3170,19 +3168,9 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         add(
             &mut candidates,
             Harness::Antigravity,
-            &crate::antigravity::cli_root(home, &empty),
+            &crate::antigravity::cli_root(home),
             RootOrigin::Default,
         );
-        // Gemini's other tools read `GEMINI_HOME` too, so the CLI directory it implies is a
-        // default one: missing, it is skipped.
-        if env.get("GEMINI_HOME").is_some_and(|d| !d.is_empty()) {
-            add(
-                &mut candidates,
-                Harness::Antigravity,
-                &crate::antigravity::cli_root(home, env),
-                RootOrigin::Default,
-            );
-        }
     }
     for (harness, variable) in [
         (Harness::Claude, "CLAUDE_CONFIG_DIR"),
@@ -3262,8 +3250,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         );
     }
     let mut roots: Vec<RootStatus> = candidates.into_values().collect();
-    // The shell's override reaches the agy it starts, which reads the root `GEMINI_HOME` selects.
-    let active_agy = realpath(&crate::antigravity::cli_root(home, env)).unwrap_or_default();
+    // The shell's override reaches the agy it starts, which reads only `~/.gemini`.
+    let active_agy = realpath(&crate::antigravity::cli_root(home)).unwrap_or_default();
     roots.sort_by(|a, b| locale_compare(&a.path, &b.path));
     let mut profiles: IndexMap<String, Profile> = IndexMap::default();
     for root in &mut roots {

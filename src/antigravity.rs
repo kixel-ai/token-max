@@ -2130,12 +2130,15 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
             }
         }
     }
+    // A skill found where Antigravity looks keeps what its files say; one known only by
+    // reads is offered when any read file offers it, whatever their order.
+    let inventoried: HashSet<String> = found.skills.keys().cloned().collect();
     for (name, path, offered) in read {
-        // A skill found where Antigravity looks keeps what its files say.
-        let skill = found.skills.entry(name).or_insert_with(|| Skill {
-            listed: offered,
-            ..Skill::default()
-        });
+        let only_read = !inventoried.contains(&name);
+        let skill = found.skills.entry(name).or_default();
+        if only_read {
+            skill.listed |= offered;
+        }
         skill.sources.insert(path.clone());
         skill.files.insert(path);
     }
@@ -2738,6 +2741,14 @@ mod tests {
         write(&[&formatter], "---\nname: formatter\n---\n");
         let solo = join(&[&other, ".agents", "skills", "solo", "SKILL.md"]);
         write(&[&solo], "---\ndisable-model-invocation: true\n---\n");
+        // Two copies of `dup`, read user-only first: the other still offers it.
+        let dup_solo = join(&[&other, ".agents", "skills", "dup-a", "SKILL.md"]);
+        write(
+            &[&dup_solo],
+            "---\nname: dup\ndisable-model-invocation: true\n---\n",
+        );
+        let dup = join(&[&other, ".agents", "skills", "dup-b", "SKILL.md"]);
+        write(&[&dup], "---\nname: dup\n---\n");
         let uri = match cfg!(windows) {
             true => format!("file:///{}", sub.replace('\\', "/")),
             false => format!("file://{sub}"),
@@ -2771,6 +2782,8 @@ mod tests {
                     {"name": "read_file", "args": path("/gone/.agents/skills/deploy/SKILL.md")},
                     {"name": "read_file", "args": path(&formatter)},
                     {"name": "read_file", "args": path(&solo)},
+                    {"name": "read_file", "args": path(&dup_solo)},
+                    {"name": "read_file", "args": path(&dup)},
                     {"name": "read_file", "args": path("/gone/notes.md")},
                     {"name": "SYNTHETIC PRIVATE", "args": {}},
                 ]),
@@ -2877,6 +2890,7 @@ mod tests {
         assert_eq!(triggers["formatter"], None);
         // A read doesn't make a user-only skill one the model is offered.
         assert_eq!(triggers["solo"], Some(Trigger::Manual));
+        assert_eq!(triggers["dup"], None);
         // A rule file applies to every conversation under its directory.
         assert_eq!(
             get(ContextKind::Instructions, &join(&[&home, "GEMINI.md"])).0,

@@ -5849,7 +5849,7 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         ),
         (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
-            "A skill found on disk, which Antigravity lists for the model to read its SKILL.md, unless a server-side experiment holds a built-in one back.",
+            "A skill found on disk or by a read of its SKILL.md, which Antigravity lists for the model to read, unless a server-side experiment holds a built-in one back.",
         ),
         (_, Some(Trigger::ModelDecision)) => (
             out.home(&f.name),
@@ -5942,7 +5942,8 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         }
     };
     row.value = match f.kind {
-        ContextKind::Instructions => String::new(),
+        // Whether a skill is offered can rest on an experiment no file records.
+        ContextKind::Instructions | ContextKind::Skill => String::new(),
         _ => "on".into(),
     };
     row.amount = Some(("costs", UNMEASURED.into()));

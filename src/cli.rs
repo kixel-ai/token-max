@@ -3657,10 +3657,12 @@ fn settle(
             closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
         }
     }
-    // The settings are written, so a failure to say so must not read as nothing changed.
+    // The settings are written, so a failure to say so must not read as nothing changed;
+    // only `doctor`'s edits left to make, which the person may still need, fail the run.
     let said = stdout
         .write_all(closing.as_bytes())
-        .and_then(|()| stdout.flush());
+        .and_then(|()| stdout.flush())
+        .or_else(|e| settling.left.map_or(Ok(()), |_| Err(e)));
     match error {
         Some(mut error) if !skipped.is_empty() => {
             error.message += &format!("; nothing was written on {}", skipped.join(", "));

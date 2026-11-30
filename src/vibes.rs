@@ -191,7 +191,12 @@ pub fn settled(items: Vec<Item>, written: &[Origin]) -> Vec<Item> {
             }))
         })
         .collect();
-    let written_on = |a: &After| a.origins.iter().any(|o| written.contains(o));
+    // A card written as its rebuilt version is written too, so a card waiting on it fires.
+    let written_on = |a: &After| {
+        a.origins
+            .iter()
+            .any(|o| written.contains(o) || matches!(o, Origin::Vibe(i) if done(*i)))
+    };
     items
         .into_iter()
         .enumerate()
@@ -834,9 +839,14 @@ mod tests {
         assert_eq!(names(&read), ["Advisor, rebuilt", "Waiting", "Later"]);
         assert_eq!(read[1].after[0].origins, [Origin::Vibe(2)]);
         // A card written as rebuilt is gone too.
-        let written = settled(items, &[Origin::Walked(1, 0), Origin::Vibe(0)]);
+        let written = settled(items.clone(), &[Origin::Walked(1, 0), Origin::Vibe(0)]);
         assert_eq!(names(&written), ["Waiting", "Later"]);
         assert_eq!(written[0].after[0].origins, [Origin::Vibe(1)]);
+        // A card waiting on one written only as rebuilt reads as built on it.
+        let mut items = items;
+        items[2].after[0].origins = vec![Origin::Vibe(1)];
+        let written = settled(items, &[Origin::Walked(1, 0), Origin::Vibe(0)]);
+        assert_eq!(names(&written), ["Waiting, rebuilt", "Later"]);
     }
 
     #[test]

@@ -3211,9 +3211,14 @@ impl Selection {
                 How::Edit(patch) if o.target == *target => Some(patch),
                 _ => None,
             });
-            if let Some(patch) = patch.filter(|_| !edits.is_empty()) {
+            // A removal deletes the table an edit under it lands in, so only it is named.
+            let made: Vec<&Edit> = edits
+                .iter()
+                .filter(|e| !removals.iter().any(|r| e.path.starts_with(&r.path)))
+                .collect();
+            if let Some(patch) = patch.filter(|_| !made.is_empty()) {
                 let unmade = remaining.file(&style.file(&patch.file), patch.harness);
-                for edit in edits {
+                for edit in made {
                     if !unmade.edits.contains(edit) {
                         unmade.edits.push(edit.clone());
                     }
@@ -5727,6 +5732,19 @@ mod tests {
         let plan = owner.plan(&events).unwrap();
         // The removal deletes the table the edit sets `enabled` in: one change to the file.
         assert_eq!(plan.change_count(), 1);
+        // A write whose result was lost names only the removal to check.
+        let mut selection = Selection::default();
+        for event in events {
+            selection.apply(owner.offers(), event).unwrap();
+        }
+        let unknown = Landed {
+            written: vec![],
+            unknown: selection.targets(),
+        };
+        let style = style(&w);
+        let unconfirmed = selection.unconfirmed(owner.offers(), &unknown, &style);
+        let lines: Vec<Vec<String>> = unconfirmed.files(false).map(|(_, l)| l).collect();
+        assert_eq!(lines, [vec!["remove [mcp_servers.x]".to_string()]]);
         let written = write(&plan).unwrap();
         assert_eq!(written[0].edits, 1);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"m\"\n");

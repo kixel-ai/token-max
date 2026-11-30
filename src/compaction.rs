@@ -7708,9 +7708,43 @@ mod tests {
                     p.usage.input = p.usage.input.map(|n| n * 30);
                 }
             }
-            let analyzed = report(&scan);
+            let mut analyzed = report(&scan);
             let c = agy_check(&analyzed);
             assert!(c.cap_stale, "{:?}", c.cap);
+            // `--details` shows the stale reason in place of every price on the cap's row,
+            // listed apart or, when the evidence names its window, as an ordinary candidate.
+            let cap_row = |report: &Report| {
+                let details = text(report, None, true);
+                let at = details.find("400000 tokens;").expect("the cap's row");
+                let row = &details[at..];
+                // The row runs to the next candidate's, or to the assumptions after the last.
+                let end = ["Candidate window", "Assumption"]
+                    .iter()
+                    .filter_map(|next| row.find(next))
+                    .min()
+                    .unwrap_or(row.len());
+                row[..end].to_string()
+            };
+            let stale = format!("unknown: {}", crate::antigravity::STALE);
+            let row = cap_row(&analyzed);
+            assert!(row.contains(&stale), "{row}");
+            assert!(
+                !row.contains('$') && !row.contains("Candidate full cost"),
+                "{row}"
+            );
+            for check in &mut analyzed.checks {
+                if let CheckResult::Compaction(c) = check
+                    && let Some(cap) = c.cap.take()
+                {
+                    c.scenarios.push(cap);
+                }
+            }
+            let row = cap_row(&analyzed);
+            assert!(row.contains(&stale) && !row.contains("vibes' cap"), "{row}");
+            assert!(
+                !row.contains('$') && !row.contains("Candidate full cost"),
+                "{row}"
+            );
             let item = crate::report::advice(&analyzed, ReportOptions::default())
                 .into_iter()
                 .find(|i| i.name.starts_with("Auto-compact window"))

@@ -2228,7 +2228,10 @@ here too, and so is one that would move another model's trigger. So is a
 window the line can't rely on its owner to set, such as a Codex limit under
 named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
 step by hand, exporting the variable or setting a T3 instance's entry, after
-any agy upgrade the line names.
+any agy upgrade the line names. When the cap's replay changes a request that
+ran agy before 1.5.15 or on a version its logs don't show, the card says what
+the cap costs is not measured and its step gives that reason, and the cap's
+row in `--details` shows the reason in place of its prices.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one

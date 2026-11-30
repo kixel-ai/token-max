@@ -3621,8 +3621,10 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 } else {
                     ""
                 };
-                // The card leaves a cap replay that may not have honored the override unpriced.
-                let stale = listed && c.cap_stale;
+                // A replay of the cap's window that may not have honored the override prices
+                // nothing, whether it is listed for the card or is an ordinary candidate.
+                let stale = c.cap_stale
+                    && Some(scenario.window) == crate::vibes::window_cap(Harness::Antigravity);
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3632,6 +3634,14 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                         scenario.added.len()
                     ),
                 );
+                if stale {
+                    out.field(
+                        "Candidate prices",
+                        &format!("unknown: {}", crate::antigravity::STALE),
+                    );
+                    out.witnesses(&scenario.cache_evidence);
+                    continue;
+                }
                 out.cost("Candidate full cost", &scenario.cost);
                 out.cost(
                     "Candidate baseline comparison",
@@ -3640,13 +3650,9 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 out.cost("Candidate comparison", &scenario.comparison_cost);
                 out.field(
                     "Candidate net saving vs baseline",
-                    &if stale {
-                        format!("unknown: {}", crate::antigravity::STALE)
-                    } else {
-                        scenario
-                            .savings_usd
-                            .map_or_else(|| "unknown".into(), |v| approx_usd(v, scenario.margin))
-                    },
+                    &scenario
+                        .savings_usd
+                        .map_or_else(|| "unknown".into(), |v| approx_usd(v, scenario.margin)),
                 );
                 out.field(
                     "Candidate sensitivity",

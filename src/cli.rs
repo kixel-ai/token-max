@@ -17,8 +17,8 @@ use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Fix, Found, Offers, Owner, Selection, Style, Total, Walking, ask,
-    confirm, finish, opening, preview, write, wrote,
+    BillingQuestions, Confirm, Fix, Found, Landed, Offers, Owner, Selection, Style, Total, Walking,
+    ask, confirm, finish, opening, preview, write, wrote,
 };
 use crate::model::{Billing, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, load_prices};
@@ -2753,26 +2753,15 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             let settling = Settle {
                 listing: listing.as_deref(),
                 style: &style,
+                left: Some(ReportOptions {
+                    width: style.width,
+                    color: style.color,
+                    unicode: style.unicode,
+                    details,
+                    host: None,
+                }),
             };
             settle(&mut hosts, &selections, &settling, &mut stdin, &mut stdout)?;
-            // Every edit not written, declined at its card or at the confirm, so it can still
-            // be made by hand.
-            let options = ReportOptions {
-                width: style.width,
-                color: style.color,
-                unicode: style.unicode,
-                details,
-                host: None,
-            };
-            let unwritten: String = hosts
-                .iter()
-                .zip(&selections)
-                .map(|(h, s)| {
-                    let left = s.unwritten(h.offers(), h.wrote, &h.style);
-                    crate::report::closing(&left, "NOT WRITTEN", options)
-                })
-                .collect();
-            write!(stdout, "{unwritten}").map_err(|_| unusable(hosts.iter().any(|h| h.wrote)))?;
             let wrote = hosts.iter().any(|h| h.wrote);
             let pending = vibes_after(&mut hosts)?;
             if pending == 0 {
@@ -2807,6 +2796,7 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             let settling = Settle {
                 listing: None,
                 style: &style,
+                left: None,
             };
             settle(&mut hosts, &selections, &settling, &mut stdin, &mut stdout)?;
         }
@@ -3026,20 +3016,22 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     (Side::There { remote, .. }, None) => remote.write(),
                     _ => unreachable!("a plan for each local host"),
                 };
-                match result {
+                // A failed write's files written before it stand, so they print too.
+                let files = match result {
                     Ok(files) => {
                         host.wrote = true;
-                        files_written += files.len();
-                        let formatted = wrote(&files, &host.style);
-                        for line in formatted.lines() {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                lines.push(trimmed.to_string());
-                            }
-                        }
+                        files
                     }
                     Err(failed) => {
-                        error = Some(failed);
+                        error = Some(failed.error);
+                        failed.written
+                    }
+                };
+                files_written += files.len();
+                for line in wrote(&files, &host.style).lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        lines.push(trimmed.to_string());
                     }
                 }
             }
@@ -3286,11 +3278,14 @@ fn unusable(wrote: bool) -> ScanError {
 struct Settle<'a> {
     listing: Option<&'a Listing>,
     style: &'a Style,
+    /// How the edits left to make print after the write, for `doctor`'s walk.
+    left: Option<ReportOptions<'a>>,
 }
 
 /// Print the report with the walk's `selections` marked on it, show what the accepted changes
 /// would write, and write them once the person confirms: this host's first, then each
-/// destination's there, stopping at the first host that fails.
+/// destination's there, stopping at the first host that fails. Whatever the write came to,
+/// say what it wrote and, for `doctor`'s walk, what it left to make.
 fn settle(
     hosts: &mut [WalkHost],
     selections: &[Selection],
@@ -3354,12 +3349,16 @@ fn settle(
     let yes = confirm(&request, style, stdin, stdout).map_err(failed)?;
     enter(Phase::Writing);
     let mut written = vec![];
+    let mut landed = vec![];
     let mut error = None;
     // Hosts left unwritten after one fails.
     let mut skipped = vec![];
-    for ((host, plan), summary) in hosts.iter_mut().zip(plans).zip(&summaries) {
+    for (((host, plan), summary), selection) in
+        hosts.iter_mut().zip(plans).zip(&summaries).zip(selections)
+    {
         if !yes || !summary.accepted() {
             written.push(vec![]);
+            landed.push(Landed::default());
             continue;
         }
         // Ctrl-C while writing lets the write under way finish and starts no other.
@@ -3369,6 +3368,7 @@ fn settle(
         if error.is_some() {
             skipped.push(host.label.clone().unwrap_or_else(|| "this host".into()));
             written.push(vec![]);
+            landed.push(Landed::default());
             continue;
         }
         let result = match (&mut host.side, plan) {
@@ -3382,10 +3382,26 @@ fn settle(
             Ok(files) => {
                 host.wrote = true;
                 written.push(files);
+                landed.push(Landed {
+                    written: selection.targets(),
+                    unknown: vec![],
+                });
             }
             Err(failed) => {
-                written.push(vec![]);
-                error = Some(failed);
+                written.push(failed.written);
+                // A write cut short, such as a destination's whose reply was lost, may have
+                // made any change it was asked to.
+                landed.push(match failed.targets {
+                    Some(targets) => Landed {
+                        written: targets,
+                        unknown: vec![],
+                    },
+                    None => Landed {
+                        written: vec![],
+                        unknown: selection.targets(),
+                    },
+                });
+                error = Some(failed.error);
             }
         }
     }
@@ -3396,8 +3412,8 @@ fn settle(
         .map(|((summary, written), (_, style))| (summary, written.as_slice(), *style))
         .collect();
     // After a failure, only what was written for certain: the failed host may have written
-    // some of its files, which its error names, so nothing may read as nothing written.
-    let closing = if error.is_some() {
+    // some of its files, so nothing may read as nothing written.
+    let mut closing = if error.is_some() {
         let lines: String = done.iter().map(|(_, w, style)| wrote(w, style)).collect();
         if lines.is_empty() {
             lines
@@ -3407,16 +3423,30 @@ fn settle(
     } else {
         finish(&done, style)
     };
-    // The settings are written, so a failure to say so must not read as nothing changed.
-    let _ = stdout.write_all(closing.as_bytes());
-    let _ = stdout.flush();
+    // Every edit not written, declined at its card or at the confirm or left by a failed
+    // write, so it can still be made by hand, and every one a failed write may have made,
+    // listed first so a host's steps by hand close its sections.
+    if let Some(options) = settling.left {
+        for ((host, selection), landed) in hosts.iter().zip(selections).zip(&landed) {
+            let unknown = selection.unconfirmed(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
+            let left = selection.unwritten(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&left, "NOT WRITTEN", options);
+        }
+    }
+    // The settings are written, so a failure to say so must not read as nothing changed;
+    // only `doctor`'s edits left to make, which the person may still need, fail the run.
+    let said = stdout
+        .write_all(closing.as_bytes())
+        .and_then(|()| stdout.flush())
+        .or_else(|e| settling.left.map_or(Ok(()), |_| Err(e)));
     match error {
         Some(mut error) if !skipped.is_empty() => {
             error.message += &format!("; nothing was written on {}", skipped.join(", "));
             Err(error)
         }
         Some(error) => Err(error),
-        None => Ok(()),
+        None => said.map_err(|_| unusable(hosts.iter().any(|h| h.wrote))),
     }
 }
 
@@ -3544,6 +3574,97 @@ mod tests {
         assert_eq!(error.message, "devbox: gone");
         // What arrived before the failure is kept.
         assert!(asking.profiles[2].is_some());
+    }
+
+    #[test]
+    fn a_write_that_fails_part_way_still_says_what_it_wrote_and_left() {
+        use crate::doctor::{Edit, Event, How, Op, Patch};
+        let w = crate::test_support::Workspace::new();
+        let settings = w.claude.join("settings.json");
+        let config = w.codex.join("config.toml");
+        std::fs::write(&settings, "{}\n").unwrap();
+        std::fs::write(&config, "a = 1\n").unwrap();
+        let set = |file: &std::path::Path, harness, name: &str| crate::vibes::Item {
+            name: name.into(),
+            value: "none -> 1".into(),
+            what: String::new(),
+            text: String::new(),
+            sources: vec![],
+            how: Some(How::Edit(Patch {
+                file: file.to_string_lossy().into_owned(),
+                harness,
+                edits: vec![Edit {
+                    path: vec![name.into()],
+                    value: 1.into(),
+                    op: Op::Set,
+                }],
+            })),
+            quiet: false,
+            after: vec![],
+            defers: None,
+        };
+        let items = [
+            set(&settings, crate::model::Harness::Claude, "first"),
+            set(&config, crate::model::Harness::Codex, "second"),
+        ];
+        let style = Style {
+            color: false,
+            unicode: false,
+            width: None,
+            home: Some(w.home.to_string_lossy().into_owned()),
+            host: None,
+        };
+        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0);
+        let mut selection = Selection::default();
+        for offer in 0..2 {
+            let yes = Event::Choose { offer, yes: true };
+            selection.apply(owner.offers(), yes).unwrap();
+        }
+        let mut hosts = [WalkHost {
+            label: None,
+            side: Side::Here {
+                owner,
+                monthly: 100.0,
+                written: vec![],
+            },
+            style: style.clone(),
+            items: vec![],
+            wrote: false,
+        }];
+        // Something already sits where the second file's new text is staged.
+        let blocker = w
+            .codex
+            .join(format!(".config.toml.token-max-{}", std::process::id()));
+        std::fs::write(&blocker, "theirs").unwrap();
+        let settling = Settle {
+            listing: None,
+            style: &style,
+            left: Some(ReportOptions::default()),
+        };
+        let mut printed = vec![];
+        let error = settle(
+            &mut hosts,
+            &[selection],
+            &settling,
+            &mut "y\n".as_bytes(),
+            &mut printed,
+        )
+        .unwrap_err();
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(error.message.starts_with("cannot write "), "{error:?}");
+        let sep = std::path::MAIN_SEPARATOR;
+        let shown = |dir: &str, file: &str| format!("~{sep}{dir}{sep}{file}");
+        // The first file is written and says so; the second's edit is left to make.
+        let tail = &printed[printed.find("\n  Wrote").expect(&printed)..];
+        assert_eq!(
+            tail,
+            format!(
+                "\n  Wrote 1 edit to {}. Backed up the old file to {}.\n\n  NOT WRITTEN  {}\n    second = 1\n",
+                shown(".claude", "settings.json"),
+                shown(".claude", "settings.json.token-max.bak"),
+                shown(".codex", "config.toml"),
+            ),
+        );
     }
 
     #[test]

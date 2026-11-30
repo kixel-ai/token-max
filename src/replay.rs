@@ -1026,12 +1026,7 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
                     sample.add(usd);
                     priced_requests += 1;
                 }
-                // A charge priced at an assumed tier counts though another leaves the
-                // request's total unknown, since it still reaches the spend floor.
-                conditional_requests +=
-                    u64::from(r.parts.iter().any(|p| {
-                        assumed_tier(r, p) && price_part(catalog, r, p).total_usd.is_some()
-                    }));
+                conditional_requests += u64::from(assumed_tier_charge(catalog, r));
                 cost.add(&c);
             }
             HistoricalCost {
@@ -1332,6 +1327,17 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
         .map(String::from)
         .collect(),
         scan,
+    })
+}
+
+/// Whether a charge in `r` is priced at an assumed tier. A part whose own total is unknown
+/// counts when part of it is priced, since that part still reaches the spend floor.
+fn assumed_tier_charge(catalog: &Catalog, r: &Request) -> bool {
+    r.parts.iter().any(|p| {
+        assumed_tier(r, p) && {
+            let c = price_part(catalog, r, p);
+            c.total_usd.is_some() || c.known_usd > Usd::ZERO
+        }
     })
 }
 
@@ -2580,6 +2586,28 @@ mod tests {
                 .count();
             assert_eq!(estimated, usize::from(layout == "mixed"), "{layout}");
         }
+    }
+
+    /// A tierless Claude part counts as an assumed tier when any of it is priced, though a
+    /// cache write without its lifetime split leaves its total unknown.
+    #[test]
+    fn a_partly_priced_tierless_part_counts_as_an_assumed_tier() {
+        let catalog = prices();
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        assert!(assumed_tier_charge(&catalog, &r));
+        r.parts[0].usage.write5m = None;
+        r.parts[0].usage.write1h = None;
+        let c = price_part(&catalog, &r, &r.parts[0]);
+        assert_eq!(c.total_usd, None);
+        assert!(c.known_usd > Usd::ZERO);
+        assert!(assumed_tier_charge(&catalog, &r));
+        // Nothing priced leaves no assumed charge, nor does a recorded tier.
+        r.parts[0].usage = Usage::default();
+        assert!(!assumed_tier_charge(&catalog, &r));
+        let mut r = make_request();
+        r.parts[0].tier = Some("standard".into());
+        assert!(!assumed_tier_charge(&catalog, &r));
     }
 
     #[test]

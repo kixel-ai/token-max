@@ -261,7 +261,7 @@ where
 const MAGIC: &[u8] = b"token-max scan cache 2\n";
 
 /// The zstd level entries are compressed at: an entry repeats many identifiers, so even the
-/// fastest level keeps a fifth of its bytes, and populating the cache stays cheap.
+/// fastest level keeps about a quarter of its bytes, and populating the cache stays cheap.
 const LEVEL: i32 = 1;
 
 /// How long before the scan a transcript must have last changed to be kept, so a write later

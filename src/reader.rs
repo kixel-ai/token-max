@@ -1893,12 +1893,10 @@ impl Reader {
             let merged = self.add(r);
             // A later boundary uses the reply's merged billing metadata, even before --since.
             let mut pricing = crate::prices::claude_proxy_pricing(merged);
-            if pricing.model.is_some() {
-                context.model = pricing.model.clone();
-                pricing.provider = context.provider.clone();
-                if context.pricing.as_deref() != Some(&pricing) {
-                    context.pricing = Some(Arc::new(pricing));
-                }
+            context.model = pricing.model.clone();
+            pricing.provider = context.provider.clone();
+            if context.pricing.as_deref() != Some(&pricing) {
+                context.pricing = Some(Arc::new(pricing));
             }
             if selected && let Some(Value::Array(content)) = m.get("content") {
                 for block in content {
@@ -4564,6 +4562,24 @@ mod tests {
                 .as_deref(),
             Some("claude-opus-5-5")
         );
+
+        let mut unresolved = reply("unresolved", Some("priority"));
+        unresolved["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        let prior = reply("previous", Some("standard"));
+        let check_unresolved = |record| {
+            let merged = pricing(&[prior.clone(), record, boundary.clone()]);
+            assert_eq!(merged.model, None);
+            assert_eq!(merged.tier.as_deref(), Some("priority"));
+        };
+        check_unresolved(unresolved.clone());
+        unresolved["message"]["usage"]["iterations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "unrecognized", "model": "claude-opus-5-5"}));
+        check_unresolved(unresolved);
 
         // Another reply records its own tier, or none.
         let other = reply("other", None);

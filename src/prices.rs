@@ -140,20 +140,20 @@ pub(crate) fn tier_name(tier: &str) -> &str {
     }
 }
 
-/// The tier each executor iteration of `r` records, normalized. A summary request's executor
-/// iterations are compaction, so those count only when it has no message iteration.
-fn executor_tiers(r: &Request) -> impl Iterator<Item = Option<&str>> {
+/// The executor's parts are messages, or summary parts for a standalone summary.
+fn executor_parts(r: &Request) -> impl Iterator<Item = &BillingPart> {
     let has_messages = r.parts.iter().any(|e| e.kind == PartKind::Message);
-    r.parts
-        .iter()
-        .filter(move |e| {
-            if has_messages {
-                e.kind == PartKind::Message
-            } else {
-                e.kind.is_compaction()
-            }
-        })
-        .map(|e| e.tier.as_deref().map(tier_name))
+    r.parts.iter().filter(move |e| {
+        if has_messages {
+            e.kind == PartKind::Message
+        } else {
+            e.kind.is_compaction()
+        }
+    })
+}
+
+fn executor_tiers(r: &Request) -> impl Iterator<Item = Option<&str>> {
+    executor_parts(r).map(|p| p.tier.as_deref().map(tier_name))
 }
 
 fn nonstandard_tier<'a>(parts: impl Iterator<Item = &'a BillingPart>) -> Option<&'a Text> {
@@ -184,10 +184,9 @@ pub(crate) fn claude_proxy_pricing(r: &Request) -> Pricing {
         });
     Pricing {
         model: r.model.clone().or_else(|| {
-            executor()
-                .filter(|p| p.model.is_some())
-                .min_by_key(|p| p.kind != PartKind::Message)
-                .and_then(|p| p.model.clone())
+            executor_parts(r)
+                .filter(|p| !p.kind.is_unknown())
+                .find_map(|p| p.model.clone())
         }),
         provider: r.provider.clone(),
         tier: tier.cloned(),

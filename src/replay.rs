@@ -717,10 +717,13 @@ fn ttl_check(
     } else {
         TTL_CONTROLS
     };
-    // Each source's current client must honor the setting, since one file sets it for all.
-    let versions = crate::version::latest(&group.members, requests.iter().copied());
-    let upgrade = controls.unmet(versions.iter().copied());
-    let supported = !versions.is_empty() && upgrade.is_none();
+    // Each install must honor the setting, since one file sets it for all, whichever
+    // provider its latest request used.
+    let gate = controls.gate(&crate::version::installs(
+        &group.members,
+        crate::version::history(scan),
+    ));
+    let supported = gate.held.is_none();
     // An unset main TTL varies with billing, so pinning the replay's winner is a change either way.
     let pinnable = current.value.is_none() && current.reason == TTL_BILLING_UNKNOWN;
     let settable = current.value.is_some() || pinnable;
@@ -734,9 +737,7 @@ fn ttl_check(
     let applies = supported && settable && !warmed;
     // Advice names only the install an upgrade reaches, and none while an SDK app on the
     // same file is also too old.
-    let upgrade = upgrade
-        .filter(|_| settable)
-        .and_then(|_| controls.advice(&group.members, requests.iter().copied()));
+    let upgrade = gate.advice.filter(|_| settable);
     let action = match recommended {
         Some(recommended) if applies => {
             if Some(recommended) != current.value {

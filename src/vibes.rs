@@ -146,7 +146,13 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
         .filter_map(|r| Some((scan.sessions.created(&r.session)?, r)))
         .max_by_key(|(created, _)| *created)?
         .1;
-    let upgrade = OPENCODE_PROMPT_CACHE.upgrade([(profile, latest.version.as_deref())])?;
+    let install = crate::version::Install {
+        profile,
+        interactive: true,
+        client: latest.client.as_deref(),
+        version: latest.version.as_deref(),
+    };
+    let upgrade = OPENCODE_PROMPT_CACHE.gate(&[install]).advice?;
     let model = mine()
         .filter(|r| r.session == latest.session)
         .filter_map(|r| r.model.as_deref())

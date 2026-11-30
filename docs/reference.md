@@ -886,16 +886,22 @@ command, since that release may already meet it: a `doctor` line then gets no
 upgrade line, and a card or step by hand that explains the wait calls it "an
 unrecorded version" or "a version token-max cannot read".
 
-Every request on a settings file counts toward whether its setting applies,
-but only Claude Code's interactive clients (`cli`, `claude-vscode` and
-`ssh-remote`, main agent or subagent) say which version to upgrade: an Agent
-SDK app, remote session or MCP client on the same file pins its own Claude
-Code, which `claude update` doesn't reach. Such a client holds the line back
-without advising an upgrade, and while its own latest version is also too old
-the line advises none at all, since upgrading the interactive install alone
-would still leave it held back. The idle compaction toggle, which only an
-interactive client runs, is judged by interactive requests alone. A T3
-instance's own requests and every Codex request count.
+Every check reads one rule for which version a settings file's next session
+runs. Each install that reads the file is judged by its own latest request,
+from all of the profile's history, not only the `--since` window, and from
+every project, since a project's own setting doesn't change which binary
+runs. Claude Code's interactive clients (`cli`, `claude-vscode` and
+`ssh-remote`, main agent or subagent) are one install, the one an upgrade
+reaches. An Agent SDK app, remote session or MCP client on the same file pins
+its own Claude Code, which `claude update` doesn't reach, so each such client
+counts as an install of its own. The setting applies only when every install
+meets the version it needs. A pinned client that is too old holds the line
+back, even when the interactive install ran later, and the line then advises
+no upgrade, since upgrading the interactive install alone would still leave
+it held back. The idle compaction toggle, which only an interactive client
+runs, counts interactive installs alone. A T3 instance's own requests and
+every Codex and OpenCode request, whatever its provider, count as the
+profile's install.
 
 It names an upgrade command only when it knows how the harness was installed:
 `claude update` when Claude Code's state file records a native install
@@ -1493,7 +1499,9 @@ at that context window, as Claude Code caps it. Unresolved defaults, disabled
 compaction, unsupported versions/scopes, and ambiguous named Codex profiles stay
 advisory. A window that is set still gets its line when no selected request
 exists, such as under a `--since` that excludes every one: the value and its
-setting, with no verdict and no edit, since nothing replays it. An unset window,
+setting, with no verdict and no edit, since nothing replays it. Earlier
+requests still gate it on the version, as a replayed line is, so `vibes`'
+window cap card waits on the same upgrade. An unset window,
 or Claude's `"auto"`, gets none. With no request to name a model, Claude gets one
 line per setting in force: the top-level `autoCompactWindow` and each
 `modelSettings` row that names a window, or the single override above them,
@@ -2177,8 +2185,8 @@ is left alone; the [subagent lines](#subagent-models) show it. At or below
 
 Claude Code reads `CLAUDE_CODE_SUBAGENT_EFFORT` from 2.1.316
 ([changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md)).
-When a profile's latest request ran an older Claude Code, the card says the
-variable is ignored and, under the [harness upgrade](#harness-upgrades) rules,
+When an install on the profile's settings last ran an older Claude Code, the
+card says the variable is ignored and, under the [harness upgrade](#harness-upgrades) rules,
 advises upgrading; past `high` it still offers the change to `high`, which
 applies once Claude Code is upgraded. Profiles that
 share the setting but pair it with different subagent models get a card each.

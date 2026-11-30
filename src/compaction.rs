@@ -37,6 +37,24 @@ const SOURCES: [&str; 8] = [
     "https://developers.openai.com/api/docs/guides/compaction (2026-11-07)",
 ];
 
+/// What a version gate's reason calls the window setting.
+const WINDOW_CONTROL: &str = "this window control";
+
+/// What the version a window `control` needs says of `installs`: Claude Code's first version
+/// that reads it, while every Codex that records a window reads its own.
+fn window_gate(
+    profile: &Profile,
+    control: &WindowControl,
+    installs: &[crate::version::Install<'_>],
+) -> crate::version::Gate {
+    match profile.harness {
+        Harness::Claude => {
+            Needs::claude(1, control.minimum_claude_patch.unwrap_or(288)).gate(installs)
+        }
+        _ => crate::version::Gate::default(),
+    }
+}
+
 /// A request as recorded, or a boxed copy with modeled usage.
 ///
 /// Simulations hold one per request of a profile's whole history and change few, so a
@@ -1947,14 +1965,14 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         let history = History::new(scan, &group);
         let History { requests, events } = &history;
         // What each profile's next session runs, whichever model it last used.
-        let versions = crate::version::latest(&group.members, requests.iter().copied());
+        let installs = crate::version::installs(&group.members, requests.iter().copied());
         let selected: Vec<&Request> = requests
             .iter()
             .copied()
             .filter(|r| selected_ids.contains(&*r.id))
             .collect();
         let Some(first_selected) = selected.iter().map(|r| r.time).min() else {
-            checks.extend(unmeasured(&group, options.since));
+            checks.extend(unmeasured(&group, &installs, options.since));
             continue;
         };
         let ttl_results: Vec<&TtlCheck> = options
@@ -2242,13 +2260,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     None
                 })
                 .filter(|_| settled);
-            let needs = Needs::claude(1, control.minimum_claude_patch.unwrap_or(288));
-            let upgrade = if claude {
-                needs.unmet(versions.iter().copied())
-            } else {
-                None
-            };
-            let supported = upgrade.is_none();
+            let gate = window_gate(profile, control, &installs);
+            let supported = gate.held.is_none();
             let window_key = if claude {
                 "autoCompactWindow"
             } else {
@@ -2295,8 +2308,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let applicable = unlocked && supported;
             let unsettable = if !control.applicable {
                 Some(control.reason.clone())
-            } else if let Some(upgrade) = &upgrade {
-                Some(upgrade.why("this window control"))
+            } else if let Some(upgrade) = &gate.held {
+                Some(upgrade.why(WINDOW_CONTROL))
             } else if claude && models.contains(&None) {
                 Some("requests with no recorded model ran on this line, and no setting is known to hold their window".into())
             } else {
@@ -2304,9 +2317,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             };
             // Advice names only the install an upgrade reaches, and none while an SDK app on the
             // same file is also too old.
-            let upgrade = upgrade
-                .filter(|_| unlocked)
-                .and_then(|_| needs.advice(&group.members, requests.iter().copied()));
+            let upgrade = gate.advice.filter(|_| unlocked);
             let profiles: IndexSet<&String> =
                 selected.iter().flat_map(|r| r.profiles.iter()).collect();
             let savings = winning
@@ -2329,9 +2340,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 uncertainty.insert(control.reason.clone());
             }
             uncertainty.extend(unpinned);
-            if !supported {
+            if let Some(held) = &gate.held {
                 uncertainty.insert(format!(
-                    "current client support for this window control is not established (requires {needs})"
+                    "current client support for {WINDOW_CONTROL} is not established (requires {})",
+                    held.needs
                 ));
             }
             if historical_conflict {
@@ -2446,7 +2458,11 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
 /// Each window that is set, with no selected request to replay it against. Claude's window is
 /// per model and no request names one, so each setting in force gets its own line: the
 /// top-level window and every `modelSettings` row, or the override above them. Codex has no rows.
-fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<CompactionCheck> {
+fn unmeasured(
+    group: &crate::rows::Group<'_>,
+    installs: &[crate::version::Install<'_>],
+    since: Option<Millis>,
+) -> Vec<CompactionCheck> {
     let profile = group.lead;
     let compaction = &profile.compaction;
     // A row that names no window resolves to the setting above it, which has its own line.
@@ -2498,7 +2514,15 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
             if !control.applicable {
                 base.uncertainty.push(control.reason.clone());
             }
-            let unsettable = (!control.applicable).then(|| control.reason.clone());
+            // With nothing in the window to replay, the whole history still shows which
+            // installs read the window, as the measured line's gate reads it.
+            let gate = window_gate(profile, control, installs);
+            let unsettable = if !control.applicable {
+                Some(control.reason.clone())
+            } else {
+                gate.held.as_ref().map(|held| held.why(WINDOW_CONTROL))
+            };
+            base.upgrade = gate.advice.filter(|_| control.applicable);
             CompactionCheck {
                 base,
                 bucket: "all",
@@ -6864,6 +6888,30 @@ mod tests {
             for field in ["Current-window baseline", "Existing summaries"] {
                 assert!(!details.contains(field), "{field} shown without a replay");
             }
+        }
+
+        #[test]
+        fn a_window_with_no_selected_request_is_gated_on_the_installs_history() {
+            let mut s = data(1);
+            let user = json!({ "autoCompactWindow": 300000 });
+            s.profiles[0].compaction =
+                controls(Harness::Claude, user, &Env::default(), "settings.json");
+            s.profiles[0].updater = Some("claude update");
+            for r in &mut s.requests {
+                r.client = Some("cli".into());
+                r.version = Some("2.1.287".into());
+            }
+            s.cache_context.requests = std::mem::take(&mut s.requests);
+            let report = report(&s);
+            let lines = windows(&report);
+            assert_eq!(
+                lines[0].unsettable.as_deref(),
+                Some(
+                    "this window control needs Claude Code 2.1.288 or later, but its latest session ran 2.1.287"
+                )
+            );
+            let upgrade = lines[0].base.upgrade.as_ref().expect("an upgrade");
+            assert_eq!(upgrade.step(), "upgrade Claude Code with `claude update`");
         }
 
         #[test]

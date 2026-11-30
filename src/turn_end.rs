@@ -288,13 +288,13 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         .map(|w| w.window)
         .or(losing.then_some(current))
         .filter(|_| settled);
-    // Each profile's next session runs its latest install, and one file sets it for all.
-    let versions = crate::version::latest(&group.members, requests.iter().copied());
-    let supported = !versions.is_empty() && TURN_END.unmet(versions.iter().copied()).is_none();
-    let applicable = control.unresolved.is_none() && supported;
-    let upgrade = TURN_END
-        .upgrade(versions.iter().copied())
-        .filter(|_| control.unresolved.is_none());
+    // Every install that reads the file must honor it, since one file sets it for all.
+    let gate = TURN_END.gate(&crate::version::installs(
+        &group.members,
+        requests.iter().copied(),
+    ));
+    let applicable = control.unresolved.is_none() && gate.held.is_none();
+    let upgrade = gate.advice.filter(|_| control.unresolved.is_none());
     let savings = winning
         .and_then(|w| w.savings_usd)
         .or(recommended.map(|_| 0.0))
@@ -312,7 +312,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         uncertainty.insert(TIER_SENSITIVITY.into());
     }
     uncertainty.extend(control.unresolved.clone());
-    if !supported {
+    if gate.held.is_some() {
         uncertainty.insert(format!(
             "current client support for {TURN_END_KEY} is not established (requires {TURN_END})"
         ));

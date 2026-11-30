@@ -213,7 +213,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 fn write(path: &Path) -> io::Result<()> {
     let dir = path.parent().expect("SKILL.md has a directory");
     fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".SKILL.md.token-max-{}", std::process::id()));
+    let temp = dir.join(format!(".SKILL.md.token-max-{}", crate::safe::unique()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)

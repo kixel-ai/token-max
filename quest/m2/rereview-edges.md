@@ -101,9 +101,8 @@ Audit skill and privacy:
 - [#273](https://github.com/kixel-ai/token-max/pull/273):
   `repository::canonical` cuts at the last `@` across the path. An `ext::`
   remote keeps its helper text, which is printed in `scope.remotes` and sent
-  to `--ssh` destinations. (`repository::url` stripping `?query` and
-  `#fragment` is handled in
-  [security hardening](/quest/m1/security-hardening.md).)
+  to `--ssh` destinations. (`repository::url` already strips `?query` and
+  `#fragment`.)
 
 Other:
 

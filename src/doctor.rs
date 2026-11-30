@@ -2106,8 +2106,9 @@ struct Target {
     harness: Harness,
     /// Its text when the walk began; None when it did not exist.
     before: Option<String>,
-    /// Whether it is written under Claude Code's lock, re-read first, since Claude Code
-    /// rewrites it while it runs.
+    /// Whether it is a profile's Claude Code state file: read up to
+    /// [`crate::safe::MAX_STATE_BYTES`] and written under Claude Code's lock, re-read
+    /// first, since Claude Code rewrites it while it runs.
     lock: bool,
 }
 
@@ -2120,8 +2121,9 @@ struct Refused {
 }
 
 impl Target {
-    /// The file as it is now, or why the doctor cannot write it.
-    fn open(file: &str, harness: Harness) -> Result<Target, Refused> {
+    /// The file as it is now, or why the doctor cannot write it. `state` says whether it
+    /// is a profile's Claude Code state file, which its MCP server entries name.
+    fn open(file: &str, harness: Harness, state: bool) -> Result<Target, Refused> {
         let path = Path::new(file);
         let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         let resolved = if link {
@@ -2140,7 +2142,7 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match fs::read(&resolved) {
+        let before = match crate::safe::read_regular_capped(&resolved, Self::budget(state)) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes)
                     .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
@@ -2159,25 +2161,27 @@ impl Target {
             resolved,
             harness,
             before,
-            lock: false,
+            lock: state,
         })
     }
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before = match fs::read(&self.resolved) {
-            Ok(bytes) => Some(
-                String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8 text"))?,
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        self.before =
+            match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
+                Ok(bytes) => Some(
+                    String::from_utf8(bytes)
+                        .map_err(|_| io::Error::other("it is not UTF-8 text"))?,
+                ),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
         Ok(())
     }
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match fs::read(&self.resolved) {
+        let now = match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -2185,23 +2189,25 @@ impl Target {
         Ok(now.as_deref() == self.before.as_deref().map(str::as_bytes))
     }
 
+    /// The most of the file the doctor reads: a profile's Claude Code state file may grow
+    /// far past any settings file.
+    fn budget(state: bool) -> u64 {
+        if state {
+            crate::safe::MAX_STATE_BYTES
+        } else {
+            crate::safe::MAX_CONFIG_BYTES
+        }
+    }
+
     /// Where the backup of this file goes, when doctor is to make one: beside the file
     /// itself, as it was before the change. A file that does not exist yet has nothing to
-    /// keep, and one git tracks with no uncommitted changes is kept by git.
+    /// keep. Even a file git keeps is backed up: asking git would run whatever the
+    /// repository configures, such as `core.fsmonitor`, before the person said yes.
     fn backup(&self) -> Option<PathBuf> {
         self.before.as_ref()?;
-        if git_keeps(&self.resolved) {
-            return None;
-        }
         let mut name = self.resolved.file_name()?.to_os_string();
         name.push(".token-max.bak");
         Some(self.resolved.with_file_name(name))
-    }
-
-    /// Whether git holds this file's text as it is now, so a backup would only clutter the
-    /// repository with a file to commit.
-    fn kept_by_git(&self) -> bool {
-        self.before.is_some() && git_keeps(&self.resolved)
     }
 
     /// Copy the file as the walk read it to a temporary sibling, to become its backup once
@@ -2211,9 +2217,9 @@ impl Target {
             return Ok(None);
         };
         let name = bak.file_name().unwrap_or_default().to_string_lossy();
-        let temp = bak.with_file_name(format!(".{name}-{}", std::process::id()));
+        let temp = bak.with_file_name(format!(".{name}-{}", crate::safe::unique()));
         let existing = fs::metadata(&self.resolved).ok();
-        create_copy(&temp, existing.as_ref(), before.as_bytes())?;
+        create_copy(&temp, existing.as_ref(), before.as_bytes(), Purpose::Backup)?;
         Ok(Some(Staged {
             temp,
             bak,
@@ -2231,9 +2237,14 @@ impl Target {
             .unwrap_or_default();
         let temp = self
             .resolved
-            .with_file_name(format!(".{name}.token-max-{}", std::process::id()));
+            .with_file_name(format!(".{name}.token-max-{}", crate::safe::unique()));
         let existing = fs::metadata(&self.resolved).ok();
-        create_copy(&temp, existing.as_ref(), text.as_bytes())?;
+        create_copy(
+            &temp,
+            existing.as_ref(),
+            text.as_bytes(),
+            Purpose::Replacement,
+        )?;
         let result = (|| {
             // Check again just before replacing it, so a write by another tool since the
             // walk's check is kept rather than overwritten.
@@ -2283,12 +2294,27 @@ impl Drop for Staged {
     }
 }
 
+/// What a copy [`create_copy`] makes is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Purpose {
+    /// The file's new contents, which take its permissions.
+    Replacement,
+    /// The file as it was, which only its owner may read or write, since nothing else needs
+    /// a stale copy of what may hold credentials.
+    Backup,
+}
+
 /// Create `temp`, which must not exist, holding `bytes`, with the owner and permissions of
 /// `existing` when given. A failure leaves no `temp` that this call made.
 /// Settings can hold credentials, so the copy starts readable by its owner alone and takes
 /// the replaced file's owner and group before its permissions: group bits copied onto
 /// another group would widen who can read it.
-fn create_copy(temp: &Path, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io::Result<()> {
+fn create_copy(
+    temp: &Path,
+    existing: Option<&fs::Metadata>,
+    bytes: &[u8],
+    purpose: Purpose,
+) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2297,17 +2323,23 @@ fn create_copy(temp: &Path, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io
         options.mode(0o600);
     }
     let file = options.open(temp)?;
-    fill(file, existing, bytes).inspect_err(|_| {
+    fill(file, existing, bytes, purpose).inspect_err(|_| {
         let _ = fs::remove_file(temp);
     })
 }
 
 /// Give `file` its owner and permissions, then its contents.
-fn fill(mut file: fs::File, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io::Result<()> {
+fn fill(
+    mut file: fs::File,
+    existing: Option<&fs::Metadata>,
+    bytes: &[u8],
+    purpose: Purpose,
+) -> io::Result<()> {
     if let Some(metadata) = existing {
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
+        let permissions = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mut permissions = metadata.permissions();
             let made = file.metadata()?;
             if (made.uid(), made.gid()) != (metadata.uid(), metadata.gid()) {
                 std::os::unix::fs::fchown(&file, Some(metadata.uid()), Some(metadata.gid()))
@@ -2315,44 +2347,20 @@ fn fill(mut file: fs::File, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io
                         io::Error::new(e.kind(), format!("cannot keep its owner and group: {e}"))
                     })?;
             }
-        }
-        file.set_permissions(metadata.permissions())?;
+            if purpose == Purpose::Backup {
+                permissions.set_mode(permissions.mode() & 0o600);
+            }
+            permissions
+        };
+        #[cfg(not(unix))]
+        let permissions = {
+            let _ = purpose;
+            metadata.permissions()
+        };
+        file.set_permissions(permissions)?;
     }
     file.write_all(bytes)?;
     file.sync_all()
-}
-
-/// Whether git tracks `file` and holds its text as it is now, with no uncommitted change.
-/// Without git, or outside a repository, it keeps nothing.
-fn git_keeps(file: &Path) -> bool {
-    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
-        return false;
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .args(["--"])
-            .arg(name)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            // The file's name is a path, not a glob: `a[1].json` must not match `a1.json`.
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-    };
-    // `H` marks a tracked file git compares with its index; `assume-unchanged` and
-    // `skip-worktree` files carry other marks, and `status` would not show their changes.
-    git(&["ls-files", "-v", "--error-unmatch"]).is_some_and(|o| o.stdout.starts_with(b"H "))
-        && git(&["status", "--porcelain"]).is_some_and(|o| o.stdout.is_empty())
 }
 
 /// Whether this process may write `path`.
@@ -2380,7 +2388,7 @@ pub(crate) const ASKED_USD: f64 = 1.0;
 /// step by hand, outside its section's question.
 pub(crate) fn offered(fix: &Fix) -> bool {
     match &fix.how {
-        How::Edit(patch) => Target::open(&patch.file, patch.harness)
+        How::Edit(patch) => Target::open(&patch.file, patch.harness, false)
             .is_ok_and(|target| apply(&target, &patch.edits, &[]).is_ok()),
         How::Manual { .. } => false,
     }
@@ -3263,12 +3271,13 @@ struct Targets {
 }
 
 impl Targets {
-    /// The index of `file`'s target, opening it the first time.
-    fn open(&mut self, file: &str, harness: Harness) -> usize {
+    /// The index of `file`'s target, opening it the first time, as a Claude Code state file
+    /// when `state`.
+    fn open(&mut self, file: &str, harness: Harness, state: bool) -> usize {
         if let Some((_, index)) = self.files.iter().find(|(f, _)| f == file) {
             return *index;
         }
-        let target = Target::open(file, harness);
+        let target = Target::open(file, harness, state);
         let shared = target.as_ref().ok().and_then(|t| {
             self.all.iter().position(|o| {
                 o.as_ref()
@@ -3286,10 +3295,11 @@ impl Targets {
     /// The target of an MCP server's entry, or the step by hand when the doctor cannot
     /// remove it there.
     fn entry(&mut self, entry: &Entry) -> Result<usize, Definition> {
-        let index = self.open(&entry.file, entry.harness);
+        let index = self.open(&entry.file, entry.harness, entry.live());
         let refused = match &mut self.all[index] {
             Err(refused) => Some((refused.reason.clone(), refused.file.clone())),
             Ok(target) => {
+                // One a settings edit opened first is still Claude Code's to rewrite.
                 target.lock |= entry.live();
                 apply(target, &[], std::slice::from_ref(entry))
                     .err()
@@ -3438,7 +3448,7 @@ impl Owner {
                 manual_fixes.push(fix);
                 continue;
             };
-            let index = targets.open(&patch.file, patch.harness);
+            let index = targets.open(&patch.file, patch.harness, false);
             // Check the edit applies before offering it.
             let refused = match &targets.all[index] {
                 Err(refused) => Some((refused.reason.clone(), refused.file.clone())),
@@ -4268,25 +4278,18 @@ pub fn preview(plan: &Plan, style: &Style) -> String {
             .expect("accepted changes apply");
         text += &diff(pending, &after, style);
     }
-    // Each file's backup, or why it has none, so nothing is written that the person
-    // wasn't told would be.
+    // Each file's backup, so nothing is written that the person wasn't told would be.
     let mut kept = String::new();
     for pending in &plan.files {
         let target = &pending.target;
-        let line = if let Some(bak) = target.backup() {
-            format!(
-                "Backs up {} to {} first.",
-                style.file(&target.file),
-                style.file(&bak.display().to_string())
-            )
-        } else if target.kept_by_git() {
-            format!(
-                "Git keeps the previous version of {}, so it gets no backup.",
-                style.file(&target.file)
-            )
-        } else {
+        let Some(bak) = target.backup() else {
             continue;
         };
+        let line = format!(
+            "Backs up {} to {} first.",
+            style.file(&target.file),
+            style.file(&bak.display().to_string())
+        );
         kept += &style.line(&line);
     }
     if !kept.is_empty() {
@@ -4419,10 +4422,22 @@ fn diff(pending: &Pending, after: &str, style: &Style) -> String {
 }
 
 /// Whether the JSON value at `path` may hold a secret, so the confirm masks it: a variable
-/// or header of an MCP server, or a variable in a settings file's `env` block that no edit
-/// in `edited` sets.
+/// or header of an MCP server, a credential helper or the signed-in account, or a variable
+/// in a settings file's `env` block that no edit in `edited` sets.
 fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
     match path {
+        // A helper's command line may hold a credential inline.
+        [
+            Some(
+                "apiKeyHelper"
+                | "oauthAccount"
+                | "otelHeadersHelper"
+                | "awsAuthRefresh"
+                | "awsCredentialExport"
+                | "gcpAuthRefresh",
+            ),
+            ..,
+        ] => true,
         [
             ..,
             Some("mcpServers"),
@@ -4527,53 +4542,172 @@ fn mask_json(text: &str, mask: &str, secret: impl Fn(&[Option<&str>]) -> bool) -
             out.push_str(&text[copied..start]);
             out.push_str(&format!("\"{mask}\""));
             copied = i;
+        } else if b[start] == b'"'
+            && let Ok(value) = serde_json::from_str::<String>(&text[start..i])
+            && let Some(masked) = mask_urls(&value, mask)
+        {
+            out.push_str(&text[copied..start]);
+            out.push_str(&serde_json::to_string(&masked).expect("strings serialize"));
+            copied = i;
         }
     }
     out.push_str(&text[copied..]);
     out
 }
 
-/// A config.toml with each MCP server's `env` and `http_headers` values, and each variable
-/// `shell_environment_policy.set` sets, replaced by `mask`, keeping the rest as written.
+/// `text` with each URL in it losing its userinfo, each query parameter's value and its
+/// fragment to `mask`, since any of them can carry a token, such as a remote MCP server's
+/// `?api_key=`; None when it holds no URL with any of them. A URL runs to the next
+/// whitespace, and one that can't be split safely (see [`crate::safe::url_parts`]) or runs
+/// into another is masked whole after its scheme.
+fn mask_urls(text: &str, mask: &str) -> Option<String> {
+    let scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let (mut rest, mut changed) = (text, false);
+    while let Some(at) = rest.find("://") {
+        let start = rest[..at].trim_end_matches(scheme).len();
+        let end = rest[at + 3..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |e| at + 3 + e);
+        out.push_str(&rest[..at + 3]);
+        let url = &rest[at + 3..end];
+        rest = &rest[end..];
+        if start == at {
+            // No scheme, so no URL.
+            out.push_str(url);
+            continue;
+        }
+        // Another URL run on without a space, as in a compact JSON list, leaves no telling
+        // where either ends.
+        let Some(parts) = crate::safe::url_parts(url).filter(|_| !url.contains("://")) else {
+            out.push_str(mask);
+            changed = true;
+            continue;
+        };
+        if parts.userinfo {
+            out.push_str(&format!("{mask}@"));
+        }
+        out.push_str(parts.path);
+        if let Some(query) = parts.query {
+            let query: Vec<String> = query
+                .split('&')
+                .map(|pair| match pair.split_once('=') {
+                    Some((name, _)) => format!("{name}={mask}"),
+                    // A bare parameter may be the token itself.
+                    None => mask.to_string(),
+                })
+                .collect();
+            out.push_str(&format!("?{}", query.join("&")));
+        }
+        if parts.fragment.is_some() {
+            out.push_str(&format!("#{mask}"));
+        }
+        changed |= parts.userinfo || parts.query.is_some() || parts.fragment.is_some();
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// A config.toml with each MCP server's `env` and `http_headers` values, a profile's
+/// servers' too, each model provider's `http_headers` and `query_params`, and each variable
+/// `shell_environment_policy.set` sets, replaced by `mask`, and every URL masked as
+/// [`mask_urls`] does, keeping the rest as written. A file that does not parse shows each
+/// line masked, since what holds a secret in it can't be told.
 fn mask_toml(text: &str, mask: &str) -> String {
-    use toml_edit::{DocumentMut, Item, TableLike};
+    use toml_edit::{DocumentMut, Item, TableLike, Value};
     fn table(item: Option<&mut Item>) -> Option<&mut dyn TableLike> {
         item.and_then(Item::as_table_like_mut)
     }
+    /// Replace `value` with `masked`, or with `mask` alone when it spans lines: a value over
+    /// several lines keeps its line breaks in a multi-line literal, so the lines after it
+    /// keep their numbers.
+    fn replace(value: &mut Value, masked: &str, mask: &str) {
+        let decor = value.decor().clone();
+        let mut bare = value.clone();
+        bare.decor_mut().clear();
+        let breaks = bare.to_string().matches('\n').count();
+        *value = if breaks == 0 {
+            masked.into()
+        } else {
+            format!("'''{mask}{}'''", "\n".repeat(breaks))
+                .parse()
+                .unwrap_or_else(|_| mask.into())
+        };
+        *value.decor_mut() = decor;
+    }
+    fn urls(value: &mut Value, mask: &str) {
+        match value {
+            Value::String(text) => {
+                if let Some(masked) = mask_urls(text.value(), mask) {
+                    replace(value, &masked, mask);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| urls(v, mask)),
+            Value::InlineTable(t) => t.iter_mut().for_each(|(_, v)| urls(v, mask)),
+            _ => {}
+        }
+    }
+    fn every_url(item: &mut Item, mask: &str) {
+        match item {
+            Item::Value(value) => urls(value, mask),
+            Item::Table(t) => t.iter_mut().for_each(|(_, i)| every_url(i, mask)),
+            Item::ArrayOfTables(tables) => tables
+                .iter_mut()
+                .flat_map(|t| t.iter_mut())
+                .for_each(|(_, i)| every_url(i, mask)),
+            Item::None => {}
+        }
+    }
     let Ok(mut doc) = text.parse::<DocumentMut>() else {
-        return text.into();
+        return text
+            .split_inclusive('\n')
+            .map(|line| match line.strip_suffix('\n') {
+                Some(_) => format!("{mask}\n"),
+                None => mask.to_string(),
+            })
+            .collect();
     };
     let hide = |table: Option<&mut dyn TableLike>| {
         for (_, item) in table.into_iter().flat_map(|t| t.iter_mut()) {
             if let Some(value) = item.as_value_mut() {
-                let decor = value.decor().clone();
-                // A value over several lines keeps its line breaks in a multi-line literal,
-                // so the lines after it keep their numbers.
-                let mut bare = value.clone();
-                bare.decor_mut().clear();
-                let breaks = bare.to_string().matches('\n').count();
-                *value = if breaks == 0 {
-                    mask.into()
-                } else {
-                    format!("'''{mask}{}'''", "\n".repeat(breaks))
-                        .parse()
-                        .unwrap_or_else(|_| mask.into())
-                };
-                *value.decor_mut() = decor;
+                replace(value, mask, mask);
             }
         }
     };
-    if let Some(servers) = table(doc.get_mut("mcp_servers")) {
-        for (_, server) in servers.iter_mut() {
-            if let Some(server) = server.as_table_like_mut() {
-                hide(table(server.get_mut("env")));
-                hide(table(server.get_mut("http_headers")));
+    // `table.*.key` for each `key`, under `parent` when it is a table: each value of a
+    // table, or the value itself.
+    let each = |parent: Option<&mut dyn TableLike>, keys: &[&str]| {
+        for (_, entry) in parent.into_iter().flat_map(|t| t.iter_mut()) {
+            if let Some(entry) = entry.as_table_like_mut() {
+                for key in keys {
+                    match entry.get_mut(key) {
+                        Some(Item::Value(value)) if !value.is_inline_table() => {
+                            replace(value, mask, mask);
+                        }
+                        item => hide(table(item)),
+                    }
+                }
             }
         }
+    };
+    let servers = ["env", "http_headers", "bearer_token"];
+    each(table(doc.get_mut("mcp_servers")), &servers);
+    for (_, profile) in table(doc.get_mut("profiles"))
+        .into_iter()
+        .flat_map(|t| t.iter_mut())
+    {
+        if let Some(profile) = profile.as_table_like_mut() {
+            each(table(profile.get_mut("mcp_servers")), &servers);
+        }
     }
+    each(
+        table(doc.get_mut("model_providers")),
+        &["http_headers", "query_params", "experimental_bearer_token"],
+    );
     if let Some(policy) = table(doc.get_mut("shell_environment_policy")) {
         hide(table(policy.get_mut("set")));
     }
+    every_url(doc.as_item_mut(), mask);
     doc.to_string()
 }
 
@@ -7035,12 +7169,12 @@ mod tests {
         assert!(finish(&plan, &written, &style(&w)).starts_with(
             "\n  Wrote 1 edit to ~/.claude/settings.json, through its symlink to ~/dotfiles/settings.json. Backed up the old file to ~/dotfiles/settings.json.token-max.bak.\n"
         ));
-        // The backup sits beside the target, with its permissions, and not beside the link.
+        // The backup sits beside the target, readable by its owner alone, and not beside the link.
         let bak = dotfiles.join("settings.json.token-max.bak");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{}\n");
         assert_eq!(
             std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
-            0o640
+            0o600
         );
         assert!(!w.claude.join("settings.json.token-max.bak").exists());
         // Root can write anything, so only another user sees a read-only target.
@@ -7580,9 +7714,8 @@ mod tests {
             &[(&settings, Harness::Claude), (&config, Harness::Codex)],
         );
         // Something already sits where the second file's backup is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max.bak-staged");
         std::fs::write(&blocker, "theirs").unwrap();
         let failed = write(&plan).unwrap_err();
         assert!(failed.written.is_empty() && failed.targets == Some(vec![]));
@@ -7623,9 +7756,7 @@ mod tests {
             "{error}"
         );
         // The file as it was survives in the staged copy the error names.
-        let kept = w
-            .codex
-            .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
+        let kept = w.codex.join(".config.toml.token-max.bak-staged");
         assert!(error.contains(&kept.display().to_string()), "{error}");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a = 1\n");
         assert_eq!(backups[1], Some(kept.display().to_string()));
@@ -7650,9 +7781,8 @@ mod tests {
             &[(&settings, Harness::Claude), (&config, Harness::Codex)],
         );
         // Something already sits where the second file's new text is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
         std::fs::write(&blocker, "theirs").unwrap();
         let failed = write(&plan).unwrap_err();
         // Only the first file stays written, and the failure names it.
@@ -7743,91 +7873,6 @@ mod tests {
         assert_eq!(servers(&after), ["b", "c", "on"]);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_file_git_tracks_with_no_uncommitted_changes_gets_no_backup() {
-        use std::process::Command;
-        let w = Workspace::new();
-        let repo = w.home.join("project");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let ok = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        let settings = repo.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "x"]);
-        let confirm_text = |plan: &Asked| {
-            let mut printed = vec![];
-            confirm(plan, &style(&w), &mut "y\n".as_bytes(), &mut printed).unwrap();
-            String::from_utf8(printed).unwrap()
-        };
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        let printed = confirm_text(&plan);
-        assert!(
-            printed.contains(
-                "Git keeps the previous version of ~/project/settings.json, so it gets no backup."
-            ),
-            "{printed}"
-        );
-        let written = write(&plan).unwrap();
-        assert!(written[0].backup.is_none());
-        assert!(!repo.join("settings.json.token-max.bak").exists());
-        // Uncommitted changes are not in git, so the file is backed up.
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        let printed = confirm_text(&plan);
-        assert!(
-            printed.contains(
-                "Backs up ~/project/settings.json to ~/project/settings.json.token-max.bak first."
-            ),
-            "{printed}"
-        );
-        write(&plan).unwrap();
-        assert!(repo.join("settings.json.token-max.bak").exists());
-        // Git status hides changes to a file marked skip-worktree or assume-unchanged.
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "y", "--allow-empty"]);
-        git(&["update-index", "--skip-worktree", "settings.json"]);
-        std::fs::write(&settings, "{\"mine\": 1}\n").unwrap();
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        assert!(confirm_text(&plan).contains("Backs up"));
-        git(&["update-index", "--no-skip-worktree", "settings.json"]);
-        git(&["update-index", "--assume-unchanged", "settings.json"]);
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        assert!(confirm_text(&plan).contains("Backs up"));
-        // A name with glob characters is matched literally: this ignored file is not the
-        // tracked `a1.json` beside it.
-        std::fs::write(repo.join("a1.json"), "{}\n").unwrap();
-        git(&["add", "a1.json"]);
-        git(&["commit", "-q", "-m", "z"]);
-        std::fs::write(repo.join(".git/info/exclude"), "a[[]1].json\n").unwrap();
-        let globbed = repo.join("a[1].json");
-        std::fs::write(&globbed, "{}\n").unwrap();
-        let written = write(&accepted(&w, &[(&globbed, Harness::Claude)])).unwrap();
-        assert!(written[0].backup.is_some());
-        // So is a file git does not track.
-        let loose = repo.join("local.json");
-        std::fs::write(&loose, "{}\n").unwrap();
-        let written = write(&accepted(&w, &[(&loose, Harness::Claude)])).unwrap();
-        assert!(written[0].backup.is_some());
-    }
-
     #[test]
     fn the_confirm_keeps_a_removed_value_masked() {
         let edits = [
@@ -7871,6 +7916,46 @@ mod tests {
         );
         // A value over several lines keeps them, so the diff's line numbers match the file.
         assert_eq!(masked.lines().count(), text.lines().count());
+
+        // A profile's servers, a provider's headers and query, and every URL's credentials.
+        let text = "[profiles.p.mcp_servers.s]\nenv = { K = \"v\" }\nhttp_headers = { A = \"b\" }\n\n[model_providers.m]\nbase_url = \"https://u:p@host/v1?key=k&x\"\nhttp_headers = { A = \"b\" }\nquery_params = { \"api-version\" = \"1\" }\nexperimental_bearer_token = \"sk\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#t\" # kept\nbearer_token = \"t\"\nargs = [\"--to\", \"see https://host/a?token=t now\"]\n";
+        assert_eq!(
+            mask_toml(text, "****"),
+            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = [\"--to\", \"see https://host/a?token=**** now\"]\n"
+        );
+        // A file that does not parse can't say where its secrets are, so none of it shows.
+        assert_eq!(mask_toml("a = \"sk\"\n[b\nc", "****"), "****\n****\n****");
+    }
+
+    #[test]
+    fn the_confirm_masks_credential_helpers_the_account_and_url_tokens() {
+        let text = "{\n  \"apiKeyHelper\": \"echo sk-1\",\n  \"awsAuthRefresh\": \"x\", \"awsCredentialExport\": \"x\", \"gcpAuthRefresh\": \"x\", \"otelHeadersHelper\": \"x\",\n  \"oauthAccount\": {\"emailAddress\": \"a@b\", \"orgs\": [\"o\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://user:pw@mcp.host/v1?api_key=k#f\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n";
+        let masked = "{\n  \"apiKeyHelper\": \"****\",\n  \"awsAuthRefresh\": \"****\", \"awsCredentialExport\": \"****\", \"gcpAuthRefresh\": \"****\", \"otelHeadersHelper\": \"****\",\n  \"oauthAccount\": {\"emailAddress\": \"****\", \"orgs\": [\"****\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://****@mcp.host/v1?api_key=****#****\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n"; // slash ok: URLs, not file paths
+        assert_eq!(
+            mask_json(text, "****", |path| secret_json(path, &[])),
+            masked
+        );
+        // OpenCode's remote servers take the same URL masking.
+        let text =
+            "{ \"mcp\": { \"r\": { \"type\": \"remote\", \"url\": \"https://h/mcp?token=t\" } } }";
+        assert_eq!(
+            mask_json(text, "****", secret_opencode),
+            "{ \"mcp\": { \"r\": { \"type\": \"remote\", \"url\": \"https://h/mcp?token=****\" } } }"
+        );
+        // Text that only looks like part of a URL is kept.
+        assert_eq!(mask_urls("a://b", "*"), None);
+        assert_eq!(mask_urls("://x?y=1", "*"), None);
+        assert_eq!(mask_urls("ftp://h/p", "*"), None);
+        // An `@` past a `?` before the path could end a password, so the URL is hidden whole.
+        assert_eq!(
+            mask_urls("at https://h?x=a@b/p 'q'", "*").as_deref(),
+            Some("at https://* 'q'")
+        );
+        // A URL run into another hides the second's credentials, so both are masked whole.
+        assert_eq!(
+            mask_urls(r#"["https://a/b","https://u:p@h/c"]"#, "*").as_deref(),
+            Some(r#"["https://*"#)
+        );
     }
 
     /// The main-session default `file` gives on `harness`, resolved as discovery does.

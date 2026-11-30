@@ -8193,6 +8193,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 Some(Hidden::Cut) => {
                     " A cut transcript record could hold a use: a tool result there has no recorded call."
                 }
+                Some(Hidden::Unsearched) => " A transcript line too long to read could hold a use.",
                 Some(Hidden::Unfinished) => {
                     " A transcript's unfinished last line could hold a use."
                 }

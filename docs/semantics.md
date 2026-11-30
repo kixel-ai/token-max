@@ -22,6 +22,24 @@ objects live only through that line's normalization; retained data contains
 counts, opaque identities, times, whitelisted structural metadata, and the first
 sentence of each description a skill or tool ships, which is configuration. A file
 that changes identity or shrinks fails. Appended bytes are outside the snapshot.
+A line longer than 256 MiB is never held whole: it is skipped as unreadable,
+and since it could have named any feature, no feature counts as unused on that
+file's evidence. It could also have changed the model, so the requests after it
+stay unpriced until a readable record names their model again. A settings,
+config or Git metadata file is read only when it is a regular file of at most
+64 MiB (512 MiB for the Claude Code state file a profile uses, such as
+`~/.claude.json`, about the longest string Node holds, whatever another file's
+name); a named pipe, a device or an oversized file is rejected rather than
+hanging the scan or exhausting memory. A rejected file in a project fails the
+scan, except an OpenCode project settings file, which leaves the MCP servers
+and skills under that project with no switch and names the project in the
+report. An
+OpenCode permission pattern or action over 4096 bytes leaves the skill it could
+match unresolved. Of the process environment, only the
+variables some reader reads by name are kept, and the environment readers
+resolve from settings files' `env` blocks keeps only those too, so a
+credential such as `ANTHROPIC_API_KEY` in the shell never enters a scan; a
+settings file is still parsed whole while it is read.
 The report counts skipped lines, and `--details` the files with a deferred final line. Metadata storage grows with requests/events, not transcript text.
 
 Records whose timestamp proves they precede `--since` stay outside selected

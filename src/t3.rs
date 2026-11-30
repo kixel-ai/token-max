@@ -43,7 +43,7 @@ const DEFAULT_DISABLED_DRIVERS: &[&str] = &[
     "opencode",
     "antigravity",
 ];
-const ENVIRONMENT: &[&str] = &[
+pub(crate) const ENVIRONMENT: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "DISABLE_PROMPT_CACHING",
@@ -640,12 +640,13 @@ pub(crate) fn discover(
             continue;
         }
         let file = path.join("settings.json");
-        let mut settings = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
-                .map_err(|_| fail("invalid T3 settings", &file))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
-            Err(_) => return Err(fail("cannot read T3 settings", &file)),
-        };
+        let mut settings =
+            match crate::safe::read_regular_capped(&file, crate::safe::MAX_CONFIG_BYTES) {
+                Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
+                    .map_err(|_| fail("invalid T3 settings", &file))?,
+                Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
+                Err(_) => return Err(fail("cannot read T3 settings", &file)),
+            };
         let mut instances = std::mem::take(&mut settings.provider_instances);
         for (driver, config) in std::mem::take(&mut settings.providers) {
             let (config_enabled, custom_models) = common_config(Some(&config));

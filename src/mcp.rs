@@ -234,7 +234,7 @@ pub fn definitions(server: &str, control: &Control, profiles: &[&Profile]) -> Ve
     let mut found = vec![];
     let mut files = vec![];
     for file in state_files(profiles) {
-        let config = match settings(&file, Harness::Claude) {
+        let config = match crate::discovery::state(&file) {
             Ok(config) => config,
             Err(e) => {
                 found.push(Definition::Manual {
@@ -322,7 +322,7 @@ fn connector(server: &str, files: &[String]) -> Definition {
     let reason = "it is a claude.ai connector";
     let mut names: IndexSet<String> = IndexSet::default();
     for file in files {
-        let state = match settings(file, Harness::Claude) {
+        let state = match crate::discovery::state(file) {
             Ok(state) => state,
             Err(e) => {
                 return Definition::Manual {
@@ -432,7 +432,7 @@ pub fn turned_off(profiles: &[Profile]) -> Vec<Definition> {
                 .any(|rule| *rule == format!("mcp__{name}") || *rule == format!("mcp__{name}__*"))
         };
         for file in state_files(&[profile]) {
-            let state = match settings(&file, Harness::Claude) {
+            let state = match crate::discovery::state(&file) {
                 Ok(state) => state,
                 Err(e) => {
                     unreadable(&file, e);

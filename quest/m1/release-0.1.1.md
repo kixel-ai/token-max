@@ -56,5 +56,4 @@ Steps:
 
 - [Release 0.1.0](/quest/m1/release-0.1.md) - finishes the 0.1.0 release wait first
 - [SSH via crabx](/quest/m1/ssh-crabx.md) - replaces unverified remote `curl` with `crabx` and hardens SSH
-- [Security hardening](/quest/m1/security-hardening.md) - fixes query-token leak, ReDoS, untrusted reads, git fsmonitor, and secret masking
 - [crabx tabs and retiring run scripts](/quest/m1/crabx.md) - updates `site/` tabs, retires `run.sh`/`run.ps1`, and adds the zero-network stub

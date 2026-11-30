@@ -112,7 +112,8 @@ uses of a Claude or ChatGPT plan's limits, and what Claude's usage credits bill 
 line notes where a provider documents that a plan counts something differently, such as fast
 mode. Which plan a profile is signed in to is never read; on a terminal, doctor asks how
 each Claude profile pays, to price its main-agent cache TTL against the one default that
-applies. Never retains or prints prompt, reply or component text. Color is automatic on
+applies. Never retains or prints prompt or reply text; of a tool or skill it keeps only the
+first sentence of the description it ships, which is configuration. Color is automatic on
 terminals; NO_COLOR disables it. Progress goes to stderr only on interactive terminals,
 never with redirected output.
 SIGINT/SIGTERM cancel with exit 2 and no success report; settings are written only after
@@ -3631,9 +3632,8 @@ mod tests {
             wrote: false,
         }];
         // Something already sits where the second file's new text is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
         std::fs::write(&blocker, "theirs").unwrap();
         let settling = Settle {
             listing: None,

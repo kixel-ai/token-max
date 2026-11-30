@@ -21,6 +21,25 @@ use crate::model::{
 };
 use crate::safe::{ScanError, identity, label};
 
+/// The environment variables discovery reads by name.
+pub(crate) const VARIABLES: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_HOME",
+    "OPENCODE_DB",
+    "T3CODE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "DISABLE_PROMPT_CACHING",
+    "FORCE_PROMPT_CACHING_5M",
+    "ENABLE_PROMPT_CACHING_1H",
+    "CLAUDE_CODE_PROMPT_CACHE_TTL",
+    "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+    "BASH_MAX_OUTPUT_LENGTH",
+    "MAX_MCP_OUTPUT_TOKENS",
+    crate::lsp::CACHE_DIR,
+];
+
 /// Where discovery looks; explicit roots limit the entire scan, otherwise host-local profiles are discovered.
 #[derive(Clone, Debug)]
 pub struct DiscoveryOptions {
@@ -55,13 +74,16 @@ pub struct DiscoveryOptions {
 }
 
 impl DiscoveryOptions {
-    /// This host's home directory, process environment and system settings files.
+    /// This host's home directory, system settings files, and the process environment's
+    /// variables that some reader reads, which [`Env`] alone keeps.
     pub fn host() -> Result<Self, ScanError> {
         let home =
             std::env::home_dir().ok_or_else(|| ScanError::new("cannot discover home directory"))?;
         Ok(Self {
             home: home.to_string_lossy().into_owned(),
             env: std::env::vars_os()
+                // Filtered before any value is copied, though `Env` would drop the rest.
+                .filter(|(k, _)| k.to_str().is_some_and(crate::controls::readable))
                 .map(|(k, v)| {
                     (
                         k.to_string_lossy().into_owned(),
@@ -173,7 +195,7 @@ impl DiscoveryOptions {
         }
         let paths = project_directories(cwd, &[".git".into()])?;
         let root = paths.last().map_or(cwd, String::as_str);
-        let state = settings(file, Harness::Claude)?;
+        let state = self::state(file)?;
         let mut found = vec![];
         for (project, entry) in members(state.get("projects")) {
             if project != cwd && project != root {
@@ -571,7 +593,17 @@ fn toml_json(value: toml::Value) -> Option<Value> {
 
 /// Read a settings file; a missing file is empty, anything unreadable or malformed fails.
 pub(crate) fn settings(file: &str, harness: Harness) -> Result<Map<String, Value>, ScanError> {
-    let bytes = match fs::read(file) {
+    read_settings(file, harness, crate::safe::MAX_CONFIG_BYTES)
+}
+
+/// Read a profile's Claude Code state file, its `claude_config`, as [`settings`] does but
+/// up to [`crate::safe::MAX_STATE_BYTES`].
+pub(crate) fn state(file: &str) -> Result<Map<String, Value>, ScanError> {
+    read_settings(file, Harness::Claude, crate::safe::MAX_STATE_BYTES)
+}
+
+fn read_settings(file: &str, harness: Harness, max: u64) -> Result<Map<String, Value>, ScanError> {
+    let bytes = match crate::safe::read_regular_capped(file, max) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
         Err(_) => return Err(error("cannot read settings", file, 1)),
@@ -980,8 +1012,8 @@ pub(crate) fn git_dir(root: &str) -> Result<Option<GitDir>, ScanError> {
     if !meta.is_file() {
         return Err(error("unsupported git directory pointer", &dotgit, 0));
     }
-    let text = fs::read_to_string(&dotgit)
-        .map_err(|_| error("cannot read git directory pointer", &dotgit, 0))?;
+    let text =
+        git_text(&dotgit).map_err(|_| error("cannot read git directory pointer", &dotgit, 0))?;
     let gitdir = text
         .trim()
         .strip_prefix("gitdir: ")
@@ -997,7 +1029,7 @@ pub(crate) fn git_dir(root: &str) -> Result<Option<GitDir>, ScanError> {
             0,
         ));
     }
-    let common = match fs::read_to_string(&common_file) {
+    let common = match git_text(&common_file) {
         Ok(text) => text,
         // A submodule's own directory, not a linked worktree.
         Err(e) if absent(e.kind()) => return own(gitdir.to_string_lossy().into_owned()),
@@ -1028,6 +1060,12 @@ pub(crate) fn git_dir(root: &str) -> Result<Option<GitDir>, ScanError> {
         common,
         linked: true,
     }))
+}
+
+/// One of Git's small pointer files as UTF-8 text, read as any untrusted config is.
+fn git_text(file: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    let bytes = crate::safe::read_regular_capped(file, crate::safe::MAX_CONFIG_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData.into())
 }
 
 /// The main checkout of a linked worktree, reading only Git's path metadata.
@@ -2908,7 +2946,7 @@ pub(crate) fn profile(
     // leaves the install unknown, as a missing one does, rather than failing the scan.
     let updater = claude_config
         .as_ref()
-        .and_then(|state| self::settings(state, Harness::Claude).ok())
+        .and_then(|state| self::state(state).ok())
         .and_then(|state| updater(&state));
     let mut profile = Profile {
         id: identity(key),
@@ -3646,6 +3684,27 @@ mod tests {
         }
         write(w.home.join(".claude.json"), "{");
         assert_eq!(updater(), None);
+    }
+
+    #[test]
+    fn only_a_state_file_read_as_one_gets_its_larger_budget() {
+        let w = Workspace::new();
+        // Named as Claude Code's state file but past a settings file's budget, as an
+        // `OPENCODE_CONFIG` could name it: the name alone buys no larger read.
+        let file = w.home.join("project").join(".claude.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(crate::safe::MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        let file = native_path(&file);
+        let message = |r: Result<Map<String, Value>, ScanError>| r.unwrap_err().message;
+        assert_eq!(
+            message(settings(&file, Harness::OpenCode)),
+            "cannot read settings"
+        );
+        // Read as a profile's state file it is read whole, and then fails as not JSON.
+        assert_eq!(message(state(&file)), "invalid settings file");
     }
 
     // Current environment overrides are scoped to the active config root.

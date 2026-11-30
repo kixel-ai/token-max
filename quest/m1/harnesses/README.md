@@ -5,9 +5,8 @@
 `token-max` (`doctor`, `sessions`, T3 Code instances, and `--ssh`) discovers,
 prices, and audits OpenCode and Antigravity alongside Claude Code and Codex,
 reporting API-equivalent spend and applicable measured setting recommendations.
-Once all child quests finish, update `README.md`, `AGENTS.md`, `docs/`, and
-[the recurring release check](/quest/m1/releases.md) so top-level framing and
-release tracking include both harnesses.
+Once all child quests finish, update `README.md`, `AGENTS.md` and `docs/` so
+the top-level framing includes both harnesses.
 
 ## Plan
 
@@ -60,7 +59,26 @@ which landed after this plan, stays Claude Code and Codex only in this epic.
 Its hotspot buckets rest on each harness's tool and cache records, which the
 child quests only start to read; extend it once both readers ship.
 
+Decided 2026-11-29 (maintainer, `/quest-plan` asking which Antigravity and
+Gemini settings token-max misses), after a survey of `agy changelog` through
+1.5.20:
+
+- Goal: ✅ full parity for agy: every Antigravity setting `doctor` can price
+  (the compaction threshold, and model and effort settings), the rule, skill,
+  plugin and agent sources token-max misses, `vibes` cards for Google's
+  guidance, and agy in the release check (rejected: measured lines and
+  sources only, with no cards; release tracking only; drop). Out of scope:
+  Gemini CLI (`gemini`, a separate harness, not installed here), the
+  Antigravity IDE and desktop app, and settings that change neither cost nor
+  capability (`showThinking`, `agentMode`, `trustedWorkspaces`, themes,
+  telemetry).
+- Release tracking: ✅ the release check reads OpenCode's and agy's releases
+  from 2026-11-29, without waiting for this epic, whose last OpenCode quest is
+  parked with no resume date (rejected: agy only).
+- The `vibes` boundary above is lifted for the cards that
+  [Antigravity vibes cards](/quest/m2/antigravity-vibes.md) plans.
+
 ## Related
 
-- [Check new Claude Code and Codex releases](/quest/m1/releases.md) - extend
-  the two-week release check to OpenCode and Antigravity once both ship
+- [Release check](/quest/m1/releases.md) - reads OpenCode's and agy's
+  releases for new settings

@@ -1,9 +1,10 @@
-# [M] Check new Claude Code and Codex releases for settings to measure or suggest
+# [M] Check new harness releases for settings to measure or suggest
 
 ## Goal
 
-Every two weeks, read the Claude Code and Codex release notes since the
-versions the last run checked, and open a PR that plans what they mean for
+Every two weeks, read the Claude Code, Codex, OpenCode and Antigravity CLI
+(`agy`) release notes since the versions the last run checked, and open a PR
+that plans what they mean for
 token-max: a quest for each new or changed setting `doctor` can measure, a
 `vibes` card quest for each worth suggesting that it can't, and an edit or
 fix quest for each existing check a release changes, such as a new default,
@@ -23,9 +24,13 @@ Each run:
 
 - Reads, from the last checked versions up: Claude Code's changelog
   ([anthropics/claude-code](https://github.com/anthropics/claude-code)
-  `CHANGELOG.md`) and settings and environment variable references, and
+  `CHANGELOG.md`) and settings and environment variable references;
   Codex's releases ([openai/codex](https://github.com/openai/codex)), config
-  reference and `codex features list`.
+  reference and `codex features list`; OpenCode's releases
+  ([anomalyco/opencode](https://github.com/anomalyco/opencode)) and
+  [config docs](https://opencode.ai/docs/config); and `agy changelog`,
+  which prints notes for releases newer than the installed `agy`, with
+  `agy --help`.
 - Sorts each change that touches cost or capability: measurable from
   transcripts goes to `doctor`, not measurable to `vibes`, and anything an
   existing check reads gets checked against that check. Skips what an earlier
@@ -56,6 +61,19 @@ for users with their own git workflow), spend caps (`workflowSizeGuideline:
 small`, Codex `goals.max_goal_token_budget`), telemetry opt-outs (privacy,
 not cost or capability), `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` tuning
 (decided 2026-11-17 in [m0](/quest/m0/README.md)).
+
+Baseline for OpenCode and agy, decided 2026-11-29 (maintainer,
+`/quest-plan` asking which Antigravity and Gemini settings token-max misses):
+✅ track both from now, without waiting for
+[the harness epic](/quest/m1/harnesses/README.md) to finish (rejected: agy
+only). OpenCode 2.4.1, the source
+[the OpenCode replays quest](/quest/m1/harnesses/opencode-replays.md) read;
+agy 1.5.20, whose changelog that plan surveyed into the Antigravity quests
+under the harness epic. Rejected then, so not to propose again unless
+changed: agy's `showThinking`, `agentMode`, `trustedWorkspaces`, themes and
+telemetry (not cost or capability); the Antigravity IDE and desktop app
+(`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
+card for agy, since Kixel has no agy pick yet.
 
 Check first: whether Codex's catalog still forces code mode, and whether
 code mode's `wait` polling

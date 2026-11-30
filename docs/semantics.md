@@ -1360,7 +1360,8 @@ Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
 cache is priced from the checkpoints the profile recorded. Every recorded
 first request after a checkpoint read its prefix uncached, so the first
 request after a modeled compaction does too. The longest gap after which a
-conversation's very next request, on the same model, provider and agent, read
+conversation's very next request, on the same model, provider and agent with no
+checkpoint between them or at either one's time, read
 that fresh prefix back from the cache bounds how long a recorded hit carries
 over to the shorter prefix: a later request within that gap of its
 conversation's previous one keeps its recorded hit, never reading more than

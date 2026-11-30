@@ -774,7 +774,15 @@ fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Opt
                 && p.model == s.p.model
                 && next.provider == s.request.provider
                 && next.agent == s.request.agent;
-            (same && p.usage.read? >= s.prefix).then(|| next.time - s.request.time)
+            // A checkpoint sharing either request's time may have run between them, since
+            // requests in one instant are ordered only by ID.
+            let checkpoint = requests.iter().any(|r| {
+                r.session == s.request.session
+                    && r.id != s.summary_request.id
+                    && (s.request.time..=next.time).contains(&r.time)
+                    && r.parts.iter().any(|p| p.kind == PartKind::Compaction)
+            });
+            (same && !checkpoint && p.usage.read? >= s.prefix).then(|| next.time - s.request.time)
         })
         .max()
 }

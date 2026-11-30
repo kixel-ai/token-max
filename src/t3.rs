@@ -408,30 +408,22 @@ fn launch_flags(args: &str) -> HashSet<String> {
 /// secret, sensitive or non-string value keeps its entry with no value, so the threshold it
 /// sets is unresolved rather than failing the scan.
 fn agy_environment(raw: &RawValue) -> Vec<Environment> {
-    #[derive(Deserialize)]
-    struct Entry<'a> {
-        name: String,
-        #[serde(borrow)]
-        value: Option<&'a RawValue>,
-        #[serde(default)]
-        sensitive: Value,
-        #[serde(borrow)]
-        secret: Option<&'a RawValue>,
-    }
-    let entries: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
+    let entries: Vec<Value> = serde_json::from_str(raw.get()).unwrap_or_default();
     entries
-        .into_iter()
-        .filter_map(|e| serde_json::from_str::<Entry>(e.get()).ok())
-        .filter(|e| e.name == crate::antigravity::OVERRIDE)
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|e| e.get("name").and_then(Value::as_str) == Some(crate::antigravity::OVERRIDE))
         .map(|e| {
-            let readable = e.sensitive == Value::Bool(false) || e.sensitive.is_null();
-            let readable = readable && e.secret.is_none();
+            // Only an omitted or false `sensitive`, with no `secret` at all, is readable.
+            let readable = matches!(e.get("sensitive"), None | Some(Value::Bool(false)))
+                && !e.contains_key("secret");
             Environment {
+                name: crate::antigravity::OVERRIDE.into(),
                 value: e
-                    .value
+                    .get("value")
+                    .and_then(Value::as_str)
                     .filter(|_| readable)
-                    .and_then(|v| serde_json::from_str(v.get()).ok()),
-                name: e.name,
+                    .map(String::from),
             }
         })
         .collect()
@@ -5364,6 +5356,8 @@ mod tests {
             json!({"name": key, "value": 700000}),
             json!({"name": key, "value": "300K", "sensitive": true}),
             json!({"name": key, "value": "300K", "sensitive": "yes"}),
+            json!({"name": key, "value": "300K", "sensitive": null}),
+            json!({"name": key, "value": "300K", "secret": null}),
             json!({"name": key, "secret": {"ref": "x"}}),
         ] {
             let instance =

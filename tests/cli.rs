@@ -1122,6 +1122,7 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
 fn closing_stdout_exits_cleanly_for_reports_and_machine_output() {
     let w = Workspace::new();
     w.fixture();
+    w.settings(r#"{"promptCacheTtl":"1h"}"#);
     let base = prices_args(&w);
     for name in ["doctor", "sessions"] {
         let mut args = vec![name];

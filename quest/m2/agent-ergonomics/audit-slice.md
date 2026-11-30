@@ -35,7 +35,7 @@ Implementation details:
   `allowed-tools: Bash(token-max skill audit) Bash(token-max audit) Bash(token-max audit *)`
   so the whole installed-`token-max` audit loop runs without per-read
   permission prompts. Keep `npx` entries out of `allowed-tools`, preserving
-  [skill re-review's](/quest/m1/rereview/skill.md) security fix (which drops
+  the skill re-review's security fix (which dropped
   `npx` from `allowed-tools` so a hostile checkout's `node_modules/.bin` or
   `.npmrc` cannot run unprompted).
 - Simplify `src/skill/audit.md` to instruct `token-max audit slice ...`
@@ -47,5 +47,4 @@ Implementation details:
 
 ## Required
 
-- [Skill re-review fixes](/quest/m1/rereview/skill.md) - edits `SKILL.md`, `audit.md`, and `src/skill.rs`
 - [SSH via crabx](/quest/m1/ssh-crabx.md) - settles SSH transport before adding remote slice support

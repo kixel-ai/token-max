@@ -239,10 +239,10 @@ checkout, and --all every session.
 
 cacheMisses lists requests that lost cache reuse against the one before them, by cause:
 tool_wait_ttl, a tool call outlasting the cache; idle_ttl, a gap outlasting it; control_change,
-a model, effort, speed, compaction or truncation change; or prefix_bust, a changed prefix
-within the cache's lifetime. toolOutputs lists tool results by tool and the ones later
-requests carried the most, with what carrying them cost. sessions lists the sessions that
-stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
+a model, effort, speed, compaction or truncation change; or prefix_bust, reuse lost within
+the cache's lifetime with none of those, from a changed prefix or an early eviction.
+toolOutputs lists tool results by tool and the ones later requests carried the most, with
+what carrying them cost. sessions lists the sessions that stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
 tool errors and repeated calls to one tool, each once with the lines of its first
 requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume.
 Each ranking keeps --limit entries.

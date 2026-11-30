@@ -1,6 +1,6 @@
 [package]
 name = "token-max"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Recommends cheaper agent settings from your Claude Code and Codex transcripts"
@@ -55,25 +55,14 @@ harness = false
 name = "upgrade_windows"
 harness = false
 
-# The profile cargo-dist builds release binaries with.
-[profile.dist]
-inherits = "release"
+# Release binaries, as crabx's pipeline and `cargo install` build them.
+[profile.release]
 lto = "thin"
 
 # `--ssh` hashes its own binary on every run, which an unoptimized sha2 makes the
 # slowest part of the test suite.
 [profile.dev.package.sha2]
 opt-level = 3
-
-# Where `cargo binstall` finds the archives cargo-dist attaches to each release.
-[package.metadata.binstall]
-pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ archive-suffix }"
-bin-dir = "{ name }-{ target }/{ bin }{ binary-ext }"
-pkg-fmt = "txz"
-
-[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
-pkg-fmt = "zip"
-bin-dir = "{ bin }{ binary-ext }"
 
 # A suppression says why it is needed, and `expect` fails once it no longer is.
 [lints.clippy]

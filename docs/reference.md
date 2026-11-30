@@ -22,9 +22,11 @@ with no success report.
 `curl -LsSf https://max.kixel.me/run.sh | sh` and, on Windows,
 `irm https://max.kixel.me/run.ps1 | iex` run `token-max doctor` from the
 latest release without installing it. Each downloads the release archive for
-this platform, refuses it unless it matches the release's `.sha256` file, and
-keeps the binary in `token-max/run` under `$XDG_CACHE_HOME` or `~/.cache`,
-beside the price cache. Later runs reuse it while it is still the latest
+this platform (on Linux, the statically linked musl one), unpacks the binary
+with `tar` (Windows' own `tar.exe` there), and keeps it in `token-max/run`
+under `$XDG_CACHE_HOME` or `~/.cache`, beside the price cache. Neither checks
+the release's attestation, which `crabx` does; both trust GitHub's HTTPS, as a
+piped install does. Later runs reuse it while it is still the latest
 release; a newer one is downloaded beside it, and deleting the directory
 reclaims the space. `run.sh` hands `doctor` the
 terminal from `/dev/tty`, since its stdin is the piped script, so the changes
@@ -32,7 +34,13 @@ are still offered. Options go after `sh -s --`, as in
 `curl -LsSf https://max.kixel.me/run.sh | sh -s -- --since 2026-11-01`, or
 in PowerShell,
 `& ([scriptblock]::Create((irm https://max.kixel.me/run.ps1))) --since 2026-11-01`.
-`install.sh` and `install.ps1` redirect to the release's own installers.
+`install.sh` and `install.ps1` run [crabx](https://crabx.kixel.me)'s installers
+for `token-max`: they install `crabx` and then `crabx install token-max`, which
+checks each release's attestation and puts a `token-max` launcher in
+`~/.local/bin` (or `CRABX_INSTALL_DIR`). crabx won't replace a `token-max`
+there that it didn't install, such as 0.0.1's installer put there; delete
+that one first. crabx installs only on glibc Linux, so on musl, such as
+Alpine, use `run.sh` or `cargo install`.
 
 ### Newer releases
 
@@ -48,9 +56,8 @@ build.
 
 When the latest release is newer than this build, a terminal run asks before
 its opening: `Upgrade to v0.0.2 and rerun?`. A yes downloads that release's
-archive for this platform, refuses it unless it matches the release's
-`.sha256` file, unpacks the binary with `tar` (Windows' own `tar.exe` there),
-and checks that it runs and reports that version. Only then does it rename
+archive for this platform, unpacks the binary with `tar` (Windows' own
+`tar.exe` there), and checks that it runs and reports that version. Only then does it rename
 the new binary over the running one, from the same directory, and run it with
 the same options. A failure before the rename leaves the old binary as it
 was, and this run goes on with it. A rerun that cannot start leaves the new
@@ -234,8 +241,8 @@ $1/mo fold into one line that `m` opens. `→` opens a row's proof: the words
 from the report line on what the setting does and what was measured, then what was replayed, such as both cache TTLs' cost over the
 window, cost per use against the budget, or every member's saving. A proof
 taller than the window scrolls with PgUp and PgDn. `s` splits a section into
-its members, each checked on its own. A section that turns off MCP servers
-shows a second box, unchecked, for removing their configuration entries and
+its members, each checked on its own. A section that turns off Claude Code or Codex MCP
+servers shows a second box, unchecked, for removing their configuration entries and
 blocking them by name, as the walk's follow-up question offers; `r` checks it.
 Every setting the report keeps follows under `ALREADY GOOD`, each with what it
 saves against its default when measured; kept features saving under $1/mo fold
@@ -287,7 +294,8 @@ to, not what the walk read at the start.
 
 ### Removing MCP servers
 
-Turning a never-used MCP server off leaves it configured. After a yes to
+Turning a never-used Claude Code or Codex MCP server off leaves it
+configured. After a yes to
 one, or to a group of them, the walk offers to remove each one's configuration
 too, in one question for the group and one for each server answered alone. It
 names the entry and file: a Claude Code user-scope `mcpServers.<name>` or a
@@ -477,7 +485,8 @@ agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
 sessions ran in, the skill's line offers no switch. An MCP server is turned off with `disabled: true` under
 `mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
 the shape its file declares it; a file may mix both, and `mcp.servers` wins a
-name both declare. A server a project the sessions ran in
+name both declare. That switch is the whole offer: the walk offers no removal or
+`deniedMcpServers` entry after it. A server a project the sessions ran in
 declares, which replaces the global declaration there, gets a line with no
 switch, and so do OpenCode's built-in Code Mode namespaces, `browser` and
 `opencode`. A project whose settings cannot be read leaves every OpenCode
@@ -1739,23 +1748,30 @@ earlier questions are asked stops the run before the next question.
 Each run first asks the destination its OS and architecture, over the
 connection that then runs the audit:
 
-- **On this host's platform**, it runs a copy of this exact binary. Without
-  one, token-max copies itself there over SSH, checked by its SHA-256. An
-  installed token-max is not used, since every build after a release reports
-  that release's version.
+- **On this host's platform**, it prefers a copy of this exact binary.
+  Linux can reuse this version's cached static musl release if the copy
+  is absent or fails to start and the release's analyzer fingerprint matches.
+  Without a usable cached binary, token-max copies itself there over SSH and
+  checks its SHA-256, or skips the upload if a cached copy already failed to
+  start. If the copy fails to run on Linux, for example because the
+  destination has an older glibc or uses musl, the destination downloads
+  this version's static musl release and checks its analyzer fingerprint
+  before using it. If the release is unavailable or incompatible, the error
+  names the static target to run on this host.
 - **On another platform**, a binary there runs only when it is this build,
   which `token-max --ssh-build` tells by a fingerprint of the analyzer: every
   source file, the manifest and `Cargo.lock`, the same for a crates.io build
   and a checkout of one commit, and not the version, which every build after a
   release shares. It asks this version's cached release, then each installed
-  `token-max` on the non-interactive `PATH`, in the release installers'
-  directory (the first of `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and
-  `~/.local/bin`), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
+  `token-max` on the non-interactive `PATH`, in `$CRABX_INSTALL_DIR` if set
+  in that shell, in `$XDG_BIN_HOME`,
+  `$XDG_DATA_HOME/../bin` and `~/.local/bin` (where crabx's installers and
+  0.0.1's put it), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
   the first that matches. One that answers another fingerprint or none, such
   as a release before `--ssh-build`, is skipped. With no match and no release
-  cached there, the destination downloads this version's release from GitHub,
-  checked against its published checksum, which needs `curl`, `tar` and `xz`
-  there, and runs it if it is this build. Otherwise the run fails naming each
+  cached there, the destination downloads this version's release from GitHub
+  and runs it if it is this build.
+  Otherwise the run fails naming each
   binary it skipped and the build each reported, with the command that
   installs this build there: `cargo install --locked --git ... --rev <commit>`,
   pinned to the commit this build was made from. A build cannot know whether
@@ -1763,12 +1779,13 @@ connection that then runs the audit:
   and run `cargo install --locked --path .` from its root. A build from a
   modified tree, or without git, has no commit to name and says so.
 
+Release downloads require `curl` and `tar` with gzip support on the destination.
+
 Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
 `$XDG_CACHE_HOME`): a copy named by its digest, a release by version and
 target. Later runs reuse them, and each new one replaces the binaries cached
 there before it. Either step checks that the binary runs there before caching
-it. A copy linked against this host's libraries fails with a statically
-linked build to run here instead, such as the release installers'.
+it.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

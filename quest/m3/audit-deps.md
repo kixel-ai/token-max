@@ -9,8 +9,8 @@ Run the `deps` audit: `quest audit deps` prints what it checks, what each findin
 Baseline: the m2 run covered releases through 2026-11-27.
 
 Scope: the crates in `Cargo.toml`, the GitHub Actions pinned in
-`.github/workflows`, cargo-dist's version in
-`dist-workspace.toml` and `.github/workflows/release.yml`, the Rust toolchain
+`.github/workflows`, crabx's pipeline pin (a `pipeline-v` release's commit) in
+`binaries.yml` and `release.yml`'s `check` job, the Rust toolchain
 the Nix dev shell provides, and `site/wrangler.jsonc`'s compatibility date.
 The flake's nixpkgs, flake-utils and quest inputs are commit pins, so they are
 skipped. There is no vendored code or fork. The site serves static assets with

@@ -75,8 +75,8 @@ Usage: token-max doctor [options]
   -h, --help              Show this help
 
 Unless --offline, it first asks GitHub for the latest token-max release. When that is
-newer, a terminal run offers to put it in place of this binary, checked against its
-published checksum, and rerun with the same options; a binary Cargo or Nix installed
+newer, a terminal run offers to put it in place of this binary, once it runs here as
+that version, and rerun with the same options; a binary Cargo, Nix or crabx installed
 gets that tool's command instead. Without a terminal, or if the check cannot run, it
 says so on stderr and goes on with this build.
 

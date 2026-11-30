@@ -4,9 +4,10 @@
 #   curl -LsSf https://max.kixel.me/run.sh | sh
 #   curl -LsSf https://max.kixel.me/run.sh | sh -s -- --since 2026-11-01
 #
-# The binary is checked against its release checksum, cached under
-# ${XDG_CACHE_HOME:-~/.cache}/token-max/run, and reused while it is the latest. Each
-# release's binary stays there until deleted, so no run removes one another is about to start.
+# The binary is cached under ${XDG_CACHE_HOME:-~/.cache}/token-max/run and reused while it
+# is the latest. Each release's binary stays there until deleted, so no run removes one
+# another is about to start. crabx (https://crabx.kixel.me) checks a release's attestation
+# instead; this script trusts GitHub's HTTPS, as a curl-to-sh install does.
 # TOKEN_MAX_RELEASES points at another copy of the releases, for tests.
 
 # Everything is in a function, so a truncated download runs nothing.
@@ -17,14 +18,6 @@ main() {
 	for tool in curl tar uname mktemp; do
 		command -v "$tool" >/dev/null || fail "$tool is required"
 	done
-	if command -v sha256sum >/dev/null; then
-		sha256() { sha256sum "$1"; }
-	elif command -v shasum >/dev/null; then
-		sha256() { shasum -a 256 "$1"; }
-	else
-		fail "sha256sum or shasum is required to verify the download"
-	fi
-
 	case "$(uname -s)" in
 	Linux) os=unknown-linux-musl ;;
 	Darwin) os=apple-darwin ;;
@@ -57,22 +50,15 @@ main() {
 		# Beside the cache, so the final move is an atomic rename.
 		tmp=$(mktemp -d "$cache/.download.XXXXXX")
 		trap 'rm -rf "$tmp"' EXIT
-		archive=token-max-$target.tar.xz
+		# crabx's pipeline names each archive and the directory in it this way.
+		folder=token-max-$target-$tag
+		archive=$folder.tgz
 		echo "token-max: downloading $tag for $target" >&2
 		curl -LsSf -o "$tmp/$archive" "$releases/download/$tag/$archive" ||
 			fail "could not download $archive"
-		curl -LsSf -o "$tmp/$archive.sha256" "$releases/download/$tag/$archive.sha256" ||
-			fail "could not download $archive.sha256"
-		read -r expected _ <"$tmp/$archive.sha256" || true
-		case "$expected" in
-		*[!0-9a-f]* | "") fail "$archive.sha256 holds no SHA-256" ;;
-		esac
-		[ ${#expected} -eq 64 ] || fail "$archive.sha256 holds no SHA-256"
-		actual=$(sha256 "$tmp/$archive")
-		actual=${actual%% *}
-		[ "$actual" = "$expected" ] || fail "$archive does not match its checksum; nothing was run"
-		tar -xf "$tmp/$archive" -C "$tmp"
-		mv -f "$tmp/token-max-$target/token-max" "$bin"
+		tar -xzf "$tmp/$archive" -C "$tmp" "$folder/token-max" ||
+			fail "could not unpack $archive; nothing was run"
+		mv -f "$tmp/$folder/token-max" "$bin"
 		rm -rf "$tmp"
 		trap - EXIT
 	fi

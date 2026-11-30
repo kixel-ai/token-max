@@ -421,11 +421,19 @@ impl Entry {
     }
 }
 
+/// An entry's name and its uncompressed contents, for the writer thread.
+type Write = (String, Vec<u8>);
+
 /// The scan cache's directory, and the entries one scan used.
 pub(crate) struct Cache {
     dir: std::path::PathBuf,
     /// Entries this scan used or wrote, which collecting keeps.
     used: crate::collections::HashSet<String>,
+    /// Compresses and writes entries off the scan's thread, a few behind it at most.
+    writer: Option<(
+        std::sync::mpsc::SyncSender<Write>,
+        std::thread::JoinHandle<()>,
+    )>,
 }
 
 impl Cache {
@@ -433,6 +441,7 @@ impl Cache {
         Self {
             dir,
             used: Default::default(),
+            writer: None,
         }
     }
 
@@ -462,8 +471,7 @@ impl Cache {
         })
     }
 
-    /// Store what reading the transcript under `key` derived, replacing its entry whole so
-    /// no reader sees part of it. A failure leaves the transcript to be read next time.
+    /// Store what reading the transcript under `key` derived; [`write`] replaces its entry.
     pub(crate) fn store(
         &mut self,
         key: &Key,
@@ -478,30 +486,26 @@ impl Cache {
             .and_then(|bytes| postcard::to_extend(lookups, bytes));
         let Ok(mut body) = body else { return };
         body.extend_from_slice(&effects.finish());
-        let Ok(compressed) = zstd::bulk::compress(&body, LEVEL) else {
-            return;
-        };
-        let mut bytes = MAGIC.to_vec();
-        bytes.extend_from_slice(&compressed);
-        let sum = checksum(&bytes);
-        bytes.extend_from_slice(&sum.to_le_bytes());
-        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = self
-            .dir
-            .join(format!("{name}.{}.{n}.tmp", std::process::id()));
-        let written = private_dir(&self.dir)
-            .and_then(|()| private_file(&temporary))
-            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
-            .and_then(|()| std::fs::rename(&temporary, self.dir.join(&name)));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
+        let (sender, _) = self.writer.get_or_insert_with(|| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel::<Write>(16);
+            let dir = self.dir.clone();
+            let writing = std::thread::spawn(move || {
+                for (name, body) in receiver {
+                    write(&dir, &name, &body);
+                }
+            });
+            (sender, writing)
+        });
+        let _ = sender.send((name, body));
     }
 
-    /// Remove every entry this scan neither used nor wrote, such as a deleted transcript's,
-    /// and any write an interrupted scan left.
-    pub(crate) fn collect(&self) {
+    /// Finish writing, then remove every entry this scan neither used nor wrote, such as a
+    /// deleted transcript's, and any write an interrupted scan left.
+    pub(crate) fn collect(mut self) {
+        if let Some((sender, writing)) = self.writer.take() {
+            drop(sender);
+            let _ = writing.join();
+        }
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -525,6 +529,28 @@ pub(crate) fn contents(entry: &[u8]) -> Vec<u8> {
 thread_local! {
     /// Transcripts this thread's scans read from the cache.
     pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Write the entry `name` holding `body`, replacing any entry of that name whole so no
+/// reader sees part of it. A failure leaves the transcript to be read next time.
+fn write(dir: &std::path::Path, name: &str, body: &[u8]) {
+    let Ok(compressed) = zstd::bulk::compress(body, LEVEL) else {
+        return;
+    };
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&compressed);
+    let sum = checksum(&bytes);
+    bytes.extend_from_slice(&sum.to_le_bytes());
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
+    let written = private_dir(dir)
+        .and_then(|()| private_file(&temporary))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
 }
 
 /// Create `dir` readable only by this user, as the transcripts an entry derives from are.

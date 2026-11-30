@@ -2792,7 +2792,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             reading.read.store(finished, Ordering::Relaxed);
         }
     }
-    if let Some(cache) = &cache {
+    if let Some(cache) = cache {
         cache.collect();
     }
     // The transcript audit, the only replay-reach scan, covers Claude Code and Codex alone.

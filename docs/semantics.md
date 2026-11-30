@@ -78,8 +78,7 @@ an empty list is a valid older client shape, not zero spend. When nonempty
 iterations exist, pricing uses that list alone, with
 each iteration's model. Advisor service tier is independent; an omitted tier is
 standard unless an executor iteration on the request (its message iterations, or
-its compaction ones when it has none) records another tier, or the request
-records none at all and is not priced as Anthropic's API, as
+its compaction ones when it has none) records another tier, or one records none and the request is not priced as Anthropic's API, as
 [Advisor model](#advisor-model) explains. Unsupported iteration kinds stay unpriced. These semantics come from
 [threshold compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)
 and [advisor billing](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool),
@@ -151,7 +150,19 @@ fee. Code-execution charges remain unknown without runtime, tool version, and
 free-allowance evidence. Client-side calls add no separate server-tool charge.
 These rules and Haiku 5.5's 100,000-input threshold are from
 [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked
-2026-11-07. A missing service tier is not silently assigned a price.
+2026-11-07. A Claude message or compaction iteration that records no service
+tier, as through some gateways, is priced at standard, with that assumption on
+its line, only when its request is priced as Anthropic's API (a custom
+`ANTHROPIC_BASE_URL` included) and no iteration of it records another tier;
+otherwise it stays unpriced, never silently assigned a price. A compaction
+boundary with no linked summary takes the tier of the reply before it, from any
+iteration that records one when the reply's usage records none at the top level,
+Priority before standard, or from an earlier snapshot of the same reply when a
+later one records none. The keepalive card, its idle-compaction alternative
+included, the auto-compact window card, and
+`vibes`' window cap, state the assumption when a charge they replay is priced at
+standard this way, and compaction calibration keeps a summary priced so apart
+from one that records no tier and stays unpriced.
 
 The Claude TTL check independently replays main and outside-main requests at 5m
 and 1h. In 5-to-60-minute gaps, a 1h prefix would need rewriting at 5m; a 5m rewrite
@@ -1929,15 +1940,16 @@ such line, then to the lines below. A request counts when it recorded an `adviso
 each iteration is a call, and only those iterations are priced, at the model
 the iteration names (one that names none stays unknown, never the
 executor's). An iteration records no service tier, so it takes its
-executor's: standard when every tier recorded by an executor iteration of its
-request is (its message iterations, or its compaction ones only when it has
+executor's: standard when every executor iteration of its request records
+standard (its message iterations, or its compaction ones only when it has
 none, as in a summary request), since Priority Tier is committed per model, and
-unknown when one is another tier. When no executor iteration records a tier, such
+unknown when one is another tier. When an executor iteration records no tier, such
 as in a reply through a gateway that strips it, the call is standard only on a
 request priced as Anthropic's API (a custom `ANTHROPIC_BASE_URL` included, whose
-upstream the record does not name) that has an executor iteration and whose other
+upstream the record does not name) that has an executor iteration and whose
 iterations, a compaction one included, show no other tier; on another provider, or
-with no executor iteration, it is unknown. Unpriced requests are
+with no executor iteration, it is unknown. Its executor iterations follow the
+same rule, as [Replay semantics](#replay-semantics) states for Claude pricing. Unpriced requests are
 extrapolated from the priced ones, never below what each is known to cost.
 A T3 instance's requests count on the first line whose `advisorModel` its
 settings file owns, since its threads read that file; a line whose owner is

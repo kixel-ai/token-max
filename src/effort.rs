@@ -47,18 +47,20 @@ const PICKS: [(Harness, Pair, &[Pair]); 2] = [
 ];
 
 /// Kixel's pick of a main-session default for `harness`, and the other defaults
-/// they accept.
-pub fn pick(harness: Harness) -> (Pair, &'static [Pair]) {
-    let (_, pick, accepted) = PICKS
+/// they accept; None for a harness Kixel has picked none for, such as Antigravity.
+pub fn pick(harness: Harness) -> Option<(Pair, &'static [Pair])> {
+    PICKS
         .iter()
         .find(|(h, _, _)| *h == harness)
-        .expect("every harness has a pick");
-    (*pick, accepted)
+        .map(|(_, pick, accepted)| (*pick, *accepted))
 }
 
-/// Whether a resolved default is Kixel's pick for `harness` or one Kixel accepts.
+/// Whether a resolved default is Kixel's pick for `harness` or one Kixel accepts; false
+/// where Kixel has picked none.
 pub fn accepted(control: &EffortControl, harness: Harness) -> bool {
-    let (pick, others) = pick(harness);
+    let Some((pick, others)) = pick(harness) else {
+        return false;
+    };
     let current = (control.model.as_deref(), control.effective.as_deref());
     std::iter::once(&pick)
         .chain(others)
@@ -260,7 +262,7 @@ pub fn claude_effort(
         named,
         model_owner.clone(),
     )?;
-    let (pick, _) = pick(Harness::Claude);
+    let (pick, _) = pick(Harness::Claude).expect("Kixel picks a Claude default");
     if control.unresolved.is_none() && control.model.as_deref() != Some(pick.0) {
         // A setting only the pick reads, such as an invalid level in its own `modelSettings`
         // row, leaves the pick unresolved: the current default reads none of it.
@@ -542,7 +544,7 @@ pub fn codex_effort(
         None => (recorded.map(String::from), RECORDED.to_string()),
     };
     let mut control = codex_on(scopes, user_file, catalog, model, model_owner.clone())?;
-    let (pick, _) = pick(Harness::Codex);
+    let (pick, _) = pick(Harness::Codex).expect("Kixel picks a Codex default");
     if control.unresolved.is_none() && control.model.as_deref() != Some(pick.0) {
         let picked = codex_on(scopes, user_file, catalog, Some(pick.0.into()), model_owner)?;
         control.picked = Some(Box::new(picked));
@@ -679,9 +681,18 @@ fn check(
     } else {
         Action::Keep
     };
+    let session = match profile.harness {
+        // Antigravity's `/effort` saves the default; only `--effort` is the session's own.
+        Harness::Antigravity => {
+            "a model or effort picked for a session with --model or --effort outranks the saved default; the recorded efforts show what ran"
+        }
+        _ => {
+            "a level picked in a session, such as with /effort or --effort, outranks the saved default and is not recorded; the recorded efforts show what ran"
+        }
+    };
     let mut uncertainty = vec![
         "a different effort changes the output tokens, so its cost is not repriced".to_string(),
-        "a level picked in a session, such as with /effort or --effort, outranks the saved default and is not recorded; the recorded efforts show what ran".to_string(),
+        session.to_string(),
     ];
     if let Some(why) = &control.unresolved {
         uncertainty.push(why.clone());
@@ -719,7 +730,10 @@ fn check(
                 "the current default is applied to the whole window; a level picked in a session is shown only by the recorded efforts".into(),
             ],
             uncertainty,
-            sources: SOURCES.map(String::from).into(),
+            sources: match profile.harness {
+                Harness::Antigravity => crate::antigravity::EFFORT_SOURCES.map(String::from).into(),
+                _ => SOURCES.map(String::from).into(),
+            },
             upgrade: None,
         },
         harness: profile.harness,

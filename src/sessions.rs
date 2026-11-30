@@ -1047,8 +1047,8 @@ mod tests {
         );
     }
 
-    /// A reply from a gateway that records no service tier anywhere still bills its advisor,
-    /// at the advisor model's standard rates on Anthropic's API.
+    /// A reply from a gateway that records no service tier anywhere still bills its executor and
+    /// its advisor, at each model's standard rates on Anthropic's API.
     #[test]
     fn an_advisor_is_priced_when_the_reply_records_no_service_tier() {
         let w = Workspace::new();
@@ -1088,6 +1088,13 @@ mod tests {
             .find(|m| m.model.as_deref() == Some("claude-haiku-5-5"))
             .unwrap();
         assert!(advisor.cost_usd > Usd::default(), "{advisor:?}");
+        // So does its executor, at the executor model's standard rates.
+        let executor = sessions[0]
+            .models
+            .iter()
+            .find(|m| m.model.as_deref() != Some("claude-haiku-5-5"))
+            .unwrap();
+        assert!(executor.cost_usd > Usd::default(), "{executor:?}");
     }
 
     #[test]

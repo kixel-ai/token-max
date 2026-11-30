@@ -638,11 +638,16 @@ fn read_settings(file: &str, harness: Harness, max: u64) -> Result<Map<String, V
     };
     // Node decodes UTF-8 lossily before parsing.
     let text = String::from_utf8_lossy(&bytes);
+    // Antigravity reads a file saved with a byte order mark.
+    let text = match harness {
+        Harness::Antigravity => text.trim_start_matches('\u{feff}'),
+        _ => &text,
+    };
     let value = match harness {
-        Harness::Claude => serde_json::from_str::<Value>(&text).ok(),
-        Harness::Codex => parse_toml(&text),
-        Harness::OpenCode => crate::opencode::parse_config(&text),
-        Harness::Antigravity => serde_json::from_str::<Value>(&text).ok(),
+        Harness::Claude => serde_json::from_str::<Value>(text).ok(),
+        Harness::Codex => parse_toml(text),
+        Harness::OpenCode => crate::opencode::parse_config(text),
+        Harness::Antigravity => serde_json::from_str::<Value>(text).ok(),
     };
     match value {
         Some(Value::Object(map)) => Ok(map),
@@ -3311,12 +3316,17 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 &key,
                 &crate::opencode::Inline::SHELL,
             )?,
-            Harness::Antigravity => crate::antigravity::profile(
-                canonical,
-                root.path.clone(),
-                &key,
-                crate::antigravity::Override::shell(shell),
-            )?,
+            Harness::Antigravity => {
+                let mut profile = crate::antigravity::profile(
+                    canonical,
+                    root.path.clone(),
+                    &key,
+                    crate::antigravity::Override::shell(shell),
+                )?;
+                let settings = options.settings(&profile.settings_file, Harness::Antigravity);
+                profile.effort = Some(crate::antigravity::effort(settings, &profile.settings_file));
+                profile
+            }
         };
         profiles.insert(key, profile);
     }

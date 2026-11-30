@@ -78,8 +78,7 @@ an empty list is a valid older client shape, not zero spend. When nonempty
 iterations exist, pricing uses that list alone, with
 each iteration's model. Advisor service tier is independent; an omitted tier is
 standard unless an executor iteration on the request (its message iterations, or
-its compaction ones when it has none) records another tier, or the request
-records none at all and is not priced as Anthropic's API, as
+its compaction ones when it has none) records another tier, or one records none and the request is not priced as Anthropic's API, as
 [Advisor model](#advisor-model) explains. Unsupported iteration kinds stay unpriced. These semantics come from
 [threshold compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)
 and [advisor billing](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool),
@@ -151,7 +150,19 @@ fee. Code-execution charges remain unknown without runtime, tool version, and
 free-allowance evidence. Client-side calls add no separate server-tool charge.
 These rules and Haiku 5.5's 100,000-input threshold are from
 [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked
-2026-11-07. A missing service tier is not silently assigned a price.
+2026-11-07. A Claude message or compaction iteration that records no service
+tier, as through some gateways, is priced at standard, with that assumption on
+its line, only when its request is priced as Anthropic's API (a custom
+`ANTHROPIC_BASE_URL` included) and no iteration of it records another tier;
+otherwise it stays unpriced, never silently assigned a price. A compaction
+boundary with no linked summary takes the tier of the reply before it, from any
+iteration that records one when the reply's usage records none at the top level,
+Priority before standard, or from an earlier snapshot of the same reply when a
+later one records none. The keepalive card, its idle-compaction alternative
+included, the auto-compact window card, and
+`vibes`' window cap, state the assumption when a charge they replay is priced at
+standard this way, and compaction calibration keeps a summary priced so apart
+from one that records no tier and stays unpriced.
 
 The Claude TTL check independently replays main and outside-main requests at 5m
 and 1h. In 5-to-60-minute gaps, a 1h prefix would need rewriting at 5m; a 5m rewrite
@@ -386,9 +397,14 @@ checked 2026-11-07.
 
 Candidate windows use catalog tier boundaries, the current explicit limit,
 and cohort median resumed-prefix sizes plus ordinary input, within provider bounds.
-Claude also includes its documented 100k minimum. Candidate count follows
-pricing/cohort metadata rather than the number of distinct input counts. This finite empirical search does not claim the optimum over every
-integer threshold. It evaluates only earlier compactions; lost historical context
+Claude also includes its documented 100k minimum. If every recorded
+provider/model on the line has a catalog price without a context tier, the
+replay also tries the quarter, midpoint and three-quarter points of the range
+of recorded conversation input sizes in the comparison period. The range uses
+inputs above the largest resumed-prefix candidate below the current threshold,
+and below the current threshold, within provider bounds. The range needs at
+least two distinct sizes, and equal windows are deduplicated. This finite search
+samples integer thresholds. It evaluates only earlier compactions; lost historical context
 cannot be reconstructed to price larger windows. Every observed compaction remains
 once, whether linked usage or an unmatched proxy, including when an earlier pass
 might replace it. Those replacement effects are not claimed as observed savings.
@@ -1320,9 +1336,10 @@ lifetime Antigravity asks for is not recorded, so this is an upper bound only
 for the 5-minute cache, since some input may never be written; a 1-hour write
 would cost 2 times input instead of 1.25. The request names that assumption.
 Antigravity's subagent cheapest-model comparison uses the `google` catalog's
-cheapest model, since `google-vertex` lists models Antigravity can't run, and
-prices a Claude or GPT-OSS request's recorded tokens there as Gemini's, its
-uncached input as ordinary input.
+cheapest model Antigravity offers (see [Subagent models](#subagent-models)),
+since both catalogs list models Antigravity can't run, and prices a Claude or
+GPT-OSS request's recorded tokens there as Gemini's, its uncached input as
+ordinary input.
 
 A step that records no model is priced at the conversation's model only when
 that model is a Gemini one, it read the conversation's cache, and every
@@ -1752,9 +1769,33 @@ any `.codex/config.toml` above the directory that does, makes the line
 unknown, since history does not record which applied. T3 picks the model and effort for each thread, so its lines are
 unknown.
 
+Antigravity saves one default for both, `model` in the CLI's `settings.json`,
+which `/model` and `/effort` write as the model's label, such as
+`Gemini 4 Neon (High)`; a session's `--model` and `--effort` are not saved
+([CLI reference](https://antigravity.google/docs/cli/reference) and
+[`/effort`](https://antigravity.google/docs/cli/commands/effort), checked
+2026-11-30). The label's parenthesized effort is split off, and a slug such as
+`gemini-4-neon-high`, which `--model` also takes, is split as a recorded one
+is. A label with no effort, such as `Gemini 3.8 Flash`, runs at the server's
+default for that model, and with no saved `model` Antigravity runs the default
+model and effort the account's plan gives; neither is in any local file, so
+those lines are unknown. A Gemini label Antigravity offers is named by its
+catalog ID, `gemini-4-neon`, as the recorded pairs are. An Orchestrator model,
+such as `Orchestrator (Neon)`, plans and executes on two models whose efforts
+`orchestrator` in the same file sets; both default to `high` from agy 1.5.15,
+so the line names `orchestrator` and runs at `high` until it is set, when the
+newest run the root's logs show is 1.5.15 or later, and is unknown otherwise or
+once `orchestrator` is set, since Antigravity doesn't document its keys. A
+`settings.json` saved with a byte order mark is read, as agy reads it; one that
+doesn't parse, or a `model` that isn't a string, leaves only this line
+unknown. Kixel picks no Antigravity default, so these lines get no
+`Main-session default` card.
+
 The recorded pairs come from main-session requests in the window: Claude's
-per-record `effort` or its request's `output_config.effort`, and Codex's turn
-context, priced like any request.
+per-record `effort` or its request's `output_config.effort`, Codex's turn
+context, and the effort Antigravity's recorded model ends in, priced like any
+request. An Orchestrator conversation's pairs show both its planner's and its
+executor's requests.
 
 ## Subagent models
 
@@ -1831,11 +1872,33 @@ a setting changed or a Codex `spawn_agent` call asked for another model.
 Agent files are read for their frontmatter `name`, `model` and `effort` only,
 as YAML scalars without trailing comments.
 
+An Antigravity subagent is named by its conversation's `agent_name` in
+`conversation_summaries.db`. A custom agent's file, wherever the scan finds
+Antigravity's customization roots (see
+[Antigravity](reference.md#antigravity)), names its model with a frontmatter
+`model:` tier, `flash` or `pro`, or `inherit`, the default, which runs on the
+parent's model ([subagent docs](https://antigravity.google/docs/subagents),
+checked 2026-11-30). A tier's model follows Antigravity's catalog, so a run is
+credited to its file's tier without checking the recorded model; an inherited
+one must match the parent's, and any other value leaves the run unknown. A
+workspace's agent files apply only to conversations in that workspace, ahead
+of those every conversation finds. The built-in `pro` and `flash` run their own tier
+and `self` clones the agent that started it; Antigravity documents no setting
+that changes a built-in's model, nor the models of `research`, `browser` and
+`image-generator`, whose runs are unknown. A run is unknown, too, when the
+agent files of its name that apply to it disagree, since Antigravity doesn't
+document which wins, or when one changed after it started. Agent files take no effort, and
+Antigravity has no default subagent effort setting, so no `Subagent default`
+card is shown.
+
 The cheapest current model is, among the provider's catalog models that are not
 deprecated, call tools and reply in text, the newest of each family with the
 lowest output then input rate: the newest Haiku for Anthropic, the cheapest
 current GPT for OpenAI (`Catalog::cheapest` in `src/prices.rs`, which also needs
-known input, output and cache-read rates). The reprice swaps only the model on each recorded part,
+known input, output and cache-read rates). For Antigravity only the Gemini
+models its [model docs](https://antigravity.google/docs/models) list, checked
+2026-11-30 (`OFFERED` in `src/antigravity.rs`), compete, which makes it
+Gemini 3.8 Flash. The reprice swaps only the model on each recorded part,
 keeping its tokens, cache categories, speed and geography, so it assumes the
 same turns. A type already on that model is not repriced. A lower effort changes
 the output tokens, so its cost is not measured.
@@ -1924,15 +1987,16 @@ such line, then to the lines below. A request counts when it recorded an `adviso
 each iteration is a call, and only those iterations are priced, at the model
 the iteration names (one that names none stays unknown, never the
 executor's). An iteration records no service tier, so it takes its
-executor's: standard when every tier recorded by an executor iteration of its
-request is (its message iterations, or its compaction ones only when it has
+executor's: standard when every executor iteration of its request records
+standard (its message iterations, or its compaction ones only when it has
 none, as in a summary request), since Priority Tier is committed per model, and
-unknown when one is another tier. When no executor iteration records a tier, such
+unknown when one is another tier. When an executor iteration records no tier, such
 as in a reply through a gateway that strips it, the call is standard only on a
 request priced as Anthropic's API (a custom `ANTHROPIC_BASE_URL` included, whose
-upstream the record does not name) that has an executor iteration and whose other
+upstream the record does not name) that has an executor iteration and whose
 iterations, a compaction one included, show no other tier; on another provider, or
-with no executor iteration, it is unknown. Unpriced requests are
+with no executor iteration, it is unknown. Its executor iterations follow the
+same rule, as [Replay semantics](#replay-semantics) states for Claude pricing. Unpriced requests are
 extrapolated from the priced ones, never below what each is known to cost.
 A T3 instance's requests count on the first line whose `advisorModel` its
 settings file owns, since its threads read that file; a line whose owner is

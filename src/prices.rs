@@ -33,6 +33,29 @@ pub const PRICE_SOURCES: [&str; 7] = [
 /// Why a conditional tier estimate cannot decide a cost comparison.
 pub const TIER_SENSITIVITY: &str = "effective service tier is absent or conflicting; project defaults and served tiers can differ from requests; tier sensitivity has no verified bounds, so affected cost-based recommendations are withheld";
 
+/// Why a tierless Claude message or compaction iteration is priced at standard.
+pub(crate) const STANDARD_ITERATION: &str = "this iteration records no service tier; priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier";
+/// Why an advisor call is priced at standard when no executor iteration records a tier.
+const STANDARD_ADVISOR_UNRECORDED: &str = "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change";
+/// Why an advisor call is priced at its executors' recorded standard tier.
+const STANDARD_ADVISOR: &str = "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change";
+
+/// What a card says when some charge it replays records no service tier and is priced at
+/// standard.
+pub const STANDARD_ASSUMED: &str = "some Claude charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier";
+
+/// Whether `cost` prices a Claude charge that records no service tier at standard.
+pub fn standard_assumed(cost: &Cost) -> bool {
+    cost.assumptions.iter().any(|s| {
+        [
+            STANDARD_ITERATION,
+            STANDARD_ADVISOR_UNRECORDED,
+            STANDARD_ADVISOR,
+        ]
+        .contains(&s.as_str())
+    })
+}
+
 /// Why a cost comparison priced at an assumed tier still decides: every priced session moved
 /// the same way.
 pub const TIER_SIGNS: &str = "effective service tier is absent or conflicting, so dollars are priced at an assumed tier; each session's saving at an assumed tier, apart wherever one tier would scale its charges differently, such as on another model or assumed tier, and the saving at recorded tiers, went the same way, and a service tier multiplies all of a request's token rates by one positive factor, so no tier could reverse the verdict, assuming one tier bills every request of a session in both replays";
@@ -131,6 +154,40 @@ fn executor_tiers(r: &Request) -> impl Iterator<Item = Option<&str>> {
         .map(|e| e.tier.as_deref().map(tier_name))
 }
 
+/// Whether `r` is priced as Anthropic's API and every tier its parts record is standard.
+fn standard_request(r: &Request) -> bool {
+    r.provider.as_deref() == Some("anthropic")
+        && r.parts
+            .iter()
+            .filter_map(|e| e.tier.as_deref().map(tier_name))
+            .all(|t| t == "default")
+}
+
+/// Whether `p` records no service tier yet prices at an assumed one: a Codex scenario tier, or
+/// standard for a Claude part on a request that shows no other tier.
+pub(crate) fn assumed_tier(r: &Request, p: &BillingPart) -> bool {
+    p.tier.is_none() && service_tier(r, p).is_ok()
+}
+
+/// Carry onto the tierless executor parts a replay keeps any other tier that a part it drops
+/// from `original` records, such as an idle summary's Priority, so they don't fall back to
+/// standard. An advisor call keeps resolving from its executors, as it did on `original`.
+pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
+    let other = original
+        .parts
+        .iter()
+        .filter_map(|p| p.tier.as_ref())
+        .find(|t| tier_name(t) != "default");
+    if let Some(tier) = other {
+        for p in kept
+            .iter_mut()
+            .filter(|p| p.tier.is_none() && p.kind != PartKind::Advisor)
+        {
+            p.tier = Some(tier.clone());
+        }
+    }
+}
+
 /// Choose a pricing scenario without promoting requested controls into billing evidence.
 fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'static str> {
     if r.issues
@@ -143,29 +200,26 @@ fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'sta
         return Ok(tier);
     }
     // An advisor call records no tier of its own, and Priority Tier needs a commitment on
-    // each model, so the call takes its executor's: standard when no executor iteration
-    // records another tier, barring a commitment on the advisor model alone. A request
-    // that records no tier at all is standard only when priced as Anthropic's API and no
-    // other iteration of it, a compaction one included, shows another tier.
+    // each model, so the call takes its executor's: standard when every executor iteration
+    // records standard, barring a commitment on the advisor model alone. Otherwise, as for a
+    // message or compaction iteration that records no tier, such as through some gateways,
+    // a tierless part is standard only when its request is priced as Anthropic's API and no
+    // part of it, a compaction one included, shows another tier.
     if p.kind == PartKind::Advisor {
-        let mut recorded = executor_tiers(r).flatten().peekable();
-        let standard = if recorded.peek().is_some() {
-            recorded.all(|t| t == "default")
-        } else {
-            // Without an executor iteration, as when a replay drops the idle summary that
-            // held the request's tier, nothing is left to show it.
-            r.provider.as_deref() == Some("anthropic")
-                && executor_tiers(r).next().is_some()
-                && r.parts
-                    .iter()
-                    .filter_map(|e| e.tier.as_deref().map(tier_name))
-                    .all(|t| t == "default")
-        };
+        let mut executors = executor_tiers(r).peekable();
+        let standard = executors.peek().is_some()
+            && (executor_tiers(r).all(|t| t == Some("default")) || standard_request(r));
         return if standard {
             Ok("standard")
         } else {
             Err("an advisor call's service tier is not recorded")
         };
+    }
+    if r.harness == Harness::Claude
+        && matches!(p.kind, PartKind::Message | PartKind::Compaction)
+        && standard_request(r)
+    {
+        return Ok("standard");
     }
     if r.harness != Harness::Codex
         || r.provider.as_deref() != Some("openai")
@@ -262,14 +316,22 @@ impl Catalog {
             .flat_map(|m| m.tiers.iter().map(|t| t.size))
     }
 
-    /// The provider's cheapest current model that can run an agent: of the newest
-    /// non-deprecated, tool-calling text model in each family, the one with the lowest
-    /// output then input rate.
-    pub fn cheapest(&self, provider: &str) -> Option<&str> {
+    /// Whether an exact provider/model has known pricing with no context tiers.
+    pub(crate) fn untiered(&self, provider: &str, model: &str) -> bool {
+        self.model(provider, model).is_some_and(|m| {
+            !m.invalid && m.base.input.is_some() && m.tiers.is_empty() && m.legacy.is_none()
+        })
+    }
+
+    /// The provider's cheapest current model that can run an agent, of those `among` names
+    /// when given: of the newest non-deprecated, tool-calling text model in each family, the
+    /// one with the lowest output then input rate.
+    pub fn cheapest(&self, provider: &str, among: Option<&[&str]>) -> Option<&str> {
         let mut newest: HashMap<&str, (&String, &ModelPrice)> = HashMap::default();
         for (name, price) in self.models.get(provider)? {
             let rates = price.base;
-            if !price.agentic
+            if among.is_some_and(|ids| !ids.contains(&name.as_str()))
+                || !price.agentic
                 || price.invalid
                 || rates.input.is_none()
                 || rates.output.is_none()
@@ -1244,12 +1306,17 @@ fn selected_rates(
     }
     let mut factor = 1.0;
     let tier = service_tier(r, p)?;
-    if p.kind == PartKind::Advisor && p.tier.is_none() {
-        assumptions.push(if executor_tiers(r).all(|t| t.is_none()) {
-            "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change".into()
-        } else {
-            "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change".into()
-        });
+    if p.tier.is_none() && (p.kind == PartKind::Advisor || r.harness == Harness::Claude) {
+        assumptions.push(
+            if p.kind != PartKind::Advisor {
+                STANDARD_ITERATION
+            } else if executor_tiers(r).all(|t| t.is_none()) {
+                STANDARD_ADVISOR_UNRECORDED
+            } else {
+                STANDARD_ADVISOR
+            }
+            .into(),
+        );
     }
     if conditional_tier(r, p) {
         assumptions.push(format!(
@@ -1836,6 +1903,119 @@ mod tests {
         assert_eq!(price_part(&catalog, &r, &advisor).total_usd, None);
     }
 
+    #[test]
+    fn a_tierless_claude_iteration_is_standard_only_when_nothing_shows_another_tier() {
+        let catalog = prices();
+        let request = |provider: &str, tiers: &[(PartKind, Option<&str>)]| {
+            let mut r = make_request();
+            let mut meta = (*r.meta).clone();
+            meta.provider = Some(provider.into());
+            r.meta = meta.into();
+            r.parts = tiers
+                .iter()
+                .map(|(kind, tier)| BillingPart {
+                    kind: *kind,
+                    tier: tier.map(Into::into),
+                    ..r.parts[0].clone()
+                })
+                .collect();
+            r
+        };
+        let (message, compaction) = (PartKind::Message, PartKind::Compaction);
+        let standard = request("anthropic", &[(message, Some("standard"))]);
+        let recorded = price_part(&catalog, &standard, &standard.parts[0]);
+        let r = request("anthropic", &[(message, None), (compaction, None)]);
+        for p in &r.parts {
+            let cost = price_part(&catalog, &r, p);
+            assert_eq!(cost.total_usd, recorded.total_usd);
+            assert!(
+                cost.assumptions
+                    .iter()
+                    .any(|a| a.starts_with("this iteration records no service tier"))
+            );
+        }
+        // Another provider, or Priority on any part, leaves the tier unknown.
+        let unpriced = [
+            request("amazon-bedrock", &[(message, None)]),
+            request(
+                "anthropic",
+                &[(message, None), (compaction, Some("priority"))],
+            ),
+            request(
+                "anthropic",
+                &[(compaction, None), (message, Some("priority"))],
+            ),
+        ];
+        for r in &unpriced {
+            assert_eq!(price_part(&catalog, r, &r.parts[0]).total_usd, None);
+        }
+        // An advisor checks every part once an executor iteration records no tier, so one
+        // standard message cannot outvote a Priority compaction iteration.
+        let advisor = (PartKind::Advisor, None);
+        let r = request(
+            "anthropic",
+            &[
+                (message, Some("standard")),
+                (message, None),
+                (compaction, Some("priority")),
+                advisor,
+            ],
+        );
+        assert_eq!(price_part(&catalog, &r, &r.parts[3]).total_usd, None);
+        let r = request(
+            "anthropic",
+            &[(message, Some("standard")), (message, None), advisor],
+        );
+        assert!(price_part(&catalog, &r, &r.parts[2]).total_usd.is_some());
+    }
+
+    /// A replay that drops a Priority summary keeps its evidence on the tierless parts it keeps.
+    #[test]
+    fn dropped_tier_evidence_stays_on_the_kept_parts() {
+        let catalog = prices();
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        r.parts.push(BillingPart {
+            kind: PartKind::Compaction,
+            tier: Some("priority".into()),
+            ..r.parts[0].clone()
+        });
+        let mut kept = r.clone();
+        kept.parts.retain(|p| p.kind != PartKind::Compaction);
+        assert!(
+            price_part(&catalog, &kept, &kept.parts[0])
+                .total_usd
+                .is_some()
+        );
+        keep_tier_evidence(&r, &mut kept.parts);
+        assert_eq!(price_part(&catalog, &kept, &kept.parts[0]).total_usd, None);
+        // An advisor beside a standard message keeps that executor's standard tier.
+        let advisor = BillingPart {
+            kind: PartKind::Advisor,
+            tier: None,
+            speed: None,
+            ..r.parts[0].clone()
+        };
+        let mut with_advisor = r.clone();
+        with_advisor.parts[0].tier = Some("standard".into());
+        with_advisor.parts.push(advisor);
+        let mut kept = with_advisor.clone();
+        kept.parts.retain(|p| p.kind != PartKind::Compaction);
+        keep_tier_evidence(&with_advisor, &mut kept.parts);
+        let original = price_part(&catalog, &with_advisor, &with_advisor.parts[2]);
+        assert!(original.total_usd.is_some());
+        assert_eq!(
+            price_part(&catalog, &kept, &kept.parts[1]).total_usd,
+            original.total_usd
+        );
+        // A dropped standard summary leaves the fallback in place.
+        r.parts[1].tier = Some("standard".into());
+        let mut kept = r.clone();
+        kept.parts.truncate(1);
+        keep_tier_evidence(&r, &mut kept.parts);
+        assert_eq!(kept.parts[0].tier, None);
+    }
+
     /// Recorded Codex usage, normalized as the reader does.
     fn codex(raw: Value) -> Usage {
         crate::reader::usage(&raw, Harness::Codex).unwrap()
@@ -2061,7 +2241,7 @@ mod tests {
             "google-vertex",
             "google-vertex-anthropic",
         ] {
-            assert!(catalog.cheapest(provider).is_some(), "{provider}");
+            assert!(catalog.cheapest(provider, None).is_some(), "{provider}");
         }
         let file = crate::test_support::fixture_path("prices.json");
         let local = load_prices(Some(&file)).unwrap();
@@ -2730,6 +2910,7 @@ mod tests {
         let Ok(catalog) = parse_catalog(catalog.to_string().as_bytes()) else {
             panic!("the catalog parses");
         };
+        assert!(!catalog.untiered("openai", "gpt-5.5"));
         let r = codex_request();
         let at = |model: &str, input: i64| {
             let p = BillingPart {
@@ -2942,10 +3123,19 @@ mod tests {
         .ok()
         .unwrap();
         // The older, cheaper model of a family is no longer current.
-        assert_eq!(catalog.cheapest("p"), Some("small-new"));
-        assert_eq!(catalog.cheapest("other"), None);
+        assert_eq!(catalog.cheapest("p", None), Some("small-new"));
+        assert_eq!(catalog.cheapest("other", None), None);
+        // Only the models named compete, each family's newest of them.
+        assert_eq!(
+            catalog.cheapest("p", Some(&["small-old", "big"])),
+            Some("small-old")
+        );
+        assert_eq!(catalog.cheapest("p", Some(&["missing"])), None);
         let fixture = crate::test_support::prices();
-        assert_eq!(fixture.cheapest("anthropic"), Some("claude-haiku-5-5"));
-        assert_eq!(fixture.cheapest("openai"), Some("gpt-6.1-sol"));
+        assert_eq!(
+            fixture.cheapest("anthropic", None),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(fixture.cheapest("openai", None), Some("gpt-6.1-sol"));
     }
 }

@@ -506,8 +506,12 @@ its tool calls' names, and the Markdown file a `read_file` call names are read.
 Its model, such as `gemini-4-neon-high`, is split into the model,
 `gemini-4-neon`, and the effort, `high`, and priced at Google's catalog entry
 (see [Prices](#prices)). A main conversation and each subagent it started are
-split as Claude Code's are, and a subagent model line names no setting, since
-token-max reads none that chooses one.
+split as Claude Code's are. For the CLI, the
+[`Main-session effort`](#main-session-effort) line names `model` in the
+profile's `settings.json`, which `/model` and `/effort` save, and for an
+Orchestrator model `orchestrator` beside it; a T3 instance's line is unknown,
+since T3 picks each thread's model. A [subagent model](#subagent-models) line
+names the custom agent file whose `model:` tier chose it.
 
 Each MCP server, skill and rule file Antigravity offers gets a line with the
 uses its transcripts record and says its cost is unmeasured, since no
@@ -1615,8 +1619,11 @@ no row holds their trigger. No recorded compaction shows a trigger under the
 changed settings, so an unset window there rests on the tuned default.
 
 Candidates come from current controls, price-tier boundaries, provider limits,
-and measured resumed-prefix geometry. Added compactions use observed summary and resumed-prefix sizes in matching
-cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
+and measured resumed-prefix geometry. For a setting that covers only models with
+untiered prices, the replay also tries up to three evenly spaced windows across
+the range of recorded input sizes above the resumed-prefix candidates and below
+the current threshold. Added compactions use observed summary and resumed-prefix
+sizes in matching cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
 charged once, including when earlier hypothetical passes might replace them.
 Summary generation and cold resumed prefixes are included in net savings. Larger
 observed summaries/prefixes, cold-summary costs, and the extra re-read spend that
@@ -2092,7 +2099,7 @@ an exit code.
 | [Bash timeout cap](#bash-timeout-cap) | Every Claude settings file: the cap beside the long waits measured under it. |
 | [Transcript retention](#transcript-retention) | A Claude profile whose `cleanupPeriodDays` is under 365, the default of 30 included: the disk its transcripts take, and the change to 365. |
 | [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and Antigravity and 240K for Codex, beside `doctor`'s replay of it. |
-| [Main-session default](#main-session-default) | Every resolved main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
+| [Main-session default](#main-session-default) | Every resolved Claude Code and Codex main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
 | [Subagent default](#subagent-default) | A profile that sets `CLAUDE_CODE_SUBAGENT_EFFORT` or Codex's `agents.default_subagent_reasoning_effort`: past `high` the provider's guidance and the change to `high`, and an upgrade when the latest Claude Code ignores the variable. |
 | An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. An [Antigravity rule file](#antigravity-rule-file-size) past the 24,000 bytes Google documents. |
 | Explore subagent | Claude's built-in Explore ran off Haiku: what it cost, the same tokens on the cheapest model, the model guide's tip, and the agent file that follows it as a step by hand. |
@@ -2264,7 +2271,8 @@ Skills get no card: Google publishes no size limit for a `SKILL.md`, though
 Kixel's pick of a main-session default is Claude Opus 5.5
 (`claude-opus-5-5`) at `medium` for Claude Code and Sol 6.2 (`gpt-6.2-sol`)
 at `high` for Codex; Opus 5.5 at `high` and Sol 6.2 at `xhigh` are fine
-defaults too (`PICKS` in `src/effort.rs`). Each resolved
+defaults too (`PICKS` in `src/effort.rs`); Kixel picks no Antigravity
+default. Each resolved Claude Code and Codex
 [`Main-session effort`](#main-session-effort) line gets a card comparing the
 model and the level it runs at with the pick. Any other default, a different
 model or a different level, is advised to move to the pick, and one
@@ -2482,24 +2490,32 @@ is repriced, no saving is claimed, and the line gives no verdict; `doctor`
 never offers to change it. A default token-max cannot resolve, such as a T3
 thread's selection, is unknown.
 
-Each resolved default gets a [`Main-session default`](#main-session-default)
-card in `vibes`, which suggests Kixel's pick and quotes the
-provider's guidance past `high`. See
+Each resolved Claude Code and Codex default gets a
+[`Main-session default`](#main-session-default) card in `vibes`, which
+suggests Kixel's pick and quotes the provider's guidance past `high`; Kixel
+picks no Antigravity default, so its line has no card. The Antigravity CLI's
+line names `model` in its `settings.json`, whose label, such as
+`Gemini 4 Neon (High)`, carries the effort, and is unknown when no model is
+saved, since the plan's default is in no local file; a T3 instance's is
+unknown, as T3 picks each thread's. See
 [default effort](semantics.md#main-session-effort) for how the default
 resolves.
 
 ## Subagent models
 
 The report gives every Claude Code subagent
-type (Explore, Plan, general-purpose, forks and each custom agent) and every
-Codex agent role its own line: what it cost over how many runs, the models and
-reasoning efforts it ran on, where its model came from, and what the same
-recorded tokens would cost on the provider's cheapest current model (the
-newest Haiku, or the cheapest current GPT). Like feature costs, these are
-totals over the whole window. Each line names the settings that change the
+type (Explore, Plan, general-purpose, forks and each custom agent), every
+Codex agent role and every Antigravity agent its own line: what it cost over
+how many runs, the models and reasoning efforts it ran on, where its model came
+from, and what the same recorded tokens would cost on the provider's cheapest
+current model (the newest Haiku, the cheapest current GPT, or the cheapest
+Gemini model Antigravity offers, Gemini 3.8 Flash). Like feature costs, these
+are totals over the whole window. Each line names the settings that change the
 model and the effort, such as `model:` and `effort:` in
-`~/.claude/agents/Explore.md`, or a Codex role file's `model` and `[agents]
-default_subagent_model`. A file that replaces a built-in such as Explore must
+`~/.claude/agents/Explore.md`, a Codex role file's `model` and `[agents]
+default_subagent_model`, or an Antigravity agent file's `model:` tier; an
+Antigravity built-in such as `pro` has no setting, and no Antigravity agent
+file sets an effort. A file that replaces a built-in such as Explore must
 restate its tool restriction and system prompt.
 
 The lines are evidence, never recommendations: their dot is dim, with no

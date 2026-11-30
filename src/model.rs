@@ -3448,7 +3448,8 @@ pub struct HistoricalCost {
     pub requests: u64,
     /// Requests with a complete numeric API equivalent, including conditional estimates.
     pub priced_requests: u64,
-    /// Priced requests that required a service-tier assumption.
+    /// Requests with a charge priced at an assumed service tier, a Claude one assumed standard
+    /// included, even when another charge leaves the request's total unknown.
     pub conditional_requests: u64,
     /// Alternative served tiers for missing-tier parts only; these are scenarios, not bounds.
     pub tier_sensitivity: Vec<TierScenario>,

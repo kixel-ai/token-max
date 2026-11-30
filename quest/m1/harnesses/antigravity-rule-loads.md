@@ -64,8 +64,3 @@ first asks the user to accept its Terms of Service and data-use setting.
   to answer; then an agent can compare `/context`'s skill and rule list with
   `doctor --details`. Verify by `agy` reaching its prompt without the
   onboarding screens.
-
-## Related
-
-- [Antigravity models](/quest/m1/harnesses/antigravity-models.md) - edits the
-  same module

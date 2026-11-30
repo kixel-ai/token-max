@@ -19,9 +19,9 @@ use crate::model::{
     WindowSensitivity,
 };
 use crate::prices::{
-    Catalog, PRICE_SOURCES, Pairs, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS, TierSavings,
-    add_costs, price_components, price_part, server_cost, tier_scale, tier_sensitive, unknown_cost,
-    write_billing, zero_cost,
+    Catalog, PRICE_SOURCES, Pairs, STANDARD_ASSUMED, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS,
+    TierSavings, add_costs, assumed_tier, price_components, price_part, server_cost,
+    standard_assumed, tier_scale, tier_sensitive, unknown_cost, write_billing, zero_cost,
 };
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls, ReplayedPart, replay_parts};
 use crate::version::Needs;
@@ -218,6 +218,7 @@ impl<'a> Calibration<'a> {
                     s.summary_request.provider.as_deref(),
                     s.summary.model.as_deref(),
                     s.summary.tier.as_deref(),
+                    assumed_tier(s.summary_request, s.summary),
                     s.summary.speed.as_deref(),
                     s.summary.geo.as_deref(),
                 )
@@ -2466,11 +2467,46 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 geometries.entry(key).or_default().push(sample.prefix);
             }
             let ordinary = relevant.iter().fold(0, |n, (_, f)| n.max(f.ordinary));
+            let mut resumed_floor = None;
             for sizes in geometries.into_values() {
-                candidates.insert(median(sizes) + ordinary);
+                let window = median(sizes) + ordinary;
+                candidates.insert(window);
+                if window < ceiling {
+                    resumed_floor = resumed_floor.max(Some(window));
+                }
             }
             if let Some(value) = control.value {
                 candidates.insert(value);
+            }
+            // Flat prices give no breakpoint to probe. Space probes across the range of
+            // observed inputs in the gap above the resumed windows.
+            if let (Some(current), Some(resumed)) = (control.value, resumed_floor)
+                && control.comparison_unknown.is_none()
+                && relevant.iter().all(|(model, facts)| {
+                    model.as_deref().is_some_and(|model| {
+                        !facts.providers.is_empty()
+                            && facts.providers.iter().all(|p| catalog.untiered(p, model))
+                    })
+                })
+            {
+                let floor = resumed.max(minimum);
+                let range = selected
+                    .iter()
+                    .filter(|r| r.time >= since)
+                    .flat_map(|r| &r.parts)
+                    .filter(|p| is_message(p) && models.contains(&p.model))
+                    .filter_map(|p| p.usage.input)
+                    .filter(|&n| {
+                        n > floor && n < current && (!claude || n <= CLAUDE_WINDOW_MAXIMUM)
+                    })
+                    .map(|n| (n, n))
+                    .reduce(|(low, high), (n, _)| (low.min(n), high.max(n)));
+                if let Some((low, high)) = range
+                    && low < high
+                {
+                    let middle = low.midpoint(high);
+                    candidates.extend([low.midpoint(middle), middle, middle.midpoint(high)]);
+                }
             }
             let windows: Vec<i64> = candidates
                 .into_iter()
@@ -2667,6 +2703,12 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             if !settled {
                 uncertainty.insert(TIER_SENSITIVITY.into());
             }
+            if scenarios.iter().chain(&capped_scenario).any(|s| {
+                standard_assumed(&s.baseline_comparison_cost)
+                    || standard_assumed(&s.comparison_cost)
+            }) {
+                uncertainty.insert(STANDARD_ASSUMED.into());
+            }
             if !control.applicable {
                 uncertainty.insert(control.reason.clone());
             }
@@ -2743,7 +2785,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     }),
                     assumptions: vec![
                         control.reason.clone(),
-                        "candidate windows are the current explicit limit, provider minimum, catalog tier boundaries and median observed resumed-prefix geometry plus ordinary input; one aggregate winner is chosen for each owning setting; this is not an exhaustive optimizer over integer thresholds".into(),
+                        "candidate windows use the current limit, provider minimum, catalog tier boundaries, and median resumed-prefix sizes plus ordinary input; settings covering only untiered prices also sample up to three points across the recorded inputs above the resumed windows and below the current limit; one aggregate winner is chosen for each owning setting".into(),
                         "only earlier compactions are modeled; every observed compaction is retained once even if an earlier pass might replace it; higher windows cannot reconstruct details already lost".into(),
                         "extra summaries read the whole modeled context at ordinary input rates; output and resumed prefix use cohort medians from linked billed summaries and first subsequent requests; first resumed prefix is cold and charged in that request, never added twice".into(),
                         "first post-boundary prefix includes fixed instructions and retained/new context, not just summary output; counts do not establish content identity; summaries may use the recorded summary model rather than the conversation model".into(),
@@ -5541,6 +5583,35 @@ mod tests {
         assert!(samples_of(&requests, &events, &[other]).samples.is_empty());
     }
 
+    /// Two tierless summaries calibrate alike only when both take the standard fallback.
+    #[test]
+    fn a_summary_that_takes_the_standard_fallback_differs_from_one_that_cannot() {
+        let (requests, events) = sample_scan();
+        let tierless = |priority: bool| {
+            let mut requests = requests.clone();
+            for p in requests.iter_mut().flat_map(|r| r.parts.iter_mut()) {
+                p.tier = None;
+            }
+            if priority {
+                requests[0].parts[0].tier = Some("priority".into());
+            }
+            requests
+        };
+        let (standard, priority) = (tierless(false), tierless(true));
+        let standard = samples_of(&standard, &events, &[]).samples;
+        let priority = samples_of(&priority, &events, &[]).samples;
+        assert!(assumed_tier(
+            standard[0].summary_request,
+            standard[0].summary
+        ));
+        assert!(!assumed_tier(
+            priority[0].summary_request,
+            priority[0].summary
+        ));
+        assert!(Calibration::new(vec![standard[0].clone(), standard[0].clone()]).uniform);
+        assert!(!Calibration::new(vec![standard[0].clone(), priority[0].clone()]).uniform);
+    }
+
     #[test]
     fn a_repeated_event_calibrates_every_replay_from_its_last_record() {
         let (mut requests, mut events) = sample_scan();
@@ -6068,10 +6139,9 @@ mod tests {
 
         #[test]
         fn the_cap_is_priced_but_never_wins_even_where_it_saves_most() {
-            // Compacting the cached 150-180k requests at 100k costs more than the cap, which
-            // compacts only the uncached 450k ones.
+            // Every smaller candidate compacts a cached request before the cap would.
             let mut scan = data(6);
-            let sizes = [150_000, 160_000, 170_000, 180_000, 450_000, 460_000];
+            let sizes = [150_000, 160_000, 170_000, 390_000, 450_000, 460_000];
             for (r, size) in scan.requests.iter_mut().skip(1).zip(sizes) {
                 r.parts[0].usage = if size < 400_000 {
                     usage(1000, size - 1000, 10, Ttl::FiveMinutes, 0)
@@ -6087,9 +6157,10 @@ mod tests {
             );
             let c = check(&scan);
             let cap = c.cap.as_ref().unwrap();
-            let best = window(&c, 100_000);
+            let recommended = c.base.recommended.unwrap();
+            assert_ne!(recommended, cap.window);
+            let best = window(&c, recommended);
             assert!(cap.savings_usd.unwrap() > best.savings_usd.unwrap());
-            assert_eq!(c.base.recommended, Some(100_000));
             assert_eq!(c.base.savings_usd, best.savings_usd);
         }
 
@@ -6243,6 +6314,23 @@ mod tests {
                     " Against the 600k window, both at a 5m cache TTL, its replay of a 400k window costs {} more at API prices. ",
                     crate::report::approx(0.5 * scale, None, "/mo")
                 )),
+                "{text}"
+            );
+            // A priced cap names the standard tier it assumed for a tierless Claude charge.
+            let CheckResult::Compaction(c) = &mut report.checks[index] else {
+                unreachable!()
+            };
+            c.cap
+                .as_mut()
+                .unwrap()
+                .comparison_cost
+                .assumptions
+                .push(crate::prices::STANDARD_ITERATION.into());
+            let text = card(&report).text;
+            assert!(
+                text.contains(
+                    " at API prices. Some of its charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier. "
+                ),
                 "{text}"
             );
             // A cap priced at an assumed service tier stays unmeasured, whatever the line's
@@ -7481,8 +7569,8 @@ mod tests {
             let c = agy_check(&analyzed);
             assert_eq!(c.base.owner, crate::antigravity::OVERRIDE);
             assert_eq!(c.base.current, Some(25_000));
-            // The first resumed request's 1,000-token prefix is the one smaller candidate:
-            // compacting `b` every request costs less than re-reading its uncached context.
+            // The 1,000-token resumed prefix wins here: compacting `b` every request
+            // costs less than re-reading its uncached context.
             assert_eq!(c.base.recommended, Some(1_000), "{:?}", c.base.uncertainty);
             assert_eq!(c.base.action, Action::Change);
             assert!(window(c, 1_000).savings_usd.is_some_and(|s| s > 0.5));
@@ -7501,6 +7589,33 @@ mod tests {
                 step,
                 "export AGY_CLI_AUTO_COMPACT_OVERRIDE=1000 in the shell that starts agy"
             );
+        }
+
+        #[test]
+        fn an_untiered_window_can_save_more_between_the_prefix_and_current_limit() {
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            // Most requests grow slowly, followed by three large requests. A substantial
+            // summary makes compacting after every growth step cost more than it saves.
+            let mut growth = (0..27)
+                .map(|i| 1_000 + 320 * i)
+                .chain([13_000, 16_000, 19_000]);
+            for r in &mut scan.requests {
+                let p = &mut r.parts[0];
+                if p.kind == PartKind::Compaction {
+                    p.usage.output = Some(1_000);
+                } else if r.time >= 100_000 {
+                    p.usage.input = Some(growth.next().unwrap());
+                }
+            }
+            assert_eq!(growth.next(), None);
+            let analyzed = report(&scan);
+            let c = agy_check(&analyzed);
+            assert_eq!(c.base.action, Action::Change);
+            assert_eq!(c.base.recommended, Some(5_825));
+            let saving = |n| window(c, n).savings_usd.unwrap();
+            assert!(saving(5_825) > saving(25_000));
+            assert!(saving(5_825) > saving(1_000));
         }
 
         #[test]

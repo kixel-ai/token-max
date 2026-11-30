@@ -26,7 +26,7 @@ fn premium(r: &Request, p: &BillingPart) -> Option<bool> {
     let tier = p.tier.as_deref().unwrap_or("");
     let standard_tier = matches!(tier, "standard" | "default");
     if r.harness == Harness::Claude {
-        if !standard_tier {
+        if !standard_tier && !crate::prices::assumed_tier(r, p) {
             return None;
         }
         return match p.speed.as_deref() {
@@ -375,6 +375,26 @@ mod tests {
     use super::*;
     use crate::model::{Api, CacheContext, ExposureScan, ScanCoverage, Ttl};
     use crate::test_support::{ClaudeUsage, claude_usage, make_profile, make_request, prices};
+
+    /// A Claude part that records fast speed but no tier is a premium at the standard tier the
+    /// request's evidence lets it assume, and unknown when another part shows Priority.
+    #[test]
+    fn a_tierless_claude_part_takes_its_assumed_tier() {
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        r.parts[0].speed = Some("fast".into());
+        assert_eq!(premium(&r, &r.parts[0]), Some(true));
+        r.parts[0].speed = None;
+        assert_eq!(premium(&r, &r.parts[0]), None);
+        r.parts[0].speed = Some("fast".into());
+        let priority = BillingPart {
+            kind: PartKind::Compaction,
+            tier: Some("priority".into()),
+            ..r.parts[0].clone()
+        };
+        r.parts.push(priority);
+        assert_eq!(premium(&r, &r.parts[0]), None);
+    }
 
     const DAY_MS: Millis = 86_400_000;
 

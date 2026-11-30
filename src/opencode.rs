@@ -29,6 +29,15 @@ use crate::sessions::Native as Session;
 /// The database every OpenCode session is kept in, in its data directory.
 pub(crate) const DATABASE: &str = "opencode.db";
 
+/// The environment variables OpenCode discovery reads by name.
+pub(crate) const VARIABLES: &[&str] = &[
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_DB",
+];
+
 /// The `Profile::settings` key present when a global config orders its permissions as an
 /// OpenCode 2 `permissions` list.
 pub(crate) const RULES: &str = "permissions";
@@ -371,27 +380,44 @@ fn effect<'a>(rules: &[(&str, &'a str)], id: &str) -> Option<&'a str> {
 }
 
 /// Whether `text` matches `pattern` as OpenCode's permission wildcards do: `*` matches any
-/// run of characters and `?` any one.
+/// run of characters and `?` any one. A project's config is anyone's to write, so the match
+/// backtracks only to the last `*`, taking time in proportion to the two lengths' product
+/// at worst, and a pattern past [`MAX_GLOB`] matches nothing.
 fn glob(pattern: &str, text: &str) -> bool {
-    let mut chars = pattern.chars();
-    match chars.next() {
-        None => text.is_empty(),
-        Some('*') => {
-            let rest = chars.as_str();
-            text.char_indices()
-                .map(|(i, _)| i)
-                .chain([text.len()])
-                .any(|i| glob(rest, &text[i..]))
-        }
-        Some(c) => {
-            let mut text_chars = text.chars();
-            match text_chars.next() {
-                Some(t) if c == '?' || c == t => glob(chars.as_str(), text_chars.as_str()),
-                _ => false,
+    if pattern.len() > MAX_GLOB {
+        return false;
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    // The last `*` seen, and the text position its run now ends at.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, t));
+                p += 1;
             }
+            Some(&c) if c == '?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            // Let the last `*` take one more character and retry from after it.
+            _ => match star {
+                Some((s, run)) => {
+                    star = Some((s, run + 1));
+                    p = s + 1;
+                    t = run + 1;
+                }
+                None => return false,
+            },
         }
     }
+    pattern[p..].iter().all(|c| *c == '*')
 }
+
+/// The longest permission pattern matched, in bytes; any real rule is far shorter.
+const MAX_GLOB: usize = 4096;
 
 /// Whether a rule after the one a change appends to `file`'s `permissions` could allow a
 /// skill again: an agent's own rules, which OpenCode appends after the global ones, or a
@@ -1595,6 +1621,49 @@ mod tests {
 
     fn text(path: &std::path::Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn globs_match_as_the_recursive_definition_does() {
+        // The definition, which takes exponential time on repeated stars.
+        fn reference(pattern: &[u8], text: &[u8]) -> bool {
+            match pattern.split_first() {
+                None => text.is_empty(),
+                Some((b'*', rest)) => (0..=text.len()).any(|i| reference(rest, &text[i..])),
+                Some((&c, rest)) => text
+                    .split_first()
+                    .is_some_and(|(&t, tail)| (c == b'?' || c == t) && reference(rest, tail)),
+            }
+        }
+        // Every pattern over `a`, `*` and `?` up to five long, against every text over `a`
+        // and `b` up to five long.
+        let all = |alphabet: &[u8]| {
+            let mut words: Vec<Vec<u8>> = vec![vec![]];
+            let mut last = words.clone();
+            for _ in 0..5 {
+                last = last
+                    .iter()
+                    .flat_map(|w| alphabet.iter().map(move |c| [w.as_slice(), &[*c]].concat()))
+                    .collect();
+                words.extend(last.iter().cloned());
+            }
+            words
+        };
+        for pattern in all(b"a*?") {
+            for text in all(b"ab") {
+                let (p, t) = (
+                    str::from_utf8(&pattern).unwrap(),
+                    str::from_utf8(&text).unwrap(),
+                );
+                assert_eq!(glob(p, t), reference(&pattern, &text), "{p:?} {t:?}");
+            }
+        }
+        assert!(glob("é?", "éa") && !glob("?", "éa"));
+        // Repeated stars against a long miss finish at once rather than backtracking forever.
+        let stars = "a*".repeat(200) + "b";
+        assert!(!glob(&stars, &"a".repeat(4000)));
+        assert!(glob(&stars, &("a".repeat(4000) + "b")));
+        assert!(!glob(&"*".repeat(MAX_GLOB + 1), "a"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::model::{
     Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Request, Text,
     TierScenario, Usd,
 };
-use crate::safe::{ScanError, iso, label, object, truthy};
+use crate::safe::{ScanError, iso, label, object, truthy, unique};
 
 const PRICE_URL: &str = "https://models.dev/api.json";
 
@@ -619,17 +619,6 @@ impl Drop for Discard {
 
 fn millis(time: SystemTime) -> Option<i64> {
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
-}
-
-/// A name no concurrent download in this or another process will pick.
-pub(crate) fn unique() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    let state = RandomState::new();
-    format!(
-        "{:016x}{:016x}",
-        state.hash_one(std::process::id()),
-        state.hash_one(SystemTime::now())
-    )
 }
 
 fn read_file(file: &Path) -> Result<Catalog, Failure> {

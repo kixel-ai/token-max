@@ -27,6 +27,15 @@ use crate::version::{Needs, plain};
 /// Claude Code 2.1.198 made the built-in Explore inherit the main model; it ran on Haiku before.
 const EXPLORE_INHERITS: Needs = Needs::claude(1, 198);
 
+/// The environment variables subagent controls read by name.
+pub(crate) const VARIABLES: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_EFFORT",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP",
+];
+
 /// Model families that rank above Opus, whose Explore runs are capped at Opus.
 const ABOVE_OPUS: [&str; 2] = ["fable", "mythos"];
 
@@ -188,7 +197,8 @@ fn scalar(value: &str) -> &str {
 fn claude_definitions(dir: &str, project: Option<&str>) -> Result<Vec<AgentDefinition>, ScanError> {
     let mut definitions = vec![];
     for file in files(dir, ".md")? {
-        let text = fs::read(&file).map_err(|_| error("cannot read agent file", &file, 0))?;
+        let text = crate::safe::read_regular_capped(&file, crate::safe::MAX_CONFIG_BYTES)
+            .map_err(|_| error("cannot read agent file", &file, 0))?;
         let Some((name, model, effort)) = frontmatter(&String::from_utf8_lossy(&text)) else {
             continue;
         };

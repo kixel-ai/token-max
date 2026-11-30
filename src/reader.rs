@@ -141,6 +141,64 @@ impl Pace {
 /// Bytes read per system call; lines longer than this are assembled across chunks.
 const CHUNK: usize = 1 << 20;
 
+/// The longest transcript line held to parse; a longer one is unreadable. A request's body is
+/// capped far below it, so only a corrupt or hostile file holds one, and it must not exhaust
+/// memory.
+pub(crate) const MAX_LINE: usize = 256 << 20;
+
+/// What [`read_line`] read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Line {
+    /// Bytes consumed, the newline included; 0 at the end of input.
+    pub bytes: u64,
+    /// Whether a newline ended it, rather than the end of input.
+    pub finished: bool,
+    /// Whether it ran past the cap, so the buffer holds none of it.
+    pub oversized: bool,
+}
+
+/// Read one line into `line`, without its newline, holding at most `max` bytes of it: past
+/// that the rest is consumed unread and `line` left empty.
+pub(crate) fn read_line(
+    reader: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Line> {
+    line.clear();
+    let mut read = Line {
+        bytes: 0,
+        finished: false,
+        oversized: false,
+    };
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(read);
+        }
+        let newline = memchr::memchr(b'\n', available);
+        let part = &available[..newline.unwrap_or(available.len())];
+        if !read.oversized {
+            if line.len() + part.len() > max {
+                read.oversized = true;
+                *line = Vec::new();
+            } else {
+                line.extend_from_slice(part);
+            }
+        }
+        let used = part.len() + usize::from(newline.is_some());
+        reader.consume(used);
+        read.bytes += used as u64;
+        if newline.is_some() {
+            read.finished = true;
+            return Ok(read);
+        }
+    }
+}
+
 static NULL: Value = Value::Null;
 
 /// A member of a JSON object, with absent members reading as null.
@@ -599,6 +657,9 @@ pub struct Records<'a, P = fn(&[u8]) -> Option<Map<String, Value>>> {
     end: usize,
     /// The start of a line that continues in the next chunk.
     pending: Vec<u8>,
+    /// The bytes so far of a line longer than `max_line`, which is never held whole.
+    oversized: Option<u64>,
+    max_line: usize,
     done: bool,
 }
 
@@ -624,8 +685,8 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
             },
         )
     };
-    let handle =
-        File::open(&snapshot.file).map_err(|_| at("cannot open snapshotted transcript"))?;
+    let handle = crate::safe::open_regular(&snapshot.file)
+        .map_err(|_| at("cannot open snapshotted transcript"))?;
     let info = handle
         .metadata()
         .map_err(|_| at("cannot inspect snapshotted transcript"))?;
@@ -645,6 +706,8 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
         start: 0,
         end: 0,
         pending: Vec::new(),
+        oversized: None,
+        max_line: MAX_LINE,
         done: false,
     })
 }
@@ -674,7 +737,28 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
         while !self.done {
             if self.start < self.end {
                 let rest = &self.buffer[self.start..self.end];
-                let Some(index) = memchr::memchr(b'\n', rest) else {
+                let newline = memchr::memchr(b'\n', rest);
+                let part = &rest[..newline.unwrap_or(rest.len())];
+                // A line past the cap is observed a piece at a time, so the names it holds
+                // still count as seen, and is unreadable.
+                if self.oversized.is_some() || self.pending.len() + part.len() > self.max_line {
+                    let held = std::mem::take(&mut self.pending);
+                    self.snapshot.unreadable.observe(&held);
+                    self.snapshot.unreadable.observe(part);
+                    let so_far = self.oversized.unwrap_or(held.len() as u64);
+                    self.oversized = Some(so_far + part.len() as u64);
+                    match newline {
+                        Some(index) => {
+                            self.start += index + 1;
+                            self.oversized = None;
+                            self.snapshot.lines += 1;
+                            self.snapshot.skipped_lines += 1;
+                        }
+                        None => self.start = self.end,
+                    }
+                    continue;
+                }
+                let Some(index) = newline else {
                     self.pending.extend_from_slice(rest);
                     self.start = self.end;
                     continue;
@@ -709,7 +793,7 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
                     None => self.snapshot.skipped_lines += 1,
                 }
             } else if self.position >= self.snapshot.bytes {
-                self.snapshot.deferred_bytes = self.pending.len() as u64;
+                self.snapshot.deferred_bytes = self.oversized.unwrap_or(self.pending.len() as u64);
                 self.done = true;
             } else {
                 let wanted = (self.snapshot.bytes - self.position).min(self.buffer.len() as u64);
@@ -852,10 +936,12 @@ impl Spawn {
         let Some(stem) = transcript.strip_suffix(".jsonl") else {
             return Self::default();
         };
-        let Some(meta) = std::fs::read(format!("{stem}.meta.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        else {
+        let Some(meta) = crate::safe::read_regular_capped(
+            format!("{stem}.meta.json"),
+            crate::safe::MAX_CONFIG_BYTES,
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
             return Self::default();
         };
         let meta = object(&meta);
@@ -3672,6 +3758,43 @@ mod tests {
         assert!(snapshot.deferred_bytes > 0);
         assert_eq!(snapshot.lines, 1);
         assert!(std::fs::metadata(&file).unwrap().len() > snapshot.bytes);
+    }
+
+    #[test]
+    fn a_line_past_the_cap_is_unreadable_without_being_held_whole() {
+        let w = Workspace::new();
+        let file = w.claude.join("projects/project/long.jsonl");
+        // A long line within one chunk, one across chunks, and a long unterminated last one.
+        let long = format!("{{\"mcp__long__tool\":\"{}\"}}", "x".repeat(CHUNK));
+        write(
+            &file,
+            format!("{{}}\n{}\n{{}}\n{long}\n{{}}\n{long}", "y".repeat(40)),
+        );
+        let mut discovery = discover(&options(&w).discovery).unwrap();
+        let snapshot = &mut discovery.snapshots[0];
+        let mut records = read_snapshot(snapshot).unwrap();
+        records.max_line = 32;
+        let lines: Vec<u64> = records.map(|r| r.unwrap().1.line).collect();
+        assert_eq!(lines, [1, 3, 5]);
+        assert_eq!((snapshot.lines, snapshot.skipped_lines), (5, 2));
+        assert_eq!(snapshot.deferred_bytes, long.len() as u64);
+        // The names in a line too long to parse still count as seen.
+        assert!(snapshot.unreadable.names_every("mcp__long__tool"));
+        assert!(!snapshot.unreadable.names_every("absent"));
+
+        // `read_line` holds at most the cap, consuming the rest of the line.
+        let mut line = vec![];
+        let mut input = std::io::BufReader::with_capacity(4, &b"abc\nabcdefgh\nab"[..]);
+        let mut read = || read_line(&mut input, &mut line, 4).unwrap();
+        let line_of = |bytes, finished, oversized| Line {
+            bytes,
+            finished,
+            oversized,
+        };
+        assert_eq!(read(), line_of(4, true, false));
+        assert_eq!(read(), line_of(9, true, true));
+        assert_eq!(read(), line_of(2, false, false));
+        assert_eq!(read(), line_of(0, false, false));
     }
 
     #[test]

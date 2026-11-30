@@ -35,4 +35,3 @@ Implementation details:
 ## Required
 
 - [Zero-network binary](/quest/m1/zero-network.md) - edits `src/cli.rs` doctor flags and startup flow
-- [Security hardening](/quest/m1/security-hardening.md) - hardens diff secret masking reused by `--diff`

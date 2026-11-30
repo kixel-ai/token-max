@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use serde::{Deserialize, Serialize};
 
 use crate::discovery::{absent, error, git_dir, join, project_directories, realpath};
-use crate::safe::ScanError;
+use crate::safe::{MAX_CONFIG_BYTES, ScanError, read_regular_capped};
 
 /// Where a session's repositories came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,8 +19,9 @@ pub enum Source {
     Checkout,
 }
 
-/// A remote URL as it may be printed: without userinfo, so no credential leaves the host, and
-/// None when it is empty or holds control characters.
+/// A remote URL as it may be printed: without userinfo, query or fragment, any of which can
+/// hold a credential that must not leave the host, and None when it is empty or holds
+/// control characters.
 pub fn url(value: &str) -> Option<String> {
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
@@ -33,15 +34,23 @@ pub fn url(value: &str) -> Option<String> {
             _ => return Some(value.into()),
         },
     };
+    // A URL's userinfo runs to its last `@` before the path, even past a `?` or `#` a
+    // password may hold unencoded, so none of it is taken for the host.
     let host_end = if prefix.is_empty() {
         rest.find(':').expect("checked above")
     } else {
-        rest.find(['/', '?', '#']).unwrap_or(rest.len())
+        rest.find('/').unwrap_or(rest.len())
     };
-    let url = match rest[..host_end].rfind('@') {
-        Some(at) => format!("{prefix}{}", &rest[at + 1..]),
-        None => value.into(),
+    let rest = match rest[..host_end].rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
     };
+    // As in `canonical`, only a URL has a query or fragment; an scp-style path keeps them.
+    let rest = match prefix.is_empty() {
+        true => rest,
+        false => rest.split(['?', '#']).next().unwrap_or(rest),
+    };
+    let url = format!("{prefix}{rest}");
     (!url.is_empty()).then_some(url)
 }
 
@@ -91,7 +100,7 @@ pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
         return Ok(None);
     };
     let file = join(&[&git.common, "config"]);
-    let text = match fs::read(&file) {
+    let text = match read_regular_capped(&file, MAX_CONFIG_BYTES) {
         Ok(bytes) => bytes,
         // Metadata a removed main checkout left dangling, or another user's, names no remote.
         Err(e) if absent(e.kind()) || e.kind() == ErrorKind::PermissionDenied => {
@@ -148,15 +157,15 @@ fn unreadable_pointer(root: &str) -> bool {
     if !fs::metadata(&dotgit).is_ok_and(|meta| meta.is_file()) {
         return false;
     }
-    let text = match fs::read_to_string(&dotgit) {
-        Ok(text) => text,
+    let text = match read_regular_capped(&dotgit, MAX_CONFIG_BYTES) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) => return denied(e),
     };
     let Some(gitdir) = text.trim().strip_prefix("gitdir: ") else {
         return false;
     };
     let common = std::path::Path::new(root).join(gitdir).join("commondir");
-    fs::read_to_string(common).is_err_and(denied)
+    read_regular_capped(common, MAX_CONFIG_BYTES).is_err_and(denied)
 }
 
 /// Every `remote.<name>.url` in one Git config file, or the 1-based line Git would reject.
@@ -325,7 +334,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn urls_lose_their_userinfo_and_keep_everything_else() {
+    fn urls_lose_their_userinfo_query_and_fragment_and_keep_everything_else() {
         for (given, printed) in [
             (
                 "https://github.com/o/r.git",
@@ -337,8 +346,17 @@ mod tests {
             ),
             (
                 "https://a@b:c@host:8443/p@q?x=@#@",
-                Some("https://host:8443/p@q?x=@#@"),
+                Some("https://host:8443/p@q"),
             ),
+            (
+                "https://host/o/r.git?access_token=secret",
+                Some("https://host/o/r.git"),
+            ),
+            ("https://host/o/r#token", Some("https://host/o/r")),
+            ("https://host?token=t", Some("https://host")),
+            // A password may hold an unencoded `?` or `#`.
+            ("https://u:p?a#b@host/o/r", Some("https://host/o/r")),
+            ("git@host:o/r?x#y", Some("host:o/r?x#y")),
             ("ssh://git@host/o/r", Some("ssh://host/o/r")),
             ("git@github.com:o/r.git", Some("github.com:o/r.git")),
             ("host:o/r", Some("host:o/r")),

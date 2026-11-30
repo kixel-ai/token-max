@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use crate::prices::{Discard, create_temporary, unique};
+use crate::prices::{Discard, create_temporary};
+use crate::safe::unique;
 use crate::version::plain;
 
 /// This build's version.

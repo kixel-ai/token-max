@@ -19,6 +19,9 @@ pub(crate) const DOCS: &str = "https://code.claude.com/docs/en/advisor";
 /// The setting that names the advisor model.
 const KEY: &str = "advisorModel";
 
+/// The environment variables the advisor reads by name.
+pub(crate) const VARIABLES: &[&str] = &["CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "ANTHROPIC_BASE_URL"];
+
 /// Resolve the advisor from `scopes`, lowest precedence first, and the terminal `env`.
 /// `user_file` is where an advisor would be set when no scope sets one. A value that is no
 /// model name Claude Code recognizes is shown as set and blocked, by its kind alone, since it

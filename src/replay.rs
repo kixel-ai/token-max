@@ -273,9 +273,10 @@ pub fn compaction_charges(scan: &mut Scan, catalog: &Catalog) -> Vec<CompactionC
         ];
         if let Some(i) = linked {
             let r = all.get_mut(i);
-            // A summary request's advisor call is still the advisor's, at its own model.
+            // A summary request's advisor call is still the advisor's, at its own model, and
+            // an iteration of unknown type stays unknown, so it isn't priced as a summary.
             if !has_compaction(r) {
-                for p in r.parts.iter_mut().filter(|p| p.kind != PartKind::Advisor) {
+                for p in r.parts.iter_mut().filter(|p| p.kind == PartKind::Message) {
                     p.kind = PartKind::Compaction;
                 }
             }
@@ -2030,13 +2031,20 @@ mod tests {
         advisor.kind = PartKind::Advisor;
         advisor.tier = None;
         summary.parts.push(advisor);
+        let mut unknown = summary.parts[0].clone();
+        unknown.kind = PartKind::Unknown;
+        summary.parts.push(unknown);
         let mut event = boundary("boundary", &summary.session, summary.time + 1);
         event.request = Some(summary.id.clone());
         let mut scan = data(vec![summary], vec![event]);
         compaction_charges(&mut scan, &prices());
         let r = &scan.requests[0];
         let kinds: Vec<_> = r.parts.iter().map(|p| p.kind).collect();
-        assert_eq!(kinds, [PartKind::Compaction, PartKind::Advisor]);
+        // An iteration of unknown type isn't priced as summary work.
+        assert_eq!(
+            kinds,
+            [PartKind::Compaction, PartKind::Advisor, PartKind::Unknown]
+        );
         // Still priced at its executor's standard tier, which is now the summary's.
         assert!(price_part(&prices(), r, &r.parts[1]).total_usd.is_some());
     }

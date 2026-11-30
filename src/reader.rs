@@ -2876,10 +2876,11 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         if r.source.as_deref().is_some_and(|s| s.starts_with("agent:")) {
             r.agent = Agent::Subagent;
         }
-        // A compact request's own iterations are summary work; an advisor call it made is
-        // still the advisor's, billed at the advisor's model.
+        // A compact request's own message iterations are summary work; an advisor call it
+        // made is still the advisor's, billed at the advisor's model, and an iteration of
+        // unknown type stays unknown, so it isn't priced as a summary.
         if matches!(r.source.as_deref(), Some("compact" | "compaction")) {
-            for p in r.parts.iter_mut().filter(|p| p.kind != PartKind::Advisor) {
+            for p in r.parts.iter_mut().filter(|p| p.kind == PartKind::Message) {
                 p.kind = PartKind::Compaction;
             }
         }
@@ -3577,6 +3578,7 @@ mod tests {
         record["message"]["usage"]["iterations"] = json!([
             {"type": "message", "input_tokens": 1, "output_tokens": 2},
             {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 9, "output_tokens": 1},
+            {"type": "future_kind", "input_tokens": 5, "output_tokens": 1},
         ]);
         write(
             w.claude.join("projects/project/main.jsonl"),
@@ -3584,7 +3586,10 @@ mod tests {
         );
         let data = scan(&options(&w)).unwrap();
         let kinds: Vec<_> = data.requests[0].parts.iter().map(|p| p.kind).collect();
-        assert_eq!(kinds, [PartKind::Compaction, PartKind::Advisor]);
+        assert_eq!(
+            kinds,
+            [PartKind::Compaction, PartKind::Advisor, PartKind::Unknown]
+        );
     }
 
     #[test]

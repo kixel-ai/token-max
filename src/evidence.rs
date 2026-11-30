@@ -258,7 +258,7 @@ where
 }
 
 /// The first bytes of every entry, naming its format.
-const MAGIC: &[u8] = b"token-max scan cache 3\n";
+const MAGIC: &[u8] = b"token-max scan cache 4\n";
 
 /// The zstd level entries are compressed at: an entry repeats many identifiers, so even the
 /// fastest level keeps about a quarter of its bytes, and populating the cache stays cheap.
@@ -497,9 +497,9 @@ impl Cache {
         let _ = sender.send((name, header, body));
     }
 
-    /// Finish writing, then remove the entries of transcripts that are gone, damaged entries,
-    /// and any write an interrupted scan left. An entry this scan didn't use, such as one a
-    /// scan of other roots wrote, stays while its transcript does; no other file is touched.
+    /// Finish writing, then remove the entries of transcripts that are gone and any write an
+    /// interrupted scan left. An entry this scan didn't use, such as one a scan of other roots
+    /// wrote, stays while its transcript does; no other file is touched.
     pub(crate) fn collect(mut self) {
         if let Some((sender, writing)) = self.writer.take() {
             drop(sender);
@@ -513,10 +513,11 @@ impl Cache {
                 continue;
             };
             let gone = if is_name(&name) {
+                // Only an entry whose key names it, and whose transcript is gone; a damaged
+                // entry of a live transcript is replaced when it is next read.
                 !self.used.contains(&name)
-                    && std::fs::read(entry.path()).is_ok_and(|bytes| {
-                        parse(&bytes)
-                            .is_none_or(|(key, _)| !std::fs::exists(&key.file).unwrap_or(true))
+                    && header(&entry.path()).is_some_and(|key| {
+                        key.name() == name && !std::fs::exists(&key.file).unwrap_or(true)
                     })
             } else {
                 // A temporary file is `<name>.<process>.<write>.tmp`.
@@ -546,7 +547,22 @@ fn parse(bytes: &[u8]) -> Option<(Key, &[u8])> {
     if checksum(body) != u64::from_le_bytes(*sum) {
         return None;
     }
-    postcard::take_from_bytes::<Key>(body.strip_prefix(MAGIC)?).ok()
+    let (length, rest) = body.strip_prefix(MAGIC)?.split_first_chunk::<4>()?;
+    let (key, rest) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
+    Some((postcard::from_bytes(key).ok()?, rest))
+}
+
+/// The key at the head of the entry at `path`, read without the rest of the entry.
+fn header(path: &std::path::Path) -> Option<Key> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0; MAGIC.len() + 4];
+    file.read_exact(&mut head).ok()?;
+    let length = u32::from_le_bytes(*head.strip_prefix(MAGIC)?.first_chunk::<4>()?);
+    // A key is a path, a few roots and some numbers; a longer one is no entry's.
+    let mut key = vec![0; usize::try_from(length).ok().filter(|l| *l <= 1 << 20)?];
+    file.read_exact(&mut key).ok()?;
+    postcard::from_bytes(&key).ok()
 }
 
 /// An entry's key and contents, uncompressed, for tests that look inside one.
@@ -564,14 +580,18 @@ thread_local! {
     pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Write the entry `name`: its key `header`, then `body` compressed, replacing any entry of
-/// that name whole so no reader sees part of it. A failure leaves the transcript to be read
-/// next time.
+/// Write the entry `name`: the length of its key `header`, the key, then `body` compressed,
+/// replacing any entry of that name whole so no reader sees part of it. A failure leaves the
+/// transcript to be read next time.
 fn write(dir: &std::path::Path, name: &str, header: &[u8], body: &[u8]) {
     let Ok(compressed) = zstd::bulk::compress(body, LEVEL) else {
         return;
     };
+    let Ok(length) = u32::try_from(header.len()) else {
+        return;
+    };
     let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(header);
     bytes.extend_from_slice(&compressed);
     let sum = checksum(&bytes);

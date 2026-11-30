@@ -206,6 +206,17 @@ pub(crate) fn section_value<'a>(
     }
 }
 
+/// A section member's tag on the host `label`, None for this host, as a report of several
+/// hosts tags its line, such as `devbox` or `devbox:work`.
+pub(crate) fn hosted_tag(label: Option<&str>, profile: &str) -> String {
+    match (label, profile) {
+        (Some(host), "") => host.into(),
+        (Some(host), profile) => format!("{host}:{profile}"),
+        (None, "") => "this host".into(),
+        (None, profile) => profile.into(),
+    }
+}
+
 /// Why a feature is offered off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
@@ -2396,14 +2407,19 @@ pub(crate) fn section_total(fix: &Fix, fixes: &[Fix]) -> Option<Total> {
 /// A file's accepted changes: settings to set, and MCP server entries to remove.
 #[derive(Debug)]
 struct Pending {
+    /// The target's index among the host's, which a failed write names.
+    index: usize,
     target: Target,
     edits: Vec<Edit>,
     removals: Vec<Entry>,
 }
 
 impl Pending {
+    /// Each removal, and each edit not under one: a server's removal deletes the table its
+    /// own `enabled = false` edit lands in, so the two write as one change.
     fn changes(&self) -> usize {
-        self.edits.len() + self.removals.len()
+        let removed = |e: &&Edit| self.removals.iter().any(|r| e.path.starts_with(&r.path));
+        self.edits.iter().filter(|e| !removed(e)).count() + self.removals.len()
     }
 }
 
@@ -3056,15 +3072,21 @@ impl Selection {
         }
     }
 
+    /// Each target with accepted changes, by its index among the host's targets.
+    pub fn targets(&self) -> Vec<usize> {
+        self.accepted.iter().map(|(t, _, _)| *t).collect()
+    }
+
     /// The edits and steps the walk left to make on the host whose changes are `offers`:
-    /// each offer not accepted, every accepted one too unless `wrote`, and each step by hand.
-    pub fn unwritten(&self, offers: &Offers, wrote: bool, style: &Style) -> Remaining {
+    /// each offer not accepted, each accepted one in a target `landed` names neither written
+    /// nor unknown, and each step by hand.
+    pub fn unwritten(&self, offers: &Offers, landed: &Landed, style: &Style) -> Remaining {
         let mut remaining = Remaining::of(&offers.by_hand, style);
-        // What the walk wrote to a target, if anything.
+        // What the walk wrote to a target, or may have, if anything.
         let written = |target: usize| {
             self.accepted
                 .iter()
-                .find(|(t, _, _)| wrote && *t == target)
+                .find(|(t, _, _)| *t == target && landed.touched(target))
                 .map(|(_, edits, removals)| (edits, removals))
         };
         // Each edit not written, leaving out one a declined change shares with a written one.
@@ -3123,6 +3145,42 @@ impl Selection {
         remaining
     }
 
+    /// The accepted edits and removals on the host whose changes are `offers` in each target
+    /// `landed` names unknown, which a failed write may or may not have made.
+    pub fn unconfirmed(&self, offers: &Offers, landed: &Landed, style: &Style) -> Remaining {
+        let mut remaining = Remaining {
+            host: style.host.clone(),
+            ..Remaining::default()
+        };
+        for (target, edits, removals) in &self.accepted {
+            if !landed.unknown.contains(target) {
+                continue;
+            }
+            // An edit lands in its offer's own target, so one of its offers names the file.
+            let patch = offers.offers.iter().find_map(|o| match &o.fix.how {
+                How::Edit(patch) if o.target == *target => Some(patch),
+                _ => None,
+            });
+            // A removal deletes the table an edit under it lands in, so only it is named.
+            let made: Vec<&Edit> = edits
+                .iter()
+                .filter(|e| !removals.iter().any(|r| e.path.starts_with(&r.path)))
+                .collect();
+            if let Some(patch) = patch.filter(|_| !made.is_empty()) {
+                let unmade = remaining.file(&style.file(&patch.file), patch.harness);
+                for edit in made {
+                    if !unmade.edits.contains(edit) {
+                        unmade.edits.push(edit.clone());
+                    }
+                }
+            }
+            for entry in removals {
+                remaining.remove(entry, style);
+            }
+        }
+        remaining
+    }
+
     /// What became of each change on the host whose changes are `offers`, by the report
     /// lines it came from: each answer, then each step by hand.
     pub fn choices(&self, offers: &Offers) -> Vec<(Origin, Choice)> {
@@ -3177,6 +3235,21 @@ impl Summary {
     /// Whether anything is to be written.
     pub fn accepted(&self) -> bool {
         !self.files.is_empty()
+    }
+}
+
+/// What a host's write came to, by its targets' indices: those it wrote, and those it may
+/// have, such as a destination's whose reply was lost. Every other target is unwritten.
+#[derive(Debug, Default)]
+pub struct Landed {
+    pub written: Vec<usize>,
+    pub unknown: Vec<usize>,
+}
+
+impl Landed {
+    /// Whether the write made `target`'s changes, or may have.
+    fn touched(&self, target: usize) -> bool {
+        self.written.contains(&target) || self.unknown.contains(&target)
     }
 }
 
@@ -3494,6 +3567,7 @@ impl Owner {
                     .as_ref()
                     .expect("offered targets opened");
                 Pending {
+                    index,
                     target: target.clone(),
                     edits,
                     removals,
@@ -3623,11 +3697,26 @@ impl Question<'_> {
         }
         rows.push(("What", section_what(&first.section, &first.what)));
         rows.push(("Which", which(&fixes)));
+        // Members on several hosts name their host, as a report of several hosts tags lines.
+        let spans = fixes
+            .iter()
+            .map(|(_, h, _)| *h)
+            .collect::<IndexSet<_>>()
+            .len()
+            > 1;
+        let tags: Vec<String> = fixes
+            .iter()
+            .map(|(f, host, _)| match spans {
+                true => hosted_tag(*host, &f.profile),
+                false => f.profile.clone(),
+            })
+            .collect();
         let fixes: Vec<&Fix> = fixes.into_iter().map(|(f, ..)| f).collect();
         let value = section_value(
             fixes
                 .iter()
-                .map(|f| (&f.section, f.profile.as_str(), f.value.as_str())),
+                .zip(&tags)
+                .map(|(f, tag)| (&f.section, tag.as_str(), f.value.as_str())),
             style.arrow(),
         );
         style.card(&Card {
@@ -4555,8 +4644,66 @@ struct Step<'a> {
 /// locked and read again first, so its removals are made to what it holds then, and stays
 /// locked until it is written. Every backup is staged beside its file before any file is
 /// written, so a failure to back one up writes nothing; each replaces its earlier backup
-/// only once its own file is written.
-pub fn write(plan: &Plan) -> Result<Vec<Written>, ScanError> {
+/// only once its own file is written. A failure names the files written before it, which
+/// stay written.
+pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
+    let mut written: Vec<Written> = vec![];
+    let mut targets = vec![];
+    for step in prepare(plan)? {
+        let index = step.pending.index;
+        let (wrote, error) = commit(step, &written);
+        if let Some(wrote) = wrote {
+            written.push(wrote);
+            targets.push(index);
+        }
+        if let Some(error) = error {
+            return Err(Failed {
+                error,
+                written,
+                targets: Some(targets),
+            });
+        }
+    }
+    Ok(written)
+}
+
+/// A write that failed, after the files it names were written: what a destination's failure
+/// replies with too.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Failed {
+    pub error: ScanError,
+    /// Each file written before the failure, which stays written.
+    pub written: Vec<Written>,
+    /// Their targets' indices among the host's, every other target left unwritten; None when
+    /// the write may have made any change it was asked to, such as one cut short.
+    pub targets: Option<Vec<usize>>,
+}
+
+impl Failed {
+    /// A write cut short, which may have made any change it was asked to.
+    pub fn unknown(error: ScanError) -> Self {
+        Failed {
+            error,
+            written: vec![],
+            targets: None,
+        }
+    }
+}
+
+/// A failure that wrote nothing.
+impl From<ScanError> for Failed {
+    fn from(error: ScanError) -> Self {
+        Failed {
+            error,
+            written: vec![],
+            targets: Some(vec![]),
+        }
+    }
+}
+
+/// Each file of `plan` checked, locked when Claude Code rewrites it, and its backup staged,
+/// ready to write; nothing is written yet.
+fn prepare(plan: &Plan) -> Result<Vec<Step<'_>>, ScanError> {
     let mut checked = vec![];
     for pending in &plan.files {
         let mut target = pending.target.clone();
@@ -4623,52 +4770,55 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, ScanError> {
             ))
         })?;
     }
-    let mut written: Vec<Written> = vec![];
-    for step in steps {
-        let Step {
-            target,
-            text,
-            pending,
-            lock,
-            staged,
-        } = step;
-        let done = |written: &[Written]| {
-            let done: Vec<&str> = written.iter().map(|w| w.file.as_str()).collect();
-            if done.is_empty() {
-                "nothing else was written".to_string()
-            } else {
-                format!("already wrote {}", done.join(", "))
-            }
-        };
-        let shown = target.resolved.display().to_string();
-        if let Err(e) = target.write(&text, lock.as_ref()) {
-            return Err(ScanError::new(format!(
-                "cannot write {shown} ({e}); {}",
-                done(&written)
+    Ok(steps)
+}
+
+/// Write one prepared file, after the files `written` before it: the file, if it was
+/// written, and the failure, if any. A backup that cannot replace the earlier one fails
+/// after its file is written, which then names the copy kept instead.
+fn commit(step: Step<'_>, written: &[Written]) -> (Option<Written>, Option<ScanError>) {
+    let Step {
+        target,
+        text,
+        pending,
+        lock,
+        staged,
+    } = step;
+    let done = || {
+        let done: Vec<&str> = written.iter().map(|w| w.file.as_str()).collect();
+        if done.is_empty() {
+            "nothing else was written".to_string()
+        } else {
+            format!("already wrote {}", done.join(", "))
+        }
+    };
+    let shown = target.resolved.display().to_string();
+    if let Err(e) = target.write(&text, lock.as_ref()) {
+        let error = format!("cannot write {shown} ({e}); {}", done());
+        return (None, Some(ScanError::new(error)));
+    }
+    let mut backup = staged.as_ref().map(|s| s.bak.display().to_string());
+    let mut error = None;
+    if let Some(staged) = staged {
+        let temp = staged.temp.display().to_string();
+        if let Err(e) = staged.commit() {
+            let bak = backup.replace(temp.clone()).unwrap_or_default();
+            error = Some(ScanError::new(format!(
+                "wrote {shown}, but cannot replace its backup {bak} ({e}); its previous text is kept in {temp}; {}",
+                done()
             )));
         }
-        let backup = staged.as_ref().map(|s| s.bak.display().to_string());
-        if let Some(staged) = staged {
-            let temp = staged.temp.display().to_string();
-            staged.commit().map_err(|e| {
-                let bak = backup.as_deref().unwrap_or_default();
-                ScanError::new(format!(
-                    "wrote {shown}, but cannot replace its backup {bak} ({e}); its previous text is kept in {temp}; {}",
-                    done(&written)
-                ))
-            })?;
-        }
-        // Held through the backup's commit too, so a run that waited for the lock never has
-        // its backup replaced by an earlier run's older copy.
-        drop(lock);
-        written.push(Written {
-            file: target.file.clone(),
-            resolved: (shown != target.file).then_some(shown),
-            backup,
-            edits: pending.changes(),
-        });
     }
-    Ok(written)
+    // Held through the backup's commit too, so a run that waited for the lock never has
+    // its backup replaced by an earlier run's older copy.
+    drop(lock);
+    let wrote = Written {
+        file: target.file.clone(),
+        resolved: (shown != target.file).then_some(shown),
+        backup,
+        edits: pending.changes(),
+    };
+    (Some(wrote), error)
 }
 
 /// The closing lines for one host: each file it wrote.
@@ -5317,7 +5467,7 @@ mod tests {
         }
         let style = style(&w);
         let left = |wrote| {
-            let remaining = selection.unwritten(owner.offers(), wrote, &style);
+            let remaining = selection.unwritten(owner.offers(), &landed(&selection, wrote), &style);
             let lines: Vec<String> = remaining.files(false).flat_map(|(_, l)| l).collect();
             let steps: Vec<String> = remaining
                 .steps()
@@ -5393,7 +5543,7 @@ mod tests {
         let style = style(&w);
         let left = |wrote| -> Vec<Vec<String>> {
             selection
-                .unwritten(owner.offers(), wrote, &style)
+                .unwritten(owner.offers(), &landed(&selection, wrote), &style)
                 .files(false)
                 .map(|(_, lines)| lines)
                 .collect()
@@ -5430,7 +5580,7 @@ mod tests {
         // The accepted change's step by hand and the cleanup's are left; the declined B's is
         // moot.
         let steps: Vec<(String, String)> = selection
-            .unwritten(owner.offers(), true, &style)
+            .unwritten(owner.offers(), &landed(&selection, true), &style)
             .steps()
             .iter()
             .map(|(name, step, _)| (name.clone(), step.clone()))
@@ -5442,6 +5592,49 @@ mod tests {
                 (CLEANUP.into(), "uninstall plugin off".into()),
             ]
         );
+        // A write that failed after the settings file, and lost word of the state file,
+        // leaves A's own setting written and its removal unknown, so neither reads as unwritten.
+        let targets = selection.targets();
+        let files = |remaining: Remaining| -> Vec<Vec<String>> {
+            remaining.files(false).map(|(_, lines)| lines).collect()
+        };
+        let partial = Landed {
+            written: vec![targets[0]],
+            unknown: vec![targets[1]],
+        };
+        assert_eq!(
+            files(selection.unwritten(owner.offers(), &partial, &style)),
+            left(true)
+        );
+        assert_eq!(
+            files(selection.unconfirmed(owner.offers(), &partial, &style)),
+            [vec!["remove mcpServers.A".to_string()]]
+        );
+        // The settings file alone unknown names A's own setting, not the block it declined.
+        let partial = Landed {
+            written: vec![targets[1]],
+            unknown: vec![targets[0]],
+        };
+        assert_eq!(
+            files(selection.unconfirmed(owner.offers(), &partial, &style)),
+            [vec!["permissions.deny += mcp__A".to_string()]]
+        );
+        assert_eq!(
+            files(selection.unwritten(owner.offers(), &partial, &style))[0],
+            [
+                "permissions.deny += mcp__B".to_string(),
+                r#"deniedMcpServers += {"serverName":"Gmail"}"#.into()
+            ]
+        );
+    }
+
+    /// What a write of every target `selection` accepted changes in came to: all written
+    /// when `wrote`, else none.
+    fn landed(selection: &Selection, wrote: bool) -> Landed {
+        Landed {
+            written: if wrote { selection.targets() } else { vec![] },
+            unknown: vec![],
+        }
     }
 
     #[cfg(unix)]
@@ -5461,13 +5654,64 @@ mod tests {
             .unwrap();
         let left = |wrote| {
             selection
-                .unwritten(owner.offers(), wrote, &style(&w))
+                .unwritten(owner.offers(), &landed(&selection, wrote), &style(&w))
                 .files(false)
                 .count()
         };
         // One file under two names: removing the table under one removes it under both.
         assert_eq!(left(true), 0);
         assert_eq!(left(false), 2);
+    }
+
+    #[test]
+    fn a_codex_server_turned_off_and_removed_counts_as_one_change() {
+        let w = Workspace::new();
+        let config = w.codex.join("config.toml");
+        std::fs::write(
+            &config,
+            "model = \"m\"\n\n[mcp_servers.x]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        let fix = Fix {
+            removal: vec![Definition::Entry(entry(
+                &config,
+                Harness::Codex,
+                &["mcp_servers", "x"],
+            ))],
+            ..change(
+                "X",
+                &config,
+                Harness::Codex,
+                vec![edit("mcp_servers.x.enabled", false, false)],
+            )
+        };
+        let owner = Owner::new(vec![fix], vec![], None, 0.0);
+        let events = [
+            Event::Choose {
+                offer: 0,
+                yes: true,
+            },
+            Event::Remove { offer: 0, entry: 0 },
+        ];
+        let plan = owner.plan(&events).unwrap();
+        // The removal deletes the table the edit sets `enabled` in: one change to the file.
+        assert_eq!(plan.change_count(), 1);
+        // A write whose result was lost names only the removal to check.
+        let mut selection = Selection::default();
+        for event in events {
+            selection.apply(owner.offers(), event).unwrap();
+        }
+        let unknown = Landed {
+            written: vec![],
+            unknown: selection.targets(),
+        };
+        let style = style(&w);
+        let unconfirmed = selection.unconfirmed(owner.offers(), &unknown, &style);
+        let lines: Vec<Vec<String>> = unconfirmed.files(false).map(|(_, l)| l).collect();
+        assert_eq!(lines, [vec!["remove [mcp_servers.x]".to_string()]]);
+        let written = write(&plan).unwrap();
+        assert_eq!(written[0].edits, 1);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"m\"\n");
     }
 
     /// What became of the change named `name`.
@@ -6275,6 +6519,53 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_ttl_section_spanning_hosts_names_each_changes_host() {
+        let (here, there) = (Workspace::new(), Workspace::new());
+        // Each host has one profile, which its fixes leave untagged.
+        let ttl = |w: &Workspace, value: &str| Fix {
+            value: value.into(),
+            section: Section {
+                kind: Kind::CacheTtl,
+                label: "Prompt cache TTL".into(),
+                member: "main".into(),
+                location: None,
+            },
+            ..change(
+                "M",
+                &w.claude.join("settings.json"),
+                Harness::Claude,
+                vec![edit("promptCacheTtl", "1h", false)],
+            )
+        };
+        let owners = [(&here, "5m (default) -> 1h"), (&there, "unset -> 1h")]
+            .map(|(w, value)| Owner::new(vec![ttl(w, value)], vec![], style(w).home, 100.0));
+        let styles = [
+            style(&here),
+            Style {
+                host: Some("devbox".into()),
+                ..style(&there)
+            },
+        ];
+        let labels = [None, Some("devbox")];
+        let hosts: Vec<Walking> = (0..2)
+            .map(|i| Walking {
+                label: labels[i],
+                offers: owners[i].offers(),
+                style: &styles[i],
+            })
+            .collect();
+        let mut printed = vec![];
+        super::ask(&hosts, &styles[0], &mut "n\n".as_bytes(), &mut printed).unwrap();
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(
+            printed.contains(
+                "\n        main (this host) 5m (default) -> 1h, main (devbox) unset -> 1h  Recommended\n"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
     fn a_group_names_the_location_of_members_that_share_a_name() {
         let w = Workspace::new();
         let settings = w.claude.join("settings.json");
@@ -6703,7 +6994,7 @@ mod tests {
         std::fs::write(&settings, "{}").unwrap();
         let (plan, _) = walk(vec![deny], &w, "y\n");
         std::fs::write(&settings, r#"{"theirs": 1}"#).unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let error = write(&plan).unwrap_err().error.message;
         assert!(
             error.contains("changed while token-max was running"),
             "{error}"
@@ -6986,7 +7277,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = write(&plan).unwrap_err().to_string();
+        let err = write(&plan).unwrap_err().error.to_string();
         assert!(
             err.contains("changed while token-max was running; nothing was written"),
             "{err}"
@@ -7293,7 +7584,9 @@ mod tests {
             .codex
             .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
         std::fs::write(&blocker, "theirs").unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let failed = write(&plan).unwrap_err();
+        assert!(failed.written.is_empty() && failed.targets == Some(vec![]));
+        let error = failed.error.message;
         assert!(
             error.contains("cannot back up") && error.contains("nothing was written"),
             "{error}"
@@ -7317,7 +7610,14 @@ mod tests {
         let bak = w.codex.join("config.toml.token-max.bak");
         std::fs::create_dir(&bak).unwrap();
         std::fs::write(bak.join("x"), "").unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let failed = write(&plan).unwrap_err();
+        // Both files are written, the second naming the copy kept in place of its backup.
+        assert_eq!(
+            failed.targets,
+            Some(plan.files.iter().map(|p| p.index).collect())
+        );
+        let backups: Vec<_> = failed.written.iter().map(|w| w.backup.clone()).collect();
+        let error = failed.error.message;
         assert!(
             error.contains("cannot replace its backup") && error.contains("already wrote"),
             "{error}"
@@ -7328,6 +7628,7 @@ mod tests {
             .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
         assert!(error.contains(&kept.display().to_string()), "{error}");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a = 1\n");
+        assert_eq!(backups[1], Some(kept.display().to_string()));
         assert_eq!(
             std::fs::read_to_string(w.claude.join("settings.json.token-max.bak")).unwrap(),
             "{}\n"
@@ -7353,7 +7654,12 @@ mod tests {
             .codex
             .join(format!(".config.toml.token-max-{}", std::process::id()));
         std::fs::write(&blocker, "theirs").unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let failed = write(&plan).unwrap_err();
+        // Only the first file stays written, and the failure names it.
+        assert_eq!(failed.targets, Some(vec![plan.files[0].index]));
+        assert_eq!(failed.written.len(), 1);
+        assert_eq!(failed.written[0].file, settings.display().to_string());
+        let error = failed.error.message;
         let shown = |file: &Path| file.display().to_string();
         assert!(
             error.starts_with(&format!("cannot write {} (", shown(&config)))

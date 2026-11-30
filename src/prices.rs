@@ -318,6 +318,13 @@ fn rate(value: Option<&Value>) -> Result<Option<f64>, ScanError> {
 /// rather than a price; it keeps every charge far inside [`Usd`]'s range.
 const MAX_RATE: f64 = 1e6;
 
+/// What an Antigravity GPT-OSS request's price assumes, since its catalog has no cache-read
+/// rate.
+const INPUT_READS: &str = "Google Cloud lists no cache-hit price for GPT-OSS 120B, so the cache reads Antigravity records are priced as input";
+
+/// What an Antigravity Claude request's price assumes, since it records no writes.
+pub(crate) const UNRECORDED_WRITES: &str = "Antigravity records no cache writes or their lifetime; Claude on Google Cloud writes the prompt it did not read from its cache, so all uncached input is priced as 5-minute cache writes, an upper bound only if Antigravity asks for the 5-minute cache, since a 1-hour write costs 2x input instead of 1.25x";
+
 fn rates(value: &Value) -> Result<Rates, ScanError> {
     let c = object(value);
     let price = |key| match rate(c.get(key))? {
@@ -1585,7 +1592,20 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
             .unknown
             .push("output tokens/rate unknown".to_string()),
     }
-    charge(&mut result, u.read, rates.read, "cache reads/rate unknown");
+    // Google Cloud lists no cache-hit price for some models Antigravity runs, such as
+    // GPT-OSS 120B, though Antigravity records reads for them: they bill as input.
+    let gpt_oss = p
+        .model
+        .as_deref()
+        .is_some_and(|m| m.starts_with("openai/gpt-oss-"));
+    let read_rate = match rates.read {
+        None if r.harness == Harness::Antigravity && gpt_oss && u.read.is_some_and(|n| n > 0) => {
+            result.assumptions.push(INPUT_READS.into());
+            rates.input
+        }
+        rate => rate,
+    };
+    charge(&mut result, u.read, read_rate, "cache reads/rate unknown");
     if r.harness == Harness::Claude {
         let ordinary = match (u.input, u.read, u.write) {
             (Some(input), Some(read), Some(write)) => Some(input - read - write),
@@ -1613,8 +1633,16 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
         }
     } else if matches!(r.harness, Harness::OpenCode | Harness::Antigravity) {
         // OpenCode records one write count for any provider, which its catalog prices at
-        // the cache-write rate; a provider without that rate records none.
-        let ordinary = match (u.input, u.read, u.write) {
+        // the cache-write rate; a provider without that rate records none. Antigravity
+        // records none for Claude, whose writes hide in its uncached input.
+        let write = match u.write {
+            None if r.harness == Harness::Antigravity => {
+                result.assumptions.push(UNRECORDED_WRITES.into());
+                u.input.zip(u.read).map(|(input, read)| input - read)
+            }
+            write => write,
+        };
+        let ordinary = match (u.input, u.read, write) {
             (Some(input), Some(read), Some(write)) => Some(input - read - write),
             _ => None,
         };
@@ -1641,12 +1669,7 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
                     );
                 }
             }
-            _ => charge(
-                &mut result,
-                u.write,
-                rates.write,
-                "cache writes/rate unknown",
-            ),
+            _ => charge(&mut result, write, rates.write, "cache writes/rate unknown"),
         }
     } else {
         let billing = p

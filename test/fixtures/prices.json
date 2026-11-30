@@ -196,5 +196,39 @@
         }
       }
     }
+  },
+  "google-vertex": {
+    "models": {
+      "claude-sonnet-5-5@default": {
+        "family": "claude-sonnet",
+        "release_date": "2026-09-28",
+        "tool_call": true,
+        "modalities": {
+          "output": [
+            "text"
+          ]
+        },
+        "cost": {
+          "input": 2,
+          "output": 10,
+          "cache_read": 0.2,
+          "cache_write": 2.5
+        }
+      },
+      "openai/gpt-oss-120b-maas": {
+        "family": "gpt-oss",
+        "release_date": "2025-08-05",
+        "tool_call": true,
+        "modalities": {
+          "output": [
+            "text"
+          ]
+        },
+        "cost": {
+          "input": 0.1,
+          "output": 0.4
+        }
+      }
+    }
   }
 }

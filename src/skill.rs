@@ -16,6 +16,11 @@ pub const STUB: &str = include_str!("../skills/token-audit/SKILL.md");
 /// The stub's published copy, for comparing with one that differs.
 const SOURCE: &str = "https://github.com/kixel-ai/token-max/blob/main/skills/token-audit/SKILL.md";
 
+/// Stubs earlier releases installed, which hold no edits of the person's, so an install
+/// replaces them without --force. A change to `skills/token-audit/SKILL.md` adds the latest
+/// release's copy here when it isn't yet.
+const RELEASED: &[&str] = &[include_str!("skill/released/0.1.0.md")];
+
 /// What `token-max skill audit` prints: the audit's instructions.
 pub const PROMPT: &str = include_str!("skill/audit.md");
 
@@ -51,6 +56,7 @@ struct Target {
 /// What happened to one target.
 enum State {
     Current,
+    /// Absent, or an earlier release's stub.
     Missing,
     Different,
 }
@@ -86,6 +92,7 @@ pub fn install(options: &Install) -> Result<String, ScanError> {
     for target in &targets {
         states.push(match fs::read(&target.resolved) {
             Ok(bytes) if bytes == STUB.as_bytes() => State::Current,
+            Ok(bytes) if RELEASED.iter().any(|r| bytes == r.as_bytes()) => State::Missing,
             Ok(_) => State::Different,
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::Missing,
             Err(_) => return Err(cannot("read", &target.path)),
@@ -233,7 +240,8 @@ fn cannot(verb: &str, path: &Path) -> ScanError {
 /// Whether a profile's harness finds the skill, read when its profile is discovered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Found {
-    /// A `token-audit/SKILL.md` is where the harness reads user skills, this build's or not.
+    /// A `token-audit/SKILL.md` is where the harness reads user skills, this build's or an
+    /// edited one, but not an earlier release's.
     pub installed: bool,
     /// `token-max skill install` without `--claude-dir` writes this profile's copy.
     pub default: bool,
@@ -249,15 +257,14 @@ pub struct Homes<'a> {
 }
 
 /// Whether the profile rooted at `root` finds the skill: Claude Code in its home's `skills`,
-/// Codex in `~/.agents/skills` or its deprecated `$CODEX_HOME/skills`. Only metadata is
-/// read, through any link.
+/// Codex in `~/.agents/skills` or its deprecated `$CODEX_HOME/skills`, through any link. An
+/// earlier release's copy, which pre-approves an `npx` that a checkout can redirect, doesn't
+/// count; nothing else is read past its metadata.
 pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Found {
     let agents = Path::new(homes.user).join(".agents");
     let at = |dir: &Path| {
-        dir.join("skills")
-            .join("token-audit")
-            .join("SKILL.md")
-            .is_file()
+        let path = dir.join("skills").join("token-audit").join("SKILL.md");
+        path.is_file() && !fs::read(&path).is_ok_and(|b| RELEASED.iter().any(|r| b == r.as_bytes()))
     };
     // A bare install writes the Claude Code home the shell selects, and ~/.agents when it or
     // the shell's Codex home exists.
@@ -328,26 +335,27 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
             }
         })
         .collect();
-    // A T3 instance's own environment selects its home, which the shell may not.
-    let bare =
-        |p: &Profile, f: &Found| f.default && (p.harness == Harness::Codex || p.t3.is_none());
+    // A bare install writes the shell's Claude Code home and ~/.agents, which Codex reads, and
+    // refuses the whole run when the copy there differs, so only a Codex profile missing it
+    // earns one. A Claude Code home it writes rides along; a T3 instance's own environment
+    // selects its home, which the shell may not.
+    let codex = missing.iter().any(|(p, _)| p.harness == Harness::Codex);
     let named: String = missing
         .iter()
-        .filter(|(p, f)| p.harness == Harness::Claude && !bare(p, f))
+        .filter(|(p, f)| p.harness == Harness::Claude && !(codex && f.default && p.t3.is_none()))
         .map(|(p, _)| format!(" --claude-dir {}", arg(&p.root, shown(&p.root), home)))
         .collect();
     let mut steps = vec![];
     if !named.is_empty() {
         steps.push(format!("`token-max skill install{named}`"));
     }
+    if codex {
+        steps.push("`token-max skill install`".to_string());
+    }
     // With neither ~/.agents nor ~/.codex, a bare install has nowhere to put Codex's copy.
     let agents = missing
         .iter()
         .any(|(p, f)| p.harness == Harness::Codex && !f.default);
-    // A bare install writes the shell's Claude Code home and ~/.agents, which Codex reads.
-    if agents || missing.iter().any(|(p, f)| bare(p, f)) {
-        steps.push("`token-max skill install`".to_string());
-    }
     let create = match (agents, home) {
         (false, _) => String::new(),
         (true, Some(dir)) => format!(
@@ -357,7 +365,7 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
         (true, None) => "create .agents in your home, where Codex reads skills, then ".into(),
     };
     let text = format!(
-        "Not installed for {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.",
+        "Missing or out of date for {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.",
         crate::report::list(&names)
     );
     // An --ssh destination runs a cached token-max that need not be on its PATH.
@@ -385,14 +393,16 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
 /// quoted `~` doesn't expand and the card's printer would turn the home inside them into one.
 fn arg(path: &str, shown: String, home: Option<&str>) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "/\\._-:@+,=".contains(c);
-    if path.chars().all(plain) {
-        return shown;
-    }
     let windows = path.contains('\\');
     let rest = home.and_then(|h| {
         path.strip_prefix(h)
             .and_then(|r| r.strip_prefix(if windows { '\\' } else { '/' }))
     });
+    // Under a home that needs quoting, sh expands the printed `~`; PowerShell may not, so it
+    // keeps `$HOME`.
+    if path.chars().all(plain) || (!windows && rest.is_some_and(|r| r.chars().all(plain))) {
+        return shown;
+    }
     if windows {
         // PowerShell: single quotes double an apostrophe; in double quotes a backtick escapes.
         match rest {
@@ -452,6 +462,10 @@ mod tests {
         // Codex still reads its deprecated home copy.
         put(&w.codex);
         assert!(installed(Harness::Codex, &codex));
+        // An earlier release's copy pre-approves npx, so it counts as missing.
+        fs::write(w.codex.join("skills/token-audit/SKILL.md"), RELEASED[0]).unwrap();
+        assert!(!installed(Harness::Codex, &codex));
+        put(&w.codex);
         // A link to a SKILL.md counts; a dangling one doesn't.
         #[cfg(unix)]
         {
@@ -509,9 +523,25 @@ mod tests {
         )
         .unwrap();
         assert!(!partial.quiet);
-        let codex_only = "Not installed for Codex in ~/.codex. "; // slash ok: roots pass through unchanged
+        let codex_only = "Missing or out of date for Codex in ~/.codex. "; // slash ok: roots pass through unchanged
         assert!(partial.text.starts_with(codex_only));
         assert!(step(partial).starts_with("run `token-max skill install`, or `npx "));
+        // Only Claude Code missing it, even in the shell's home: --claude-dir, since a bare
+        // install also writes ~/.agents and refuses when Codex's copy there differs.
+        let claude_only = item(
+            &[
+                Profile {
+                    skill: Some(missing),
+                    ..claude.clone()
+                },
+                codex.clone(),
+            ],
+            home,
+        )
+        .unwrap();
+        let named =
+            "run `token-max skill install --claude-dir ~/.claude`, then start a new session. "; // slash ok: roots pass through unchanged
+        assert!(step(claude_only).starts_with(named));
         // A Claude home the shell doesn't select gets --claude-dir, beside the bare install.
         let work = profile("c", Harness::Claude, "/home/me/.claude-work", false, false);
         let both = item(
@@ -526,7 +556,8 @@ mod tests {
             home,
         )
         .unwrap();
-        let text = "Not installed for Claude Code in ~/.claude-work and Codex in ~/.codex. "; // slash ok: roots pass through unchanged
+        let text =
+            "Missing or out of date for Claude Code in ~/.claude-work and Codex in ~/.codex. "; // slash ok: roots pass through unchanged
         assert!(both.text.starts_with(text), "{}", both.text);
         let named = "run `token-max skill install --claude-dir ~/.claude-work` and `token-max skill install`, then start a new session. "; // slash ok: roots pass through unchanged
         assert!(step(both).starts_with(named));
@@ -569,9 +600,19 @@ mod tests {
         assert_eq!(arg(odd, shown(odd), home), r"~/'it'\''s mine'");
         let outside = "/srv/my claude";
         assert_eq!(arg(outside, shown(outside), home), "'/srv/my claude'");
+        // A home that needs quoting stays outside the argument as `~`.
+        let spaced = Some("/home/my me");
+        let under = "/home/my me/.claude";
+        let printed = crate::report::home_path(spaced, under);
+        assert_eq!(arg(under, printed, spaced), "~/.claude"); // slash ok: roots pass through unchanged
         let home = Some(r"C:\Users\me");
         let windows = r"C:\Users\me\my $claude";
         assert_eq!(arg(windows, String::new(), home), r#""$HOME\my `$claude""#);
+        let spaced = Some(r"C:\Users\John Smith");
+        assert_eq!(
+            arg(r"C:\Users\John Smith\.claude", String::new(), spaced),
+            r#""$HOME\.claude""#
+        );
         let elsewhere = r"D:\it's mine";
         assert_eq!(arg(elsewhere, String::new(), home), r"'D:\it''s mine'");
     }

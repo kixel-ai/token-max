@@ -463,7 +463,8 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
     assert_eq!(
         skill,
         format!(
-            "\n  [6/6] Token audit skill  not measured\n        What    An agent skill for Claude Code and Codex that audits their transcripts for token waste beyond settings.\n        Advice  Not installed for Claude Code in {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.\n        Source  Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill\n        Change  by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install`, or `npx skills add kixel-ai/token-max --skill token-audit -g`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.\n",
+            "\n  [6/6] Token audit skill  not measured\n        What    An agent skill for Claude Code and Codex that audits their transcripts for token waste beyond settings.\n        Advice  Missing or out of date for Claude Code in {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.\n        Source  Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill\n        Change  by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install --claude-dir {}`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.\n",
+            support::native_path("~/.claude"),
             support::native_path("~/.claude")
         )
     );
@@ -3333,6 +3334,21 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     assert_eq!((status, &*stderr), (0, ""));
     assert_eq!(std::fs::read_to_string(skill(&agents)).unwrap(), stub);
     assert_eq!(std::fs::read_to_string(skill(&w.claude)).unwrap(), stub);
+
+    // An earlier release's stub holds no edits, so it is replaced without --force.
+    let released = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/skill/released/0.1.0.md"),
+    )
+    .unwrap();
+    assert_ne!(released, stub);
+    std::fs::write(skill(&agents), &released).unwrap();
+    let (status, stdout, stderr) = install(&[]);
+    assert_eq!((status, &*stderr), (0, ""));
+    assert!(
+        stdout.contains(&format!("installed: {}\n", shown(&agents))),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(skill(&agents)).unwrap(), stub);
 
     // A directory flag installs into the named homes only, which must exist.
     let other = w.home.join("other");

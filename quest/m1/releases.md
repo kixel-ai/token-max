@@ -31,6 +31,9 @@ Each run:
   [config docs](https://opencode.ai/docs/config); and `agy changelog`,
   which prints notes for releases newer than the installed `agy`, with
   `agy --help`.
+- Once [zero-network](/quest/m1/zero-network.md) bundles the `models.dev`
+  price snapshot, refreshes the committed price snapshot if `models.dev`
+  added new models or changed public API prices.
 - Sorts each change that touches cost or capability: measurable from
   transcripts goes to `doctor`, not measurable to `vibes`, and anything an
   existing check reads gets checked against that check. Skips what an earlier

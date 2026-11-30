@@ -97,16 +97,23 @@ OpenCode and Antigravity:
 
 Audit skill and privacy:
 
-- [#275](https://github.com/kixel-ai/token-max/pull/275): `slice.jq`'s
-  `mask` can leak command text, through smart quotes and PowerShell's
-  `"C:\dir\"`. Replace it with a cut at the first quote or
-  metacharacter. `audit.rs` takes a fork's location before the session's
-  own. `audit.md` has no PowerShell recipe over SSH, and reads
-  `previous`..`at` as one range across files.
+- [#275](https://github.com/kixel-ai/token-max/pull/275): `audit.rs` takes a
+  fork's location before the session's own, and `audit.md` reads
+  `previous`..`at` as one range across files. (The `slice.jq` quoting leaks
+  and missing PowerShell-over-SSH recipe are superseded by
+  [native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md).)
+- [#329](https://github.com/kixel-ai/token-max/pull/329)'s review: when
+  Codex is missing the token-audit skill and the Claude Code copy is
+  user-edited, the card's bare `token-max skill install` also writes that
+  Claude Code home, so it refuses the whole run instead of installing
+  Codex's copy (`skill.rs` `item`). Decided 2026-11-29 (maintainer,
+  /quest-run): ✅ track it here (rejected: its own S quest in m1; drop).
 - [#273](https://github.com/kixel-ai/token-max/pull/273):
   `repository::canonical` cuts at the last `@` across the path. An `ext::`
   remote keeps its helper text, which is printed in `scope.remotes` and sent
-  to `--ssh` destinations.
+  to `--ssh` destinations. (`repository::url` stripping `?query` and
+  `#fragment` is handled in
+  [security hardening](/quest/m1/security-hardening.md).)
 
 Other:
 

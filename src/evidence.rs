@@ -490,8 +490,9 @@ impl Cache {
         let temporary = self
             .dir
             .join(format!("{name}.{}.{n}.tmp", std::process::id()));
-        let written = std::fs::create_dir_all(&self.dir)
-            .and_then(|()| std::fs::write(&temporary, &bytes))
+        let written = private_dir(&self.dir)
+            .and_then(|()| private_file(&temporary))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
             .and_then(|()| std::fs::rename(&temporary, self.dir.join(&name)));
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);
@@ -524,6 +525,24 @@ pub(crate) fn contents(entry: &[u8]) -> Vec<u8> {
 thread_local! {
     /// Transcripts this thread's scans read from the cache.
     pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Create `dir` readable only by this user, as the transcripts an entry derives from are.
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Create a new file readable only by this user.
+fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// A checksum of an entry's bytes, which a build computes the same every time.

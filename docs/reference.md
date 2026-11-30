@@ -93,8 +93,8 @@ run the latest release, so they never see the offer.
 `doctor` and `vibes` keep what reading each Claude Code and Codex transcript
 derived in `token-max/scan` under `$XDG_CACHE_HOME` or `~/.cache`, apart from
 the price cache and the downloaded binaries. An entry holds the counts, times,
-IDs and digests the report is built from, compressed, never a prompt or a
-reply. On a large history it took about 6% of the transcripts' size.
+IDs and digests the report is built from, compressed and readable only by
+you, never a prompt or a reply. On a large history it took about 6% of the transcripts' size.
 
 A later run applies an unchanged transcript's entry instead of reading the
 transcript. It reads a transcript again when the file's identity, length or

@@ -4787,6 +4787,13 @@ pub(crate) mod cache_tests {
                 "an entry holds no prompt or reply text"
             );
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&cache), 0o700, "other users can't list entries");
+            assert!(entries().iter().all(|e| mode(e) == 0o600));
+        }
 
         // An entry cut short anywhere is no entry.
         let smallest = entries()

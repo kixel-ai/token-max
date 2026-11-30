@@ -3411,7 +3411,8 @@ pub struct Scan {
 pub struct PriceSource {
     pub source: String,
     pub fetched_at: Option<String>,
-    pub offline: bool,
+    /// The snapshot this build bundles, rather than a `--prices-file`.
+    pub bundled: bool,
 }
 
 /// What one bucket of requests cost at API prices.

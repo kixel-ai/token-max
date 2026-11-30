@@ -12,8 +12,7 @@ dumping `--details`, while keeping `doctor`'s no-`--json` design.
 Decided 2026-11-29 (maintainer, /quest-plan after pre-release audit): ✅ full
 agent ergonomics set in `m2`, keeping `AGENTS.md`'s no-`--json`-on-`doctor`
 policy (rejected: skip `--diff`; keep `doctor` flags unchanged). Note:
-`--no-upgrade-check` is no longer needed because
-[zero-network](/quest/m1/zero-network.md) removes `src/upgrade.rs`.
+`--no-upgrade-check` is no longer needed because `src/upgrade.rs` is gone.
 
 Implementation details:
 
@@ -31,7 +30,3 @@ Implementation details:
 - Add `--changes-only` (omit `EVERYTHING ELSE`) and `--check <name>` filtering
   on `doctor` to bound agent context usage.
 - Update `docs/reference.md` and `doctor --help`.
-
-## Required
-
-- [Zero-network binary](/quest/m1/zero-network.md) - edits `src/cli.rs` doctor flags and startup flow

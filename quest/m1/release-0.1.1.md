@@ -36,6 +36,5 @@ Steps:
 ## Required
 
 - [Release 0.1.0](/quest/m1/release-0.1.md) - finishes the 0.1.0 release wait first
-- [Zero-network binary](/quest/m1/zero-network.md) - bundles prices, removes `ureq` and `src/upgrade.rs`, proves zero-network in CI
 - [SSH via crabx](/quest/m1/ssh-crabx.md) - replaces unverified remote `curl` with `crabx` and hardens SSH
 - [crabx tabs and retiring run scripts](/quest/m1/crabx.md) - updates `site/` tabs, retires `run.sh`/`run.ps1`, and adds the zero-network stub

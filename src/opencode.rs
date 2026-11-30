@@ -2342,6 +2342,71 @@ mod tests {
     }
 
     #[test]
+    fn a_later_session_on_another_provider_shows_the_installed_version() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        anthropic_session(&file, "/work/repo", &[(0, 0, 10_000), (20, 0, 10_500)]);
+        let db = Connection::open(&file).unwrap();
+        db.execute(
+            "UPDATE session_v2 SET version = '1.14.0' WHERE id = 'ses_anthropic'",
+            [],
+        )
+        .unwrap();
+        // A later session that never reached Anthropic ran on the upgraded install.
+        let time = OPENCODE_START + 30 * 60_000;
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_other', NULL, '/work/repo', ?1, ?2)",
+            rusqlite::params!["2.4.1", time],
+        )
+        .unwrap();
+        let step = json!({"model": {"id": "gpt-6.2-sol", "providerID": "openai"},
+            "agent": "build", "time": {"created": time, "completed": time + 1_000},
+            "tokens": {"input": 100, "output": 50, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}}});
+        db.execute(
+            "INSERT INTO session_message VALUES ('msg_o0', 'ses_other', 'assistant', 0, ?1, ?2)",
+            rusqlite::params![time, step.to_string()],
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        assert_eq!(check.base.upgrade, None);
+        assert!(
+            !check
+                .base
+                .uncertainty
+                .iter()
+                .any(|u| u.contains("predates TTL controls")),
+            "{:?}",
+            check.base.uncertainty
+        );
+        // Before that upgrade, the line advises it.
+        db.execute(
+            "UPDATE session_v2 SET version = '1.14.0' WHERE id = 'ses_other'",
+            [],
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        let upgrade = check.base.upgrade.expect("an upgrade");
+        assert_eq!(upgrade.ran.as_deref(), Some("1.14.0"));
+        // A session records the version that created it, so resuming one created before the
+        // upgrade does not make the older version the latest.
+        db.execute_batch(
+            "UPDATE session_v2 SET version = '2.4.1' WHERE id = 'ses_anthropic';
+             UPDATE session_v2 SET time_created = 0 WHERE id = 'ses_other';",
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        assert_eq!(check.base.upgrade, None);
+        assert!(
+            !check
+                .base
+                .uncertainty
+                .iter()
+                .any(|u| u.contains("predates TTL controls"))
+        );
+    }
+
+    #[test]
     fn a_project_or_model_cache_ttl_leaves_the_anthropic_line_advisory() {
         let w = Workspace::new();
         let file = opencode_database(&w.home);

@@ -38,7 +38,3 @@ Implementation details:
   - Deduplicate `preview_measured_events`/`preview_vibes_events`
     (`src/cli.rs:3106-3223`), the two remote host-cleanup loops
     (`src/cli.rs:3041, 3474`), and `MINOR_THRESHOLD_USD`/`ASKED_USD`.
-
-## Required
-
-- [Zero-network binary](/quest/m1/zero-network.md) - edits `Cargo.toml` and `src/cli.rs`

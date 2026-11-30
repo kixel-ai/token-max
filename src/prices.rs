@@ -2,10 +2,9 @@
 
 use crate::collections::{HashMap, IndexSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -16,7 +15,7 @@ use crate::model::{
     Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Request, Text,
     TierScenario, Usd,
 };
-use crate::safe::{ScanError, iso, label, object, truthy, unique};
+use crate::safe::{ScanError, iso, label, object, truthy};
 
 const PRICE_URL: &str = "https://models.dev/api.json";
 
@@ -238,7 +237,8 @@ pub struct Catalog {
     models: HashMap<String, HashMap<String, ModelPrice>>,
     pub source: String,
     pub fetched_at: Option<String>,
-    pub offline: bool,
+    /// From the snapshot this build bundles, rather than a `--prices-file`.
+    pub bundled: bool,
 }
 
 impl Catalog {
@@ -532,159 +532,51 @@ pub(crate) fn parse_catalog(reader: impl Read) -> Result<Catalog, Failure> {
         models: parsed.models,
         source: PRICE_URL.to_string(),
         fetched_at: None,
-        offline: true,
+        bundled: false,
     })
 }
 
-/// Explicit offline and fixture modes never fetch prices.
-#[derive(Clone, Debug, Default)]
-pub struct PriceOptions {
-    /// A prices file to read instead of fetching.
-    pub file: Option<PathBuf>,
-    /// Where fetched prices are cached.
-    pub cache: PathBuf,
-    /// Read the file or cache without ever fetching.
-    pub offline: bool,
-}
+/// The models.dev catalog this build bundles, holding only the fields pricing reads; `just
+/// prices` refreshes it.
+const BUNDLED: &str = include_str!("prices/models.json");
 
-/// Copies every byte the parser reads into the cache file being written.
-struct Tee<R> {
-    body: R,
-    file: File,
-}
-
-impl<R: Read> Read for Tee<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.body.read(buf)?;
-        self.file.write_all(&buf[..n])?;
-        Ok(n)
-    }
-}
-
-/// Partial downloads that a cancelled process must delete itself, because it exits without
-/// waiting for a download that a stalled response may block indefinitely.
-struct Downloads {
-    cancelled: bool,
-    files: Vec<PathBuf>,
-}
-
-static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
-    cancelled: false,
-    files: Vec::new(),
-});
-
-fn downloads() -> MutexGuard<'static, Downloads> {
-    DOWNLOADS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Delete every partial download, of prices or a release, and refuse new ones, before a
-/// cancelled process exits.
-pub fn cancel_downloads() {
-    let mut downloads = downloads();
-    downloads.cancelled = true;
-    for file in downloads.files.drain(..) {
-        let _ = fs::remove_file(file);
-    }
-}
-
-/// Create a partial download, registered so cancellation can delete it.
-pub(crate) fn create_temporary(temporary: &Path) -> io::Result<File> {
-    let mut downloads = downloads();
-    if downloads.cancelled {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    // Cancellation deletes the file while the download still holds it open, which
-    // Windows allows only when every handle shares delete access.
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x7);
-    let file = options.open(temporary)?;
-    downloads.files.push(temporary.to_path_buf());
-    Ok(file)
-}
-
-/// Removes this operation's partial download however it ends; other downloads own other names.
-pub(crate) struct Discard(pub(crate) PathBuf);
-
-impl Drop for Discard {
-    fn drop(&mut self) {
-        let mut downloads = downloads();
-        downloads.files.retain(|file| file != &self.0);
-        let _ = fs::remove_file(&self.0);
-    }
-}
+/// When `just prices` fetched [`BUNDLED`].
+const BUNDLED_AT: &str = include_str!("prices/fetched");
 
 fn millis(time: SystemTime) -> Option<i64> {
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
 fn read_file(file: &Path) -> Result<Catalog, Failure> {
-    let mut catalog = parse_catalog(File::open(file)?)?;
-    let modified = millis(fs::metadata(file)?.modified()?).ok_or(Failure::Io)?;
+    // The open file's own time, so a catalog renamed over the path mid-read can't date it.
+    let file = File::open(file)?;
+    let modified = millis(file.metadata()?.modified()?).ok_or(Failure::Io)?;
+    let mut catalog = parse_catalog(&file)?;
     catalog.fetched_at = Some(iso(modified));
     Ok(catalog)
 }
 
-fn download(cache: &Path, temporary: &Path) -> Result<Catalog, Failure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut response = agent.get(PRICE_URL).call().map_err(|_| Failure::Io)?;
-    // A redirect is a fetch failure, not an unsuccessful response.
-    if response.status().is_redirection() {
-        return Err(Failure::Io);
-    }
-    if !response.status().is_success() {
-        return Err(Failure::Scan(ScanError::new(
-            "public price fetch failed; use --offline with an existing cache",
-        )));
-    }
-    if let Some(parent) = cache.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = create_temporary(temporary)?;
-    let catalog = parse_catalog(Tee {
-        body: response.body_mut().as_reader(),
-        file,
-    })?;
-    fs::rename(temporary, cache)?;
-    Ok(catalog)
-}
-
-/// Fetch only public prices, caching atomically after the complete catalog validates.
-pub fn load_prices(options: &PriceOptions) -> Result<Catalog, ScanError> {
-    if options.file.is_some() || options.offline {
-        let file = options.file.as_deref().unwrap_or(&options.cache);
-        return match read_file(file) {
-            Ok(mut catalog) => {
-                catalog.source = file.to_string_lossy().into_owned();
-                Ok(catalog)
-            }
+/// The public prices in `file`, a models.dev catalog, or else the ones this build bundles.
+/// Neither reaches a network.
+pub fn load_prices(file: Option<&Path>) -> Result<Catalog, ScanError> {
+    let Some(file) = file else {
+        return match parse_catalog(BUNDLED.as_bytes()) {
+            Ok(catalog) => Ok(Catalog {
+                fetched_at: Some(BUNDLED_AT.trim().to_string()),
+                bundled: true,
+                ..catalog
+            }),
             Err(Failure::Scan(error)) => Err(error),
-            Err(Failure::Io) => Err(ScanError::new(
-                "cannot read price file; fetch prices once before offline use",
-            )),
+            Err(Failure::Io) => unreachable!("reading a string cannot fail"),
         };
-    }
-    let mut temporary = options.cache.clone().into_os_string();
-    temporary.push(format!(".{}.tmp", unique()));
-    let temporary = PathBuf::from(temporary);
-    let _discard = Discard(temporary.clone());
-    match download(&options.cache, &temporary) {
-        Ok(catalog) => Ok(Catalog {
-            fetched_at: Some(iso(crate::reader::now())),
-            offline: false,
-            ..catalog
-        }),
+    };
+    match read_file(file) {
+        Ok(mut catalog) => {
+            catalog.source = file.to_string_lossy().into_owned();
+            Ok(catalog)
+        }
         Err(Failure::Scan(error)) => Err(error),
-        Err(Failure::Io) => Err(ScanError::new(
-            "cannot fetch or cache public prices; use --offline with an existing cache",
-        )),
+        Err(Failure::Io) => Err(ScanError::new("cannot read price file")),
     }
 }
 
@@ -2139,25 +2031,29 @@ mod tests {
         (a.unwrap() - b).abs() < 1e-10
     }
 
-    /// Cancellation is sticky for the process; no other test here downloads.
+    /// A refresh that drops a field pricing reads, or a provider the harnesses send to, fails
+    /// here rather than in a person's run.
     #[test]
-    fn cancellation_deletes_partial_downloads_and_refuses_new_ones() {
-        let workspace = crate::test_support::Workspace::new();
-        let dir = &workspace.home;
-        let partial = dir.join("models.json.partial.tmp");
-        let finished = dir.join("models.json.finished.tmp");
-        let mut file = create_temporary(&partial).unwrap();
-        file.write_all(b"{\"anthropic\":").unwrap();
-        create_temporary(&finished).unwrap();
-        drop(Discard(finished.clone()));
-        assert!(!finished.exists());
-        assert_eq!(downloads().files, vec![partial.clone()]);
-        cancel_downloads();
-        // Without POSIX delete semantics, Windows hides a deleted file only once its last handle closes.
-        drop(file);
-        assert!(!partial.exists());
-        assert!(create_temporary(&dir.join("models.json.late.tmp")).is_err());
-        assert!(!dir.join("models.json.late.tmp").exists());
+    fn the_bundled_snapshot_prices_each_provider_and_names_its_fetch() {
+        let catalog = load_prices(None).unwrap();
+        assert!(catalog.bundled);
+        assert_eq!(catalog.source, PRICE_URL);
+        let fetched = catalog.fetched_at.as_deref().unwrap();
+        assert!(fetched.parse::<jiff::Timestamp>().is_ok(), "{fetched}");
+        for provider in [
+            "anthropic",
+            "openai",
+            "amazon-bedrock",
+            "google",
+            "google-vertex",
+            "google-vertex-anthropic",
+        ] {
+            assert!(catalog.cheapest(provider).is_some(), "{provider}");
+        }
+        let file = crate::test_support::fixture_path("prices.json");
+        let local = load_prices(Some(&file)).unwrap();
+        assert!(!local.bundled);
+        assert_eq!(local.source, file.to_string_lossy());
     }
 
     #[test]
@@ -2749,7 +2645,7 @@ mod tests {
     fn premium_tiers_on_gpt_5_5_and_earlier_are_priced_only_within_the_short_context() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         catalog["openai"]["models"]["gpt-5.5"] = json!({
             "family": "gpt",
             "release_date": "2026-04-23",
@@ -2801,7 +2697,7 @@ mod tests {
     fn a_legacy_context_rate_applies_only_above_a_documented_threshold() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         for model in ["gpt-5.5", "gpt-4.1"] {
             catalog["openai"]["models"][model] = json!({
                 "family": "gpt",
@@ -2872,7 +2768,7 @@ mod tests {
     fn a_legacy_field_beside_tiers_prices_by_the_tiers() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         catalog["openai"]["models"]["gpt-4.1"] = json!({
             "family": "gpt",
             "release_date": "2026-04-23",

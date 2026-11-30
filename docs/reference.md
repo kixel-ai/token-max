@@ -2245,9 +2245,11 @@ Google's [rules page](https://antigravity.google/docs/rules) (checked
 2026-11-30) says Antigravity truncates any rule file past 24,000 bytes, counted
 after its `@[label](path)` includes expand, and `agy changelog` says the end was
 cut off silently on every turn. Each [rule file](#antigravity)
-larger than that on disk gets a card naming its size and how many bytes the
-model never sees; it never quotes the file. token-max doesn't expand includes,
-so a file under the limit whose includes take it over gets no card. What the
+larger than that on disk gets a card naming its size and how far past the
+limit it is; it never quotes the file. token-max doesn't expand includes, so
+the card says the end is cut off unless the includes expand to less than they
+take on disk, and a file under the limit whose includes take it over gets no
+card. What the
 cut-off rules cost or would have changed is not measured, so the card has no
 change to offer.
 

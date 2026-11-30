@@ -5964,10 +5964,10 @@ fn rule_warning(f: &crate::antigravity::Feature, profile: &str, out: &Out<'_>) -
         out.home(&f.name),
         profile,
         format!(
-            "{} bytes, past the {} bytes Google documents as Antigravity's limit for each rule file: Antigravity truncates the rest, so the model never sees its last {} bytes, or more once its @[label](path) includes expand, whenever it loads the file. What the cut-off rules cost or would have changed is not measured.",
+            "{} bytes on disk, {} past the {} bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured.",
             count(bytes),
-            count(AGY_RULE_BYTES),
-            count(bytes - AGY_RULE_BYTES)
+            count(bytes - AGY_RULE_BYTES),
+            count(AGY_RULE_BYTES)
         ),
         &[AGY_RULES_DOCS],
     ))
@@ -6679,6 +6679,12 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         (_, None) => "the recorded requests".into(),
     };
     let cost = match priced {
+        // A replay over requests that may not have honored the override prices nothing.
+        _ if c.cap_stale => format!(
+            "Its replay of a {} window changes a request that ran agy before 1.5.15, when {} applied only to some models, or on a version its logs don't show, so what the cap costs is not measured.",
+            tokens(cap),
+            crate::antigravity::OVERRIDE
+        ),
         // Every recorded context stayed under the cap, so its replay is the window's own.
         Some((_, _, true)) => format!(
             "Against {against}, its replay of a {} window changes no recorded request, so it costs the same at API prices.",
@@ -6736,7 +6742,8 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
     item.quiet = false;
-    item.how = Some(match &c.unsettable {
+    let stale = c.cap_stale.then_some(crate::antigravity::STALE);
+    item.how = Some(match c.unsettable.as_deref().or(stale) {
         // As the line would, the change goes by hand where no edit is known to hold, after
         // any upgrade the window control needs.
         Some(reason) => match (
@@ -9816,6 +9823,7 @@ pub(crate) mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
+            cap_stale: false,
         })
     }
 
@@ -10488,7 +10496,7 @@ pub(crate) mod tests {
         assert_eq!(cards[0].name, "/work/repo/AGENTS.md");
         assert_eq!(
             cards[0].text,
-            "30,500 bytes, past the 24,000 bytes Google documents as Antigravity's limit for each rule file: Antigravity truncates the rest, so the model never sees its last 6,500 bytes, or more once its @[label](path) includes expand, whenever it loads the file. What the cut-off rules cost or would have changed is not measured."
+            "30,500 bytes on disk, 6,500 past the 24,000 bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured."
         );
         assert_eq!(
             cards[0].sources,

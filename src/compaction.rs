@@ -2581,6 +2581,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let supported = gate.held.is_none();
             // A request the change affects that ran an agy the override may not have reached
             // leaves the replay unshown for it.
+            let cap_stale = antigravity
+                && cap
+                    .and_then(|cap| values.iter().position(|&v| v == cap))
+                    .is_some_and(|i| old[i]);
             let stale = antigravity
                 && recommended
                     .and_then(|r| values.iter().position(|&v| v == r))
@@ -2781,6 +2785,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 reowned,
                 capped,
                 unsettable,
+                cap_stale,
             });
         }
     }
@@ -2898,6 +2903,7 @@ fn unmeasured(
                 reowned: None,
                 capped: None,
                 unsettable,
+                cap_stale: false,
             }
         })
         .collect()
@@ -7690,6 +7696,29 @@ mod tests {
                 "export AGY_CLI_AUTO_COMPACT_OVERRIDE=400000 in the shell that starts agy"
             );
             assert!(!item.quiet);
+            // A cap replay over a request that may not have honored the override prices
+            // nothing and goes by hand for that reason.
+            let w = Workspace::new();
+            let mut analyzed = report(&agy_scan(&w, Some("500K"), "1.5.17", "1.5.17"));
+            for check in &mut analyzed.checks {
+                if let CheckResult::Compaction(c) = check {
+                    c.cap_stale = true;
+                }
+            }
+            let item = crate::report::advice(&analyzed, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name.starts_with("Auto-compact window"))
+                .unwrap();
+            assert!(
+                item.text.contains("so what the cap costs is not measured"),
+                "{}",
+                item.text
+            );
+            assert!(
+                matches!(&item.how, Some(crate::doctor::How::Manual { reason, .. }) if reason == crate::antigravity::STALE),
+                "{:?}",
+                item.how
+            );
             // At or under the cap there is nothing to change.
             let item = card(Some("300K"));
             assert!(item.quiet && item.how.is_none(), "{item:?}");

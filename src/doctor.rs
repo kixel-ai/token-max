@@ -2328,10 +2328,10 @@ fn fill(
     purpose: Purpose,
 ) -> io::Result<()> {
     if let Some(metadata) = existing {
-        let mut permissions = metadata.permissions();
         #[cfg(unix)]
-        {
+        let permissions = {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mut permissions = metadata.permissions();
             let made = file.metadata()?;
             if (made.uid(), made.gid()) != (metadata.uid(), metadata.gid()) {
                 std::os::unix::fs::fchown(&file, Some(metadata.uid()), Some(metadata.gid()))
@@ -2342,9 +2342,13 @@ fn fill(
             if purpose == Purpose::Backup {
                 permissions.set_mode(permissions.mode() & 0o600);
             }
-        }
+            permissions
+        };
         #[cfg(not(unix))]
-        let _ = purpose;
+        let permissions = {
+            let _ = purpose;
+            metadata.permissions()
+        };
         file.set_permissions(permissions)?;
     }
     file.write_all(bytes)?;

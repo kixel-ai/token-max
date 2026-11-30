@@ -282,7 +282,8 @@ fn installs(file: &str) -> Result<IndexMap<String, Install>, Unread> {
     if !regular(file)? {
         return Ok(IndexMap::default());
     }
-    let bytes = fs::read(file).map_err(|_| invalid("it can't be read"))?;
+    let bytes = crate::safe::read_regular_capped(file, crate::safe::MAX_CONFIG_BYTES)
+        .map_err(|_| invalid("it can't be read"))?;
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid("it is not valid JSON"))?;
     let Some(Value::Object(plugins)) = value.get("plugins") else {

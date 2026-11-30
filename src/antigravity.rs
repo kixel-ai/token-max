@@ -9,7 +9,7 @@
 //! thinking, reply and tool text are skipped unread. `conversation_summaries.db` names each
 //! conversation's workspace and, for a subagent, the conversation that started it and its agent.
 
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
@@ -817,7 +817,7 @@ fn base(path: &str) -> &str {
 /// scalar without its comment; none unless the frontmatter closes. Reading stops at the
 /// frontmatter's end, so no body is read.
 fn frontmatter(file: &str, key: &str) -> Result<Option<String>, ScanError> {
-    let handle = match std::fs::File::open(file) {
+    let handle = match crate::safe::open_regular(file) {
         Ok(handle) => handle,
         Err(e) if absent(e.kind()) => return Ok(None),
         Err(_) => return Err(error("cannot read Antigravity file", file, 0)),

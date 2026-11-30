@@ -33,6 +33,29 @@ pub const PRICE_SOURCES: [&str; 7] = [
 /// Why a conditional tier estimate cannot decide a cost comparison.
 pub const TIER_SENSITIVITY: &str = "effective service tier is absent or conflicting; project defaults and served tiers can differ from requests; tier sensitivity has no verified bounds, so affected cost-based recommendations are withheld";
 
+/// Why a tierless Claude message or compaction iteration is priced at standard.
+pub(crate) const STANDARD_ITERATION: &str = "this iteration records no service tier; priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier";
+/// Why an advisor call is priced at standard when no executor iteration records a tier.
+const STANDARD_ADVISOR_UNRECORDED: &str = "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change";
+/// Why an advisor call is priced at its executors' recorded standard tier.
+const STANDARD_ADVISOR: &str = "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change";
+
+/// What a card says when some charge it replays records no service tier and is priced at
+/// standard.
+pub const STANDARD_ASSUMED: &str = "some Claude charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier";
+
+/// Whether `cost` prices a Claude charge that records no service tier at standard.
+pub fn standard_assumed(cost: &Cost) -> bool {
+    cost.assumptions.iter().any(|s| {
+        [
+            STANDARD_ITERATION,
+            STANDARD_ADVISOR_UNRECORDED,
+            STANDARD_ADVISOR,
+        ]
+        .contains(&s.as_str())
+    })
+}
+
 /// Why a cost comparison priced at an assumed tier still decides: every priced session moved
 /// the same way.
 pub const TIER_SIGNS: &str = "effective service tier is absent or conflicting, so dollars are priced at an assumed tier; each session's saving at an assumed tier, apart wherever one tier would scale its charges differently, such as on another model or assumed tier, and the saving at recorded tiers, went the same way, and a service tier multiplies all of a request's token rates by one positive factor, so no tier could reverse the verdict, assuming one tier bills every request of a session in both replays";
@@ -1263,13 +1286,16 @@ fn selected_rates(
     let mut factor = 1.0;
     let tier = service_tier(r, p)?;
     if p.tier.is_none() && (p.kind == PartKind::Advisor || r.harness == Harness::Claude) {
-        assumptions.push(if p.kind != PartKind::Advisor {
-            "this iteration records no service tier; priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier".into()
-        } else if executor_tiers(r).all(|t| t.is_none()) {
-            "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change".into()
-        } else {
-            "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change".into()
-        });
+        assumptions.push(
+            if p.kind != PartKind::Advisor {
+                STANDARD_ITERATION
+            } else if executor_tiers(r).all(|t| t.is_none()) {
+                STANDARD_ADVISOR_UNRECORDED
+            } else {
+                STANDARD_ADVISOR
+            }
+            .into(),
+        );
     }
     if conditional_tier(r, p) {
         assumptions.push(format!(

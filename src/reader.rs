@@ -490,6 +490,25 @@ fn part(
     })
 }
 
+/// The tier a reply's executor iterations record when its usage records none at the top level,
+/// any other tier before standard, so a later boundary priced from it can't miss Priority.
+fn iteration_tier(u: &Map<String, Value>) -> Option<Text> {
+    let Some(Value::Array(items)) = u.get("iterations") else {
+        return None;
+    };
+    let tiers: Vec<Text> = items
+        .iter()
+        .map(object)
+        .filter(|i| string(i, "type") != Some("advisor_message"))
+        .filter_map(|i| text(member(i, "service_tier")))
+        .collect();
+    tiers
+        .iter()
+        .find(|t| crate::prices::tier_name(t) != "default")
+        .or(tiers.first())
+        .cloned()
+}
+
 fn claude_parts(raw: &Value, model: Option<Text>) -> Result<Vec<BillingPart>, ScanError> {
     let u = object(raw);
     let iterations = match u.get("iterations") {
@@ -1804,7 +1823,7 @@ impl Reader {
                 let pricing = Pricing {
                     model: context.model.clone(),
                     provider: context.provider.clone(),
-                    tier: text(member(u, "service_tier")),
+                    tier: text(member(u, "service_tier")).or_else(|| iteration_tier(u)),
                     speed: text(member(u, "speed")),
                     geo: text(member(u, "inference_geo")),
                 };
@@ -4439,6 +4458,33 @@ mod tests {
         // The window belongs to the model that recorded it, so a switch forgets it, whether
         // a turn's context or the thread's settings record the switch.
         assert_eq!(windows, [None, Some(258_400), None, Some(380_000), None]);
+    }
+
+    #[test]
+    fn a_boundary_takes_an_iteration_tier_when_the_reply_records_none() {
+        let usage = |iterations: Value| {
+            json!({"iterations": iterations})
+                .as_object()
+                .cloned()
+                .expect("an object")
+        };
+        let tier = |iterations: Value| iteration_tier(&usage(iterations)).map(|t| t.to_string());
+        assert_eq!(
+            tier(json!([
+                {"type": "message", "service_tier": "standard"},
+                {"type": "compaction", "service_tier": "priority"},
+            ])),
+            Some("priority".into())
+        );
+        assert_eq!(
+            tier(json!([{"type": "message", "service_tier": "standard"}])),
+            Some("standard".into())
+        );
+        assert_eq!(
+            tier(json!([{"type": "advisor_message", "service_tier": "priority"}])),
+            None
+        );
+        assert_eq!(tier(json!([{"type": "message"}])), None);
     }
 
     #[test]

@@ -6672,6 +6672,19 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
             tokens(cap)
         ),
     };
+    // A priced replay names a tier it assumed for charges that record none.
+    let standard = priced.is_some()
+        && replayed.is_some_and(|s| {
+            crate::prices::standard_assumed(&s.comparison_cost)
+                || crate::prices::standard_assumed(&s.baseline_comparison_cost)
+        });
+    let cost = if standard {
+        format!(
+            "{cost} Some of its charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier."
+        )
+    } else {
+        cost
+    };
     // How this card stands beside the line's measured verdict, which it does not change.
     let verdict = match doctor {
         Doctor::Wrote(_) => String::new(),

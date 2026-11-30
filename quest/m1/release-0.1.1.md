@@ -21,14 +21,17 @@ Steps:
 2. Dispatch the **Release** workflow on `main` with `version=0.1.1` and
    `authentication=trusted` (`docs/releasing.md`), and verify all eight
    archives carry crabx attestations.
-3. Wait 24 hours after 0.1.1's crates.io `pubtime` for unpinned `crabx` to
-   select 0.1.1 (record the exact `pubtime` + 24h timestamp under `## Waiting`
-   and `## Scheduled` once published).
+3. Immediately after publication, verify pinned `crabx token-max@0.1.1 --version`
+   and an interactive `npx @kixel/crabx token-max@0.1.1 doctor` run on the
+   zero-network binary. Wait 24 hours after 0.1.1's crates.io `pubtime` for
+   unpinned `crabx` to select 0.1.1 (record the exact `pubtime` + 24h
+   timestamp under `## Waiting` and `## Scheduled` once published).
 4. Deploy `site/` from `main` with
    `nix shell nixpkgs#wrangler -c wrangler deploy`, verify `https://max.kixel.me`
-   opens on `node` with no `run.sh`/`run.ps1`, and run clean-home checks for
-   `npx @kixel/crabx token-max --version`, `install.sh`, `install.ps1`,
-   `cargo binstall`, and `cargo install --locked`.
+   opens on `node` with no visible placeholder copy and that `/run.sh` and
+   `/run.ps1` serve the retirement stubs, and run clean-home checks for
+   `npx @kixel/crabx token-max --version` (printing `0.1.1`), `install.sh`,
+   `install.ps1`, `cargo binstall`, and `cargo install --locked`.
 
 ## Required
 

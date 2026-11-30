@@ -43,12 +43,18 @@ Implementation details:
 - Add two CI checks in `.github/workflows/check.yml` / `tests/`:
   1. Assert `Cargo.lock` contains no HTTP or TLS client crate (`ureq`,
      `reqwest`, `hyper`, `rustls`, `native-tls`, `curl`).
-  2. On Linux, run `token-max doctor`, `vibes`, `sessions`, and `audit` on
-     synthetic fixtures inside `unshare -n` (an isolated empty network
-     namespace) to prove zero network access.
+  2. On Linux CI (`ubuntu-24.04`, where AppArmor blocks unprivileged
+     `unshare -rn`), run `token-max doctor`, `vibes`, `sessions`, and `audit`
+     on synthetic fixtures inside `sudo -E unshare -n` (preserving `HOME` and
+     fixture env) AND trace `token-max` and its child processes (for example,
+     with `strace -f -e trace=connect,sendto,sendmsg`) to assert zero outbound
+     `AF_INET`/`AF_INET6` network attempts, including unsuccessful ones. Keep
+     `just check` runnable locally without `sudo` (running the `Cargo.lock`
+     check everywhere and the namespace/trace check in CI or when available).
 - Update `README.md`, `docs/reference.md` (remove `Newer releases` and
-  `--offline`, document bundled prices and `--prices-file`), and
-  `docs/semantics.md`.
+  `--offline`, document bundled prices and `--prices-file`),
+  `docs/semantics.md`, and `quest/m1/doctor-speed/README.md` (updating its
+  `--offline --plain` re-measure note to `doctor --plain` or `--prices-file`).
 
 ## Related
 

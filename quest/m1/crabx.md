@@ -4,13 +4,16 @@
 
 max.kixel.me opens on a `node` tab showing `npx @kixel/crabx token-max doctor`,
 followed by a `crabx` tab and `macOS / Linux` and `Windows` install tabs using
-`install.sh` / `install.ps1` (which delegate to crabx's installers), while
-`site/public/run.sh`, `site/public/run.ps1`, and `tests/run_script.rs` are
-retired. The page also carries a stub (headings and bullet notes, no drafted
-marketing prose) for the maintainer's zero-network selling point. The README
-and `docs/reference.md` list the same install/run paths (`crabx`, Cargo, Nix).
-Run through crabx, `doctor` is interactive on Linux, macOS and Windows.
-Non-goals: publishing token-max to npm itself, and holding back 0.1.0 for this.
+`install.sh` / `install.ps1` (which delegate to crabx's installers). The old
+downloading `run.sh` and `run.ps1` scripts (and their `Cargo.toml` `include`
+entries) are retired and replaced on `site/public/` by small stubs that print
+the `crabx` / `install.sh` replacement and exit non-zero so already-published
+0.1.0 links never hit a silent 404. An HTML comment stub in `site/public/index.html`
+holds bullet notes for the maintainer's zero-network selling point without
+exposing placeholder text on the live page. The README and `docs/reference.md`
+list the same install/run paths (`crabx`, Cargo, Nix). Run through crabx,
+`doctor` is interactive on Linux, macOS and Windows. Non-goals: publishing
+token-max to npm itself, and holding back 0.1.0 for this.
 
 ## Plan
 
@@ -56,10 +59,13 @@ are needed there.
 
 Recommendations:
 
-- Retire `site/public/run.sh`, `site/public/run.ps1`, `tests/run_script.rs`,
-  their `_headers` entries, and their `Cargo.toml` `include` entries. Keep
-  `install.sh` and `install.ps1` (which delegate directly to `crabx`'s
-  attested installers).
+- Replace `site/public/run.sh` and `site/public/run.ps1` with small non-zero
+  stubs that print the replacement commands (`npx @kixel/crabx token-max doctor`
+  and `install.sh` / `install.ps1`) so links in the published 0.1.0 README,
+  the 0.1.0 binary, and shared URLs never hit a 404; drop them from
+  `Cargo.toml` `include` and update `tests/run_script.rs` to test the stubs
+  (or remove the old download-server harness). Keep `install.sh` and
+  `install.ps1` (which delegate directly to `crabx`'s attested installers).
 - The README's "Run this:" leads with `npx @kixel/crabx token-max doctor` and
   names `crabx`, `install.sh`/`install.ps1`, Cargo, and Nix for hosts without
   Node.
@@ -67,23 +73,26 @@ Recommendations:
   installer puts token-max and whether it adds that directory to `PATH`, so
   `token-max doctor --ssh devbox` doesn't surprise anyone with
   `command not found`.
-- Add a zero-network stub section on `site/public/index.html` (headings and
-  bullet notes only, no drafted marketing prose) covering: zero outbound
+- Keep the zero-network stub in an HTML comment in `site/public/index.html`
+  (headings and bullet notes only, never visible on the live page until the
+  maintainer writes their own copy in
+  [site promotion](/quest/m2/promote-site.md)) covering: zero outbound
   network requests (except `--ssh` when you pass it), literally no HTTP or
   TLS client compiled into the binary (`Cargo.lock` checked in CI), bundled
-  `models.dev` price snapshot (`--prices-file` override), and Linux
-  `unshare -n` CI proof.
+  `models.dev` price snapshot (`--prices-file` override), and Linux network
+  isolation + outbound-attempt CI proof.
 - Retake `og.png` and update its `og:image:alt` so a shared link shows the
   npx line.
-- Validate on the published crabx: run `npx @kixel/crabx token-max doctor`
+- Validate on the published 0.1.0 release (or a local build) so this quest
+  can finish before 0.1.1 is published: run `npx @kixel/crabx token-max doctor`
   and answer a question on Linux, macOS and Windows; run
   `npx @kixel/crabx install token-max`, then `token-max --version` from a new
-  shell; and run `crabx token-max@0.1.1 --version` to check that pinned runs
-  work. (The old `TOKEN_MAX_RELEASES` upgrade-guard check is removed because
+  shell; and preview `site/` locally with `wrangler dev`. (The published
+  0.1.1 runtime checks, including `crabx token-max@0.1.1 --version` and
+  production `wrangler deploy`, run in
+  [Release 0.1.1](/quest/m1/release-0.1.1.md) after publication; the old
+  `TOKEN_MAX_RELEASES` upgrade-guard check is removed because
   [zero-network](/quest/m1/zero-network.md) deletes `src/upgrade.rs`.)
-- Actual production deployment of `site/` for 0.1.1 happens in
-  [Release 0.1.1](/quest/m1/release-0.1.1.md) once unpinned `crabx` clears
-  0.1.1's 24-hour release-age delay.
 
 ## Required
 

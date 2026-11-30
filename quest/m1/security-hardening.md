@@ -44,19 +44,26 @@ Findings and fixes (with culprit PRs where known):
   regression tests (including a Unix FIFO named pipe).
 - **Untrusted repo `git status` execution** (culprit:
   [kixel-ai/token-max#139](https://github.com/kixel-ai/token-max/pull/139)):
-  `doctor::git_keeps()` (`src/doctor.rs:2319-2348`) invokes `git status`
-  without disabling `core.fsmonitor` or hooks. Pass
-  `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat`.
+  `doctor::git_keeps()` (`src/doctor.rs:2319-2348`) invokes `git status` on a
+  file's directory before confirmation, which can run configured `core.fsmonitor`,
+  hooks, or external clean filters (`filter.*.clean`) in a same-UID untrusted
+  repo. Remove the `git_keeps()` / `git status` shortcut and always back up
+  existing settings files to `<file>.token-max.bak` before writing, updating
+  `docs/reference.md#backups` accordingly.
 - **Diff secret masking, backup permissions, and temp names** (culprit:
   [kixel-ai/token-max#139](https://github.com/kixel-ai/token-max/pull/139),
   [#283](https://github.com/kixel-ai/token-max/pull/283)):
   - Expand `secret_json` (`src/doctor.rs:4385-4539`) to mask `apiKeyHelper`,
     `oauthAccount`, `otelHeadersHelper`, `awsAuthRefresh`,
-    `awsCredentialExport`, `gcpAuthRefresh`, and URL query parameters.
+    `awsCredentialExport`, and `gcpAuthRefresh`.
+  - Apply URL credential and query-parameter masking in the JSON preview path
+    shared by both Claude (`secret_json`) and OpenCode (`secret_opencode`), so
+    remote MCP URLs with query tokens or userinfo are masked in both Claude
+    and OpenCode previews (including `--diff`).
   - Expand `mask_toml` to mask `model_providers.*.http_headers`,
     `model_providers.*.query_params`, `profiles.*.mcp_servers.*`, and URL
-    query parameters, and fail closed (masked placeholder) on parse error
-    instead of returning raw text.
+    credentials/query parameters, and fail closed (masked placeholder) on
+    parse error instead of returning raw text.
   - Clamp `.token-max.bak` file permissions to `mode & 0o600` on Unix.
   - Replace PID-only temp names (`doctor.rs:2206`, `doctor.rs:2226`,
     `skill.rs:209`) with random suffixes.
@@ -64,7 +71,10 @@ Findings and fixes (with culprit PRs where known):
   `DiscoveryOptions::host()` (`src/discovery.rs:64-71`) and
   `ScopedEnvironment` (`src/controls.rs:93-110`) to the keys `token-max`
   actually reads so unrelated secrets (`ANTHROPIC_API_KEY`,
-  `AWS_SECRET_ACCESS_KEY`) never enter analysis structs.
+  `AWS_SECRET_ACCESS_KEY`) never enter analysis structs. Derive the allowlist
+  from the key constants/tables declared by the readers themselves (rather
+  than a separate hand-copied list) and test that no reader-used variable
+  (such as `DISABLE_AUTO_COMPACT`) is dropped.
 - **Privacy help wording** (culprit:
   [kixel-ai/token-max#144](https://github.com/kixel-ai/token-max/pull/144)):
   update `src/cli.rs:120` from "Never retains or prints prompt, reply or

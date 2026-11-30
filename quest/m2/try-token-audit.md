@@ -21,15 +21,15 @@ Notes for a README or site section, if the maintainer wants one:
   repeated tool output, always-loaded context never used, context rediscovered.
 - The privacy line: `token-max audit` prints only metadata (tool names,
   counts, times, prices, session IDs and directories) and
-  `(host, file, line)` pointers, and the agent reads those lines through a
-  filter that drops prompt, reply and tool text.
+  `(host, file, line)` pointers, and `token-max audit slice` reads and redacts
+  only those pointed lines natively in Rust (no `jq` needed), dropping prompt,
+  reply and tool text.
 - How to get it: `token-max skill install` or `npx skills add`.
 - Whether a run on the maintainer's hosts gives a figure worth quoting, such
   as the cache-miss dollars by cause.
 
-The installed skill runs `token-max skill audit`, which 0.0.1 lacks, so it
-works without `npx @kixel/crabx` only from
-[Release 0.1.0](/quest/m1/release-0.1.md) on.
+The installed skill runs `token-max skill audit` and `token-max audit slice`,
+which ship in [Release 0.1.2](/quest/m2/release-0.1.2.md).
 
 Decided 2026-11-27 (maintainer, /quest-run): ✅ keep this follow-up and
 promote the skill in the README and on max.kixel.me (rejected: README only;
@@ -37,9 +37,8 @@ not yet; drop).
 
 ## Waiting
 
-- Maintainer (action): after token-max 0.1.0 is released, run `token-max skill install`, ask Claude Code for `/token-audit` (or Codex for `$token-audit`) in a repository you work in, then promote it in the README and on max.kixel.me with your own copy. Report anything to change as a new quest. Only the maintainer can judge the findings and post as themselves.
+- Maintainer (action): after token-max 0.1.2 (shipping `token-max audit slice`) is released, install or upgrade to 0.1.2, run `token-max skill install`, ask Claude Code for `/token-audit` (or Codex for `$token-audit`) in a repository you work in, then promote it in the README and on max.kixel.me with your own copy. Report anything to change as a new quest. Only the maintainer can judge the findings and post as themselves.
 
 ## Required
 
-- [Release 0.1.0](/quest/m1/release-0.1.md) - ships a `token-max` with `token-max skill`, which the installed skill runs
-- [Native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md) - removes the `jq` dependency and shell/PowerShell quoting pipeline before promoting `/token-audit`
+- [Release 0.1.2](/quest/m2/release-0.1.2.md) - publishes a `token-max` release containing `token-max skill` and native `token-max audit slice` (no `jq`)

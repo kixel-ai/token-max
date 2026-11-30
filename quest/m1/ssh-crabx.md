@@ -2,11 +2,12 @@
 
 ## Goal
 
-`token-max --ssh` drops its unverified remote `curl` download (`DOWNLOAD`),
-provisions different-platform destinations through `crabx` (`crabx` then
-`npx`, prompting on a terminal to install `crabx` when neither is present),
-keeps SHA-256 binary copy over SSH stdin for same-platform hosts, and fixes
-SSH transport and shell edge cases.
+`token-max --ssh` drops its silent, unverified remote `curl` download
+(`DOWNLOAD`), provisions destinations where no local binary copy can run
+through `crabx` (`crabx` then `npx`, offering an explicit interactive prompt
+to install `crabx` when neither is present), keeps SHA-256 binary copy over
+SSH stdin for compatible same-platform hosts, and fixes SSH transport and
+shell edge cases.
 
 ## Plan
 
@@ -27,15 +28,20 @@ Implementation details:
 - Keep the existing zero-internet same-platform binary copy over SSH stdin
   (`COPY` with SHA-256 verification) and the `--ssh-build` analyzer
   fingerprint check on every stand-in candidate.
-- On a different platform with no matching `token-max` on `PATH` /
-  `$CRABX_INSTALL_DIR` / XDG / Cargo bin:
+- On a different platform, or on same-platform Linux when the copied binary
+  fails to run (for example, newer glibc on the coordinator than on the
+  destination), search `PATH` / `$CRABX_INSTALL_DIR` / XDG / Cargo bin for a
+  compatible installed binary matching `--ssh-build` first, and if none is
+  found:
   1. Check for `crabx` on the destination and run `crabx token-max@<version>`
-     (verifying `--ssh-build` matches).
+     (which verifies GitHub Artifact Attestations and falls back to the
+     attested static musl build on older glibc; verify `--ssh-build` matches).
   2. Otherwise check for `npx` and run `npx -y @kixel/crabx token-max@<version>`.
-  3. Otherwise, when running interactively on a terminal, ask the user whether
-     to install `crabx` on that destination (via
-     `curl --proto '=https' --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`)
-     and proceed; off a terminal or on decline, fail with the `crabx` and
+  3. Otherwise, when running interactively on a terminal, explicitly prompt
+     the user whether to install `crabx` on that destination (via
+     `curl --proto '=https' --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
+     making clear it installs `crabx` into the remote user's install dir) and
+     proceed; off a terminal or on decline, fail with the `crabx` and
      `cargo install` commands.
 - Delete `DOWNLOAD` and `RELEASES` from `src/ssh.rs`.
 - Harden `src/ssh.rs`:

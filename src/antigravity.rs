@@ -727,8 +727,19 @@ fn split_saved(value: &str) -> (String, Option<String>) {
         .map(|(model, effort)| (model, effort.to_ascii_lowercase()))
         .filter(|(model, effort)| !model.is_empty() && EFFORTS.contains(&effort.as_str()));
     match effort {
-        Some((model, effort)) => (model.trim().into(), Some(effort)),
+        Some((model, effort)) => (catalog_id(model.trim()), Some(effort)),
         None => (value.into(), None),
+    }
+}
+
+/// A Gemini label's catalog ID where Antigravity offers it, such as `gemini-4-neon` for
+/// `Gemini 4 Neon`, so the default reads as the recorded runs do; else the label.
+fn catalog_id(label: &str) -> String {
+    let id = label.to_ascii_lowercase().replace(' ', "-");
+    if OFFERED.contains(&id.as_str()) {
+        id
+    } else {
+        label.into()
     }
 }
 
@@ -744,10 +755,7 @@ fn orchestrator(value: &str) -> bool {
 /// `/model` and `/effort` save and whose label carries the effort, and for an Orchestrator
 /// model, `orchestrator`, which sets its planner's and executor's models and efforts. A
 /// session's `--model` and `--effort` aren't saved.
-pub(crate) fn effort(
-    settings: &Map<String, Value>,
-    file: &str,
-) -> Result<EffortControl, ScanError> {
+pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str) -> EffortControl {
     let model_owner = format!("{file}:model");
     let control =
         |model: Option<String>, level: Option<String>, owner: String, why: Option<String>| {
@@ -765,24 +773,32 @@ pub(crate) fn effort(
                 provider: None,
             }
         };
+    // A file token-max can't read leaves only this line unknown: the transcripts, which
+    // every other line and the session export read, don't depend on it.
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(e) => {
+            let why = format!("{file} cannot be read as JSON: {e}");
+            return control(None, None, model_owner.clone(), Some(why));
+        }
+    };
     let value = match settings.get("model") {
         // Antigravity saves no key for its default, the empty string.
         None => "",
         Some(Value::String(value)) => value.trim(),
-        Some(_) => return Err(crate::controls::invalid("invalid model", file)),
+        Some(_) => {
+            let why = format!("model in {file} is not a string");
+            return control(None, None, model_owner.clone(), Some(why));
+        }
     };
     if value.is_empty() {
-        return Ok(control(
-            None,
-            None,
-            model_owner.clone(),
-            Some(NO_MODEL.into()),
-        ));
+        return control(None, None, model_owner.clone(), Some(NO_MODEL.into()));
     }
     if orchestrator(value) {
         let key = "orchestrator";
-        // Antigravity 1.5.15 and later default both roles to `high`.
-        return Ok(match settings.get(key) {
+        // agy 1.5.15 and later default both roles to `high`, which the reader gates on the
+        // newest logged run (see [`gate_effort`]).
+        return match settings.get(key) {
             None => control(
                 Some(value.into()),
                 Some("high".into()),
@@ -797,9 +813,9 @@ pub(crate) fn effort(
                     "{key} in {file} sets the planner's and executor's models and efforts, in keys Antigravity doesn't document"
                 )),
             ),
-        });
+        };
     }
-    Ok(match split_saved(value) {
+    match split_saved(value) {
         (model, Some(level)) => control(Some(model), Some(level), model_owner.clone(), None),
         (model, None) => control(
             Some(model),
@@ -809,7 +825,31 @@ pub(crate) fn effort(
                 "{value} names no effort, so it runs at the server's default for that model, which no local file records"
             )),
         ),
-    })
+    }
+}
+
+/// The release from which both Orchestrator roles default to `high`; before it, each
+/// defaulted to its model family's highest level.
+const ORCHESTRATOR_HIGH_SINCE: Needs = Needs::antigravity(5, 15);
+
+/// Leave an Orchestrator default of `high` unknown unless the newest logged run, `newest`,
+/// shows a release that defaults to it.
+pub(crate) fn gate_effort(effort: &mut EffortControl, newest: Option<&str>) {
+    let defaulted = effort.level.is_some()
+        && effort
+            .owner
+            .ends_with(&format!(":orchestrator{}", crate::effort::MODEL_DEFAULT));
+    if defaulted && !ORCHESTRATOR_HIGH_SINCE.met(newest) {
+        let ran = newest.map_or("no version its logs show".to_string(), |v| {
+            format!("agy {v}")
+        });
+        effort.level = None;
+        effort.effective = None;
+        effort.unresolved = Some(format!(
+            "agy before {} defaulted each Orchestrator role to its family's highest level, and the newest logged run was {ran}",
+            ORCHESTRATOR_HIGH_SINCE.number()
+        ));
+    }
 }
 
 /// Whether a model is Claude, whose cache bills writes Antigravity doesn't record.
@@ -1698,8 +1738,10 @@ struct Found {
     skills: IndexMap<String, Skill>,
     /// Each rule file by the path it was first found at.
     rules: IndexMap<String, Rule>,
-    /// Each custom agent's files, by name, for the model settings to name each one's model.
+    /// Each custom agent's files, by name, for the model settings to name each one's model:
+    /// those every conversation finds, and those each workspace adds, by its directory.
     agents: IndexMap<String, IndexSet<String>>,
+    workspace_agents: IndexMap<String, IndexMap<String, IndexSet<String>>>,
     /// The rule files every conversation loads.
     global: Vec<String>,
     /// The rule files each workspace loads, by its directory.
@@ -1723,6 +1765,8 @@ struct Finder<'a> {
     /// The rule files each plugin bundles, by the bound it was read in and its resolved
     /// directory, once it was read.
     plugins: HashMap<(Option<String>, String), Vec<String>>,
+    /// The workspace being read, whose conversations alone find the agents it adds.
+    workspace: Option<String>,
 }
 
 impl Finder<'_> {
@@ -1762,7 +1806,11 @@ impl Finder<'_> {
                 scope.push(key);
             }
             Item::Agent { name, file } => {
-                self.found.agents.entry(name).or_default().insert(file);
+                let agents = match &self.workspace {
+                    Some(cwd) => self.found.workspace_agents.entry(cwd.clone()).or_default(),
+                    None => &mut self.found.agents,
+                };
+                agents.entry(name).or_default().insert(file);
             }
             Item::Plugin { dir } => self.plugin(&dir, scope)?,
         }
@@ -1965,6 +2013,7 @@ impl Finder<'_> {
         let bound = crate::discovery::realpath(top).ok();
         let mut scope = vec![];
         self.bound = bound.clone();
+        self.workspace = Some(cwd.into());
         for dir in &dirs {
             for name in RULES {
                 let file = join(&[dir, name]);
@@ -1994,6 +2043,7 @@ impl Finder<'_> {
             }
         }
         self.bound = None;
+        self.workspace = None;
         self.found.workspaces.insert(cwd.into(), scope);
         Ok(())
     }
@@ -2080,6 +2130,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
         found: Found::default(),
         real: HashMap::default(),
         plugins: HashMap::default(),
+        workspace: None,
     };
     // Each home's plugins follow its own choices.
     for (home, choices) in at.homes.iter().zip(&chosen) {
@@ -2133,27 +2184,47 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
 /// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
 /// root and manifest in each directory from a conversation's workspace up to its repository's
 /// root, with the rule files `GEMINI.md` and `AGENTS.md` there. Beside them, each custom
-/// agent file found the same way, with the model tier its frontmatter names.
+/// agent file found the same way, with the model tier its frontmatter names, those a
+/// workspace adds in its directory's controls.
 pub(crate) fn features(
     at: &Inventory<'_>,
     history: &History,
-) -> Result<(Vec<Feature>, Vec<AgentDefinition>), ScanError> {
+) -> Result<(Vec<Feature>, AgentControls), ScanError> {
     let windowed = |time: Millis| at.since.is_none_or(|since| time >= since);
     let mut found = find(at, history)?;
-    let mut agents = vec![];
-    for (name, files) in &found.agents {
-        for file in files {
-            agents.push(AgentDefinition {
-                name: name.clone(),
-                file: file.clone(),
-                project: None,
-                model: frontmatter(file, "model")?.filter(|m| !m.is_empty()),
-                effort: None,
-                modified: crate::subagents::modified(file),
-                key: None,
-                provider: None,
-            });
+    let definitions = |agents: &IndexMap<String, IndexSet<String>>, project: Option<&str>| {
+        let mut definitions = vec![];
+        for (name, files) in agents {
+            for file in files {
+                definitions.push(AgentDefinition {
+                    name: name.clone(),
+                    file: file.clone(),
+                    project: project.map(String::from),
+                    model: frontmatter(file, "model")?.filter(|m| !m.is_empty()),
+                    effort: None,
+                    modified: crate::subagents::modified(file),
+                    key: None,
+                    provider: None,
+                });
+            }
         }
+        Ok::<_, ScanError>(definitions)
+    };
+    // A workspace's conversations find its own agents first, then every conversation's.
+    let mut agents = AgentControls {
+        definitions: definitions(&found.agents, None)?,
+        ..AgentControls::default()
+    };
+    for (cwd, own) in &found.workspace_agents {
+        let mut scoped = definitions(own, Some(cwd))?;
+        scoped.extend(agents.definitions.iter().cloned());
+        agents.directories.insert(
+            cwd.clone(),
+            AgentControls {
+                definitions: scoped,
+                ..AgentControls::default()
+            },
+        );
     }
     // Servers whose tools Antigravity cached, as the one T3 Code supplies is known.
     let cache = join(&[at.root, "mcp"]);
@@ -2317,20 +2388,21 @@ mod tests {
         use serde_json::json;
         const FILE: &str = "/agy/settings.json";
         let resolve = |settings: Value| {
-            let c = effort(settings.as_object().unwrap(), FILE).unwrap();
+            let c = effort(Ok(settings.as_object().unwrap().clone()), FILE);
             (c.model, c.level, c.owner, c.unresolved.is_some())
         };
         let model = format!("{FILE}:model");
         // `/model` and `/effort` save a label; `--model`'s slug form is read too.
+        // A label Antigravity offers reads as its catalog ID, as the recorded runs do.
         for value in ["Gemini 4 Neon (High)", "gemini-4-neon-high"] {
-            let want = if value.contains(' ') {
-                "Gemini 4 Neon"
-            } else {
-                "gemini-4-neon"
-            };
             assert_eq!(
                 resolve(json!({"model": value})),
-                (Some(want.into()), Some("high".into()), model.clone(), false)
+                (
+                    Some("gemini-4-neon".into()),
+                    Some("high".into()),
+                    model.clone(),
+                    false
+                )
             );
         }
         assert_eq!(
@@ -2362,7 +2434,33 @@ mod tests {
             (set.1, set.2, set.3),
             (None, format!("{FILE}:orchestrator"), true)
         );
-        assert!(effort(json!({"model": 1}).as_object().unwrap(), FILE).is_err());
+        // A model of another type, or a file that doesn't parse, leaves only this line unknown.
+        assert_eq!(
+            resolve(json!({"model": 1})),
+            (None, None, model.clone(), true)
+        );
+        let unreadable = effort(
+            Err(crate::discovery::error("invalid settings file", FILE, 1)),
+            FILE,
+        );
+        assert!(unreadable.unresolved.unwrap().contains("cannot be read"));
+        // The Orchestrator default holds only from agy 1.5.15.
+        for (newest, holds) in [
+            (Some("1.5.15"), true),
+            (Some("1.5.14"), false),
+            (None, false),
+        ] {
+            let mut c = effort(
+                Ok(json!({"model": "Orchestrator (Neon)"})
+                    .as_object()
+                    .unwrap()
+                    .clone()),
+                FILE,
+            );
+            gate_effort(&mut c, newest);
+            assert_eq!(c.level.is_some(), holds, "{newest:?}");
+            assert_eq!(c.unresolved.is_none(), holds, "{newest:?}");
+        }
     }
 
     #[test]
@@ -3129,6 +3227,10 @@ mod tests {
         // A workspace manifest that doesn't parse loads nothing rather than failing the scan.
         write(&[&repo, ".agents", "agents.json"], r#"{"entries": ["x"]}"#);
         write(
+            &[&sub, ".agents", "agents", "local.md"],
+            "---\nname: local\ndescription: d\nmodel: pro\n---\n",
+        );
+        write(
             &[&repo, "_agents", "skills.json"],
             &json!({"entries": [{"path": "tools/slashed/"}]}).to_string(),
         );
@@ -3337,13 +3439,26 @@ mod tests {
         }
 
         // Custom agents are found for the model settings to name, each with the tier its
-        // frontmatter names; one with no name never loads.
-        let agents: Vec<(&str, &str, Option<&str>)> = agents
-            .iter()
-            .map(|a| (a.name.as_str(), a.file.as_str(), a.model.as_deref()))
-            .collect();
-        let reviewer = join(&[&config, "agents", "reviewer.md"]);
-        assert_eq!(agents, [("reviewer", reviewer.as_str(), Some("flash"))]);
+        // frontmatter names; one with no name never loads. A workspace's own agents apply
+        // only to its conversations, ahead of every conversation's.
+        let names = |defs: &[AgentDefinition]| -> Vec<(String, Option<String>)> {
+            defs.iter()
+                .map(|a| (a.file.clone(), a.model.clone()))
+                .collect()
+        };
+        let reviewer = (
+            join(&[&config, "agents", "reviewer.md"]),
+            Some("flash".into()),
+        );
+        assert_eq!(names(&agents.definitions), std::slice::from_ref(&reviewer));
+        let local = (
+            join(&[&sub, ".agents", "agents", "local.md"]),
+            Some("pro".into()),
+        );
+        let scoped: Vec<_> = agents.directories.values().collect();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(names(&scoped[0].definitions), [local, reviewer]);
+        assert!(agents.directories.contains_key(&sub));
 
         // `--defaults` reads a server the user turned off as on, and turns `kit` back on.
         write(&[&config, "plugins", "kit", "plugin.json"], "{}");
@@ -3408,6 +3523,7 @@ mod tests {
             found: Found::default(),
             real: HashMap::default(),
             plugins: HashMap::default(),
+            workspace: None,
         };
         let (a, b) = (join(&[&both, "a"]), join(&[&both, "b"]));
         for cwd in [&mine, &theirs, &a, &b] {

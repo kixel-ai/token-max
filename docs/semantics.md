@@ -1748,13 +1748,17 @@ which `/model` and `/effort` write as the model's label, such as
 is. A label with no effort, such as `Gemini 3.8 Flash`, runs at the server's
 default for that model, and with no saved `model` Antigravity runs the default
 model and effort the account's plan gives; neither is in any local file, so
-those lines are unknown. An Orchestrator model, such as `Orchestrator (Neon)`,
-plans and executes on two models whose efforts `orchestrator` in the same file
-sets; both default to `high` since agy 1.5.15, so the line names
-`orchestrator` and runs at `high` until it is set, and is unknown once it is,
-since Antigravity doesn't document its keys. A `settings.json` saved
-with a byte order mark is read, as agy reads it. Kixel picks no Antigravity
-default, so these lines get no `Main-session default` card.
+those lines are unknown. A Gemini label Antigravity offers is named by its
+catalog ID, `gemini-4-neon`, as the recorded pairs are. An Orchestrator model,
+such as `Orchestrator (Neon)`, plans and executes on two models whose efforts
+`orchestrator` in the same file sets; both default to `high` from agy 1.5.15,
+so the line names `orchestrator` and runs at `high` until it is set, when the
+newest run the root's logs show is 1.5.15 or later, and is unknown otherwise or
+once `orchestrator` is set, since Antigravity doesn't document its keys. A
+`settings.json` saved with a byte order mark is read, as agy reads it; one that
+doesn't parse, or a `model` that isn't a string, leaves only this line
+unknown. Kixel picks no Antigravity default, so these lines get no
+`Main-session default` card.
 
 The recorded pairs come from main-session requests in the window: Claude's
 per-record `effort` or its request's `output_config.effort`, Codex's turn
@@ -1845,12 +1849,14 @@ Antigravity's customization roots (see
 parent's model ([subagent docs](https://antigravity.google/docs/subagents),
 checked 2026-11-30). A tier's model follows Antigravity's catalog, so a run is
 credited to its file's tier without checking the recorded model; an inherited
-one must match the parent's. The built-in `pro` and `flash` run their own tier
+one must match the parent's, and any other value leaves the run unknown. A
+workspace's agent files apply only to conversations in that workspace, ahead
+of those every conversation finds. The built-in `pro` and `flash` run their own tier
 and `self` clones the agent that started it; Antigravity documents no setting
 that changes a built-in's model, nor the models of `research`, `browser` and
-`image-generator`, whose runs are unknown. A run is unknown, too, when agent
-files of its name disagree, since the scan doesn't keep which workspace's file
-applies, or when one changed after it started. Agent files take no effort, and
+`image-generator`, whose runs are unknown. A run is unknown, too, when the
+agent files of its name that apply to it disagree, since Antigravity doesn't
+document which wins, or when one changed after it started. Agent files take no effort, and
 Antigravity has no default subagent effort setting, so no `Subagent default`
 card is shown.
 

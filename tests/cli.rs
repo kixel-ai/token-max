@@ -1204,7 +1204,7 @@ fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
         .expect(&report);
     assert!(
         line.contains(
-            "The default is set to high on Gemini 4 Neon. Ran gemini-4-neon at medium 1 time"
+            "The default is set to high on gemini-4-neon. Ran gemini-4-neon at medium 1 time"
         ),
         "{line}"
     );

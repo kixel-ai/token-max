@@ -1095,9 +1095,9 @@ fn antigravity_source(
             format!("{} changed after this run started", changed.file),
         );
     }
-    let tiers: IndexSet<&str> = files
+    let tiers: IndexSet<String> = files
         .iter()
-        .map(|d| d.model.as_deref().unwrap_or("inherit"))
+        .map(|d| d.model.as_deref().unwrap_or("inherit").to_ascii_lowercase())
         .collect();
     let detail = match (files.as_slice(), tiers.first()) {
         (_, _) if tiers.len() > 1 => {
@@ -1110,14 +1110,23 @@ fn antigravity_source(
                 ),
             );
         }
-        ([file, ..], Some(&"inherit")) => match file.model {
+        ([file, ..], Some(tier)) if tier == "inherit" => match file.model {
             Some(_) => format!("model: inherit in {}, the parent's model", file.file),
             None => format!("{} names no model:, so it inherits the parent's", file.file),
         },
-        ([file, ..], Some(tier)) => {
+        ([file, ..], Some(tier)) if tier == "flash" || tier == "pro" => {
             return (
                 ModelSource::Definition,
                 format!("model: {tier} in {}", file.file),
+            );
+        }
+        ([file, ..], Some(tier)) => {
+            return (
+                ModelSource::Unknown,
+                format!(
+                    "model: {tier} in {} is none of the tiers Antigravity documents, inherit, flash or pro",
+                    file.file
+                ),
             );
         }
         _ if kind == "pro" || kind == "flash" => {
@@ -1814,6 +1823,11 @@ mod tests {
         ];
         assert_eq!(
             case("scout", "gemini-3.8-flash", disagree).0,
+            ModelSource::Unknown
+        );
+        let other = vec![defined("scout", Some("gpt-oss"), None)];
+        assert_eq!(
+            case("scout", "gemini-4-neon", other).0,
             ModelSource::Unknown
         );
         let mut changed = defined("scout", Some("flash"), None);

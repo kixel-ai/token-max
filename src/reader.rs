@@ -1527,7 +1527,7 @@ impl Reader {
             entry.1.extend(homes);
             entry.2.push(p.id.clone());
         }
-        let mut agents: Vec<(Vec<String>, Vec<crate::model::AgentDefinition>)> = vec![];
+        let mut agents: Vec<(Vec<String>, crate::model::AgentControls)> = vec![];
         // Each root's newest run version, for its profiles once the roots are read.
         let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
@@ -1544,9 +1544,9 @@ impl Reader {
                     since: self.since,
                     defaults,
                 };
-                let (features, definitions) = crate::antigravity::features(&at, &history)?;
+                let (features, controls) = crate::antigravity::features(&at, &history)?;
                 self.antigravity.extend(features);
-                agents.push((ids, definitions));
+                agents.push((ids, controls));
             }
             for (session, file) in &history.sessions {
                 self.sessions.recorded(session, file);
@@ -1562,16 +1562,21 @@ impl Reader {
             }
             snapshots.extend(history.snapshots);
         }
-        for (ids, definitions) in agents {
+        // Antigravity's agent controls are only these files, which `subagents::discover`
+        // reads after the transcripts.
+        for (ids, controls) in agents {
             for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
-                p.agents.definitions.clone_from(&definitions);
+                p.agents.clone_from(&controls);
             }
         }
         for p in profiles.iter_mut() {
-            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root)
-                && let Some(agy) = p.compaction.antigravity.as_mut()
-            {
-                agy.newest = version.clone();
+            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root) {
+                if let Some(agy) = p.compaction.antigravity.as_mut() {
+                    agy.newest = version.clone();
+                }
+                if let Some(effort) = p.effort.as_mut() {
+                    crate::antigravity::gate_effort(effort, version.as_deref());
+                }
             }
         }
         Ok(())

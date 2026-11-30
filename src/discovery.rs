@@ -3297,11 +3297,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                     &key,
                     crate::antigravity::Override::shell(shell),
                 )?;
-                let settings = options.settings(&profile.settings_file, Harness::Antigravity)?;
-                profile.effort = Some(crate::antigravity::effort(
-                    &settings,
-                    &profile.settings_file,
-                )?);
+                let settings = options.settings(&profile.settings_file, Harness::Antigravity);
+                profile.effort = Some(crate::antigravity::effort(settings, &profile.settings_file));
                 profile
             }
         };

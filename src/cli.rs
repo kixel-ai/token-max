@@ -548,7 +548,8 @@ impl Shown {
     }
 
     /// The figures that follow the phase on the line: this host's checks done, then the
-    /// tallies, then the counts.
+    /// tallies, then the counts. While this host reads, the only tallies are other hosts',
+    /// so they are kept last, after this host's reading figures.
     fn figures(&self) -> Vec<Piece> {
         let checked = self
             .reading
@@ -568,7 +569,11 @@ impl Shown {
         if self.tally
             && let Some((savings, credit)) = self.tally()
         {
-            pieces.extend(tallies(&savings, credit.as_ref()));
+            let reading = self.reading();
+            pieces.extend(tallies(&savings, credit.as_ref()).into_iter().map(|piece| {
+                let keep = if reading { 0 } else { piece.keep };
+                Piece { keep, ..piece }
+            }));
         }
         pieces.extend(self.counts().map(|c| figures(&c)).unwrap_or_default());
         pieces
@@ -970,7 +975,7 @@ fn piggy_progress(
         String::new()
     };
 
-    // Rows 5 and 6: the plain progress line's counts, then its savings, each row dropping
+    // Rows 5 to 7: the plain progress line's counts, then its savings, each row dropping
     // the least useful figure first when they don't fit.
     let row = |pieces: Vec<Piece>, style: &str| {
         // Every piece follows two spaces, which the row's start doesn't need.
@@ -984,20 +989,31 @@ fn piggy_progress(
         .counts()
         .map(|c| row(figures(&c), DIM))
         .unwrap_or_default();
-    let found_line = if shared.tally
+    // Rows 6 and 7: the savings, those that depend on billing on a row of their own.
+    let (found_line, billing_line) = if shared.tally
         && let Some((savings, credit)) = shared.tally()
     {
-        // The panel's column is narrow, so a billing qualifier takes its short form there and
-        // a saving that depends on billing still fits beside it on an 80-column terminal.
-        let mut pieces = tallies(&savings, credit.as_ref());
-        for piece in &mut pieces {
-            if let Some(amount) = piece.text.strip_suffix(crate::totals::BILLING) {
-                piece.text = format!("{amount} by billing");
+        let (mut measured, mut billing) = (vec![], vec![]);
+        for mut piece in tallies(&savings, credit.as_ref()) {
+            match piece.text.strip_suffix(crate::totals::BILLING) {
+                Some(amount) => {
+                    // The panel's column is 42 cells at 80 columns, so each figure here is
+                    // short: the changes' drops "found" and "more", to fit even
+                    // `~$10,000/mo ± $12,000`, and the defaults' keeps only its "saving" or
+                    // "costing", which tells the two apart.
+                    let amount = amount.strip_prefix("found ").unwrap_or(amount);
+                    let amount = amount.strip_suffix(" vs defaults").unwrap_or(amount);
+                    let amount = amount.strip_suffix(" more").unwrap_or(amount);
+                    piece.text = format!("{amount} by billing");
+                    billing.push(piece);
+                }
+                None => measured.push(piece),
             }
         }
-        row(pieces, &format!("{BOLD};{GREEN}"))
+        let style = format!("{BOLD};{GREEN}");
+        (row(measured, &style), row(billing, &style))
     } else {
-        String::new()
+        (String::new(), String::new())
     };
 
     let right = [
@@ -1009,7 +1025,7 @@ fn piggy_progress(
         bar_line,
         counts_line,
         found_line,
-        String::new(),
+        billing_line,
         String::new(),
     ];
 
@@ -3963,26 +3979,72 @@ mod tests {
             Some("1,234 requests  7 sessions  5.6M tokens")
         );
         assert_eq!(row(70).as_deref(), Some("1,234 requests  7 sessions"));
-        // A saving that holds only under one billing default still fits at 80 columns, its
-        // qualifier short.
-        let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
-        let mut checked = crate::totals::Checked::new(1, false);
-        let saved = crate::doctor::Saved {
-            saving: Some(20.0),
-            margin: None,
-            verb: crate::report::UP_TO,
+        // A saving that holds only under one billing default has a row of its own, short
+        // enough at 80 columns, whose room is 79, for the widest extrapolated figure.
+        let panel = |found: &[(f64, Option<f64>, crate::doctor::Known)],
+                     credit: &[crate::defaults::Baseline]| {
+            let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
+            let mut checked = crate::totals::Checked::new(1, false);
+            checked.credit = Some(Credit::of(credit));
+            checked.find(found.iter().map(|&(usd, margin, verb)| {
+                let saved = crate::doctor::Saved {
+                    saving: Some(usd),
+                    margin: margin.map(crate::model::Margin::Usd),
+                    verb,
+                };
+                let how = crate::doctor::How::Manual {
+                    step: String::new(),
+                    reason: String::new(),
+                };
+                crate::totals::Finding::new(saved, how)
+            }));
+            *shown.reading.checked.lock().unwrap() = Some(checked);
+            piggy_progress("Checking settings", None, &shown, 0, 79)
+                .into_iter()
+                .skip(7)
+                .take(2)
+                // The pig's art has no `$`, so a row without one shows no figure.
+                .map(|line| match line.contains('$') {
+                    true => line.trim_end().rsplit("   ").next().unwrap().to_string(),
+                    false => String::new(),
+                })
+                .collect::<Vec<_>>()
         };
-        let how = crate::doctor::How::Manual {
-            step: String::new(),
-            reason: String::new(),
+        let up_to = crate::report::UP_TO;
+        assert_eq!(
+            panel(&[(20.0, None, up_to)], &[]),
+            ["", "up to $20/mo by billing"]
+        );
+        assert_eq!(
+            panel(
+                &[(343.0, Some(12.0), "saves"), (200.0, Some(7.52), up_to)],
+                &[]
+            ),
+            [
+                "found ~$343/mo ± $12 more",
+                "up to ~$200/mo ± $7.52 by billing"
+            ]
+        );
+        assert_eq!(
+            panel(&[(10_000.0, Some(12_000.0), up_to)], &[]),
+            ["", "up to ~$10,000/mo ± $12,000 by billing"]
+        );
+        // The defaults' billing figures, a saving or a cost, keep the verb that tells them
+        // from the changes'.
+        use crate::defaults::{Baseline, Saving};
+        let baseline = |saving, margin: Option<f64>| Baseline {
+            default: "5m".into(),
+            saving,
+            margin: margin.map(crate::model::Margin::Usd),
         };
-        checked.find([crate::totals::Finding::new(saved, how)]);
-        *shown.reading.checked.lock().unwrap() = Some(checked);
-        let found = piggy_progress("Checking settings", None, &shown, 0, 80)
-            .into_iter()
-            .find(|line| line.contains("billing"))
-            .map(|line| line.trim_end().rsplit("   ").next().unwrap().to_string());
-        assert_eq!(found.as_deref(), Some("found up to $20/mo more by billing"));
+        assert_eq!(
+            panel(&[], &[baseline(Saving::UpTo(200.0), Some(7.52))]),
+            ["", "saving up to ~$200/mo ± $7.52 by billing"]
+        );
+        assert_eq!(
+            panel(&[], &[baseline(Saving::UpTo(-12.0), None)]),
+            ["", "costing up to $12/mo by billing"]
+        );
     }
 
     /// The line counts this host as its scan reads, then ends on the hosts' total as the
@@ -4095,6 +4157,57 @@ mod tests {
         assert_eq!(
             with(checking, shown.figures(), None, 200),
             "token-max: Checking settings... ⠸ 12s  11/11 checks  saving ~$1,000/mo ± $4.24 vs defaults  found $330/mo more  1,000 requests  0 sessions  0 tokens  $0"
+        );
+    }
+
+    /// While this host reads, another host's settled savings come after this host's reading
+    /// figures, so a narrow bar keeps the spend, the requests and the time left to read.
+    #[test]
+    fn other_hosts_savings_wait_behind_this_hosts_reading() {
+        use crate::doctor::Saved;
+        let mut savings = Total::default();
+        savings.count(&Saved {
+            saving: Some(320.0),
+            margin: None,
+            verb: "saves",
+        });
+        let there = Totals {
+            requests: 300,
+            savings,
+            ..Totals::default()
+        };
+        let look = Look {
+            color: false,
+            unicode: true,
+        };
+        let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
+        shown.reading.total.store(10_000_000_000, Ordering::Relaxed);
+        shown.reading.read.store(4_500_000_000, Ordering::Relaxed);
+        shown.settle(1, &there);
+        let progress = Progress {
+            read: 4_500_000_000,
+            total: 10_000_000_000,
+            elapsed: Duration::from_secs(10),
+        };
+        let reading = |room| bar(&progress, shown.figures(), None, look, room).0;
+        assert_eq!(
+            reading(79),
+            "token-max: Reading ███▌░░░░  45%  ~13s left to read  300 requests  0 tokens  $0"
+        );
+        assert_eq!(
+            reading(200),
+            format!(
+                "token-max: Reading {}▊{}  45%  4.5 GB of 10 GB  ~13s left to read  found $320/mo  300 requests  0 sessions  0 tokens  $0",
+                "█".repeat(10),
+                "░".repeat(13)
+            )
+        );
+        // Once reading ends, the savings rank above the counts again.
+        shown.reading.read.store(10_000_000_000, Ordering::Relaxed);
+        let checking = busy("Checking settings", Duration::from_secs(12), 3, true);
+        assert_eq!(
+            with(checking, shown.figures(), None, 79),
+            "token-max: Checking settings... ⠸ 12s  found $320/mo  300 requests  $0"
         );
     }
 

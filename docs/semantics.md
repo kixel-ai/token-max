@@ -1270,7 +1270,7 @@ instruction files get their measured lines.
 Antigravity keeps one JSONL transcript per conversation. Each line is parsed
 into the step's type, index, time, model and three counts, `input_tokens`,
 `cache_read_tokens` and `output_tokens`, and its tool calls' names with the
-`SKILL.md` a `read_file` call names; its content, thinking and other tool
+Markdown file a `read_file` call names; its content, thinking and other tool
 arguments are skipped unread. A step with any count is one request, and a
 `CHECKPOINT` step, which summarizes the conversation, is a compaction request.
 Antigravity ends every line it finishes with a newline. A last line without one
@@ -1334,15 +1334,42 @@ files each get a line of recorded uses instead, its cost unmeasured, and a
 plugin is counted by the servers, skills and rules it bundles. Each step's
 `tool_calls` give only their names, and a `read_file` call its `Path`, which
 Antigravity records as JSON text and which is kept only when it names a
-`SKILL.md`. A call named `mcp_<server>_<tool>` is credited to the one server
+Markdown file. A call named `mcp_<server>_<tool>` is credited to the one server
 whose name it starts with; when two could own it, such as `a` and `a_b` for
 `mcp_a_b_x`, it goes to the one whose cached tools include it, else to
-neither. A read of a `SKILL.md` credits the skill found at that path, or, for
-any other path in a project's `.agents/skills`, such as one in a workspace that
+neither. A server turned off still competes for its tools' names, so its calls
+aren't credited to another, though they credit nothing; one setting turning a
+server off while another turns it on leaves it on. A read of a `SKILL.md` credits the skill found at that path, or, for
+any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
 no longer exists, the skill its directory names. Skills are named by their directory, so one skill in many
-workspaces is one line. A rule file counts each window conversation whose
-workspace it applies to, taken from `conversation_summaries.db`; a workspace
-that no longer exists has no rule files to find. Gemini's implicit cache lifetime is
+workspaces is one line.
+
+A rule file's uses follow its frontmatter `trigger`, which `agy plugin
+validate` (1.5.17) accepts as `always_on`, `model_decision`, `glob` or
+`manual`; it says a file with none of them never applies, and `GEMINI.md` and
+`AGENTS.md` take no frontmatter and are always on. An `always_on` rule is in
+every turn, so it counts each window conversation whose workspace it applies
+to, taken from `conversation_summaries.db`; a workspace that no longer exists
+has no rule files to find. agy's built-in customization guide says a
+`model_decision` rule, like a skill, is listed by name and description and
+loaded only when the model chooses it, so its uses are `read_file` calls on
+it, as a skill's are on its `SKILL.md`; no conversation on the maintainer's
+host has used one yet to show the load. A `glob` rule loads when a matching file
+is in play and a `manual` one when the user mentions it, and neither leaves a
+record beyond the prompt, which is not kept, so their uses are unrecorded
+rather than counted as none.
+
+Which files and fields load follows `agy plugin validate` on synthetic plugins
+(1.5.17): a manifest's directory entry loads the items directly inside it, or
+the entry itself when it is one item, and `include_only` and `exclude` name
+items literally, not as patterns. An Agent Plugins plugin loads its servers
+from `mcp.json` and ignores its root `mcp_config.json`, and a server its
+`com.google.antigravity/mcp_config.json` declares that `mcp.json` doesn't is
+ignored. A server's `tools` maps each tool's name to its settings, so
+`tools.<tool>.eager` marks one tool eager; `agy mcp disable` writes
+`"disabled": true` on the server. An agent is a Markdown file in an `agents/`
+folder or a directory holding its `AGENT.md`, and one whose frontmatter names
+none is skipped. Gemini's implicit cache lifetime is
 undocumented and has no setting, so no cache check replays an Antigravity
 profile. Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is not
 replayed either.

@@ -425,7 +425,8 @@ impl<'de> Deserialize<'de> for Environment {
             });
         }
         let allowed = (readable_variable(&entry.name)
-            || OPENCODE_LOCATIONS.contains(&entry.name.as_str()))
+            || OPENCODE_LOCATIONS.contains(&entry.name.as_str())
+            || entry.name == crate::opencode::CONFIG_CONTENT)
             && readable;
         let value = if allowed {
             entry
@@ -681,8 +682,9 @@ pub(crate) fn discover(
                 Some(LegacyIdle::Bool(true)) => T3IdleMode::BeforeCacheExpires,
                 _ => T3IdleMode::OnReturn,
             });
-        // Only an instance the settings name counts as a missing history home: T3 adds the
-        // built-ins below even for a user who never set up that provider.
+        // Only an enabled instance the settings name counts as a missing history home: T3 adds
+        // the built-ins below even for a user who never set up that provider, and a disabled
+        // one runs no threads.
         let named: HashSet<String> = instances.keys().cloned().collect();
         // T3 restores these built-in instances even before settings have been saved.
         for driver in ["claudeAgent", "codex"] {
@@ -725,7 +727,7 @@ pub(crate) fn discover(
                     match found {
                         Ok(profile) => profiles.push(profile),
                         Err(exclusion) => {
-                            if exclusion.missing && named.contains(&id) {
+                            if exclusion.missing && enabled && named.contains(&id) {
                                 state.missing += 1;
                             }
                             if exclusion.unsupported {
@@ -744,7 +746,7 @@ pub(crate) fn discover(
                     match antigravity_instance(&state, &id, enabled, &file)? {
                         Ok(profile) => profiles.push(profile),
                         Err(exclusion) => {
-                            if exclusion.missing && named.contains(&id) {
+                            if exclusion.missing && enabled && named.contains(&id) {
                                 state.missing += 1;
                             }
                             state.exclusions.push(exclusion.reason);
@@ -848,7 +850,7 @@ pub(crate) fn discover(
             let root = match fs::canonicalize(&native_root) {
                 Ok(root) => root,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if named.contains(&id) {
+                    if enabled && named.contains(&id) {
                         state.missing += 1;
                     }
                     state.exclusions.push(format!(
@@ -1073,8 +1075,29 @@ fn opencode_instance(
         }));
     }
     let mut env = options.env.clone();
+    // The server T3 spawns reads inline config from the instance's environment only, so this
+    // shell's never reaches it.
+    env.remove(crate::opencode::CONFIG_CONTENT);
+    let mut secret = None;
     let mut own_environment = vec![];
     for entry in instance.environment {
+        if entry.name == crate::opencode::CONFIG_CONTENT {
+            match entry.value {
+                Some(value) => {
+                    secret = None;
+                    own_environment.push(entry.name.clone());
+                    env.insert(entry.name, value);
+                }
+                None => {
+                    env.remove(&entry.name);
+                    secret = Some(format!(
+                        "T3 instance {id} sets {} to a secret value",
+                        entry.name
+                    ));
+                }
+            }
+            continue;
+        }
         if !OPENCODE_LOCATIONS.contains(&entry.name.as_str()) {
             continue;
         }
@@ -1113,7 +1136,17 @@ fn opencode_instance(
         ..options.clone()
     };
     let key = profile_key(&state.path, id);
-    let mut profile = crate::opencode::profile(&local, root.clone(), root, &key)?;
+    // The instance's entry in T3's settings owns its inline config.
+    let owner = format!(
+        "{}:providerInstances.{id}.environment.{}",
+        file.display(),
+        crate::opencode::CONFIG_CONTENT
+    );
+    let inline = crate::opencode::Inline {
+        owner: &owner,
+        secret: secret.as_deref(),
+    };
+    let mut profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
     let policy_unresolved = managed_policy_unresolved();
     profile.t3 = Some(T3Instance {
         state: state.path.clone(),
@@ -3387,10 +3420,11 @@ mod tests {
         fs::remove_dir_all(w.home.join(".claude")).unwrap();
         state(
             &w,
-            json!({"providerInstances":{"codex":{"driver":"codex","config":{"homePath":w.codex}},"away":{"driver":"codex","config":{"homePath":w.home.join("unmounted")}},"other":{"driver":"grok"}}}),
+            json!({"providerInstances":{"codex":{"driver":"codex","config":{"homePath":w.codex}},"away":{"driver":"codex","config":{"homePath":w.home.join("unmounted")}},"off":{"driver":"codex","enabled":false,"config":{"homePath":w.home.join("retired")}},"other":{"driver":"grok"}}}),
         );
         let scan = scan(&w.scan_options()).unwrap();
-        // The built-in claudeAgent's default home is absent too, but no setting names it.
+        // The built-in claudeAgent's default home is absent too, but no setting names it, and
+        // the disabled instance runs no threads.
         assert!(
             scan.t3[0]
                 .exclusions
@@ -5309,6 +5343,69 @@ mod tests {
                 "defaults: {defaults}"
             );
         }
+    }
+
+    #[test]
+    fn a_t3_opencode_instance_reads_inline_config_from_its_own_environment() {
+        let w = Workspace::new();
+        // Its own database, so no native session shares its history.
+        let native = crate::test_support::opencode_database(&w.home);
+        let moved = w.home.join("moved.db");
+        std::fs::rename(&native, &moved).unwrap();
+        let ttl = |own: Value| {
+            let mut environment =
+                vec![json!({"name": "OPENCODE_DB", "value": moved.to_str().unwrap()})];
+            environment.extend(own.as_array().unwrap().iter().cloned());
+            state(
+                &w,
+                json!({"providerInstances": {"opencode": {"driver": "opencode", "enabled": true,
+                    "environment": environment}}}),
+            );
+            let mut options = w.scan_options();
+            options.discovery.env.insert(
+                crate::opencode::CONFIG_CONTENT.into(),
+                r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "5m"}}}}}"#.into(),
+            );
+            let scan = scan(&options).unwrap();
+            scan.profiles
+                .iter()
+                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
+                .unwrap()
+                .ttl
+                .main
+                .clone()
+        };
+        // This shell's inline config never reaches the server T3 spawns.
+        let host = ttl(json!([]));
+        assert!(
+            !host.owner.starts_with("OPENCODE_CONFIG_CONTENT"),
+            "{host:?}"
+        );
+        // The instance's own is read after every file.
+        let own = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT",
+            "value": r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "1h"}}}}}"#}]));
+        assert_eq!(own.value, Some(crate::model::Ttl::OneHour), "{own:?}");
+        // Named by the instance's entry in T3's settings, where it is changed, not this shell's.
+        let entry = format!(
+            "{}:providerInstances.opencode.environment.OPENCODE_CONFIG_CONTENT",
+            w.home
+                .join(".t3")
+                .join("userdata")
+                .join("settings.json")
+                .display()
+        );
+        assert_eq!(
+            own.owner,
+            format!("{entry}:providers.anthropic.settings.cache.ttl")
+        );
+        // A secret value may set any lifetime.
+        let secret = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT", "sensitive": true}]));
+        assert_eq!(secret.value, None);
+        assert_eq!(secret.owner, entry);
+        assert_eq!(
+            secret.reason,
+            "T3 instance opencode sets OPENCODE_CONFIG_CONTENT to a secret value, so the cache.ttl it may set is unknown"
+        );
     }
 
     #[test]

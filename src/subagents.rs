@@ -178,7 +178,7 @@ fn frontmatter(text: &str) -> Option<(String, Option<String>, Option<String>)> {
 }
 
 /// A YAML plain or quoted scalar without its trailing comment.
-fn scalar(value: &str) -> &str {
+pub(crate) fn scalar(value: &str) -> &str {
     let value = value.trim();
     for quote in ['"', '\''] {
         if let Some(rest) = value.strip_prefix(quote) {

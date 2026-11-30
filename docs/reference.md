@@ -637,12 +637,12 @@ setting or environment override.
 
 ## Exit codes and unreadable lines
 
-`vibes` exits `0`, or `2` for a failed scan, price fetch, invalid argument or
+`vibes` exits `0`, or `2` for a failed scan, unreadable or invalid `--prices-file`, invalid argument or
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
 When `doctor` walks through the changes on a terminal, it exits `0`, or
 `2` for a failure or cancellation. Otherwise its exit codes are `0` for no applicable
 change, `1` for a recommended setting or feature change, and `2`
-for a failed scan, price fetch, invalid argument, or cancellation. A failed run emits no
+for a failed scan, unreadable or invalid `--prices-file`, invalid argument, or cancellation. A failed run emits no
 success report or partial recommendations. Invalid selected usage fails with only
 a file and line. Complete lines that are not JSON objects, which harnesses leave
 after crashes and concurrent writes, are skipped and counted in the report;

@@ -55,8 +55,8 @@ count. Your sessions differ: run it to see yours.
    it was written and whether it had expired by the next one, then plays the
    same sessions again under the other setting.
 3. **Prices both.** At public API prices from a `https://models.dev/api.json`
-   snapshot built into the binary, which has no HTTP client: it reaches no
-   network unless you name other machines with `--ssh`. What
+   snapshot built into the binary, which has no HTTP client and makes no
+   network request of its own unless you name other machines with `--ssh`. What
    it can't price stays unknown, never zero. Advice no transcript can price,
    such as a provider's guidance, is left to `token-max vibes`, which gives no
    verdict.

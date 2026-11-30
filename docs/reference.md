@@ -2279,7 +2279,9 @@ directory and its user and managed settings, read when the report is built:
   `<plugin>@claude-plugins-official`. A project or local record installs it
   only for the project holding the directory it names, found as a session's
   is, so a record made from a worktree, a subdirectory or a linked path counts
-  for its checkout; the card names the directory as recorded. Records for
+  for its checkout; the card names the directory as recorded. Outside a Git
+  checkout, a record counts only for its own directory, and for none once
+  that directory is removed, as Claude Code matches it. Records for
   every project the sessions ran in, when each session recorded its directory,
   serve them as well as a user install.
 - **On**, for a user or managed install, by the `enabledPlugins` entry that

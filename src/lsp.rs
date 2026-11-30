@@ -390,6 +390,18 @@ fn project(cwd: &str, home: &str) -> String {
     }
 }
 
+/// The project a project or local install recorded for `dir` covers. Claude Code loads it in
+/// `dir` or anywhere in `dir`'s Git checkout, so a removed directory outside any checkout
+/// covers none, though `project()` would name the ancestor that remains.
+fn covered(dir: &str, home: &str) -> Option<String> {
+    let path = Path::new(dir);
+    if path.is_absolute() && !path.is_dir() {
+        let at = nearest(dir)?;
+        checkout(&realpath(at).unwrap_or_else(|_| at.into()))?;
+    }
+    Some(project(dir, home))
+}
+
 /// One file tool call that named a language and returned a result that wasn't an error.
 struct Touch<'a> {
     event: &'a StructuralEvent,
@@ -510,7 +522,7 @@ pub struct LanguageUse {
     pub installed: bool,
     /// The directories a project or local install of it names, as recorded.
     pub installed_for: Vec<String>,
-    /// The project each of those is in, found as a session's is, so an install made from a
+    /// The projects those installs cover, named as a session's is, so an install made from a
     /// worktree, a subdirectory or a linked path covers its checkout's sessions.
     pub covers: Vec<String>,
     /// The settings that turn it off for a new session, if any do.
@@ -674,7 +686,7 @@ fn language(
     installed_for.dedup();
     let mut covers: Vec<String> = installed_for
         .iter()
-        .map(|dir| project(dir, &plugins.home))
+        .filter_map(|dir| covered(dir, &plugins.home))
         .collect();
     covers.sort();
     covers.dedup();
@@ -1462,6 +1474,11 @@ mod tests {
         assert_eq!(cards.len(), 1, "{cards:?}");
         assert_eq!(cards[0].name, "Rust code intelligence");
         fs::write(&registry, installs).unwrap();
+        // Outside a checkout, an install covers only its own directory, so a removed one
+        // covers nothing, not the parent a session there would be counted in.
+        let root_s = native_path(&root);
+        assert_eq!(covered(&other_s, &root_s), Some(other_s.clone()));
+        assert_eq!(covered(&native_path(other.join("gone")), &root_s), None);
         // Managed settings that turn it off win, with nothing to act on, and a denied LSP
         // tool is named.
         json_file(

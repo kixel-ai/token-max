@@ -1297,7 +1297,7 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
         prices: PriceSource {
             source: catalog.source.clone(),
             fetched_at: catalog.fetched_at.clone(),
-            offline: catalog.offline,
+            bundled: catalog.bundled,
         },
         historical,
         compactions,

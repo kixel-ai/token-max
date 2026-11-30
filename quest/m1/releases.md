@@ -16,9 +16,8 @@ the PR, carrying the next run.
 Decided 2026-11-23 (maintainer, /quest-plan): ✅ a recurring release check
 every two weeks (rejected: weekly, where most runs would find nothing;
 monthly, which leaves advice stale for a month). Claude Code ships almost
-daily and Codex weekly, and
-doctor's upgrade offer for newer token-max releases only helps once token-max
-itself has caught up.
+daily and Codex weekly, and a newer token-max release only helps once
+token-max itself has caught up.
 
 Each run:
 
@@ -31,9 +30,8 @@ Each run:
   [config docs](https://opencode.ai/docs/config); and `agy changelog`,
   which prints notes for releases newer than the installed `agy`, with
   `agy --help`.
-- Once [zero-network](/quest/m1/zero-network.md) bundles the `models.dev`
-  price snapshot, refreshes the committed price snapshot if `models.dev`
-  added new models or changed public API prices.
+- Runs `just prices` and commits the refreshed price snapshot
+  (`src/prices/`) if `models.dev` added models or changed public API prices.
 - Sorts each change that touches cost or capability: measurable from
   transcripts goes to `doctor`, not measurable to `vibes`, and anything an
   existing check reads gets checked against that check. Skips what an earlier

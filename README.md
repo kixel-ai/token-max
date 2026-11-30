@@ -54,9 +54,9 @@ count. Your sessions differ: run it to see yours.
 2. **Replays the cache.** For every request it rebuilds what was cached, when
    it was written and whether it had expired by the next one, then plays the
    same sessions again under the other setting.
-3. **Prices both.** At public API prices from `https://models.dev/api.json`,
-   its only network request besides a check for a newer token-max release,
-   unless you name other machines with `--ssh`. What
+3. **Prices both.** At public API prices from a `https://models.dev/api.json`
+   snapshot built into the binary, which has no HTTP client: it reaches no
+   network unless you name other machines with `--ssh`. What
    it can't price stays unknown, never zero. Advice no transcript can price,
    such as a provider's guidance, is left to `token-max vibes`, which gives no
    verdict.

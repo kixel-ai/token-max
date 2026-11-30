@@ -95,7 +95,8 @@ inspected 2026-11-07, defines these counters and their accumulation.
 
 Counts are measured evidence where individually recorded; cumulative differences
 are estimated and unverifiable deltas are unknown. Costs are estimates at the
-catalog's present public API rates. Missing costs have both a known subtotal and
+rates of the catalog the report names: the models.dev snapshot the build bundles,
+or a `--prices-file`. Missing costs have both a known subtotal and
 an unknown total, with reasons. An internal model is never replaced with a public one.
 A Claude profile with a custom `ANTHROPIC_BASE_URL`, such as a gateway or proxy,
 still speaks the Anthropic API and is priced as the public Anthropic API

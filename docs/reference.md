@@ -24,7 +24,7 @@ with no success report.
 latest release without installing it. Each downloads the release archive for
 this platform (on Linux, the statically linked musl one), unpacks the binary
 with `tar` (Windows' own `tar.exe` there), and keeps it in `token-max/run`
-under `$XDG_CACHE_HOME` or `~/.cache`, beside the price cache. Neither checks
+under `$XDG_CACHE_HOME` or `~/.cache`. Neither checks
 the release's attestation, which `crabx` does; both trust GitHub's HTTPS, as a
 piped install does. Later runs reuse it while it is still the latest
 release; a newer one is downloaded beside it, and deleting the directory
@@ -42,51 +42,12 @@ there that it didn't install, such as 0.0.1's installer put there; delete
 that one first. crabx installs only on glibc Linux, so on musl, such as
 Alpine, use `run.sh` or `cargo install`.
 
-### Newer releases
-
-Claude Code and Codex change fast enough that an older build's advice can be
-out of date, so `doctor` first asks
-`https://github.com/kixel-ai/token-max/releases/latest` for the latest
-release, as `run.sh` does, alongside finding this host's transcripts on a
-terminal and alongside the whole scan otherwise. Only `doctor` checks, and
-`--offline` skips it. No answer is remembered, so a
-declined release is offered again on the next run. The check gives up after 5
-seconds; when it cannot run, doctor says so on one line and goes on with this
-build.
-
-When the latest release is newer than this build, a terminal run asks before
-its opening: `Upgrade to v0.0.2 and rerun?`. A yes downloads that release's
-archive for this platform, unpacks the binary with `tar` (Windows' own
-`tar.exe` there), and checks that it runs and reports that version. Only then does it rename
-the new binary over the running one, from the same directory, and run it with
-the same options. A failure before the rename leaves the old binary as it
-was, and this run goes on with it. A rerun that cannot start leaves the new
-binary installed and ends the run with its error, asking to run doctor again,
-since the old binary is gone. Windows cannot replace a running
-program, so there the old binary moves aside to `token-max.exe.old` first,
-and a later run deletes it. Ctrl-C waits for the rename, then ends the run
-without rerunning. A download that stops answering for 30 seconds fails
-the upgrade. With `--defaults`, which changes nothing, doctor only says to run
-it without `--defaults` to upgrade.
-
-A binary under `/nix/store`, or in Cargo's `bin` directory (`$CARGO_HOME/bin`
-or `~/.cargo/bin`), belongs to that tool, so doctor prints the command that
-upgrades it instead of asking; so does one in the run scripts' cache, which
-names each binary for its release. One in the cache of
-[crabx](https://github.com/kixel-ai/crabx), which runs a crate's prebuilt
-binaries, is crabx's: a binary in a `bin` directory beside crabx's
-`record.json` whose `bins` list names it, wherever symlinks put it, or under
-any `crabx/v<n>` directory.
-Doctor says an unpinned `crabx token-max` picks up the release on its own and
-a pinned one stays on its version, and never replaces the file crabx
-verified. A binary in a directory this user cannot write, such as a root-owned `/usr/local/bin`, or on a platform with no
-prebuilt release, gets a link to the install methods instead. Telling that
-directory apart means creating and deleting a file in it, so only a terminal
-run about to ask does. Without a terminal, the same news is one line on
-stderr, which says to run doctor on a terminal to upgrade a binary it might
-replace. A declined or failed upgrade
-changes neither the report nor the exit code. `run.sh` and `run.ps1` always
-run the latest release, so they never see the offer.
+token-max never checks for a newer release, so upgrade it the way it was
+installed: an unpinned `crabx token-max` picks up each release on its own,
+`run.sh` and `run.ps1` always run the latest one, and Cargo and Nix upgrade
+it with their own commands. Claude Code and Codex change fast enough that an
+older build's advice, and the [prices](#prices) it bundles, can be out of date;
+the report dates its prices.
 
 ## Applying changes
 
@@ -554,12 +515,17 @@ compaction, keepalive or effort line. See
 
 ## Prices
 
-The first online run fetches only `https://models.dev/api.json`, caching validated
-prices at `~/.cache/token-max/models.json` (or under `XDG_CACHE_HOME`).
-Use `--offline` for that cache, `--price-cache FILE` to choose its location, or
-`--prices-file FILE` for a local models.dev catalog instead of fetching one.
-A failed price fetch fails the run; offline use is explicit. Cached prices include
-their file timestamp, so an old catalog remains visible.
+Each build bundles a snapshot of `https://models.dev/api.json`, keeping every
+provider and model with only the fields pricing reads, and prices with it
+without reaching a network; the report's footer names the day it was fetched,
+as `Prices: bundled from https://models.dev/api.json (2026-11-30).`, and
+`--details` its exact time. The binary holds no HTTP or TLS client, and
+`just zero-network` checks on Linux that `doctor`, `vibes`, `sessions` and
+`audit` open no IPv4 or IPv6 socket. `--prices-file FILE` prices with a
+models.dev catalog of your own instead, such as a newer download of
+`api.json`, and the footer names the file and its modification date. A file
+that can't be read or isn't a valid catalog fails the run. `just prices`
+refreshes the snapshot, which the release checklist runs before each release.
 
 A Claude request that records no provider is priced at the catalog of the
 provider its profile sends requests to: Amazon Bedrock's for Bedrock or its

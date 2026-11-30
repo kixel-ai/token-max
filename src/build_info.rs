@@ -1,4 +1,7 @@
-//! What `build.rs` embeds about this build, for code that must tell one build from another.
+//! What Cargo and `build.rs` embed about this build, for code that must tell one build from another.
+
+/// This build's package version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The fingerprint of this build's analyzer: its sources, manifest and lockfile (see
 /// `fingerprint.rs`), whatever the platform, commit or package it was built from. Two binaries

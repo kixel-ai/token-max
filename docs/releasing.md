@@ -31,8 +31,8 @@ It builds every target on GitHub's runners: `x86_64` and `aarch64` Linux,
 glibc (2.28) and static musl, both macOS, and `x86_64` and `aarch64`
 Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
 holding only the binary in a `token-max-<target>-v<version>/` directory, which
-is also `cargo binstall`'s default layout. `run.sh`, `doctor --ssh` and the
-upgrade offer take the musl archives on Linux, so they run on any
+is also `cargo binstall`'s default layout. `run.sh` and `doctor --ssh`
+take the musl archives on Linux, so they run on any
 distribution. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max
 --signer-workflow kixel-ai/crabx/.github/workflows/crabx.yml` checks. There
@@ -162,13 +162,14 @@ and crate ownership still belong to the owner. Do not send credentials in chat.
 ## Publish
 
 A release's PR sets its version in `Cargo.toml` and `Cargo.lock` through the protected,
-reviewed squash path, after running `token-max doctor` end to end on a real
+reviewed squash path, and refreshes the prices the binary bundles with
+`just prices`, after running `token-max doctor` end to end on a real
 host. Redeploy the site once the release is public if that PR changed
 `site/`.
 
 Dispatch **Release** on protected `main` with that exact version. Preflight
 refuses 0.0.0, a prerelease (the release is marked latest, which the run
-scripts and the upgrade offer fetch), a mismatched version, a version
+scripts fetch), a mismatched version, a version
 crates.io already has, a `v<version>` tag on another commit, and any
 `token-max-v<version>` tag, which the pipeline would put the archives on
 instead. Then, in order:

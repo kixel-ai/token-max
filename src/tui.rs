@@ -924,23 +924,18 @@ impl App {
                 let sel = self.selected_usd();
                 let avail = self.total_available_usd();
                 // The share is of the measured savings alone, as the walk's running total says.
-                let (mut measured, mut capped) = (0.0, true);
-                for m in self
+                let measured: f64 = self
                     .groups
                     .iter()
                     .flat_map(|g| &g.members)
                     .filter(|m| m.checked)
                     .filter(|m| !is_unset_main_ttl(&m.fix) || self.billing != BillingMode::Auto)
-                {
-                    if let Some(usd) = effective_saving(&m.fix, self.billing) {
-                        measured += usd;
-                        capped &= crate::report::capped(m.fix.margin, m.fix.verb);
-                    }
-                }
+                    .filter_map(|m| effective_saving(&m.fix, self.billing))
+                    .sum();
                 let pct = self
                     .hero
                     .monthly_spend
-                    .share(measured, capped)
+                    .share(measured)
                     .filter(|_| measured > 0.0)
                     .and_then(share_text)
                     .map_or_else(String::new, |s| format!(" ({s} of spend)"));

@@ -22,7 +22,7 @@ use crate::model::{
 };
 use crate::report::{
     AT_LEAST, Choice, Listing, Origin, Recommendation, Source, UP_TO, about, approx, capitalize,
-    capped, list, plural, recommendations, share_text,
+    list, plural, recommendations, share_text,
 };
 use crate::safe::{ScanError, terminal_text};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, RED, WrapOptions, YELLOW, paint, wrap_escaped};
@@ -2534,10 +2534,8 @@ impl Total {
     /// Set each saving's share to its part of `monthly`, the spend every 30 days of the hosts
     /// merged; unknown when it is none.
     pub(crate) fn set_share(&mut self, monthly: Rate) {
-        // A measured sum with a change priced only in part is a lower bound itself.
-        let at_least = self.partial > 0;
-        for (sum, at_least) in [(&mut self.measured, at_least), (&mut self.up_to, false)] {
-            let share = monthly.share(sum.usd, sum.margin.is_none() && !at_least);
+        for sum in [&mut self.measured, &mut self.up_to] {
+            let share = monthly.share(sum.usd);
             sum.unknown_share = share.is_none();
             sum.share = share.unwrap_or_default();
         }
@@ -3612,8 +3610,7 @@ impl Question<'_> {
     fn fix(&self, member: &Member<'_>) -> Fix {
         let mut fix = member.offer.fix.clone();
         if let Some(monthly) = self.monthly {
-            let capped = capped(fix.margin, fix.verb);
-            fix.share = fix.saving.and_then(|usd| monthly.share(usd, capped));
+            fix.share = fix.saving.and_then(|usd| monthly.share(usd));
         }
         fix
     }

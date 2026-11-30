@@ -327,7 +327,7 @@ TOTAL_LINE = re.compile(
 SPENT = re.compile(r"(~?)\$([\d,.]+)(?: ± <?\$[\d,.]+|, margin unknown)?")
 # One part of the sentence on what the changes save: its amount and its percent of the hosts'
 # spend, which doctor leaves out past 100%. A percent of a spend some profile priced none of,
-# marked "at most" or ~, matches nothing, since the page has no way to say so.
+# marked ~, matches nothing, since the page has no way to say so.
 AMOUNT = re.compile(
     r"^(?:up to )?(?:about )?(~?)(<?)\$([\d,.]+)/mo(?: ± <?\$[\d,.]+|, margin unknown)?"
     r"(?:, (<?)(\d+)% of these hosts' spend)?(?=$|;|, (?:more where|from) )"

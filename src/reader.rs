@@ -923,6 +923,8 @@ struct Context {
     /// The context window Codex last recorded as usable.
     usable_window: Option<i64>,
     pricing: Option<Arc<Pricing>>,
+    /// The message ID of the reply `pricing` came from.
+    reply: Option<Text>,
     profiles: Profiles,
 }
 
@@ -936,6 +938,7 @@ impl Context {
         self.effort = None;
         self.usable_window = None;
         self.pricing = None;
+        self.reply = None;
     }
 }
 
@@ -1020,6 +1023,7 @@ impl FileState {
                 effort: None,
                 usable_window: None,
                 pricing: None,
+                reply: None,
                 profiles: strings.profiles(&snapshot.profiles),
             },
             spawn: (subagent && snapshot.harness == Harness::Claude)
@@ -1820,10 +1824,21 @@ impl Reader {
                 && let Some(model) = label(member(m, "model"))
             {
                 set(&mut context.model, Some(&model));
+                // Another snapshot of the same reply keeps a tier an earlier one recorded, as
+                // its merged request does.
+                let id = string(m, "id");
+                let same = id.is_some() && context.reply.as_deref() == id;
+                set(&mut context.reply, id);
+                let tier = text(member(u, "service_tier"))
+                    .or_else(|| iteration_tier(u))
+                    .or_else(|| {
+                        same.then(|| context.pricing.as_ref()?.tier.clone())
+                            .flatten()
+                    });
                 let pricing = Pricing {
                     model: context.model.clone(),
                     provider: context.provider.clone(),
-                    tier: text(member(u, "service_tier")).or_else(|| iteration_tier(u)),
+                    tier,
                     speed: text(member(u, "speed")),
                     geo: text(member(u, "inference_geo")),
                 };
@@ -4458,6 +4473,49 @@ mod tests {
         // The window belongs to the model that recorded it, so a switch forgets it, whether
         // a turn's context or the thread's settings record the switch.
         assert_eq!(windows, [None, Some(258_400), None, Some(380_000), None]);
+    }
+
+    #[test]
+    fn a_later_snapshot_of_a_reply_keeps_the_tier_a_boundary_is_priced_from() {
+        let w = Workspace::new();
+        let reply = |id: &str, tier: Option<&str>| {
+            let mut record = assistant("session", id);
+            let mut iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 2});
+            if let Some(tier) = tier {
+                iteration["service_tier"] = tier.into();
+            }
+            record["message"]["usage"]["iterations"] = json!([iteration]);
+            record
+        };
+        let boundary = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "session",
+            "uuid": "boundary",
+            "timestamp": "2026-11-01T00:00:01Z",
+            "compactMetadata": { "trigger": "auto" },
+        });
+        let tier = |records: &[Value]| {
+            write(w.claude.join("projects/project/main.jsonl"), jsonl(records));
+            let data = scan(&options(&w)).unwrap();
+            let e = data
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::Compaction)
+                .expect("a boundary");
+            e.pricing
+                .as_ref()
+                .and_then(|p| p.tier.as_deref().map(String::from))
+        };
+        let first = reply("message", Some("priority"));
+        let later = reply("message", None);
+        assert_eq!(
+            tier(&[first.clone(), later.clone(), boundary.clone()]),
+            Some("priority".into())
+        );
+        // Another reply records its own tier, or none.
+        let other = reply("other", None);
+        assert_eq!(tier(&[first, other, boundary]), None);
     }
 
     #[test]

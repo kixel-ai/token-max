@@ -157,7 +157,9 @@ its line, only when its request is priced as Anthropic's API (a custom
 otherwise it stays unpriced, never silently assigned a price. A compaction
 boundary with no linked summary takes the tier of the reply before it, from any
 iteration that records one when the reply's usage records none at the top level,
-Priority before standard. The keepalive and auto-compact window cards, and
+Priority before standard, or from an earlier snapshot of the same reply when a
+later one records none. The keepalive card, its idle-compaction alternative
+included, the auto-compact window card, and
 `vibes`' window cap, state the assumption when a charge they replay is priced at
 standard this way, and compaction calibration keeps a summary priced so apart
 from one that records no tier and stays unpriced.

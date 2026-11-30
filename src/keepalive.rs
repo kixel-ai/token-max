@@ -1037,7 +1037,15 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
     if !settled {
         uncertainty.push(TIER_SENSITIVITY.into());
     }
-    if assumed {
+    // The idle alternative's saving counts toward the verdict, so its assumed tier does too.
+    let idle_assumed = idle_savings.is_some()
+        && idle_checks.iter().any(|c| {
+            let s = &c.after_recommendations;
+            s.applicable
+                && s.delta.is_some_and(|d| d.usd < 0.0)
+                && (standard_assumed(&s.adjustment.on) || standard_assumed(&s.adjustment.off))
+        });
+    if assumed || idle_assumed {
         uncertainty.push(STANDARD_ASSUMED.into());
     }
     if profile.harness == Harness::Claude && split {
@@ -1995,6 +2003,63 @@ mod tests {
         assert_eq!(check.lifetime_ms, None);
         assert_eq!(check.base.recommended, None);
         assert!(check.base.assumptions[0].contains("projects set the main TTL differently"));
+    }
+
+    #[test]
+    fn an_idle_saving_priced_at_an_assumed_standard_tier_says_so() {
+        let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
+        let catalog = prices();
+        let estimates = IndexMap::default();
+        let mut idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
+            scan: &scan,
+            catalog: &catalog,
+            summaries: &[],
+            estimates: &estimates,
+            ttls: &[],
+            windows: &[],
+            since: Some(0),
+            now: 3 * HOUR,
+        });
+        let scenario = &mut idle[0].after_recommendations;
+        scenario.applicable = true;
+        scenario.coverage.left_out = 0;
+        scenario.delta = Some(Estimate {
+            usd: -1.0,
+            margin: None,
+        });
+        let assumed = |idle: &[IdleCheck]| {
+            let refs: Vec<_> = idle.iter().collect();
+            keepalive_checks(&KeepaliveOptions {
+                scan: &scan,
+                catalog: &catalog,
+                ttls: &[],
+                windows: &[],
+                summaries: &[],
+                estimates: &estimates,
+                idle: &refs,
+                since: Some(0),
+                now: 3 * HOUR,
+            })
+            .remove(0)
+            .base
+            .uncertainty
+            .iter()
+            .any(|s| s == crate::prices::STANDARD_ASSUMED)
+        };
+        assert!(!assumed(&idle));
+        idle[0]
+            .after_recommendations
+            .adjustment
+            .on
+            .assumptions
+            .push(crate::prices::STANDARD_ITERATION.into());
+        assert!(assumed(&idle));
+        // A saving that does not count toward the verdict brings no assumption.
+        idle[0].after_recommendations.delta = Some(Estimate {
+            usd: 1.0,
+            margin: None,
+        });
+        assert!(!assumed(&idle));
     }
 
     #[test]

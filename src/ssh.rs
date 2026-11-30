@@ -153,9 +153,9 @@ npx=;
 broken=0;
 if [ "$os $arch" = "$1 $2" ]; then
     own=$cache/$3;
-    if [ -x "$own" ] && "$own" --version >/dev/null 2>&1 </dev/null; then
+    if [ -f "$own" ] && "$own" --version >/dev/null 2>&1 </dev/null; then
         bin=$own;
-    elif [ -x "$own" ]; then
+    elif [ -f "$own" ]; then
         broken=1;
         echo rejected;
     else
@@ -712,7 +712,7 @@ fn no_match(skipped: &[Skipped], copied: Copied, fetch: Fetch) -> String {
     };
     let static_build = static_build(copied);
     let how = match fetch {
-        Fetch::Fetched => install(),
+        Fetch::Fetched => format!("{static_build}{}", install()),
         Fetch::Missing => format!(
             "neither crabx nor npx is there to fetch it; install crabx there with `{CRABX_INSTALL}` or `cargo install crabx`, or {static_build}{}",
             install()
@@ -1919,6 +1919,23 @@ mod tests {
             "run mine/crabx --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1\n"
         );
         assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
+    }
+
+    #[test]
+    fn a_cached_copy_that_cannot_be_executed_is_passed_over_not_asked_for_again() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        glibc(home, "2.35");
+        // As on a `noexec` mount, where the shell's own `-x` test already says no.
+        let copy = cache(home).join("token-max-copy");
+        release(&copy, "0.0.1", BUILD);
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            sh(home, RUN, &args),
+            (Some(0), "rejected\nnocrabx\n".into())
+        );
     }
 
     #[test]

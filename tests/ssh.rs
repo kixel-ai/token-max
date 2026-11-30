@@ -1373,6 +1373,16 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
         .count();
     // The log holds the cached host's runs, which send none, and these two.
     assert_eq!(sent, 1);
+    // A fetcher that fetches another build leaves the static build as a way out as well.
+    hosts.host("mismatch");
+    hosts.missing_loader("mismatch");
+    hosts.fetcher("mismatch", "crabx", "0123456789ab");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "mismatch"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(
+        stderr.contains("statically linked (musl) build"),
+        "{stderr}"
+    );
     // Where glibc is older than crabx's, or none, it is not offered, nor named as the way.
     hosts.host("old");
     hosts.missing_loader("old");

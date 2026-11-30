@@ -1864,10 +1864,10 @@ connection that then runs the audit:
 
 - **On this host's platform**, it prefers a copy of this exact binary. Without
   one cached there, token-max sends itself over SSH and the destination checks
-  its SHA-256 and that it runs before caching it, so this needs no internet
-  there. A copy that does not run, for example because the destination has an
-  older glibc, stays cached and is not sent again; each run checks that it runs
-  there, so a cache shared with another system, or a glibc upgrade, uses it
+  its SHA-256, caches it, and then checks that it runs, so this needs no
+  internet there. A copy that does not run, for example because the destination
+  has an older glibc or mounts its cache `noexec`, stays cached and is not sent
+  again; each run checks that it runs there, so a cache shared with another system, or a glibc upgrade, uses it
   where it runs, and otherwise the next step applies.
 - **Where no copy runs, or on another platform**, a binary there runs only when
   it is this build, which `token-max --ssh-build` tells by a fingerprint of the

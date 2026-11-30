@@ -1718,7 +1718,11 @@ including retained histories of disabled instances. An OpenCode instance owns
 the sessions its threads name and the subagent sessions they spawned; the rest
 of the database stays native OpenCode's. An OpenCode instance with a
 `serverUrl` runs on a server whose history token-max does not read, so its
-spend is an explicit coverage gap. An Antigravity instance owns every
+spend is an explicit coverage gap. An OpenCode instance reads
+`OPENCODE_CONFIG_CONTENT` from its own environment, never this shell's, and
+names that entry in T3's settings where the lifetime it sets is changed; a
+secret value leaves its cache TTL unknown. Only an enabled instance the settings
+name counts toward the missing history homes. An Antigravity instance owns every
 conversation in the private directory T3 gives it. Shared homes, Codex shadow-home
 symlinks and request identities are deduplicated. T3 Usage aggregates are never
 added to native billed requests. Unsupported providers are explicit coverage

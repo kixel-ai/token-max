@@ -5843,6 +5843,10 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             format!("MCP server {}", f.name),
             "An MCP server whose tools Antigravity loads for the model when it uses them, or in every prompt for an eager tool.",
         ),
+        (ContextKind::Skill, Some(Trigger::Manual)) => (
+            format!("Skill {}", f.name),
+            "A skill Antigravity loads only when the user types its /name, since disable-model-invocation keeps it off the model's list.",
+        ),
         (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
             "A skill Antigravity lists for the model, which reads its SKILL.md to use it.",
@@ -5902,8 +5906,12 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             (used, setting)
         }
         ContextKind::Skill => (
-            match f.uses {
-                0 => "Its SKILL.md was never read".into(),
+            match (f.trigger, f.uses) {
+                (Some(Trigger::Manual), 0) => {
+                    "Its SKILL.md was never read, and a typed /name may load it without a read"
+                        .into()
+                }
+                (_, 0) => "Its SKILL.md was never read".into(),
                 _ => format!("Its SKILL.md was read {times}{last}"),
             },
             match f.sources.as_slice() {
@@ -10358,6 +10366,10 @@ pub(crate) mod tests {
                 1,
                 Some(NOV1),
             ),
+            Feature {
+                trigger: Some(Trigger::Manual),
+                ..feature(ContextKind::Skill, "swarm", &["/b/swarm/SKILL.md"], 0, None)
+            },
             rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn),
             Feature {
                 last_used: Some(NOV1),
@@ -10405,6 +10417,13 @@ pub(crate) mod tests {
         assert_eq!(
             skill.evidence,
             format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")
+        );
+        let swarm = report_line(&details, "Skill swarm");
+        assert_eq!(
+            swarm.evidence,
+            format!(
+                "Its SKILL.md was never read, and a typed /name may load it without a read. {unmeasured}"
+            )
         );
         let rules = report_line(&details, "/work/repo/AGENTS.md");
         assert_eq!(rules.setting, "the file itself");

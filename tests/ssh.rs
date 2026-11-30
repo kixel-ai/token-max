@@ -1839,6 +1839,82 @@ fn sessions_match_a_codex_forks_upstream_without_changing_recorded_evidence() {
 }
 
 #[test]
+fn repository_selection_sends_only_plain_remote_addresses_over_ssh() {
+    let hosts = Hosts::new();
+    let query = hosts.root.join("query");
+    let local = hosts.root.join("local-checkout");
+    let opaque = "ssh host -i SYNTHETIC_INCLUDED_TOKEN";
+    let explicit = "ext::ssh host -i SYNTHETIC_EXT_TOKEN";
+    for dir in [&query, &local] {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(
+            dir.join(".git/config"),
+            format!("[include]\npath = helper.conf\n[remote \"forced\"]\nurl = {opaque}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".git/helper.conf"),
+            "[remote \"forced\"]\nvcs = ext\n",
+        )
+        .unwrap();
+    }
+    let history: String = std::fs::read_to_string(fixture("claude.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            record["cwd"] = local.to_str().unwrap().into();
+            format!("{record}\n")
+        })
+        .collect();
+    std::fs::write(
+        hosts
+            .root
+            .join("homes/local/.claude/projects/my project/main.jsonl"),
+        history,
+    )
+    .unwrap();
+    hosts.fake(
+        "devbox",
+        &format!(
+            r#"printf '%s\n' '{header}'
+IFS= read -r request
+printf '%s\n' "$request" > "$TEST_ROOT/request"
+printf '%s\n' '{{"sessions":{{"since":null,"sessions":[]}}}}'"#,
+            header = hosts.header(),
+        ),
+    );
+    let config = query.join(".git/config");
+    let base = std::fs::read_to_string(&config).unwrap();
+    for (extra, expected) in [
+        (
+            format!(
+                "[remote \"explicit\"]\nurl = {explicit}\n[remote \"origin\"]\nurl = git@HOST:owner/project.git\n"
+            ),
+            json!(["host/owner/project"]),
+        ),
+        (String::new(), json!([])),
+    ] {
+        std::fs::write(&config, format!("{base}{extra}")).unwrap();
+        let (status, stdout, stderr) = run(&mut hosts.invoke(
+            "sessions",
+            &["--repo", query.to_str().unwrap(), "--ssh", "devbox"],
+        ));
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        let request = std::fs::read_to_string(hosts.root.join("request")).unwrap();
+        assert_eq!(
+            lines(&request)[0]["job"]["sessions"]["filter"]["remotes"],
+            expected
+        );
+        assert!(!request.contains("SYNTHETIC_"));
+        let local = lines(&stdout);
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0]["session"], "session-a");
+        assert_eq!(local[0]["host"], Value::Null);
+    }
+}
+
+#[test]
 fn sessions_from_every_host_interleave_by_first_request() {
     let hosts = Hosts::new();
     let home = hosts.host("devbox");

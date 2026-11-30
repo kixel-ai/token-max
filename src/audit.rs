@@ -1906,10 +1906,13 @@ mod tests {
         .unwrap();
         let elsewhere = dir("elsewhere");
 
-        // A Git helper's command arguments must never become a repository key.
+        let https = Filter::of(&sub).unwrap().unwrap();
+        // A Git helper's command arguments must never become a cross-host key.
         // slash ok: a remote's key, not a file path
-        let https = Filter::Remotes(vec!["github.com/o/r".into()]);
-        assert_eq!(Filter::of(&sub).unwrap(), Some(https.clone()));
+        assert_eq!(
+            serde_json::to_value(&https).unwrap(),
+            serde_json::json!({"remotes": ["github.com/o/r"]})
+        );
         let mut scope = Scope::new(&https);
         assert!(scope.covers(Some(&remote), None).unwrap());
         assert!(!scope.covers(Some(&elsewhere), None).unwrap());

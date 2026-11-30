@@ -1972,7 +1972,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
     #[serde(rename_all = "camelCase")]
     struct Selected<'a> {
         all: bool,
-        /// The remotes sessions were matched by, without scheme or user.
+        /// Plain remotes sessions were matched by, without scheme or user.
         remotes: Option<&'a [String]>,
         /// The Git directory sessions were matched by, for a repository with no remote.
         git_dir: Option<&'a str>,
@@ -1983,7 +1983,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         scope: Selected {
             all: filter == Filter::All,
             remotes: match &filter {
-                Filter::Remotes(remotes) => Some(remotes),
+                Filter::Remotes(remotes) => Some(&remotes.plain),
                 _ => None,
             },
             git_dir: match &filter {

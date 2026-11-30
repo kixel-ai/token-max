@@ -2192,10 +2192,10 @@ fn details(report: &Report, out: &mut Out<'_>) {
         "Prices",
         &format!(
             "{}; {}; catalog timestamp {}",
-            if report.prices.offline {
-                "offline/local"
+            if report.prices.bundled {
+                "bundled"
             } else {
-                "online"
+                "local file"
             },
             display(&report.prices.source),
             report.prices.fetched_at.as_deref().unwrap_or("unknown")
@@ -7554,7 +7554,7 @@ struct Head {
     max_cost_per_use_usd: f64,
     /// Whether a feature's saving is what it cost, which the footer says.
     features: bool,
-    /// The footer's line naming the prices, such as "Prices: fetched from ...".
+    /// The footer's line naming the prices, such as "Prices: bundled from ...".
     prices: String,
 }
 
@@ -9247,10 +9247,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         features: spend.since.is_some_and(|s| spend.until > s) && !pieces.is_empty(),
         prices: format!(
             "Prices: {} from {}{fetched}.",
-            if report.prices.offline {
-                "cached"
+            if report.prices.bundled {
+                "bundled"
             } else {
-                "fetched"
+                "read"
             },
             out.home(&report.prices.source)
         ),
@@ -10121,7 +10121,7 @@ pub(crate) mod tests {
             prices: PriceSource {
                 source: "https://models.dev/api.json".into(),
                 fetched_at: Some("2026-11-30T08:00:00.000Z".into()),
-                offline: false,
+                bundled: true,
             },
             historical: vec![HistoricalCost {
                 bucket: "profile".into(),

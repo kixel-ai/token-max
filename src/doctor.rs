@@ -2794,7 +2794,7 @@ const WORDMARK: [(&str, &str); 2] = [
 /// do, the transcripts it found on this host, and the SSH destinations it adds, or how to
 /// add one.
 pub fn opening(found: &[Found], destinations: &[String], style: &Style) -> String {
-    let version = crate::upgrade::VERSION;
+    let version = crate::build_info::VERSION;
     let mut out = String::from("\n");
     let art = crate::terminal::cells(WORDMARK[0].0) + crate::terminal::cells(WORDMARK[0].1);
     let fits = style
@@ -2889,53 +2889,6 @@ pub fn opening(found: &[Found], destinations: &[String], style: &Style) -> Strin
     }
     out.push('\n');
     out
-}
-
-/// Say that release `latest` is out, then ask whether to upgrade to it and rerun; end of input
-/// is a no. Nothing is stored: the next run asks again.
-pub fn ask_upgrade(
-    latest: &str,
-    style: &Style,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> io::Result<bool> {
-    write!(
-        output,
-        "\n{}",
-        style.line(&format!("token-max {}", stale(latest)))
-    )?;
-    let prompt = style.ask(&format!("Upgrade to {latest} and rerun?"), "[y]es, [n]o");
-    loop {
-        write!(output, "{prompt}")?;
-        output.flush()?;
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
-            writeln!(output)?;
-            return Ok(false);
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
-            _ => {}
-        }
-    }
-}
-
-/// That release `latest` is newer than this build, whose advice may have gone stale.
-pub fn stale(latest: &str) -> String {
-    format!(
-        "{latest} is out; this is v{}, and its advice may be out of date.",
-        crate::upgrade::VERSION
-    )
-}
-
-/// A line about the release check or the upgrade, dim when it is only a `note`.
-pub fn upgrade_line(text: &str, note: bool, style: &Style) -> String {
-    if note {
-        style.dim(text)
-    } else {
-        style.line(text)
-    }
 }
 
 /// Asks how each Claude profile pays, one at a time across hosts, before the report, so its

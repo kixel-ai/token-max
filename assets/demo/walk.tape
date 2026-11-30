@@ -15,14 +15,14 @@ Set Theme "Catppuccin Mocha"
 
 Hide
 # A clean environment, so no gateway or profile from this machine leaks in; the home and
-# its transcripts are synthetic, and a first run caches the public prices. Any setup failure
-# ends the shell, so the scripted answers never reach this machine's real settings.
+# its transcripts are synthetic. Any setup failure ends the shell, so the scripted answers
+# never reach this machine's real settings.
 Type `{ rm -rf .tmp/demo && python3 assets/demo/home.py .tmp/demo && exec env -i HOME="$PWD/.tmp/demo" PATH="$PWD/target/release:$PATH" TERM=xterm-256color LANG=C.UTF-8 PS1='$ ' bash --norc --noprofile; } || exit 1`
 Enter
 Sleep 1s
-Type "cd && token-max doctor --plain < /dev/null > /dev/null; clear"
+Type "cd && clear"
 Enter
-Sleep 3s
+Sleep 500ms
 Show
 
 Type "token-max doctor"

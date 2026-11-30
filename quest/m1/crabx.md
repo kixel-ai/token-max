@@ -96,9 +96,8 @@ Recommendations:
   production `wrangler deploy`, run in
   [Release 0.1.1](/quest/m1/release-0.1.1.md) after publication; the old
   `TOKEN_MAX_RELEASES` upgrade-guard check is removed because
-  [zero-network](/quest/m1/zero-network.md) deletes `src/upgrade.rs`.)
+  `src/upgrade.rs` is gone.)
 
 ## Required
 
 - [Release 0.1.0](/quest/m1/release-0.1.md) - the first release crabx runs, built by crabx's pipeline, since crabx 0.2.0 refuses the branch-signed 0.0.1
-- [Zero-network binary](/quest/m1/zero-network.md) - removes `src/upgrade.rs` and `ureq`, enabling the zero-network claim on the page

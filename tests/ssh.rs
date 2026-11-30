@@ -1889,7 +1889,9 @@ printf '%s\n' '{{"sessions":{{"since":null,"sessions":[]}}}}'"#,
     for (extra, expected) in [
         (
             format!(
-                "[remote \"explicit\"]\nurl = {explicit}\n[remote \"origin\"]\nurl = git@HOST:owner/project.git\n"
+                "[remote \"explicit\"]\nurl = {explicit}\n\
+                 [remote \"marked\"]\nurl = vault:SYNTHETIC_MARKED_TOKEN\nvcs = ext\n\
+                 [remote \"origin\"]\nurl = git@HOST:owner/project.git\n"
             ),
             json!(["host/owner/project"]),
         ),

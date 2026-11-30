@@ -1296,9 +1296,10 @@ token-max sessions --since 7d --repo . --harness codex --limit 20
 session or any remote in its current checkout. Each host matches its own
 sessions before sending them. SSH hosts receive canonical keys for plain
 `https://`, `ssh://`, `git://`, and scp-style remote addresses without
-whitespace. The coordinator alone matches other remotes by their sanitized
-spelling. For a checkout with no remote, selection matches by shared Git
-directory and is available on local-only runs.
+whitespace. Remotes marked as helpers in the checkout config stay local. The
+coordinator resolves relative paths from each checkout and matches other
+local-only remotes by their sanitized spelling. For a checkout with no remote,
+selection matches by shared Git directory and is available on local-only runs.
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
 `--limit N` prints the first N matching sessions in chronological order,
 counting across all hosts. Hosts still scan their selected history, then send

@@ -14037,6 +14037,7 @@ pub(crate) mod tests {
                 projects: vec![],
                 installed: false,
                 installed_for: vec![],
+                covers: vec![],
                 off: None,
             }],
             settings_file: format!("{ROOT}/settings.json"),

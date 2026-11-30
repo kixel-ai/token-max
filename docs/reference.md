@@ -2329,13 +2329,18 @@ directory and its user and managed settings, read when the report is built:
   directory (`CLAUDE_CODE_PLUGIN_CACHE_DIR`, `~` read as home, else `plugins`
   in the profile) holds a user or managed record of
   `<plugin>@claude-plugins-official`. A project or local record installs it
-  only for the project it names, which the card names too; one for every
-  project the sessions ran in, when each session recorded its directory,
-  serves them as well as a user install.
+  only for the project holding the directory it names, found as a session's
+  is, so a record made from a worktree, a subdirectory or a linked path counts
+  for its checkout; the card names the directory as recorded. Outside a Git
+  checkout, a record counts only for its own directory, and for none once
+  that directory is removed, as Claude Code matches it. Records for
+  every project the sessions ran in, when each session recorded its directory,
+  serve them as well as a user install.
 - **On**, for a user or managed install, by the `enabledPlugins` entry that
   wins: managed settings, then the user's. A project or local install is
-  turned on in that project's settings, which the card doesn't read. An entry may be `true`, `false` or a list of version constraints,
-  which keeps it on. With no entry, a plugin is on: its
+  turned on in that project's settings, which the card doesn't read. An entry
+  may be `true`, `false` or a list of version constraints; only `true` turns
+  the plugin on, as Claude Code loads it. With no entry, a plugin is on: its
   [`defaultEnabled`](https://code.claude.com/docs/en/plugins-reference#defaultenabled)
   defaults to `true`, and no official language server plugin sets it.
 

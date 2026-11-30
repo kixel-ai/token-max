@@ -44,6 +44,12 @@ explain most of the gap:
 `/plugin` and `/context` are interactive only, and `agy`'s interactive TUI
 first asks the user to accept its Terms of Service and data-use setting.
 
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ keep in m1 (rejected: move
+  to m2; drop)
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ a skill's line uses its
+  frontmatter `name`, falling back to the folder name only when the file is
+  gone (rejected: folder name)
+
 - `agy` 1.5.17's validator ignores `skills`, `agents`, `rules` and `hooks`
   under `extensions["com.google.antigravity"]` in an Agent Plugins
   `plugin.json`, and rejects the 1.1.0 `$schema`. Read them once a release's
@@ -58,15 +64,6 @@ first asks the user to accept its Terms of Service and data-use setting.
   to answer; then an agent can compare `/context`'s skill and rule list with
   `doctor --details`. Verify by `agy` reaching its prompt without the
   onboarding screens.
-- Maintainer: token-max names an Antigravity skill by its folder, while `agy`
-  names it by its frontmatter `name` (falling back to the folder), so built-ins
-  such as `antigravity_guide` and `native_swarm` show under names `agy` never
-  uses. Which name should a skill's line use?
-  - Frontmatter name (Recommended) - matches `/skills`; a read of a skill in a
-    vanished workspace keeps its folder name, which differs only when the two
-    do
-  - Folder name - keeps one rule for found and vanished skills, but lines
-    don't match what `agy` shows
 
 ## Related
 

@@ -39,9 +39,13 @@ What remains:
 
 1. Once an unpinned crabx takes 0.1.0 (the `## Waiting` item), which the
    [crabx tabs](/quest/m1/crabx.md) need, delete that item.
-2. Open a kixel-ai/quest PR dropping "the release's checksums" from `SETUP.md`, since the run
-   scripts no longer check any. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here
-   (rejected: a separate quest in kixel-ai/quest; drop).
+2. After step 1, open a kixel-ai/quest PR replacing `SETUP.md`'s `run.sh`/`run.ps1` lines
+   (and their "the release's checksums" claim) with `npx @kixel/crabx token-max doctor`,
+   checked from a clean home first. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here
+   (rejected: a separate quest in kixel-ai/quest; drop). Decided 2026-11-30 (maintainer,
+   /quest-run): ✅ switch to crabx (rejected: drop only the checksums phrase), since the
+   [crabx tabs](/quest/m1/crabx.md) retire the run scripts into stubs that exit non-zero, which
+   would break SETUP.md's command for every agent.
 
 The rest passed on 2026-11-29: `gh attestation verify --signer-workflow
 kixel-ai/crabx/.github/workflows/crabx.yml` on all eight archives; `npx @kixel/crabx

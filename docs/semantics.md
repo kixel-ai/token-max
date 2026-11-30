@@ -1278,13 +1278,40 @@ and tool calls on every request, and for all 100 requests of one conversation,
 Antigravity's own per-request metadata (`gen_metadata` in the conversation's
 database) splits it into reply and thinking tokens that sum to it. Gemini's implicit
 cache bills reads at the catalog's cache-read rate and charges nothing to
-write, so every request records zero writes.
+write, so a Gemini request records zero writes.
+
+Antigravity also offers Claude and GPT-OSS models, which Google Cloud serves,
+so they are priced at models.dev's `google-vertex` catalog (see
+[Prices](reference.md#prices)). Google Cloud's
+[partner model prices](https://cloud.google.com/model-garden/partner-models/pricing),
+checked 2026-11-29, bill Claude's cache writes at 1.25 times input for the
+5-minute cache and twice input for the 1-hour one, and list input and output
+prices but no cache-hit price for GPT-OSS 120B (unlike GPT-OSS 20B). Antigravity
+records cache reads on GPT-OSS requests, about 3,000 tokens a request on the
+maintainer's host, so they are kept as recorded and priced at the input rate,
+and the price names that assumption.
+
+Antigravity records no write count for Claude. A one-line
+`agy -p --model claude-sonnet-5-5-low` conversation on the maintainer's host
+(2026-11-29) recorded 11,230 input and 8,581 cache-read tokens on its first
+request, and its next request read 10,951 more tokens from the cache than the
+first had: the writes hide in `input_tokens`. A Claude request's uncached
+input is therefore priced as 5-minute cache writes, though `sessions` exports it as the uncached input it was recorded as. Which cache
+lifetime Antigravity asks for is not recorded, so this is an upper bound only
+for the 5-minute cache, since some input may never be written; a 1-hour write
+would cost 2 times input instead of 1.25. The request names that assumption.
+Antigravity's subagent cheapest-model comparison uses the `google` catalog's
+cheapest model, since `google-vertex` lists models Antigravity can't run, and
+prices a Claude or GPT-OSS request's recorded tokens there as Gemini's, its
+uncached input as ordinary input.
 
 A step that records no model is priced at the conversation's model only when
-it read the conversation's cache and every earlier request in the conversation
-ran one model, by its record or by this same rule, with no skipped line among
-them: Gemini keeps an implicit cache per model, so only that model could serve
-the read, and a skipped line may have held a request on another. On the maintainer's host every `CHECKPOINT` records no
+that model is a Gemini one, it read the conversation's cache, and every
+earlier request in the conversation ran one model, by its record or by this
+same rule, with no skipped line among them: Gemini keeps an implicit cache per
+model, so only that model could serve the read, and a skipped line may have
+held a request on another. A Claude conversation's first request already
+reads a cache other conversations filled, so a read there proves no model. On the maintainer's host every `CHECKPOINT` records no
 model and reads hundreds of thousands of cached tokens, so this prices them;
 any other such step stays unpriced and is extrapolated over.
 

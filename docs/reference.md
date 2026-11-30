@@ -577,15 +577,23 @@ lists it. OpenCode records no service tier, so every request is priced at the
 standard rate, and one cache-write count without its lifetime, so writes are
 priced at the catalog's cache-write rate, Anthropic's 5-minute one.
 
-An Antigravity request is priced at the `google` catalog entry of its model
-with the effort suffix removed; a model that catalog lacks stays unpriced.
-Antigravity records no service tier, so every request is priced at the
-standard rate. Gemini's implicit cache bills reads and no writes, so a
-request's uncached input is priced as ordinary input. A request whose step
-records no model is priced at its conversation's model only when it read the
-conversation's cache and every earlier request in the conversation ran that
-one model, by its record or by this same rule, with no skipped line among
-them, since Gemini caches per model; otherwise it stays unpriced.
+An Antigravity request on Gemini is priced at the `google` catalog entry of its
+model with the effort suffix removed. One on Claude or GPT-OSS is priced at the
+`google-vertex` catalog, Google Cloud's, which lists `claude-sonnet-5-5` as
+`claude-sonnet-5-5@default` and `gpt-oss-120b` as `openai/gpt-oss-120b-maas`.
+A model its catalog lacks stays unpriced. Antigravity records no service tier,
+so every request is priced at the standard rate. Gemini's implicit cache bills
+reads and no writes, so its uncached input is priced as ordinary input.
+Claude's cache bills writes, which Antigravity doesn't record, so all of a
+Claude request's uncached input is priced at the 5-minute cache-write rate, an
+upper bound only if Antigravity asks for the 5-minute cache. When a model's
+catalog lists no cache-read price, as Google Cloud lists none for GPT-OSS
+120B, the cache reads Antigravity records for it are priced as input. A
+request whose step records no model is priced at its conversation's model only
+when that model is a Gemini one, it read the conversation's cache, and every
+earlier request in the conversation ran that one model, by its record or by
+this same rule, with no skipped line among them, since Gemini caches per
+model; otherwise it stays unpriced.
 
 ## Plans and API prices
 

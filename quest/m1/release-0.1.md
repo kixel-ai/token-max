@@ -37,10 +37,12 @@ least 24 hours old, and refuses 0.0.1, so main's `/install.sh` fails until then)
    (`docs/releasing.md`'s max.kixel.me section), with Kixel's `cloudflare-admin-token` from
    Bitwarden Secrets Manager as `CLOUDFLARE_API_TOKEN`, which reaches the account
    `site/wrangler.jsonc` names. Check that `curl -sSf https://max.kixel.me/run.sh` no longer
-   holds `tag=v0.0.1` and that `/install.sh` is crabx's script rather than a redirect.
+   holds `tag=v0.0.1` and that `/install.sh` answers 200 with `site/public/install.sh` (the
+   wrapper that runs crabx's installer for `token-max`) rather than a redirect.
 2. Check that `curl -LsSf https://max.kixel.me/install.sh | sh` installs crabx and token-max from
-   a clean home without a Rust toolchain (`HOME=$(mktemp -d)`), and that the installed
-   `token-max --version` prints `0.1.0`; and `install.ps1` the same way on Windows (a temporary
+   a clean home with no Rust tools or other `token-max` on `PATH` (a fresh container, or
+   `HOME=$(mktemp -d)` with a bare `PATH`), and that the installed binary, run by its path in that
+   home, prints `0.1.0` for `--version`; and `install.ps1` the same way on Windows (a temporary
    `on: push` workflow on a throwaway branch, deleted after, is fine).
 3. Open a kixel-ai/quest PR dropping "the release's checksums" from `SETUP.md`, since the run
    scripts no longer check any. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here

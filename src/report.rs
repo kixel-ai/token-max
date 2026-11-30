@@ -5843,13 +5843,17 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             format!("MCP server {}", f.name),
             "An MCP server whose tools Antigravity loads for the model when it uses them, or in every prompt for an eager tool.",
         ),
-        (ContextKind::Skill, Some(Trigger::Manual)) => (
+        (ContextKind::Skill, Some(Trigger::Manual)) if f.read_only => (
             format!("Skill {}", f.name),
-            "A skill Antigravity loads only when the user types its /name, since disable-model-invocation keeps it off the model's list.",
+            "A skill known only from a transcript's read of its SKILL.md, whose disable-model-invocation would leave it to the user's /name, so whether Antigravity offered it is unverified.",
         ),
         (ContextKind::Skill, _) if f.read_only => (
             format!("Skill {}", f.name),
             "A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.",
+        ),
+        (ContextKind::Skill, Some(Trigger::Manual)) => (
+            format!("Skill {}", f.name),
+            "A skill Antigravity loads only when the user types its /name, since disable-model-invocation keeps it off the model's list.",
         ),
         (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
@@ -10384,6 +10388,17 @@ pub(crate) mod tests {
             },
             Feature {
                 trigger: Some(Trigger::Manual),
+                read_only: true,
+                ..feature(
+                    ContextKind::Skill,
+                    "solo",
+                    &["/gone/.agents/skills/solo/SKILL.md"],
+                    0,
+                    None,
+                )
+            },
+            Feature {
+                trigger: Some(Trigger::Manual),
                 ..feature(ContextKind::Skill, "swarm", &["/b/swarm/SKILL.md"], 0, None)
             },
             rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn),
@@ -10444,6 +10459,8 @@ pub(crate) mod tests {
         // Only a skill found where Antigravity looks is said to be listed for the model.
         let known = "What: A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.";
         assert_eq!(details.matches(known).count(), 1);
+        let solo = "What: A skill known only from a transcript's read of its SKILL.md, whose disable-model-invocation would leave it to the user's /name, so whether Antigravity offered it is unverified.";
+        assert_eq!(details.matches(solo).count(), 1);
         let rules = report_line(&details, "/work/repo/AGENTS.md");
         assert_eq!(rules.setting, "the file itself");
         assert_eq!(

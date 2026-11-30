@@ -1382,26 +1382,27 @@ A request no logged open precedes has no version. The newest run, the one whose
 log's start is latest, is the agy that will read the variable. A percentage
 resolves against the catalog's context window for the model across every
 provider that priced its requests; providers that disagree, or none, leave it
-unresolved.
+unresolved. A line whose models resolve it to different windows, or only some
+of them, shows no current window and is unpriced.
 
 Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
 cache is priced from the checkpoints the profile recorded. Every recorded
 first request after a checkpoint read its prefix uncached, so the first
-request after a modeled compaction does too. The longest gap after which a
-conversation's very next request, on the same model, provider and agent with no
-checkpoint between them or at either one's time, read
-that fresh prefix back from the cache bounds how long a recorded hit carries
-over to the shorter prefix: a later request within that gap of its
+request after a modeled compaction does too. For each model, the longest gap
+after which a conversation's very next request, on the same model, provider and
+agent with no checkpoint between them or at either one's time, read that fresh
+prefix back from the cache bounds how long a recorded hit on that model carries
+over to the shorter prefix: a later request on it within that gap of its
 conversation's previous one keeps its recorded hit, never reading more than
 the request recorded, since an implicit cache may match only part of a prefix.
-Any other recorded hit, such as one after a longer idle gap or on a prefix
-another conversation warmed, is uncertain. Each window is priced twice: once
-with the current window keeping every uncertain hit and the candidate losing
-it, which saves least, and once the reverse, which saves most. A window gets a
-price only where both runs are priced and agree on whether it saves, taking
-the smaller saving; otherwise the comparison is unpriced and says why. A
-request that reaches either window, even one whose pass goes unmodeled, counts
-toward the version check.
+Any other recorded hit, such as one after a longer idle gap, on a model with
+no such evidence, or on a prefix another conversation warmed, is uncertain.
+Each window is priced twice: once with the current window keeping every
+uncertain hit and the candidate losing it, which saves least, and once the
+reverse, which saves most. A window gets a price only where both runs are
+priced and agree on whether it saves, taking the smaller saving; otherwise the
+comparison is unpriced and says why. A request that reaches either window, even
+one whose pass goes unmodeled, counts toward the version check.
 
 ## SSH hosts
 

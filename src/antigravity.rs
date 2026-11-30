@@ -3291,6 +3291,34 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_override_reaches_only_the_root_gemini_home_selects() {
+        let w = crate::test_support::Workspace::new();
+        let moved = w.home.join("gemini");
+        crate::test_support::antigravity_root(&moved.join(CLI));
+        crate::test_support::antigravity_root(&w.home.join(".gemini").join(CLI));
+        let mut options = w.scan_options().discovery;
+        options
+            .env
+            .insert("GEMINI_HOME".into(), moved.to_string_lossy().into_owned());
+        options.env.insert(OVERRIDE.into(), "25K".into());
+        let moved = crate::discovery::realpath(&moved.to_string_lossy()).unwrap();
+        let thresholds: Vec<(bool, Option<i64>)> = crate::discovery::discover(&options)
+            .unwrap()
+            .profiles
+            .iter()
+            .filter(|p| p.harness == Harness::Antigravity)
+            .map(|p| {
+                let moved = p.root.starts_with(&moved);
+                (moved, p.compaction.default.value)
+            })
+            .collect();
+        assert_eq!(thresholds.len(), 2, "{thresholds:?}");
+        for (moved, value) in thresholds {
+            assert_eq!(value, moved.then_some(25_000));
+        }
+    }
+
+    #[test]
     fn a_malformed_line_is_skipped_and_only_an_unfinished_last_line_waits() {
         let w = crate::test_support::Workspace::new();
         let (root, _) = synthetic(&w);

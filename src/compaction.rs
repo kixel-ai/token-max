@@ -728,7 +728,7 @@ pub struct WindowOptions<'a> {
     pub since: Millis,
     pub ttls: PerBucket<Option<Ttl>>,
     /// How an Antigravity request after a modeled compaction reads a recorded cache hit.
-    pub fresh: Fresh,
+    pub fresh: Fresh<'a>,
 }
 
 /// How an Antigravity request after a modeled compaction reads a recorded cache hit, since
@@ -737,10 +737,11 @@ pub struct WindowOptions<'a> {
 /// fresh prefix was seen read back; past it, the recorded hit could rest on warming the
 /// replacement never got.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Fresh {
-    /// The longest gap after which the first request resumed after a recorded checkpoint had
-    /// its whole input read back from the cache by its conversation's next request.
-    pub survives: Option<Millis>,
+pub struct Fresh<'a> {
+    /// For each model, the longest gap after which the first request resumed after a recorded
+    /// checkpoint on it had its whole input read back from the cache by its conversation's
+    /// next request, on the same model.
+    pub survives: &'a [(Option<Text>, Millis)],
     /// Whether a recorded hit past that gap is priced as a hit; else as a miss.
     pub hits: bool,
 }
@@ -750,8 +751,12 @@ const FRESH_DISAGREE: &str = "Gemini's implicit cache lifetime is undocumented, 
 
 /// [`Fresh::survives`] over `requests`, in time order, from the calibration's samples: for
 /// each first request resumed after a recorded checkpoint, how long until its
-/// conversation's next request read all of its input back from the cache.
-fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Option<Millis> {
+/// conversation's next request read all of its input back from the cache, the longest by
+/// model, in first-seen order.
+fn fresh_survival(
+    requests: &[&Request],
+    calibration: &CompactionSamples,
+) -> Vec<(Option<Text>, Millis)> {
     // Each conversation's requests, by position, and its checkpoints, both in time order, so
     // a sample finds its next request and any checkpoint between them without scanning the
     // profile.
@@ -765,46 +770,57 @@ fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Opt
             checkpoints.entry(&r.session).or_default().push(r);
         }
     }
-    calibration
-        .samples
-        .iter()
-        .filter_map(|s| {
-            let start = *position.get(&*s.request.id)?;
-            // The conversation's very next request, which must read the same model's cache:
-            // past another checkpoint or a model switch, its read is no evidence.
-            let session = sessions.get(&*s.request.session)?;
-            let at = session.binary_search(&start).ok()?;
-            let next = requests[*session.get(at + 1)?];
-            let [p] = next.parts.as_slice() else {
-                return None;
-            };
-            let same = is_message(p)
-                && p.model == s.p.model
-                && next.provider == s.request.provider
-                && next.agent == s.request.agent;
-            // A checkpoint sharing either request's time may have run between them, since
-            // requests in one instant are ordered only by ID.
-            let checkpoint = checkpoints.get(&*s.request.session).is_some_and(|c| {
-                let from = c.partition_point(|r| r.time < s.request.time);
-                c[from..]
-                    .iter()
-                    .take_while(|r| r.time <= next.time)
-                    .any(|r| r.id != s.summary_request.id)
-            });
-            (same && !checkpoint && p.usage.read? >= s.prefix).then(|| next.time - s.request.time)
-        })
-        .max()
+    let mut longest: IndexMap<Option<Text>, Millis> = IndexMap::default();
+    let gaps = calibration.samples.iter().filter_map(|s| {
+        let start = *position.get(&*s.request.id)?;
+        // The conversation's very next request, which must read the same model's cache:
+        // past another checkpoint or a model switch, its read is no evidence.
+        let session = sessions.get(&*s.request.session)?;
+        let at = session.binary_search(&start).ok()?;
+        let next = requests[*session.get(at + 1)?];
+        let [p] = next.parts.as_slice() else {
+            return None;
+        };
+        let same = is_message(p)
+            && p.model == s.p.model
+            && next.provider == s.request.provider
+            && next.agent == s.request.agent;
+        // A checkpoint sharing either request's time may have run between them, since
+        // requests in one instant are ordered only by ID.
+        let checkpoint = checkpoints.get(&*s.request.session).is_some_and(|c| {
+            let from = c.partition_point(|r| r.time < s.request.time);
+            c[from..]
+                .iter()
+                .take_while(|r| r.time <= next.time)
+                .any(|r| r.id != s.summary_request.id)
+        });
+        (same && !checkpoint && p.usage.read? >= s.prefix)
+            .then(|| (&s.p.model, next.time - s.request.time))
+    });
+    for (model, gap) in gaps {
+        let entry = longest.entry(model.clone()).or_insert(gap);
+        *entry = gap.max(*entry);
+    }
+    longest.into_iter().collect()
 }
 
 /// What an Antigravity line assumes about Gemini's implicit cache after a modeled
-/// compaction.
-fn fresh_assumption(survives: Option<Millis>) -> String {
-    let carried = match survives {
-        Some(gap) => format!(
-            "a later recorded cache hit within {}s of the conversation's previous request, the longest gap after which a fresh post-checkpoint prefix was read back, carries over to the shorter prefix",
-            gap / 1000
-        ),
-        None => "no fresh post-checkpoint prefix was seen read back, so no later recorded cache hit is known to carry over to the shorter prefix".into(),
+/// compaction, given [`Fresh::survives`].
+fn fresh_assumption(survives: &[(Option<Text>, Millis)]) -> String {
+    let carried = if survives.is_empty() {
+        "no fresh post-checkpoint prefix was seen read back, so no later recorded cache hit is known to carry over to the shorter prefix".into()
+    } else {
+        let gaps: Vec<String> = survives
+            .iter()
+            .map(|(model, gap)| {
+                let model = model.as_deref().unwrap_or(crate::reader::UNRECORDED);
+                format!("{model} within {}s", gap / 1000)
+            })
+            .collect();
+        format!(
+            "a later recorded cache hit within its model's longest gap after which a fresh post-checkpoint prefix on that model was read back, measured from the conversation's previous request, carries over to the shorter prefix ({}); a hit on any other model is not known to",
+            gaps.join(", ")
+        )
     };
     format!(
         "Gemini's implicit cache lifetime is undocumented: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
@@ -1326,11 +1342,14 @@ impl<'r, 'o> Simulator<'r, 'o> {
                         Harness::Claude => ttl.is_some_and(|ttl| gap < ttl_milliseconds(ttl)),
                         Harness::Codex => billed_writes && gap < CODEX_CACHE_MILLISECONDS,
                         // Only a recorded hit can carry over, and past the gap a fresh
-                        // prefix was seen to survive, only as the pass assumes.
+                        // prefix on its model was seen to survive, only as the pass assumes.
                         Harness::Antigravity => {
                             let fresh = options.fresh;
                             next.read.unwrap_or(0) > 0
-                                && (fresh.hits || fresh.survives.is_some_and(|s| gap <= s))
+                                && (fresh.hits
+                                    || fresh.survives.iter().any(|(model, s)| {
+                                        *model == req.parts[index].model && gap <= *s
+                                    }))
                         }
                         Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
                     };
@@ -2221,15 +2240,19 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 .entry(control.owner.clone())
                 .or_insert_with(|| (control.clone(), vec![]));
             // One Antigravity percentage over models of different context windows has no
-            // one window for the line to replay.
+            // one window for the line to replay or show as current.
             if profile.harness == Harness::Antigravity
                 && owned.value != control.value
                 && owned.comparison_unknown.is_none()
             {
-                owned.comparison_unknown = Some(format!(
-                    "{} sets a different window on each of this line's models",
-                    owned.owner
-                ));
+                *owned = WindowControl {
+                    value: None,
+                    comparison_unknown: Some(format!(
+                        "{} sets a different window on each of this line's models",
+                        owned.owner
+                    )),
+                    ..profile.compaction.default.clone()
+                };
             }
             models.push(model.clone());
         }
@@ -2239,9 +2262,11 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             .map(|p| &*p.request)
             .collect();
         let antigravity = profile.harness == Harness::Antigravity;
-        let survives = antigravity
-            .then(|| fresh_survival(requests, &calibration))
-            .flatten();
+        let survives = if antigravity {
+            fresh_survival(requests, &calibration)
+        } else {
+            vec![]
+        };
         let window_options = WindowOptions {
             events: &index,
             estimates: options.estimates,
@@ -2250,7 +2275,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             since,
             ttls: ttls.clone(),
             fresh: Fresh {
-                survives,
+                survives: &survives,
                 hits: true,
             },
         };
@@ -2258,7 +2283,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         // miss; others replay once.
         let missed = antigravity.then(|| WindowOptions {
             fresh: Fresh {
-                survives,
+                survives: &survives,
                 hits: false,
             },
             ..window_options.clone()
@@ -2644,7 +2669,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     ]
                     .into_iter()
                     .chain((conditional && recommended.is_some()).then(|| TIER_SIGNS.into()))
-                    .chain(antigravity.then(|| fresh_assumption(survives)))
+                    .chain(antigravity.then(|| fresh_assumption(&survives)))
                     .collect(),
                     uncertainty: uncertainty.into_iter().collect(),
                     sources: if antigravity { &AGY_SOURCES[..] } else { &SOURCES[..] }
@@ -7341,6 +7366,33 @@ mod tests {
             let analyzed = report(&agy_scan(&w, Some("2%"), "1.5.17", "1.5.17"));
             // 2% of gemini-4-neon's 1,048,576-token context.
             assert_eq!(agy_check(&analyzed).base.current, Some(20_971));
+            // A model the catalog gives no context leaves the line no one current window.
+            let w = Workspace::new();
+            let scan = agy_scan_next(&w, Some("2%"), "1.5.17", "1.5.17", "gemini-4-other-high");
+            let c = agy_check(&report(&scan)).clone();
+            assert_eq!((c.base.current, c.base.action), (None, Action::Advisory));
+            assert!(
+                c.base
+                    .uncertainty
+                    .iter()
+                    .any(|u| u.contains("sets a different window on each of this line's models")),
+                "{:?}",
+                c.base.uncertainty
+            );
+        }
+
+        #[test]
+        fn a_fresh_prefix_survives_only_for_the_model_that_read_it_back() {
+            let w = Workspace::new();
+            let scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let requests: Vec<&Request> = scan.requests.iter().collect();
+            let events: Vec<&StructuralEvent> = scan.events.iter().collect();
+            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let survives = super::super::fresh_survival(&requests, &samples);
+            let [(model, gap)] = survives.as_slice() else {
+                panic!("{survives:?}");
+            };
+            assert_eq!((model.as_deref(), *gap), (Some("gemini-4-neon"), 5_000));
         }
 
         #[test]

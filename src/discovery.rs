@@ -3193,6 +3193,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         );
     }
     let mut roots: Vec<RootStatus> = candidates.into_values().collect();
+    // The shell's override reaches the agy it starts, which reads the root `GEMINI_HOME` selects.
+    let active_agy = realpath(&crate::antigravity::cli_root(home, env)).unwrap_or_default();
     roots.sort_by(|a, b| locale_compare(&a.path, &b.path));
     let mut profiles: IndexMap<String, Profile> = IndexMap::default();
     for root in &mut roots {
@@ -3233,6 +3235,7 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             previous.aliases.push(root.path.clone());
             continue;
         }
+        let shell = if canonical == active_agy { env } else { &empty };
         let profile = match root.harness {
             Harness::Claude | Harness::Codex => {
                 profile(options, root.harness, canonical, root.path.clone(), &key)?
@@ -3248,7 +3251,7 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 canonical,
                 root.path.clone(),
                 &key,
-                crate::antigravity::Override::shell(env),
+                crate::antigravity::Override::shell(shell),
             )?,
         };
         profiles.insert(key, profile);

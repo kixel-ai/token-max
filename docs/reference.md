@@ -1613,8 +1613,9 @@ assumed service tier decide only as
 [Tier-sensitive verdicts](#tier-sensitive-verdicts) describes.
 
 An [Antigravity](#antigravity) profile's window is `AGY_CLI_AUTO_COMPACT_OVERRIDE`,
-read from the shell that runs token-max, or, for a T3 instance, from the
-instance's `environment` entry, else the shell. `agy changelog`
+read from the shell that runs token-max for the CLI root that shell's
+`GEMINI_HOME` selects, and unset for any other root, or, for a T3 instance, from
+the instance's `environment` entry, else the shell. `agy changelog`
 (1.5.15, checked
 2026-11-29) documents a token count, `K` and `M` suffixes, and a percentage of
 the model's context window, which resolves against the price catalog's context

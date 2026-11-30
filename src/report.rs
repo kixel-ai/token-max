@@ -702,9 +702,17 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             " {guidance} Kixel's pick for subagents is {SUBAGENT_PICK}. A different effort changes the output tokens, so what {SUBAGENT_PICK} would cost is not measured."
         );
     }
-    // The edit stays on offer beside an upgrade, which token-max does not make itself.
-    let how = guidance
-        .is_some()
+    // The edit stays on offer beside an upgrade, which token-max does not make itself. A
+    // disabled or unresolved T3 instance has no active setting to change.
+    let unowned = line
+        .members
+        .iter()
+        .filter_map(|m| m.t3.as_ref())
+        .any(|t| !t.enabled || t.settings_unresolved);
+    if guidance.is_some() && unowned {
+        text += " The T3 instance is disabled or the file that owns this setting for it is unresolved, so there is nothing to change.";
+    }
+    let how = (guidance.is_some() && !unowned)
         .then(|| crate::doctor::subagent_effort_how(&effort.owner, p, SUBAGENT_PICK));
     let mut sources: Vec<String> = match p.harness {
         Harness::Claude => vec![
@@ -723,7 +731,7 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
     if ignored.is_some() {
         sources.push(CLAUDE_CHANGELOG.into());
     }
-    let quiet = how.is_none() && ignored.is_none();
+    let quiet = guidance.is_none() && ignored.is_none();
     Some(Item {
         name: tagged("Subagent default".into(), &line.profile),
         value: if guidance.is_some() {
@@ -11886,6 +11894,38 @@ pub(crate) mod tests {
                 "set the CLAUDE_CODE_SUBAGENT_EFFORT entry in {ROOT}/t3/settings.json:providerInstances.claudeAgent.environment to high"
             )
         );
+
+        // A T3 instance that is disabled, or whose settings token-max can't resolve, gets the
+        // guidance but no edit, and says why.
+        for unresolved in [true, false] {
+            let mut report = synthetic();
+            report.checks.clear();
+            report.context.clear();
+            let p = &mut report.scan.profiles[0];
+            p.t3 = crate::test_support::make_t3_profile(&p.id, ROOT).t3;
+            p.agents.effort = Some(Owned {
+                value: "max".into(),
+                owner: variable.clone(),
+            });
+            let t3 = p.t3.as_mut().unwrap();
+            t3.settings_unresolved = unresolved;
+            t3.enabled = unresolved;
+            for r in &mut report.scan.requests {
+                r.version = Some("2.1.316".into());
+            }
+            let c = advice(&report, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name.starts_with("Subagent default"))
+                .expect("a card");
+            assert!(c.how.is_none(), "{:?}", c.how);
+            assert!(!c.quiet);
+            assert!(
+                c.text.contains("prone to overthinking")
+                    && c.text.contains("so there is nothing to change"),
+                "{}",
+                c.text
+            );
+        }
 
         // Codex: its own guidance, the edit in config.toml, and no version gate.
         let toml = format!("{file}:agents.default_subagent_reasoning_effort");

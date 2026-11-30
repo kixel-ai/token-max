@@ -282,8 +282,9 @@ skill install writes token-audit/SKILL.md into the skills directory of this host
 Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex
 and other harnesses look, when it or a Codex home (CODEX_HOME or ~/.codex) exists; a
 directory two of them share through a symlink is written once. --claude-dir installs into
-the named Claude Code homes only. A SKILL.md that already matches is left as it is; one
-that differs is replaced only with --force, and without it nothing is written.
+the named Claude Code homes only. A SKILL.md that already matches is left as it is, and an
+earlier release's is replaced; one that differs otherwise is replaced only with --force,
+and without it nothing is written.
 
 Exit 0: printed or installed. Exit 2: argument, read or write failure.
 ";

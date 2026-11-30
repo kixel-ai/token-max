@@ -1378,12 +1378,15 @@ The installed `SKILL.md` only runs `token-max skill audit`, which prints the
 instructions from the installed `token-max`, so updating `token-max` updates
 the skill. When `token-max` is not on `PATH`, or is a release without
 `token-max skill`, the skill runs it through `npx @kixel/crabx` from the home
-directory, giving `token-max audit` the checkout with `--repo`, since npx in a
-checkout resolves packages through that checkout's `node_modules` and
-`.npmrc`. Claude Code asks before each such command: the skill pre-approves
-only an installed `token-max skill audit` and `token-max audit`. When that fails too,
-it says it needs token-max 0.1.0 or newer, the first release with
-`token-max skill` and the first crabx runs. The agent needs `jq`.
+directory, giving `token-max audit` the checkout with `--repo` unless it
+audits the whole host, since npx in a checkout resolves packages through that
+checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
+command: the skill pre-approves only an installed `token-max skill audit` and
+`token-max audit`, with or without arguments. When that fails too, it says it
+needs token-max 0.1.0 or newer, the first release with `token-max skill` and
+the first crabx runs. An earlier release's `SKILL.md` pre-approved the npx
+fallback, so `vibes` counts it as missing and `token-max skill install`
+replaces it. The agent needs `jq`.
 
 The agent reads every transcript line through the `jq` program
 `token-max skill filter` prints, locally or piped from `ssh` for a remote
@@ -1422,8 +1425,10 @@ argument, read or write failure.
 
 `token-max vibes` has a `Token audit skill` card for each host,
 Kixel's pick, since what the audit saves is not measured. It looks for
-`skills/token-audit/SKILL.md`, through any link and without reading it, in
-each Claude Code home, and for Codex in `~/.agents` or its home. A copy in a
+`skills/token-audit/SKILL.md`, through any link, in each Claude Code
+home, and for Codex in `~/.agents` or its home. An earlier release's copy,
+which pre-approves the `npx` fallback a checkout can redirect, counts as
+missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the

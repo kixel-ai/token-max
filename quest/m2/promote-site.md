@@ -34,11 +34,20 @@ the page that matches what the installers serve.
 Decided 2026-11-24 (maintainer, /quest-plan): ✅ promotion also waits for
 [the crabx tabs](/quest/m1/crabx.md) (rejected: promoting without them).
 
+Decided 2026-11-29 (maintainer, /quest-plan after pre-release audit): ✅
+promotion also waits for [Release 0.1.1](/quest/m1/release-0.1.1.md) (zero-network
+with bundled prices and no HTTP client, `crabx`-only upgrades and SSH, and
+pre-launch security hardening) so the launch page can highlight zero-network
+(except `--ssh`) as a selling point (rejected: promote 0.1.0 first). Replace
+the zero-network copy stub in `site/public/index.html` with the maintainer's
+own wording before announcing.
+
 ## Waiting
 
-- Maintainer (action): once 0.1.0 is released and https://max.kixel.me is deployed with the crabx tabs, opening on `node`, open it, try it on a desktop and a phone, and promote it; report anything to change as a new quest. Only the maintainer can judge the page and post as themselves.
+- Maintainer (action): once 0.1.1 is released and https://max.kixel.me is deployed with the crabx tabs (opening on `node`) and the zero-network selling point, write/finalize the marketing copy, open the site on a desktop and a phone, and promote it; report anything to change as a new quest. Only the maintainer can judge the page and post as themselves.
 
 ## Required
 
 - [Release 0.1.0](/quest/m1/release-0.1.md) - publishes the binary the page's demo shows and deploys the page
-- [crabx tabs](/quest/m1/crabx.md) - the page's `node` and `crabx` tabs, which the maintainer chose to have in place before promoting
+- [crabx tabs](/quest/m1/crabx.md) - the page's `node` and `crabx` tabs, retiring `run.sh`/`run.ps1`, and the zero-network stub
+- [Release 0.1.1](/quest/m1/release-0.1.1.md) - ships the zero-network binary, `crabx`-only flow, and security fixes before promotion

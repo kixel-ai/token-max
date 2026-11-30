@@ -42,3 +42,4 @@ not yet; drop).
 ## Required
 
 - [Release 0.1.0](/quest/m1/release-0.1.md) - ships a `token-max` with `token-max skill`, which the installed skill runs
+- [Native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md) - removes the `jq` dependency and shell/PowerShell quoting pipeline before promoting `/token-audit`

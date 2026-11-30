@@ -1294,10 +1294,10 @@ token-max sessions --since 7d --harness codex --limit 20
 ```
 
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
-`--limit N` prints the first N matching sessions in chronological order,
-counting across all hosts. Hosts still scan their selected history, then send
-only the first N matching rows when a limit is set. The coordinator merges
-those rows in chronological order and applies the global limit.
+`--limit N` keeps the newest N matching sessions across all hosts, measured by
+their first request in the selected window. Each host scans its selected history
+and sends at most its newest N matching rows. The coordinator merges those rows,
+keeps the newest N overall, and prints them oldest first.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,

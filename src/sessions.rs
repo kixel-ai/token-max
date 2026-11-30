@@ -394,7 +394,7 @@ impl<'s> Owners<'s> {
 pub struct Options {
     /// Restrict the export to this harness when selected.
     pub harness: Option<Harness>,
-    /// Return at most this many matching rows, in the same order as an unbounded export.
+    /// Return the newest matching rows up to this limit, ordered by first request.
     pub limit: Option<usize>,
 }
 
@@ -534,9 +534,12 @@ pub fn export(
         })
         .collect::<Result<_, ScanError>>()?;
     result.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.session.cmp(&b.1.session)));
+    let skip = options
+        .limit
+        .map_or(0, |limit| result.len().saturating_sub(limit));
     Ok(result
         .into_iter()
-        .take(options.limit.unwrap_or(usize::MAX))
+        .skip(skip)
         .map(|(_, session)| session)
         .collect())
 }

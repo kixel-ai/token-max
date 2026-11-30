@@ -171,7 +171,7 @@ Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --harness NAME          Select claude, codex, opencode or antigravity
-  --limit N               Print at most N matching sessions in output order
+  --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
@@ -1825,8 +1825,9 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     }
     // Stable, so a tie keeps each host's own order, then the order hosts were selected in.
     sessions.sort_by_key(|(start, _)| *start);
+    let skip = limit.map_or(0, |limit| sessions.len().saturating_sub(limit));
     let mut lines = vec![];
-    for (_, session) in sessions.into_iter().take(limit.unwrap_or(usize::MAX)) {
+    for (_, session) in sessions.into_iter().skip(skip) {
         write_json(&mut lines, &session)
             .map_err(|_| ScanError::new("analysis failed; no report produced"))?;
     }

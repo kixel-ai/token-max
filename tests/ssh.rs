@@ -1840,17 +1840,28 @@ fn sessions_from_every_host_interleave_by_first_request() {
         "devbox",
         &format!(r#"'{BIN}' "$@" | tee "$TEST_ROOT/reply""#),
     );
-    for (filters, expected) in [
-        (&["--limit", "1"][..], &found[..1]),
-        (&["--harness", "codex", "--limit", "1"], &found[..0]),
+    // The newest remote row alone is enough for a global limit of one. A limit of
+    // two keeps the local and remote rows at the same start, in host order.
+    for (filters, expected, expected_remote) in [
+        (&["--limit", "1"][..], &found[2..], vec![&found[2]]),
+        (&["--limit", "2"], &found[1..], vec![&found[0], &found[2]]),
+        (&["--harness", "codex", "--limit", "1"], &found[..0], vec![]),
     ] {
         let args = [&["--ssh", "devbox"][..], filters].concat();
         let (status, stdout, stderr) = run_sessions(&args);
         assert_eq!((status, stderr.as_str()), (0, ""));
-        assert_eq!(lines(&stdout), expected);
         let reply = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
         let sent = &lines(&reply)[1]["sessions"]["sessions"];
-        assert_eq!(sent.as_array().unwrap().len(), expected.len());
+        let expected_remote: Vec<_> = expected_remote
+            .into_iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row["host"] = Value::Null;
+                row
+            })
+            .collect();
+        assert_eq!(sent, &json!(expected_remote));
+        assert_eq!(lines(&stdout), expected);
     }
 
     // The destination's lines are what it prints itself, under its name.
@@ -1865,6 +1876,11 @@ fn sessions_from_every_host_interleave_by_first_request() {
         })
         .collect();
     assert_eq!(remote, lines(&there));
+    let (status, newest, stderr) = run(hosts
+        .invoke("sessions", &["--limit", "1"])
+        .env("HOME", &home));
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    assert_eq!(lines(&newest), remote[1..]);
     let (_, windowed, stderr) = run_sessions(&["--ssh", "devbox", "--since", "2026-11-01"]);
     assert_eq!(stderr, "");
     // The window drops devbox's early session; this host's session-a starts inside it.

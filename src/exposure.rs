@@ -523,7 +523,6 @@ impl ExposureCollector {
         raw: &Map<String, Value>,
         snapshot: &Snapshot,
         location: &Location,
-        time: Option<Millis>,
     ) -> Result<(), ScanError> {
         debug_assert_eq!(&*location.file, snapshot.file);
         if self.file.as_ref().is_none_or(|f| f.name != snapshot.file) {
@@ -572,7 +571,7 @@ impl ExposureCollector {
             kind,
             snapshot,
             location,
-            time,
+            time: safe::timestamp(field(raw, "timestamp")),
         };
         if kind == Some("compacted")
             || (kind == Some("system") && is(raw, "subtype", "compact_boundary"))
@@ -3693,12 +3692,7 @@ mod tests {
                 file: self.file.clone(),
                 line: self.line,
             };
-            c.observe(
-                raw.as_object().unwrap(),
-                &self.snapshot,
-                &location,
-                safe::timestamp(&raw["timestamp"]),
-            )
+            c.observe(raw.as_object().unwrap(), &self.snapshot, &location)
         }
         fn all(&mut self, c: &mut ExposureCollector, records: Vec<Value>) {
             for raw in records {

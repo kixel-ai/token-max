@@ -166,7 +166,6 @@ pub fn hidden_use(
         vec![]
     };
     covering(c, snapshots, profiles)
-        .filter(|s| s.skipped_lines > 0 || s.deferred_bytes > 0)
         .filter_map(|s| {
             let named = if synced.is_empty() {
                 s.unreadable.mentions(c.kind, &c.name)
@@ -958,14 +957,6 @@ struct Prior<'a> {
     results: Option<&'a ResultTotals>,
 }
 
-/// The settings and pricing group shared by requests with the same profiles and harness.
-struct Source<'a> {
-    owner: usize,
-    share: usize,
-    servers: Vec<&'a [String]>,
-    rules: Rules,
-}
-
 struct Row {
     cost: ContextCost,
     /// Requests and what each priced one cost, by the index of the profiles that recorded them.
@@ -1027,7 +1018,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     let mut owners: HashMap<(Vec<&str>, Vec<&str>), usize> = HashMap::default();
     let mut owner_files: Vec<Vec<&str>> = vec![];
     let mut owner_profiles: Vec<IndexSet<&str>> = vec![];
-    let mut by_profiles: HashMap<(Harness, &[String]), Source<'_>> = HashMap::default();
     let mut rows: IndexMap<(usize, usize), Row> = IndexMap::default();
     let mut latest_catalogs: HashMap<usize, Vec<&Text>> = HashMap::default();
     // Each line's latest and first shaped request from each set of profiles, since profiles
@@ -1035,13 +1025,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     let mut latest: HashMap<(usize, usize), (Millis, Vec<usize>)> = HashMap::default();
     let mut previous: HashMap<&str, Prior<'_>> = HashMap::default();
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
-    let mut output_keys: HashMap<(Harness, &str), usize> = HashMap::default();
-    // Scratch for one request, reused across sessions and profile groups.
-    let mut parts = Vec::new();
-    let mut row_keys = IndexSet::default();
-    let mut lines: IndexMap<usize, Option<usize>> = IndexMap::default();
-    let mut charged = IndexMap::default();
-    let mut parents = Vec::new();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
     let mut ordered: Vec<_> = scan
@@ -1072,63 +1055,45 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         }
     }
     for (exposure, r) in ordered {
-        let source = by_profiles
-            .entry((r.harness, &r.profiles))
-            .or_insert_with(|| {
-                let mut source: Vec<&str> = r
-                    .profiles
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|p| files.contains_key(p))
-                    .collect();
-                source.sort_unstable();
-                let mut keys: Vec<&str> = source.iter().map(|p| files[p].as_str()).collect();
-                keys.sort_unstable();
-                keys.dedup();
-                let own = || {
-                    input
-                        .profiles
-                        .iter()
-                        .filter(|p| p.harness == r.harness && r.profiles.contains(&p.id))
-                };
-                // OpenCode profiles sharing a file may read different switches from project
-                // settings. A row must only offer switches that apply to all its profiles.
-                let mut switches: Vec<&str> = vec![];
-                let mut rules = Rules::Legacy;
-                if r.harness == Harness::OpenCode {
-                    for p in own() {
-                        switches.extend(p.settings.keys().map(String::as_str));
-                        switches.extend(p.mcp_servers.iter().map(String::as_str));
-                    }
-                    switches.sort_unstable();
-                    switches.dedup();
-                    if own().any(|p| p.settings.contains_key(crate::opencode::REALLOWED)) {
-                        rules = Rules::Reallowed;
-                    } else if own().any(|p| p.settings.contains_key(crate::opencode::RULES)) {
-                        rules = Rules::Ordered;
-                    }
-                }
-                let owner = *owners.entry((keys.clone(), switches)).or_insert_with(|| {
-                    let id = owner_files.len();
-                    owner_files.push(keys);
-                    owner_profiles.push(IndexSet::default());
-                    shaped_requests.push(0);
-                    id
-                });
-                owner_profiles[owner].extend(source.iter().copied());
-                Source {
-                    owner,
-                    share: sources.insert_full(source).0,
-                    servers: own().map(|p| p.mcp_servers.as_slice()).collect(),
-                    rules,
-                }
-            });
-        let Source {
-            owner,
-            share,
-            ref servers,
-            rules,
-        } = *source;
+        let mut source: Vec<&str> = r
+            .profiles
+            .iter()
+            .map(String::as_str)
+            .filter(|p| files.contains_key(p))
+            .collect();
+        source.sort_unstable();
+        let mut keys: Vec<&str> = source.iter().map(|p| files[p].as_str()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        // OpenCode profiles sharing a settings file can still take different switches, through
+        // a file that outranks it or a project's own declarations; each such set of switches
+        // is a line of its own, so no line offers one profile another's switch.
+        let mut switches: Vec<&str> = vec![];
+        if r.harness == Harness::OpenCode {
+            let own = input
+                .profiles
+                .iter()
+                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id));
+            for p in own {
+                switches.extend(p.settings.keys().map(String::as_str));
+                switches.extend(p.mcp_servers.iter().map(String::as_str));
+            }
+            switches.sort_unstable();
+            switches.dedup();
+        }
+        let owner = match owners.get(&(keys.clone(), switches.clone())) {
+            Some(&id) => id,
+            None => {
+                let id = owner_files.len();
+                owners.insert((keys.clone(), switches), id);
+                owner_files.push(keys);
+                owner_profiles.push(IndexSet::default());
+                shaped_requests.push(0);
+                id
+            }
+        };
+        owner_profiles[owner].extend(source.iter().copied());
+        let share = sources.insert_full(source).0;
         let view = &exposure.view;
         let codex = r.harness == Harness::Codex;
         // Codex, OpenCode and Antigravity record no request's shape, so nothing is known to
@@ -1162,6 +1127,28 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             Harness::Codex | Harness::Antigravity => 0,
             Harness::OpenCode => shown.len(),
         };
+        // The MCP servers each of this request's own Codex profiles declares.
+        let servers: Vec<&[String]> = input
+            .profiles
+            .iter()
+            .filter(|p| p.harness == r.harness && r.profiles.contains(&p.id))
+            .map(|p| p.mcp_servers.as_slice())
+            .collect();
+        // How this request's OpenCode profiles order skill permissions, which decides the
+        // switch a skill takes.
+        let own = || {
+            input
+                .profiles
+                .iter()
+                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id))
+        };
+        let rules = if own().any(|p| p.settings.contains_key(crate::opencode::REALLOWED)) {
+            Rules::Reallowed
+        } else if own().any(|p| p.settings.contains_key(crate::opencode::RULES)) {
+            Rules::Ordered
+        } else {
+            Rules::Legacy
+        };
         let component = |id: &str| {
             *components
                 .get(id)
@@ -1178,8 +1165,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             })
             .map(|c| c.name.as_str())
             .collect();
-        parts.clear();
-        for (index, &id) in shown.iter().enumerate() {
+        let mut parts: Vec<Placed<'_>> = vec![];
+        for (index, id) in shown.iter().enumerate() {
             let id: &str = id;
             let component = component(id);
             if codex
@@ -1190,9 +1177,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             }
             if !interned.of.contains_key(&(id, owner)) {
                 let mut split = match r.harness {
-                    Harness::Codex => codex_pieces(component, servers, &components, &mut interned),
+                    Harness::Codex => codex_pieces(component, &servers, &components, &mut interned),
                     Harness::OpenCode => {
-                        opencode_pieces(component, servers, rules, &components, &mut interned)
+                        opencode_pieces(component, &servers, rules, &components, &mut interned)
                     }
                     Harness::Antigravity => unreachable!("Antigravity records no context"),
                     Harness::Claude => pieces(component, &components, &mut interned)
@@ -1240,9 +1227,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     .is_some_and(|r| r.epoch == p.epoch)
             });
         for (owner_name, characters, opaque) in exposure.results.iter().flat_map(|r| &r.tools) {
-            let key = *output_keys
-                .entry((r.harness, owner_name))
-                .or_insert_with(|| output_piece(owner_name, r.harness, &mut interned));
+            let key = output_piece(owner_name, r.harness, &mut interned);
             let carried = prior_results
                 .and_then(|p| p.tools.iter().find(|(t, _, _)| t == owner_name))
                 .map_or(0, |(_, n, _)| (*n).min(*characters));
@@ -1267,7 +1252,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             None
         };
         let u = p.map(|p| &p.usage);
-        let conditional = u64::from(p.is_some_and(|p| conditional_tier(r, p)));
         let tokenizer = cohort(r);
         let ratio = calibration
             .get(tokenizer.as_str())
@@ -1284,11 +1268,18 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         let assumptions = p
             .filter(|_| placed.is_some())
             .map_or_else(Vec::new, |p| pricing_assumptions(catalog, r, p));
-        row_keys.clear();
-        for piece in &parts {
-            row_keys.extend(std::iter::once(piece.key).chain(interned.kinds[piece.key].parent));
+        let mut unique: Vec<usize> = vec![];
+        {
+            let mut seen = HashSet::default();
+            for piece in &parts {
+                for key in std::iter::once(piece.key).chain(interned.kinds[piece.key].parent) {
+                    if seen.insert(key) {
+                        unique.push(key);
+                    }
+                }
+            }
         }
-        for &key in &row_keys {
+        for &key in &unique {
             let row = rows.entry((owner, key)).or_insert_with(|| {
                 let kind = &interned.kinds[key];
                 Row {
@@ -1344,16 +1335,12 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             let counts = row.shares.entry(share).or_default();
             counts.requests += 1;
             counts.recorded_requests += u64::from(shaped);
-            row.cost.tier_unknown_requests += conditional;
-            for assumption in &assumptions {
-                if !row.assumptions.contains(assumption.as_str()) {
-                    row.assumptions.insert(assumption.clone());
-                }
-            }
+            row.cost.tier_unknown_requests += u64::from(p.is_some_and(|p| conditional_tier(r, p)));
+            row.assumptions.extend(assumptions.iter().cloned());
         }
         // The lines of instructions this request carried, by row; None when a revision's
         // size is unknown.
-        lines.clear();
+        let mut lines: IndexMap<usize, Option<usize>> = IndexMap::default();
         for piece in &parts {
             if let History::Revision(revision) = piece.history
                 && interned.kinds[piece.key].kind == ContextKind::Instructions
@@ -1457,6 +1444,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                         .map(|i| (i, prior))
                 });
             // Tokens, cost, whether any part is unpriced, and the cost of tool output.
+            let mut charged: IndexMap<usize, (f64, f64, bool, f64)> = IndexMap::default();
             let mut offset = 0.0;
             for piece in &parts {
                 let tokens = size(piece);
@@ -1512,19 +1500,18 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     entry.2 = true;
                 }
             }
-            parents.extend(
-                charged
-                    .iter()
-                    .filter_map(|(&key, &value)| Some((interned.kinds[key].parent?, value))),
-            );
-            for (parent, (tokens, cost, missing, output)) in parents.drain(..) {
+            let parents: Vec<_> = charged
+                .iter()
+                .filter_map(|(&key, &value)| Some((interned.kinds[key].parent?, value)))
+                .collect();
+            for (parent, (tokens, cost, missing, output)) in parents {
                 let entry = charged.entry(parent).or_insert((0.0, 0.0, false, 0.0));
                 entry.0 += tokens;
                 entry.1 += cost;
                 entry.2 |= missing;
                 entry.3 += output;
             }
-            for (key, (tokens, cost, missing, output)) in charged.drain(..) {
+            for (key, (tokens, cost, missing, output)) in charged {
                 // A row with any piece of unknown cost in this request stays unpriced
                 // for it, so a subtotal is never shown as the whole.
                 if missing {
@@ -1550,7 +1537,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 } else {
                     counts.unrecorded.add(cost);
                 }
-                row.cost.conditional_requests += conditional;
+                if let Some(p) = p {
+                    row.cost.conditional_requests += u64::from(conditional_tier(r, p));
+                }
                 if r.time >= row.time {
                     row.time = r.time;
                     row.cost.tokens = Some(tokens.round() as i64);
@@ -1564,10 +1553,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 if codex {
                     latest_catalogs.insert(owner, shown);
                 }
-                let (time, keys) = latest.entry((owner, share)).or_default();
-                *time = r.time;
-                keys.clear();
-                keys.extend(row_keys.iter().copied());
+                latest.insert((owner, share), (r.time, unique));
             }
         }
     }
@@ -1587,10 +1573,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // in each of its files, so no line offers to turn off what one of its files used. A line
     // none of whose files they reach could not have made it.
     let reaches = |owner: usize, profiles: &[String]| {
-        profiles
+        let theirs: HashSet<&str> = profiles
             .iter()
             .filter_map(|p| files.get(p.as_str()).map(String::as_str))
-            .any(|f| owner_files[owner].contains(&f))
+            .collect();
+        owner_files[owner].iter().any(|f| theirs.contains(f))
     };
     // Copied histories can leave a call and the requests around it with different
     // profile sets, and a copy cannot say which profile made the call, so it
@@ -1889,15 +1876,12 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             {
                 // Codex catalog skill uses are only partly recorded, and a line that could
                 // hold a call leaves nonuse unproven.
+                let visible = row.from_start.values().any(|&first| first)
+                    && c.skill.is_none()
+                    && hidden_use(&c, input.snapshots, input.scan, input.profiles).is_none();
                 c.verdict = Some(match calls {
                     _ if usd <= 0.0 => Verdict::Keep,
-                    0 if row.from_start.values().any(|&first| first)
-                        && c.skill.is_none()
-                        && hidden_use(&c, input.snapshots, input.scan, input.profiles)
-                            .is_none() =>
-                    {
-                        Verdict::Off
-                    }
+                    0 if visible => Verdict::Off,
                     0 => Verdict::Consider,
                     _ if usd / calls as f64 > input.max_cost_per_use_usd => Verdict::Consider,
                     _ => Verdict::Keep,

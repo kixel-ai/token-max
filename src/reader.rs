@@ -586,7 +586,7 @@ pub(crate) fn file_identity(_file: &File) -> std::io::Result<(u64, u64)> {
 ///
 /// Iterating counts lines and unreadable lines on the snapshot; reaching the boundary records
 /// the unterminated final line's size as deferred bytes.
-pub(crate) struct Records<'a, P> {
+pub struct Records<'a, P = fn(&[u8]) -> Option<Map<String, Value>>> {
     snapshot: &'a mut Snapshot,
     /// Reads one complete line; None counts it unreadable.
     parse: P,
@@ -602,7 +602,13 @@ pub(crate) struct Records<'a, P> {
     done: bool,
 }
 
-/// Parse complete lines within the snapshot's frozen byte boundary, reusing `buffer` for reads.
+/// Open a snapshot for reading only newline-terminated records within its frozen byte boundary.
+pub fn read_snapshot(snapshot: &mut Snapshot) -> Result<Records<'_>, ScanError> {
+    read_lines(snapshot, parse, vec![])
+}
+
+/// Open a snapshot as [`read_snapshot`] does, reading each line with `parse` into `buffer`,
+/// which [`Records::into_buffer`] gives back for the next snapshot.
 pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
     snapshot: &mut Snapshot,
     parse: P,
@@ -1482,7 +1488,7 @@ impl Reader {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        if let Err(error) = self.exposure.observe(raw, snapshot, location, time) {
+        if let Err(error) = self.exposure.observe(raw, snapshot, location) {
             if selected {
                 return Err(error);
             }
@@ -2553,14 +2559,13 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     reader.exposure.roots(&profiles);
     // Bytes in the transcripts already read.
     let mut finished = 0;
-    let mut buffer = Vec::new();
     let mut pace = Pace::new(Instant::now());
     for snapshot in &mut snapshots {
         // Records update the snapshot's counters while records are consumed against its metadata.
         let view = snapshot.clone();
         let mut file = FileState::new(&view, &mut reader.strings);
         let mut ids = ToolIds::default();
-        let mut records = read_lines(snapshot, parse, buffer)?;
+        let mut records = read_snapshot(snapshot)?;
         while let Some(record) = records.next() {
             let (raw, location) = record?;
             reader
@@ -2586,14 +2591,12 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 }
             }
         }
-        buffer = records.into_buffer();
         snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
         finished += snapshot.bytes;
         if let Some(reading) = &options.reading {
             reading.read.store(finished, Ordering::Relaxed);
         }
     }
-    drop(buffer);
     // The transcript audit, the only replay-reach scan, covers Claude Code and Codex alone.
     let unreplayed = options.reach != Reach::Replay;
     let any = |profiles: &[Profile], harness| {
@@ -3664,10 +3667,7 @@ mod tests {
         let mut discovery = discover(&options(&w).discovery).unwrap();
         let snapshot = &mut discovery.snapshots[0];
         append(&file, "_REPLY\"}\n{\"type\":\"new\"}\n");
-        let records = read_lines(snapshot, parse, Vec::new())
-            .unwrap()
-            .map(Result::unwrap)
-            .count();
+        let records = read_snapshot(snapshot).unwrap().map(Result::unwrap).count();
         assert_eq!(records, 1);
         assert!(snapshot.deferred_bytes > 0);
         assert_eq!(snapshot.lines, 1);
@@ -4059,16 +4059,11 @@ mod tests {
         write(&file, record.to_string() + "\n");
         let mut discovery = discover(&options(&w).discovery).unwrap();
         let snapshot = &mut discovery.snapshots[0];
-        let parsed = read_lines(snapshot, parse, Vec::new())
-            .unwrap()
-            .map(Result::unwrap)
-            .count();
+        let parsed = read_snapshot(snapshot).unwrap().map(Result::unwrap).count();
         assert_eq!((parsed, snapshot.skipped_lines), (1, 0));
         let mut original = discover(&options(&w).discovery).unwrap();
         write(&file, "{}\n");
-        let error = read_lines(&mut original.snapshots[0], parse, Vec::new())
-            .err()
-            .unwrap();
+        let error = read_snapshot(&mut original.snapshots[0]).err().unwrap();
         assert_eq!(
             error.message,
             "transcript changed identity or shrank after snapshot"
@@ -4303,7 +4298,7 @@ mod tests {
         let snapshot = &mut discovery.snapshots[0];
         // Consumers normalize outside the reader, so their failures, panics included, propagate
         // from the consumer and a record that reaches one is never counted as malformed.
-        let mut records = read_lines(snapshot, parse, Vec::new()).unwrap();
+        let mut records = read_snapshot(snapshot).unwrap();
         let (raw, location) = records.next().unwrap().unwrap();
         assert!(raw.is_empty());
         assert_eq!(location.line, 1);
@@ -4407,7 +4402,7 @@ mod tests {
         write(w.claude.join("projects/project/main.jsonl"), bytes);
         let mut discovery = discover(&options(&w).discovery).unwrap();
         let snapshot = &mut discovery.snapshots[0];
-        let titles: Vec<Option<String>> = read_lines(snapshot, parse, Vec::new())
+        let titles: Vec<Option<String>> = read_snapshot(snapshot)
             .unwrap()
             .map(|r| string(&r.unwrap().0, "title").map(str::to_string))
             .collect();

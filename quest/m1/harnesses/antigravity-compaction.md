@@ -61,13 +61,15 @@ maintainer's host):
 - Transcripts record no agy version, but each CLI run's log,
   `log/cli-<start time>.log` in the profile's root, opens with
   `Language server version: <version>`. This host's 660 logs show 1.5.14 and
-  1.5.17. Runs can overlap, so start order alone can't date a request. Tie
-  each conversation to the run that served it through a line the run's log
-  writes when it opens or resumes that conversation (find one; read only
-  that line and the version). Check whether a T3 instance's
-  `antigravity-acp` root keeps the same logs. A conversation no log ties to
-  a run has an unknown version, which holds the line advisory with no
-  upgrade advice under the
+  1.5.17. Runs can overlap, and a conversation can be resumed by a newer
+  run, so neither start order nor one run per conversation can date a
+  request. Find the line a run's log writes when it opens or resumes a
+  conversation, and read only that line and the version. Give each request
+  the version of the run whose logged open or resume of its conversation
+  most recently precedes it. Check whether a T3 instance's
+  `antigravity-acp` root keeps the same logs. A request the log events
+  can't tie to a run has an unknown version, which holds the line advisory
+  with no upgrade advice under the
   [harness upgrade](/docs/reference.md#harness-upgrades) rules. The change
   is offered only when the profile's newest run, the one that will read the
   variable, and every request it affects ran 1.5.15 or later.

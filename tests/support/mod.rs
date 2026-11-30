@@ -1,5 +1,5 @@
 //! Helpers the integration tests share: fixture releases served over HTTP as GitHub serves them,
-//! for the run script and doctor's release check so no test reaches GitHub, and expected paths.
+//! for the run scripts so no test reaches GitHub, and expected paths.
 #![allow(dead_code, unused_imports, reason = "each test binary uses part of it")]
 
 use std::io::{BufRead, BufReader, Write};
@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 #[path = "../../src/test_support/paths.rs"]
 mod paths;
@@ -40,26 +40,13 @@ pub fn isolated(command: &mut Command) -> &mut Command {
     command
 }
 
-/// Releases whose latest is this build, which every doctor run checks against unless a test
-/// sets its own.
-pub fn current() -> &'static str {
-    static CURRENT: OnceLock<Releases> = OnceLock::new();
-    &CURRENT
-        .get_or_init(|| {
-            let releases = Releases::new();
-            releases.latest(&format!("v{}", env!("CARGO_PKG_VERSION")));
-            releases
-        })
-        .url
-}
-
 /// A releases directory served over HTTP, with GitHub's `/latest` redirect. Removed on drop.
 pub struct Releases {
     pub root: PathBuf,
     /// The `/releases` URL, as `TOKEN_MAX_RELEASES` takes it.
     pub url: String,
-    /// What a Windows release packs as `token-max.exe`: this build, unless a test swaps in a
-    /// stand-in. Elsewhere a release packs a shell script.
+    /// What a Windows release packs as `token-max.exe`: this build. Elsewhere a release packs a
+    /// shell script.
     pub binary: PathBuf,
     server: Arc<Mutex<Server>>,
 }
@@ -149,12 +136,6 @@ impl Releases {
             .filter(|path| path.contains("/download/"))
             .count()
     }
-
-    /// Requests for the latest release so far.
-    pub fn checks(&self) -> usize {
-        let log = &self.server.lock().unwrap().log;
-        log.iter().filter(|path| path.ends_with("/latest")).count()
-    }
 }
 
 impl Drop for Releases {
@@ -184,14 +165,14 @@ fn stand_in(bin: &Path, version: &str, _binary: &Path) {
     std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Writes the release binary at `bin`: on Windows a copy of `binary`, an executable of its own
-/// that reports whatever version its test gives it.
+/// Writes the release binary at `bin`: on Windows a copy of `binary`, which reports its own
+/// version.
 #[cfg(windows)]
 fn stand_in(bin: &Path, _version: &str, binary: &Path) {
     std::fs::copy(binary, bin).unwrap();
 }
 
-/// The `tar` that packs a fixture: Windows' own, as the run script and upgrade use, or the
+/// The `tar` that packs a fixture: Windows' own, as the run script uses, or the
 /// host's.
 fn tar() -> PathBuf {
     if cfg!(windows) {
@@ -249,4 +230,37 @@ fn serve(stream: TcpStream, files: &Path, state: &Mutex<Server>, base: &str) {
     if method != "HEAD" {
         let _ = out.write_all(&body);
     }
+}
+
+/// The price catalog `catalog` with every price ten thousand times its own, written in `dir`,
+/// so a fixture's saving reaches what a walk asks about: it leaves out a change saving under
+/// $1/mo.
+pub fn costly_prices(catalog: &Path, dir: &Path) -> PathBuf {
+    use serde_json::{Value, json};
+    fn scale(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map.iter_mut() {
+                    match value {
+                        Value::Number(n) if key != "size" => {
+                            *value = json!(n.as_f64().unwrap() * 1e4);
+                        }
+                        _ => scale(value),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(scale),
+            _ => {}
+        }
+    }
+    let mut prices: Value =
+        serde_json::from_str(&std::fs::read_to_string(catalog).unwrap()).unwrap();
+    for provider in prices.as_object_mut().unwrap().values_mut() {
+        for model in provider["models"].as_object_mut().unwrap().values_mut() {
+            scale(&mut model["cost"]);
+        }
+    }
+    let costly = dir.join("costly-prices.json");
+    std::fs::write(&costly, prices.to_string()).unwrap();
+    costly
 }

@@ -8,7 +8,7 @@ Run the `tests` audit: `quest audit tests` prints what it checks, what each find
 
 Baseline (m2 run, 2026-11-27): the one package, `token-max`, covers 95.75% of
 lines (82,296 of 85,951), 95.64% of functions and 95.04% of regions, every
-suite included. The least-covered files are `upgrade.rs` (71.8%, see below),
+suite included. The least-covered files then were `upgrade.rs` (71.8%, since deleted),
 `tui.rs` (82.6%), `cli.rs` (84.4%, mostly the piggy loading panel and the TUI
 walk) and `descriptions.rs` (65.8%, static strings).
 
@@ -22,9 +22,7 @@ binaries' (check no `default_*.profraw` lands in the checkout). A few of those
 profiles come out truncated, from destinations a cancel test kills mid-exit,
 and fail the merge: collect with `cargo llvm-cov --no-report`, set aside each
 profile `llvm-profdata show` rejects, then run `cargo llvm-cov report`. What coverage cannot see: the `cfg(windows)`
-branches on Linux, `tests/ssh.rs` off Unix, and a process that `exec`s, such
-as doctor's rerun after an upgrade, so `upgrade.rs`'s staging reads as
-uncovered though `tests/cli.rs` drives it.
+branches on Linux, `tests/ssh.rs` off Unix, and a process that `exec`s.
 
 Mirrors to recheck, each against what it copies:
 

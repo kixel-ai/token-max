@@ -26,7 +26,7 @@ use crate::safe::{display, iso, parse_instant, terminal_text};
 use crate::terminal::{
     BOLD, DIM, GREEN, RED, WrapOptions, YELLOW, cells, wrap_escaped, wrap_spans,
 };
-use crate::totals::{Finding, Spent};
+use crate::totals::{Finding, Portion, Rate, Spent};
 use crate::vibes::Item;
 
 /// How to lay out the text report; presentation never changes the analysis.
@@ -631,9 +631,11 @@ struct SubagentLine<'a> {
     lead: &'a Profile,
     /// The profile tag the card's name carries.
     profile: String,
-    /// Every profile the line covers, the lead included.
+    /// The profiles the line covers.
     members: Vec<&'a Profile>,
-    requests: &'a [crate::model::Request],
+    /// The installs that read the settings of every profile the line covers, over their
+    /// whole history.
+    installs: Vec<crate::version::Install<'a>>,
 }
 
 /// The default subagent effort as `vibes` shows it: the level and the model it pairs with,
@@ -663,13 +665,12 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
     }
     // A profile whose latest Claude Code predates the variable runs subagents at the main
     // session's effort, whatever it says.
-    let ignored = match p.harness {
-        Harness::Claude => {
-            SUBAGENT_EFFORT_SINCE.unmet(crate::version::latest(&line.members, line.requests))
-        }
-        Harness::Codex | Harness::OpenCode | Harness::Antigravity => None,
+    let gate = match p.harness {
+        // A profile with no recorded session has no version to say it waits on.
+        Harness::Claude if !line.installs.is_empty() => SUBAGENT_EFFORT_SINCE.gate(&line.installs),
+        _ => Default::default(),
     };
-    if let Some(ignored) = &ignored {
+    if let Some(ignored) = &gate.held {
         // An unrecorded or unreadable version may already read the variable.
         let run = if ignored
             .ran
@@ -687,7 +688,7 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             capitalize(&ignored.why("CLAUDE_CODE_SUBAGENT_EFFORT"))
         );
         // Only an old interactive install is worth upgrading; an SDK app pins its own.
-        if let Some(advice) = SUBAGENT_EFFORT_SINCE.advice(&line.members, line.requests) {
+        if let Some(advice) = &gate.advice {
             let _ = write!(
                 text,
                 " {} for the setting to apply.",
@@ -728,10 +729,10 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             unreachable!("OpenCode and Antigravity have no subagent effort control")
         }
     };
-    if ignored.is_some() {
+    if gate.held.is_some() {
         sources.push(CLAUDE_CHANGELOG.into());
     }
-    let quiet = guidance.is_none() && ignored.is_none();
+    let quiet = guidance.is_none() && gate.held.is_none();
     Some(Item {
         name: tagged("Subagent default".into(), &line.profile),
         value: if guidance.is_some() {
@@ -1149,19 +1150,29 @@ impl Spend {
             .unwrap_or_else(|| monthly(self.spent.usd, self.since, Some(self.until)))
     }
 
+    /// What this host spends every 30 days, and whether that total is partial.
+    pub(crate) fn rate(&self) -> Rate {
+        Rate {
+            usd: self.monthly(),
+            partial: self.spent.partial,
+        }
+    }
+
     /// The share of this host's spend that `usd`, spent within the window, makes.
     ///
     /// A line's own window lies inside the host's, since a profile's history starts no
     /// earlier than the host's first request, so its total divides the host's directly.
-    fn share(&self, usd: f64) -> Option<f64> {
-        let total = self.spent.usd;
-        (total > 0.0).then(|| usd / total)
+    fn share(&self, usd: f64) -> Option<Portion> {
+        Rate {
+            usd: self.spent.usd,
+            partial: self.spent.partial,
+        }
+        .share(usd)
     }
 
     /// The share of this host's spend that `usd` every 30 days makes, at the window's rate.
-    fn of_month(&self, usd: f64) -> Option<f64> {
-        let host = self.monthly();
-        (host > 0.0).then(|| usd / host)
+    fn of_month(&self, usd: f64) -> Option<Portion> {
+        self.rate().share(usd)
     }
 }
 
@@ -1510,16 +1521,22 @@ fn totals_title(
 /// What a figure marked `~` assumes, said once.
 pub(crate) const TILDE: &str = "A ~ figure extrapolates from the priced requests to the unpriced ones, assuming they resemble each other; ± is its 95% margin of error.";
 
+/// What a percent of a spend left incomplete by a profile that priced none of its requests
+/// claims, as `share_text` marks it.
+pub(crate) const PARTIAL_SHARE: &str = "A ~ percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so it may be off either way.";
+
 /// The note under the credit that opens the walk, saying what each host's footer says only
-/// after it: what a `~` in `credit` assumes, and that its percents leave out the profiles that
-/// priced none of their requests, when the spend is `partial`. Empty when neither applies.
+/// after it: what a `~` figure in `credit` assumes, and that its percents leave out the
+/// profiles that priced none of their requests, when the spend is `partial`. Empty when
+/// neither applies.
 pub(crate) fn opening_note(credit: &str, partial: bool) -> String {
     let mut notes = vec![];
-    if credit.contains('~') {
+    // A ~ before a percent marks its base, not an extrapolated figure.
+    if sampled(credit) {
         notes.push(TILDE);
     }
     if partial && credit.contains('%') {
-        notes.push("Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so a true share may be smaller.");
+        notes.push(PARTIAL_SHARE);
     }
     notes.join(" ")
 }
@@ -1928,26 +1945,39 @@ impl Listing {
             out.line(&together, 0, PLAIN);
         }
         if let Some(credit) = &self.credit {
-            out.line(&credit.text(self.spend.monthly(), whose), 0, PLAIN);
+            out.line(&credit.text(self.spend.rate(), whose), 0, PLAIN);
         }
         let left = head.left.text();
         // A blank line sets the notes and legend apart, when any follow.
-        if out.options.details || out.options.color || head.tilde || !left.is_empty() {
+        if out.options.details
+            || out.options.color
+            || head.tilde
+            || !left.is_empty()
+            || self.spend.spent.partial
+        {
             out.blank();
         }
         if out.options.details {
             let spend = self.spend;
             let spent = spend.spent.text();
-            // With a profile that priced nothing, the base is only what could be priced, so a share can read high.
-            let base = if !spend.spent.partial && spend.spent.margin.is_some() {
-                format!(
-                    "{whose} spend over the window, {spent}, extrapolated from the requests that could be priced"
+            // With a profile that priced nothing, the base is only what could be priced, which
+            // `PARTIAL_SHARE` explains after it.
+            let (base, partial) = if !spend.spent.partial && spend.spent.margin.is_some() {
+                (
+                    format!(
+                        "{whose} spend over the window, {spent}, extrapolated from the requests that could be priced"
+                    ),
+                    String::new(),
                 )
             } else if !spend.spent.partial {
-                format!("{whose} spend over the window, {spent}")
+                (
+                    format!("{whose} spend over the window, {spent}"),
+                    String::new(),
+                )
             } else {
-                format!(
-                    "{whose} spend over the window, {spent}, since a profile that priced none of its requests adds only what could be priced, so a line's true share may be smaller"
+                (
+                    format!("{whose} spend over the window, {spent}"),
+                    format!(" {PARTIAL_SHARE}"),
                 )
             };
             // Joined hosts' windows can differ, so a saving's percent is of the sum of each
@@ -1960,7 +1990,7 @@ impl Listing {
             });
             out.line(
                 &format!(
-                    "Savings are per 30 days at the window's rate, and costs are totals over the window; each percent is of {base}.{rated}{} A tool, skill, MCP server or auto memory that was never used is recommended off, and one that cost more than {} per use (--max-cost-per-use) is worth considering off.",
+                    "Savings are per 30 days at the window's rate, and costs are totals over the window; each percent is of {base}.{partial}{rated}{} A tool, skill, MCP server or auto memory that was never used is recommended off, and one that cost more than {} per use (--max-cost-per-use) is worth considering off.",
                     if head.tilde {
                         format!(" {TILDE}")
                     } else {
@@ -1980,6 +2010,9 @@ impl Listing {
             }
             if head.tilde {
                 out.line(TILDE, 0, DIM);
+            }
+            if self.spend.spent.partial {
+                out.line(PARTIAL_SHARE, 0, DIM);
             }
         }
         if out.options.color {
@@ -2192,10 +2225,10 @@ fn details(report: &Report, out: &mut Out<'_>) {
         "Prices",
         &format!(
             "{}; {}; catalog timestamp {}",
-            if report.prices.offline {
-                "offline/local"
+            if report.prices.bundled {
+                "bundled"
             } else {
-                "online"
+                "local file"
             },
             display(&report.prices.source),
             report.prices.fetched_at.as_deref().unwrap_or("unknown")
@@ -3850,13 +3883,21 @@ pub(crate) fn monthly(usd: f64, since: Option<Millis>, until: Option<Millis>) ->
 
 /// A share of this host's spend as a whole percent, or under 1% when it rounds to none;
 /// none past 100%, which only a lower-bound base, an estimate, or overlapping savings give.
-pub(crate) fn share_text(share: f64) -> Option<String> {
-    let percent = share * 100.0;
-    if percent > 0.0 && percent < 0.5 {
-        Some("<1%".into())
+/// A share of a spend left incomplete by a profile that priced none of its requests reads `~`.
+pub(crate) fn share_text(share: Portion) -> Option<String> {
+    let percent = share.of * 100.0;
+    let bare = if percent > 0.0 && percent < 0.5 {
+        "<1%".to_string()
+    } else if share.of <= 1.0 {
+        format!("{}%", js_number(js_round(percent)))
     } else {
-        (share <= 1.0).then(|| format!("{}%", js_number(js_round(percent))))
-    }
+        return None;
+    };
+    Some(if share.rough {
+        format!("~{bare}")
+    } else {
+        bare
+    })
 }
 
 /// Why keepalive pings stay off.
@@ -4853,7 +4894,7 @@ struct Row {
     #[serde(deserialize_with = "amount")]
     amount: Option<(&'static str, String)>,
     /// That figure's share of this host's spend, which ranks the line.
-    share: Option<f64>,
+    share: Option<Portion>,
     /// The profile it belongs to, when the report covers several.
     profile: String,
     /// The setting that changes it, or the edit `doctor` offers for a change.
@@ -4970,7 +5011,6 @@ impl Row {
             (None, None) => None,
         };
     }
-
     /// A change the report recommends or suggests, which leads the list.
     fn offered(&self) -> bool {
         matches!(self.mark, Mark::Change | Mark::Consider)
@@ -5066,7 +5106,7 @@ fn by_share(a: &Row, b: &Row) -> std::cmp::Ordering {
             .amount
             .as_ref()
             .is_some_and(|(verb, _)| verb.starts_with("saves"));
-        r.share.filter(|_| r.offered() == saving)
+        r.share.map(|s| s.of).filter(|_| r.offered() == saving)
     };
     by_saving(rank(a), rank(b))
 }
@@ -6958,7 +6998,7 @@ pub(crate) struct Recommendation<'a> {
     /// How the saving reads, such as "saves up to".
     pub verb: &'static str,
     /// The saving's share of this host's spend every 30 days.
-    pub share: Option<f64>,
+    pub share: Option<Portion>,
     pub source: Source<'a>,
     pub origin: Origin,
 }
@@ -7567,7 +7607,7 @@ struct Head {
     max_cost_per_use_usd: f64,
     /// Whether a feature's saving is what it cost, which the footer says.
     features: bool,
-    /// The footer's line naming the prices, such as "Prices: fetched from ...".
+    /// The footer's line naming the prices, such as "Prices: bundled from ...".
     prices: String,
 }
 
@@ -8205,6 +8245,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 Some(Hidden::Cut) => {
                     " A cut transcript record could hold a use: a tool result there has no recorded call."
                 }
+                Some(Hidden::Unsearched) => " A transcript line too long to read could hold a use.",
                 Some(Hidden::Unfinished) => {
                     " A transcript's unfinished last line could hold a use."
                 }
@@ -8467,11 +8508,16 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             } else {
                 tag(&ids, &subagent_owner, out)
             };
+            let installs = crate::version::installs(
+                &members,
+                crate::version::history(&report.scan),
+                &report.scan.sessions,
+            );
             let line = SubagentLine {
                 lead: members[0],
                 profile,
+                installs,
                 members,
-                requests: &report.scan.requests,
             };
             vibes.extend(subagent_item(&line, out));
         }
@@ -9261,10 +9307,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         features: spend.since.is_some_and(|s| spend.until > s) && !pieces.is_empty(),
         prices: format!(
             "Prices: {} from {}{fetched}.",
-            if report.prices.offline {
-                "cached"
+            if report.prices.bundled {
+                "bundled"
             } else {
-                "fetched"
+                "read"
             },
             out.home(&report.prices.source)
         ),
@@ -10135,7 +10181,7 @@ pub(crate) mod tests {
             prices: PriceSource {
                 source: "https://models.dev/api.json".into(),
                 fetched_at: Some("2026-11-30T08:00:00.000Z".into()),
-                offline: false,
+                bundled: true,
             },
             historical: vec![HistoricalCost {
                 bucket: "profile".into(),
@@ -10427,7 +10473,7 @@ pub(crate) mod tests {
         // The totals' savings and spend are what adding up each host's own come to.
         let mut savings = here.head.savings;
         savings.merge(&here.head.savings);
-        savings.set_share(2.0 * here.spend.monthly());
+        savings.set_share(here.spend.rate() + here.spend.rate());
         assert_eq!(joined.head.savings, savings);
         let mut spent = here.spend.spent;
         spent.merge(&here.spend.spent);
@@ -10441,7 +10487,9 @@ pub(crate) mod tests {
             // Two hosts that spend the same halve each line's share.
             for row in [mine, theirs] {
                 match (alone.share, row.share) {
-                    (Some(alone), Some(joined)) => assert!((alone - 2.0 * joined).abs() < 1e-9),
+                    (Some(alone), Some(joined)) => assert!(
+                        (alone.of - 2.0 * joined.of).abs() < 1e-9 && alone.rough == joined.rough
+                    ),
                     (alone, joined) => assert_eq!(alone, joined, "{row:?}"),
                 }
             }
@@ -11890,6 +11938,30 @@ pub(crate) mod tests {
             c.text
         );
         assert!(c.sources.iter().any(|s| s == CLAUDE_CHANGELOG));
+        // A session before `--since` still shows the install the next session runs.
+        {
+            let mut report = synthetic();
+            report.checks.clear();
+            report.context.clear();
+            report.scan.profiles[0].agents.effort = Some(Owned {
+                value: "medium".into(),
+                owner: variable.clone(),
+            });
+            for r in &mut report.scan.requests {
+                r.client = Some("cli".into());
+                r.version = Some("2.1.315".into());
+            }
+            report.scan.cache_context.requests = std::mem::take(&mut report.scan.requests);
+            let c = advice(&report, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name == "Subagent default")
+                .expect("a card");
+            assert!(
+                c.text.contains("but its latest session ran 2.1.315"),
+                "{}",
+                c.text
+            );
+        }
         // An unrecorded version may already read the variable, so it advises no upgrade.
         {
             let mut report = synthetic();
@@ -12048,6 +12120,7 @@ pub(crate) mod tests {
         let mut old = report.scan.requests[0].clone();
         old.id = "other-request".into();
         old.profiles = vec!["other".into()].into();
+        old.client = Some("cli".into());
         old.version = Some("2.1.315".into());
         report.scan.requests.push(old);
         let cards: Vec<Item> = advice(&report, ReportOptions::default())
@@ -14851,14 +14924,14 @@ pub(crate) mod tests {
             until: 30 * DAY as Millis,
             rate: None,
         };
-        assert_eq!(spend.share(10.0), Some(10.0 / 300.0));
-        assert_eq!(spend.of_month(10.0), Some(10.0 / 300.0));
+        assert_eq!(spend.share(10.0), Some((10.0 / 300.0).into()));
+        assert_eq!(spend.of_month(10.0), Some((10.0 / 300.0).into()));
         let week = Spend {
             until: 15 * DAY as Millis,
             ..spend
         };
-        assert_eq!(week.share(10.0), Some(10.0 / 300.0));
-        assert_eq!(week.of_month(10.0), Some(10.0 / 600.0));
+        assert_eq!(week.share(10.0), Some((10.0 / 300.0).into()));
+        assert_eq!(week.of_month(10.0), Some((10.0 / 600.0).into()));
         let none = Spend {
             spent: Spent::default(),
             ..spend
@@ -14890,10 +14963,40 @@ pub(crate) mod tests {
         }
         let summary = text(&report, None, true);
         assert!(
-            summary.contains(", since a profile that priced none of its requests adds only what could be priced, so a line's true share may be smaller."),
+            summary.contains(&format!(
+                " this host's spend over the window, at least $0.01. {PARTIAL_SHARE}"
+            )),
             "{summary}"
         );
         assert!(summary.lines().next().unwrap().contains(", at least $"));
+    }
+
+    #[test]
+    fn every_share_of_a_partial_spend_reads_rough() {
+        // Every percent printed, as a word ending in % after any closing punctuation.
+        let percents = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(|w| w.trim_end_matches([',', '.', ')']).to_string())
+                .filter(|w| w.ends_with('%'))
+                .collect()
+        };
+        let mut report = synthetic_report();
+        let whole = text(&report, None, false);
+        assert!(!whole.contains(PARTIAL_SHARE), "{whole}");
+        let shown = percents(&whole);
+        assert!(!shown.is_empty(), "{whole}");
+        assert!(shown.iter().all(|p| !p.starts_with('~')), "{whole}");
+        // A profile that priced none of its requests makes every share rough, without --details.
+        let mut unpriced = report.historical[0].clone();
+        unpriced.estimate = None;
+        unpriced.cost.known_usd = Usd::from_f64(0.01);
+        report.historical.push(unpriced);
+        let partial = text(&report, None, false);
+        assert!(partial.contains(PARTIAL_SHARE), "{partial}");
+        // TILDE's own "95%" is no share.
+        let shown = percents(&partial.replace(TILDE, ""));
+        assert!(!shown.is_empty(), "{partial}");
+        assert!(shown.iter().all(|p| p.starts_with('~')), "{partial}");
     }
 
     #[test]
@@ -14910,14 +15013,21 @@ pub(crate) mod tests {
             summary.lines().next().unwrap().contains(" at least "),
             "{summary}"
         );
-        let percents = summary
-            .split_whitespace()
-            .filter_map(|w| w.strip_suffix('%')?.parse::<f64>().ok());
+        let percents = summary.split_whitespace().filter_map(|w| {
+            w.trim_start_matches('~')
+                .strip_suffix('%')?
+                .parse::<f64>()
+                .ok()
+        });
         assert!(percents.clone().all(|p| p <= 100.0), "{summary}");
         assert!(percents.count() > 0, "{summary}");
-        assert_eq!(share_text(0.004).as_deref(), Some("<1%"));
-        assert_eq!(share_text(1.0).as_deref(), Some("100%"));
-        assert_eq!(share_text(1.49), None);
+        let share = |of: f64, rough| share_text(Portion { of, rough });
+        assert_eq!(share(0.004, false).as_deref(), Some("<1%"));
+        assert_eq!(share(1.0, false).as_deref(), Some("100%"));
+        assert_eq!(share(1.49, false), None);
+        assert_eq!(share(0.034, true).as_deref(), Some("~3%"));
+        assert_eq!(share(0.004, true).as_deref(), Some("~<1%"));
+        assert_eq!(share(1.49, true), None);
     }
 
     #[test]
@@ -14925,7 +15035,7 @@ pub(crate) mod tests {
         let line = |name: &str, mark, verb: &'static str, share: f64| {
             let mut row = Row::new(mark, name.into(), String::new());
             row.amount = Some((verb, String::new()));
-            row.share = Some(share);
+            row.share = Some(share.into());
             row
         };
         let mut rows = [
@@ -14955,7 +15065,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_opening_note_explains_only_what_the_credit_shows() {
-        let partial = "Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so a true share may be smaller.";
+        let partial = PARTIAL_SHARE;
         let exact =
             "Compared with defaults, your settings save about $40/mo, 9% of this host's spend.";
         let sampled = "Compared with defaults, your settings save ~$40/mo ± $6.";
@@ -14963,6 +15073,12 @@ pub(crate) mod tests {
         assert_eq!(opening_note(exact, true), partial);
         // No percent to qualify.
         assert_eq!(opening_note(sampled, true), TILDE);
+        assert_eq!(
+            opening_note(&sampled.replace("~$40", "~<$0.01"), false),
+            TILDE
+        );
+        // A ~ before a percent marks its base, not an extrapolated figure.
+        assert_eq!(opening_note(&exact.replace("9%", "~9%"), true), partial);
         assert_eq!(
             opening_note(&sampled.replace('.', ", 9% of this host's spend."), true),
             format!("{TILDE} {partial}")

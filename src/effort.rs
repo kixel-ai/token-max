@@ -17,6 +17,9 @@ use crate::model::{
 use crate::prices::{Catalog, Sample, Sum, price_request};
 use crate::safe::ScanError;
 
+/// The environment variables effort reads by name.
+pub(crate) const VARIABLES: &[&str] = &["ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"];
+
 const SOURCES: [&str; 5] = [
     "https://code.claude.com/docs/en/model-config#adjust-effort-level (2026-11-14)",
     "https://code.claude.com/docs/en/settings-reference#modelsettings (2026-11-14)",
@@ -504,8 +507,8 @@ pub struct CodexModel {
 /// cannot be read.
 pub fn codex_catalog(root: &str) -> Option<IndexMap<String, CodexModel>> {
     let path = std::path::Path::new(root).join("models_cache.json");
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    let text = crate::safe::read_regular_capped(path, crate::safe::MAX_CONFIG_BYTES).ok()?;
+    let value: Value = serde_json::from_slice(&text).ok()?;
     let mut catalog = IndexMap::default();
     for m in value.get("models")?.as_array()? {
         let (Some(slug), Some(default)) = (

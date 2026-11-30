@@ -117,7 +117,6 @@ fn command_at(bin: &Path, w: &Workspace, args: &[&str]) -> Command {
         // Windows resolves the home from USERPROFILE and ignores HOME.
         .env("USERPROFILE", &w.home)
         .env("TERM", "xterm-256color")
-        .env("TOKEN_MAX_RELEASES", support::current())
         .stdin(Stdio::null());
     command
 }
@@ -238,8 +237,8 @@ fn analysis(
 ) -> token_max::Report {
     use token_max::DiscoveryOptions;
     use token_max::Env;
+    use token_max::load_prices;
     use token_max::{AnalyzeOptions, analyze};
-    use token_max::{PriceOptions, load_prices};
     use token_max::{Reach, ScanOptions, scan};
 
     let mut discovery = DiscoveryOptions {
@@ -258,12 +257,7 @@ fn analysis(
         billing: Default::default(),
     };
     select(&mut discovery);
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
             discovery,
@@ -863,7 +857,7 @@ fn description_column(row: &str) -> Option<usize> {
 }
 
 #[test]
-fn text_handles_all_clear_empty_windows_missing_histories_offline_prices_and_help() {
+fn text_handles_all_clear_empty_windows_missing_histories_bundled_and_file_prices_and_help() {
     let w = Workspace::new();
     let base = prices_args(&w);
     let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
@@ -885,36 +879,25 @@ fn text_handles_all_clear_empty_windows_missing_histories_offline_prices_and_hel
     assert_eq!(status, 0, "{stderr}");
     assert!(stdout.contains("No requests found"));
     assert!(stdout.contains("earlier --since"));
-    let cache = native_path(fixture("prices.json"));
     let claude = native_path(&w.claude);
-    let (status, stdout, stderr) = run(&mut command(
-        &w,
-        &[
-            "doctor",
-            "--claude-dir",
-            &claude,
-            "--offline",
-            "--price-cache",
-            &cache,
-        ],
-    ));
-    assert_eq!(status, 0, "{stderr}");
-    assert!(stdout.contains("Prices: cached from"));
+    let (status, stdout, stderr) = run(&mut command(&w, &["doctor", "--claude-dir", &claude]));
+    assert!(status < 2, "{stderr}");
+    assert!(stdout.contains("Prices: bundled from https://models.dev/api.json ("));
+    assert!(invoke(&[]).1.contains("Prices: read from "));
     let absent = native_path(w.home.join("absent-prices"));
     let (status, stdout, stderr) = run(&mut command(
         &w,
-        &[
-            "doctor",
-            "--claude-dir",
-            &claude,
-            "--offline",
-            "--price-cache",
-            &absent,
-        ],
+        &["doctor", "--claude-dir", &claude, "--prices-file", &absent],
     ));
     assert_eq!(status, 2);
     assert_eq!(stdout, "");
-    assert!(stderr.contains("fetch prices once"));
+    assert!(stderr.contains("cannot read price file"));
+    // The price cache and the release check are gone, and so are the flags that skipped them.
+    for gone in [&["--offline"][..], &["--price-cache", &absent]] {
+        let (status, _, stderr) = invoke(gone);
+        assert_eq!(status, 2);
+        assert!(stderr.contains("invalid arguments"), "{stderr}");
+    }
     let (status, help, stderr) = invoke(&["--help"]);
     assert_eq!(status, 0, "{stderr}");
     assert!(help.lines().any(|l| l.starts_with("  --since ")));
@@ -1323,9 +1306,9 @@ fn session_numbers_print_like_javascript() {
 fn explicit_windows_match_the_library_replay() {
     use token_max::DiscoveryOptions;
     use token_max::Env;
+    use token_max::load_prices;
     use token_max::{Action, CheckResult};
     use token_max::{AnalyzeOptions, analyze};
-    use token_max::{PriceOptions, load_prices};
     use token_max::{Reach, ScanOptions, scan};
     use token_max::{ReportOptions, format_report};
 
@@ -1371,12 +1354,7 @@ fn explicit_windows_match_the_library_replay() {
         r["params"] = json!({"model": "claude-opus-5-5"});
         r
     };
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     for mode in ["known", "unsupported", "estimated"] {
         let w = Workspace::new();
         w.settings(r#"{"promptCacheTtl":"5m"}"#);
@@ -1513,7 +1491,6 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
             // Windows resolves the home from USERPROFILE and ignores HOME.
             .env("USERPROFILE", &w.home)
             .env("NO_COLOR", "1")
-            .env("TOKEN_MAX_RELEASES", support::current())
             .stdin(Stdio::null());
         run(&mut c)
     };
@@ -1572,128 +1549,6 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     assert!(!stderr.contains("SYNTHETIC_PRIVATE"));
 }
 
-/// Piped, a newer release is a line on stderr naming how to upgrade, and the run goes on with
-/// this build and its exit code; offline, nothing is asked.
-#[test]
-// Only a platform with a release has one to offer.
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "macos",
-    windows
-))]
-fn without_a_terminal_a_newer_release_or_a_failed_check_is_one_line_on_stderr() {
-    let w = Workspace::new();
-    w.fixture();
-    w.settings(r#"{"promptCacheTtl":"5m"}"#);
-    let base = prices_args(&w);
-    let doctor = args(&base, &["--plain"]);
-    let (status, report, stderr) = run(&mut command(&w, &doctor));
-    assert_eq!((status, stderr.as_str()), (1, ""));
-    let releases = support::Releases::new();
-    releases.latest("v99.0.0");
-    let mut c = command(&w, &doctor);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    let ours = env!("CARGO_PKG_VERSION");
-    let stale =
-        format!("token-max: v99.0.0 is out; this is v{ours}, and its advice may be out of date.");
-    assert_eq!(
-        run(&mut c),
-        (
-            1,
-            report.clone(),
-            format!("{stale} Run token-max doctor on a terminal to upgrade.\n")
-        )
-    );
-    assert_eq!(releases.checks(), 1);
-    // Only `doctor` checks: `vibes` asks nothing of the release server.
-    let mut vibes = doctor.clone();
-    vibes[0] = "vibes";
-    let mut c = command(&w, &vibes);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    let (status, _, stderr) = run(&mut c);
-    assert_eq!((status, stderr.as_str(), releases.checks()), (0, "", 1));
-    // A binary Cargo installed is Cargo's to upgrade.
-    let cargo = w.home.join(".cargo/bin");
-    std::fs::create_dir_all(&cargo).unwrap();
-    let bin = cargo.join(format!("token-max{}", std::env::consts::EXE_SUFFIX));
-    std::fs::hard_link(BIN, &bin).unwrap();
-    let mut c = command_at(&bin, &w, &doctor);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    assert_eq!(
-        run(&mut c),
-        (
-            1,
-            report.clone(),
-            format!(
-                "{stale} Upgrade with cargo binstall token-max or cargo install --locked token-max.\n"
-            )
-        )
-    );
-    // A binary in crabx's cache is crabx's to move to a new release.
-    let crabx = w
-        .home
-        .join(".cache/crabx/v1/x86_64-unknown-linux-musl/author/token-max/0.1.0/bin");
-    std::fs::create_dir_all(&crabx).unwrap();
-    let bin = crabx.join(format!("token-max{}", std::env::consts::EXE_SUFFIX));
-    std::fs::hard_link(BIN, &bin).unwrap();
-    let mut c = command_at(&bin, &w, &doctor);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    assert_eq!(
-        run(&mut c),
-        (
-            1,
-            report.clone(),
-            format!(
-                "{stale} crabx manages this binary: an unpinned crabx token-max picks up the new release on its own, and a pinned one stays on its version.\n"
-            )
-        )
-    );
-    // A run without a terminal never probes the directory, which writes beside the binary, so
-    // even one this user cannot write only hears that a terminal run upgrades.
-    #[cfg(unix)]
-    // SAFETY: geteuid has no preconditions. Root can write anything.
-    if unsafe { libc::geteuid() } != 0 {
-        use std::os::unix::fs::PermissionsExt;
-        let locked = w.home.join("locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        let bin = locked.join("token-max");
-        std::fs::hard_link(BIN, &bin).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let mut c = command_at(&bin, &w, &doctor);
-        c.env("TOKEN_MAX_RELEASES", &releases.url);
-        let ran = run(&mut c);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            ran,
-            (
-                1,
-                report.clone(),
-                format!("{stale} Run token-max doctor on a terminal to upgrade.\n")
-            )
-        );
-    }
-    // Offline asks nothing.
-    let checked = releases.checks();
-    let mut c = command(&w, &args(&base, &["--plain", "--offline"]));
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    assert_eq!(run(&mut c), (1, report.clone(), String::new()));
-    assert_eq!(releases.checks(), checked);
-    // Unreachable releases are one line, and the run goes on.
-    let mut c = command(&w, &doctor);
-    let nowhere = "http://127.0.0.1:1/releases";
-    c.env("TOKEN_MAX_RELEASES", nowhere);
-    let (status, stdout, stderr) = run(&mut c);
-    assert_eq!((status, stdout), (1, report));
-    // The cause is the platform's own wording.
-    let failed =
-        format!("token-max: could not check for a newer release: could not reach {nowhere}: ");
-    assert!(stderr.starts_with(&failed), "{stderr}");
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
-}
-
 // Built CLI warns from current settings alone, remains read-only and skips unreadable lines.
 #[test]
 fn a_fast_setting_with_no_recorded_usage_has_no_verdict_and_skips_unreadable_lines() {
@@ -1744,9 +1599,10 @@ fn a_fast_setting_with_no_recorded_usage_has_no_verdict_and_skips_unreadable_lin
 #[cfg(unix)]
 mod unix {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -1960,34 +1816,8 @@ mod unix {
         w.recent_fixture(15);
         w.settings(SETTINGS);
         w.skill(&w.claude);
-        // Prices ten thousand times the fixture's, so the TTL saves enough to be asked: the
-        // walk leaves out a change saving under $1/mo.
-        let mut prices: Value =
-            serde_json::from_str(&std::fs::read_to_string(fixture("prices.json")).unwrap())
-                .unwrap();
-        fn scale(value: &mut Value) {
-            match value {
-                Value::Object(map) => {
-                    for (key, value) in map.iter_mut() {
-                        match value {
-                            Value::Number(n) if key != "size" => {
-                                *value = json!(n.as_f64().unwrap() * 1e4);
-                            }
-                            _ => scale(value),
-                        }
-                    }
-                }
-                Value::Array(items) => items.iter_mut().for_each(scale),
-                _ => {}
-            }
-        }
-        for provider in prices.as_object_mut().unwrap().values_mut() {
-            for model in provider["models"].as_object_mut().unwrap().values_mut() {
-                scale(&mut model["cost"]);
-            }
-        }
-        let costly = w.home.join("costly-prices.json");
-        std::fs::write(&costly, prices.to_string()).unwrap();
+        // Prices ten thousand times the fixture's, so the TTL saves enough to be asked.
+        let costly = support::costly_prices(&fixture("prices.json"), &w.home);
         let base = [
             "--claude-dir".to_string(),
             native_path(&w.claude),
@@ -2221,14 +2051,7 @@ mod unix {
             lines.push('\n');
         }
         std::fs::write(project.join("tui-session.jsonl"), lines).unwrap();
-        let args = [
-            "doctor",
-            "--since",
-            base,
-            "--offline",
-            "--prices-file",
-            &prices,
-        ];
+        let args = ["doctor", "--since", base, "--prices-file", &prices];
         // The checklist follows the billing question, read a line at a time, so its keys wait
         // for its first frame. A doubled Enter opens the diff and writes nothing; `q` then
         // leaves, and `n` declines vibes' advice.
@@ -2281,7 +2104,6 @@ mod unix {
                 "--defaults",
                 "--since",
                 base,
-                "--offline",
                 "--prices-file",
                 &prices,
             ],
@@ -2297,15 +2119,6 @@ mod unix {
             std::fs::read_to_string(w.claude.join("settings.json")).unwrap(),
             written
         );
-    }
-
-    /// The binary hard-linked into its own directory, so an upgrade replaces only the link.
-    fn installed(w: &Workspace) -> PathBuf {
-        let dir = w.home.join("bin");
-        std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("token-max");
-        std::fs::hard_link(BIN, &bin).unwrap();
-        bin
     }
 
     /// Run `command` with stdin, stdout and stderr on terminals, typing each step's keys once
@@ -2438,251 +2251,77 @@ mod unix {
         );
     }
 
-    /// Every name in `dir`.
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    }
-
-    #[test]
-    // Only a platform with a release has one to offer.
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
-    fn a_newer_release_is_offered_first_and_a_yes_replaces_the_binary_and_reruns() {
-        let w = Workspace::new();
-        w.fixture();
-        let bin = installed(&w);
-        let releases = support::Releases::new();
-        releases.publish("v99.0.0", false);
-        let base = prices_args(&w);
-        let doctor = args(&base, &["--plain"]);
-        let mut c = command_at(&bin, &w, &doctor);
-        // The upgrade unpacks with the host's tar.
-        c.env("TOKEN_MAX_RELEASES", &releases.url)
-            .env("PATH", std::env::var_os("PATH").unwrap());
-        let (status, stdout, stderr) = typed(&mut c, b"y\n");
-        assert_eq!(status, 0, "{stderr}");
-        let ours = env!("CARGO_PKG_VERSION");
-        // Before the opening, then the release's own run with the same arguments. The answer
-        // echoes on the input terminal, so a separate stdout shows none.
-        assert_eq!(
-            stdout,
-            format!(
-                "\n  token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date.\n  Upgrade to v99.0.0 and rerun? [y]es, [n]o:   Downloading v99.0.0...\n  Upgraded to v99.0.0; rerunning.\nran {}\n",
-                doctor.join(" ")
-            )
-        );
-        assert_eq!(stderr, "");
-        assert!(
-            std::fs::read_to_string(&bin)
-                .unwrap()
-                .starts_with("#!/bin/sh\n")
-        );
-        // Executable as the binary it replaced was, and nothing left beside it.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode,
-            std::fs::metadata(BIN).unwrap().permissions().mode() & 0o777
-        );
-        assert_eq!(names(bin.parent().unwrap()), ["token-max"]);
-    }
-
-    #[test]
-    // Only a platform with a release has one to offer.
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
-    fn a_declined_or_failed_upgrade_runs_this_build_and_leaves_it_in_place() {
-        let w = Workspace::new();
-        w.fixture();
-        let bin = installed(&w);
-        let releases = support::Releases::new();
-        // The archive is cut short, so only a yes downloads anything and nothing is replaced.
-        releases.publish("v99.0.0", true);
-        let base = prices_args(&w);
-        let doctor = args(&base, &["--plain"]);
-        let ours = env!("CARGO_PKG_VERSION");
-        let offer = format!(
-            "\n  token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date.\n  Upgrade to v99.0.0 and rerun? [y]es, [n]o: "
-        );
-        let (code, _, stderr) = typed(&mut command_at(&bin, &w, &doctor), b"s\nq\nn\n");
-        assert_ne!(code, 2, "{stderr}");
-        let opening = format!("\n  token-max {ours}\n");
-        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let failed = format!(
-            "Downloading v99.0.0... Could not upgrade: could not unpack token-max-{}-v99.0.0.tgz. Continuing with v{ours}.",
-            support::TARGET
-        );
-        for (keys, said) in [
-            // An unknown answer asks again; then no, skip how the profile pays, quit the walk and decline the advice.
-            (
-                &b"maybe\nn\ns\nq\nn\n"[..],
-                "Upgrade to v99.0.0 and rerun? [y]es, [n]o:".to_string(),
-            ),
-            (&b"y\ns\nq\nn\n"[..], failed),
-        ] {
-            let before = releases.downloads();
-            let mut c = command_at(&bin, &w, &doctor);
-            c.env("TOKEN_MAX_RELEASES", &releases.url)
-                .env("PATH", std::env::var_os("PATH").unwrap());
-            let (status, stdout, stderr) = typed(&mut c, keys);
-            // The exit code a run with no newer release gets.
-            assert_eq!(status, code, "{stderr}");
-            let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-            assert!(before_opening.starts_with(&offer), "{stdout}");
-            assert_eq!(words(&before_opening[offer.len()..]), said, "{stdout}");
-            assert!(stdout.contains("How is ~/.claude paid for?"), "{stdout}");
-            assert_eq!(
-                releases.downloads() - before,
-                if keys[0] == b'y' { 1 } else { 0 }
-            );
-            assert_eq!(std::fs::read(&bin).unwrap(), std::fs::read(BIN).unwrap());
-            assert_eq!(names(bin.parent().unwrap()), ["token-max"]);
-        }
-        // Reporting as a default user would, it changes nothing, so it only says how.
-        let before = releases.downloads();
-        let mut c = command_at(&bin, &w, &args(&base, &["--plain", "--defaults"]));
-        c.env("TOKEN_MAX_RELEASES", &releases.url);
-        let (status, stdout, stderr) = typed(&mut c, b"s\n");
-        assert_ne!(status, 2, "{stderr}");
-        let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-        assert_eq!(
-            words(before_opening),
-            format!(
-                "token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date. Run token-max doctor without --defaults to upgrade."
-            )
-        );
-        assert_eq!(releases.downloads(), before);
-        // A check that cannot run is one diagnostic line on stderr, and the run goes on.
-        let mut c = command_at(&bin, &w, &doctor);
-        let nowhere = "http://127.0.0.1:1/releases";
-        c.env("TOKEN_MAX_RELEASES", nowhere);
-        let (status, stdout, stderr) = typed(&mut c, b"s\nq\nn\n");
-        assert_eq!(status, code, "{stderr}");
-        assert!(stdout.starts_with(&opening), "{stdout}");
-        let failed =
-            format!("token-max: could not check for a newer release: could not reach {nowhere}: ");
-        assert!(words(&stderr).contains(&words(&failed)), "{stderr}");
-        // A directory this user cannot write keeps its binary, and gets the install link
-        // instead of the question.
-        // SAFETY: geteuid has no preconditions. Root can write anything.
-        if unsafe { libc::geteuid() } != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            let locked = w.home.join("locked");
-            std::fs::create_dir_all(&locked).unwrap();
-            let bin = locked.join("token-max");
-            std::fs::hard_link(BIN, &bin).unwrap();
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let mut c = command_at(&bin, &w, &doctor);
-            c.env("TOKEN_MAX_RELEASES", &releases.url);
-            let (status, stdout, stderr) = typed(&mut c, b"s\nq\nn\n");
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(status, code, "{stderr}");
-            let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-            // The line wraps inside the path, so compare without whitespace.
-            let bare = |text: &str| text.split_whitespace().collect::<String>();
-            let said = format!(
-                "token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date. This user cannot write to {}, so install it again as https://github.com/kixel-ai/token-max#install describes.",
-                locked.canonicalize().unwrap().display()
-            );
-            assert_eq!(bare(before_opening), bare(&said));
-            assert_eq!(releases.downloads(), before);
-            assert_eq!(names(&locked), ["token-max"]);
-        }
-        // A binary in crabx's cache is crabx's: no question, no probe, the same bytes. Its entry
-        // is moved and symlinked back, so the binary resolves to a path naming no crabx.
-        let moved = w.home.join("moved");
-        std::fs::create_dir_all(moved.join("bin")).unwrap();
-        std::fs::write(
-            moved.join("record.json"),
-            r#"{"version":"0.1.0","bins":["token-max"],"source":"crates.io"}"#,
-        )
-        .unwrap();
-        let versions = w
-            .home
-            .join(".cache/crabx/v1/x86_64-unknown-linux-musl/author/token-max");
-        std::fs::create_dir_all(&versions).unwrap();
-        std::os::unix::fs::symlink(&moved, versions.join("0.1.0")).unwrap();
-        let bin = versions.join("0.1.0/bin/token-max");
-        std::fs::hard_link(BIN, &bin).unwrap();
-        let mut c = command_at(&bin, &w, &doctor);
-        c.env("TOKEN_MAX_RELEASES", &releases.url);
-        // Enough answers to finish even if it asks, which then fails below instead of hanging.
-        let (status, stdout, stderr) = typed(&mut c, b"s\nq\nn\ns\nq\nn\n");
-        assert_eq!(status, code, "{stderr}");
-        let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-        assert_eq!(
-            words(before_opening),
-            format!(
-                "token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date. crabx manages this binary: an unpinned crabx token-max picks up the new release on its own, and a pinned one stays on its version."
-            )
-        );
-        assert_eq!(releases.downloads(), before);
-        assert_eq!(std::fs::read(&bin).unwrap(), std::fs::read(BIN).unwrap());
-        assert_eq!(names(bin.parent().unwrap()), ["token-max"]);
-    }
-
     fn signal(pid: u32, signal: libc::c_int) {
         // SAFETY: kill only sends a signal to the child process this test spawned.
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
     }
 
-    /// A price fetch held pending by a local proxy that accepts and never answers.
+    /// A price read held pending by a pipe that never sends a catalog.
     #[test]
-    fn sigint_and_sigterm_cancel_a_pending_price_fetch_atomically() {
+    fn sigint_and_sigterm_cancel_a_pending_price_read() {
         let w = Workspace::new();
         w.fixture();
         let claude = native_path(&w.claude);
-        let cache = native_path(w.home.join("prices.json"));
+        let pipe = w.home.join("prices.json");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo creates a named pipe at a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let prices = native_path(&pipe);
         for sig in [libc::SIGINT, libc::SIGTERM] {
-            {
-                let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-                let args = ["doctor", "--claude-dir", &claude, "--price-cache", &cache];
-                let mut c = command(&w, &args);
-                c.env(
-                    "ALL_PROXY",
-                    format!("http://{}", proxy.local_addr().unwrap()),
-                )
-                // The release check goes straight to its local server, so the proxy holds only the
-                // price fetch.
-                .env("NO_PROXY", "127.0.0.1")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-                let child = c.spawn().unwrap();
-                // The fetch is pending once the proxy has its connection.
-                let (_connection, _) = proxy.accept().unwrap();
-                signal(child.id(), sig);
-                let output = child.wait_with_output().unwrap();
-                let stdout = String::from_utf8(output.stdout).unwrap();
-                let stderr = String::from_utf8(output.stderr).unwrap();
-                assert_eq!(output.status.code(), Some(2), "{stderr}");
-                assert_eq!(stdout, "");
-                for leak in ["SYNTHETIC_PRIVATE", "recommended"] {
-                    assert!(!stderr.contains(leak), "{leak}");
+            let args = ["doctor", "--claude-dir", &claude, "--prices-file", &prices];
+            let mut c = command(&w, &args);
+            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = c.spawn().unwrap();
+            // Each wait is bounded, so a child that exits before reading its prices, or
+            // ignores the signal, fails the test instead of hanging it.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let past = |child: &mut std::process::Child, what: &str| {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{what}");
                 }
-                assert_eq!(stderr, "token-max: cancelled; no report produced\n");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // The read is pending once the pipe has its reader; until then a nonblocking
+            // open to write fails with ENXIO.
+            let writer = loop {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).custom_flags(libc::O_NONBLOCK);
+                match options.open(&pipe) {
+                    Ok(writer) => break writer,
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            let mut stderr = String::new();
+                            child
+                                .stderr
+                                .take()
+                                .unwrap()
+                                .read_to_string(&mut stderr)
+                                .unwrap();
+                            panic!("exited {status} before reading its prices: {stderr}");
+                        }
+                        past(&mut child, "never read its prices");
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            signal(child.id(), sig);
+            // The writer stays open, so only cancellation can end the pending read.
+            while child.try_wait().unwrap().is_none() {
+                past(&mut child, "did not exit after the signal");
             }
+            let output = child.wait_with_output().unwrap();
+            drop(writer);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            assert_eq!(stdout, "");
+            for leak in ["SYNTHETIC_PRIVATE", "recommended"] {
+                assert!(!stderr.contains(leak), "{leak}");
+            }
+            assert_eq!(stderr, "token-max: cancelled; no report produced\n");
         }
-        assert!(!std::fs::read_dir(&w.home).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("prices.json")
-        }));
     }
 }
 

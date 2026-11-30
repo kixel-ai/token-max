@@ -44,6 +44,42 @@ const AGY_SOURCES: [&str; 2] = [
     "https://ai.google.dev/gemini-api/docs/caching (2026-11-29)",
 ];
 
+/// What a version gate's reason calls the window setting.
+const WINDOW_CONTROL: &str = "this window control";
+
+/// The uncertainty a window line held back by `held` names.
+fn unsupported(held: &crate::version::Upgrade) -> String {
+    format!(
+        "current client support for {WINDOW_CONTROL} is not established (requires {})",
+        held.needs
+    )
+}
+
+/// What the version a window `control` needs says of `installs`: Claude Code's first version
+/// that reads it, and agy's that reads the override for every model, which the next run
+/// reads, so the newest logged run decides; every Codex that records a window reads its own.
+fn window_gate(
+    profile: &Profile,
+    control: &WindowControl,
+    installs: &[crate::version::Install<'_>],
+) -> crate::version::Gate {
+    match profile.harness {
+        Harness::Claude => {
+            Needs::claude(1, control.minimum_claude_patch.unwrap_or(288)).gate(installs)
+        }
+        Harness::Antigravity => {
+            let agy = profile.compaction.antigravity.as_ref();
+            crate::antigravity::OVERRIDE_SINCE.gate(&[crate::version::Install {
+                profile,
+                interactive: true,
+                own: true,
+                version: agy.and_then(|a| a.newest.as_deref()),
+            }])
+        }
+        _ => crate::version::Gate::default(),
+    }
+}
+
 /// A request as recorded, or a boxed copy with modeled usage.
 ///
 /// Simulations hold one per request of a profile's whole history and change few, so a
@@ -297,10 +333,21 @@ fn group<'a, K: Eq + std::hash::Hash>(
     index
 }
 
-/// Times of one kind of event, of every harness, in each origin session, sorted.
+/// Places of one kind of event, of every harness, in each origin session, sorted.
 #[derive(Clone, Debug, Default)]
 struct SessionBoundaries {
-    times: HashMap<String, Vec<Millis>>,
+    places: HashMap<String, Vec<Place>>,
+}
+
+/// Where a boundary falls: its time, and for an Antigravity compaction, whose transcripts
+/// record whole seconds, its checkpoint's request ID, which orders it by step among the
+/// requests of its second. Without one, it falls after every request of its second.
+type Place = (Millis, Option<Text>);
+
+/// Whether a boundary at `place` falls at or before the request at `time` with ID `id`.
+fn reached(place: &Place, time: Millis, id: &str) -> bool {
+    let (at, step) = place;
+    *at < time || (*at == time && step.as_deref().is_none_or(|step| step <= id))
 }
 
 impl SessionBoundaries {
@@ -310,33 +357,48 @@ impl SessionBoundaries {
     }
 
     fn of<'e>(events: impl IntoIterator<Item = &'e StructuralEvent>, kind: EventKind) -> Self {
-        let mut times: HashMap<String, Vec<Millis>> = HashMap::default();
+        let mut places: HashMap<String, Vec<Place>> = HashMap::default();
         for event in events {
             if event.kind != kind {
                 continue;
             }
+            let step = event
+                .request
+                .clone()
+                .filter(|_| kind == EventKind::Compaction && event.harness == Harness::Antigravity);
             for origin in &event.origins {
-                times
+                places
                     .entry(origin.session.to_string())
                     .or_default()
-                    .push(event.time);
+                    .push((event.time, step.clone()));
             }
         }
-        for list in times.values_mut() {
+        for list in places.values_mut() {
             list.sort_unstable();
         }
-        Self { times }
+        Self { places }
     }
 
-    /// The earliest boundary in `session` strictly after `time`.
+    /// The earliest boundary time in `session` strictly after `time`.
     fn first_after(&self, session: &str, time: Millis) -> Option<Millis> {
-        let list = self.times.get(session)?;
-        list.get(list.partition_point(|&t| t <= time)).copied()
+        let list = self.places.get(session)?;
+        list.get(list.partition_point(|(t, _)| *t <= time))
+            .map(|(t, _)| *t)
     }
 
-    /// Whether a boundary in `session` falls in `(after, until]`.
+    /// Whether a boundary in `session` falls in `(after, until]`, by time alone.
     fn crossed(&self, session: &str, after: Millis, until: Millis) -> bool {
         self.first_after(session, after).is_some_and(|t| t <= until)
+    }
+
+    /// Whether a boundary in `session` falls after the request `after` and at or before the
+    /// request `until`, each its time and ID.
+    fn passed(&self, session: &str, after: (Millis, &str), until: (Millis, &str)) -> bool {
+        let Some(list) = self.places.get(session) else {
+            return false;
+        };
+        list.get(list.partition_point(|p| reached(p, after.0, after.1)))
+            .is_some_and(|p| reached(p, until.0, until.1))
     }
 }
 
@@ -354,7 +416,7 @@ impl<'a> WindowEvents<'a> {
     /// another model was checked against that model's limit, so it shows nothing.
     pub(crate) fn carried(&self, requests: &[&Request]) -> HashMap<Option<Text>, i64> {
         let mut carried: HashMap<Option<Text>, i64> = HashMap::default();
-        let mut before: HashMap<&str, (Millis, &Option<Text>, Option<i64>)> = HashMap::default();
+        let mut before: HashMap<&str, (&Request, &Option<Text>, Option<i64>)> = HashMap::default();
         for r in requests {
             let mut parts = r.parts.iter().filter(|p| is_conversation(p));
             let (Some(p), None) = (parts.next(), parts.next()) else {
@@ -362,10 +424,12 @@ impl<'a> WindowEvents<'a> {
                 continue;
             };
             let active = p.usage.input.zip(p.usage.output).map(|(i, o)| i + o);
-            if let Some((time, model, Some(active))) =
-                before.insert(&r.session, (r.time, &p.model, active))
+            if let Some((last, model, Some(active))) =
+                before.insert(&r.session, (r, &p.model, active))
                 && *model == p.model
-                && !self.boundaries.crossed(&r.session, time, r.time)
+                && !self
+                    .boundaries
+                    .passed(&r.session, (last.time, &last.id), (r.time, &r.id))
             {
                 let most = carried.entry(model.clone()).or_default();
                 *most = (*most).max(active);
@@ -1020,6 +1084,8 @@ struct WindowState {
     input: Option<i64>,
     cohort: ContextCohort,
     time: Millis,
+    /// The last request's ID, which orders it among requests of its second.
+    id: Text,
     prefix: Option<i64>,
     /// The modeled context after the last request, its input and output, and what that
     /// request read from the cache, which a summary right after it reads again.
@@ -1153,11 +1219,9 @@ impl<'r, 'o> Simulator<'r, 'o> {
             None => (req.session.clone(), None),
         };
         let crossed = previous.as_ref().is_some_and(|s| {
-            options
-                .events
-                .boundaries
-                .crossed(&req.session, s.time, req.time)
-                || self.extra.crossed(&req.session, s.time, req.time)
+            let (after, until) = ((s.time, &*s.id), (req.time, &*req.id));
+            options.events.boundaries.passed(&req.session, after, until)
+                || self.extra.passed(&req.session, after, until)
         });
         let (mut state, kept) = if crossed {
             (None, previous)
@@ -1197,6 +1261,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                 input: None,
                 cohort: ContextCohort::of(&req, &req.parts[index]),
                 time: req.time,
+                id: req.id.clone(),
                 prefix: None,
                 active: None,
                 read: None,
@@ -1463,6 +1528,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                 st.cohort = ContextCohort::of(&req, &req.parts[index]);
             }
             st.time = req.time;
+            st.id = req.id.clone();
             aliased = true;
         }
         // A session's final turn pays for its summary and has no later request to shrink,
@@ -2144,14 +2210,15 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         let history = History::new(scan, &group);
         let History { requests, events } = &history;
         // What each profile's next session runs, whichever model it last used.
-        let versions = crate::version::latest(&group.members, requests.iter().copied());
+        let installs =
+            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
         let selected: Vec<&Request> = requests
             .iter()
             .copied()
             .filter(|r| selected_ids.contains(&*r.id))
             .collect();
         let Some(first_selected) = selected.iter().map(|r| r.time).min() else {
-            checks.extend(unmeasured(&group, options.since));
+            checks.extend(unmeasured(&group, &installs, options.since));
             continue;
         };
         let ttl_results: Vec<&TtlCheck> = options
@@ -2513,21 +2580,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     None
                 })
                 .filter(|_| settled);
-            let needs = match profile.harness {
-                Harness::Antigravity => crate::antigravity::OVERRIDE_SINCE,
-                _ => Needs::claude(1, control.minimum_claude_patch.unwrap_or(288)),
-            };
-            // Antigravity's next run reads the variable, so its newest logged run decides.
-            let newest = || {
-                let newest = profile.compaction.antigravity.as_ref();
-                [(profile, newest.and_then(|a| a.newest.as_deref()))]
-            };
-            let upgrade = match profile.harness {
-                Harness::Claude => needs.unmet(versions.iter().copied()),
-                Harness::Antigravity => needs.unmet(newest()),
-                _ => None,
-            };
-            let supported = upgrade.is_none();
+            let gate = window_gate(profile, control, &installs);
+            let supported = gate.held.is_none();
             // A request the change affects that ran an agy the override may not have reached
             // leaves the replay unshown for it.
             let stale = antigravity
@@ -2582,8 +2636,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let applicable = unlocked && supported;
             let unsettable = if !control.applicable {
                 Some(control.reason.clone())
-            } else if let Some(upgrade) = &upgrade {
-                Some(upgrade.why("this window control"))
+            } else if let Some(upgrade) = &gate.held {
+                Some(upgrade.why(WINDOW_CONTROL))
             } else if claude && models.contains(&None) {
                 Some("requests with no recorded model ran on this line, and no setting is known to hold their window".into())
             } else if stale {
@@ -2593,12 +2647,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             };
             // Advice names only the install an upgrade reaches, and none while an SDK app on the
             // same file is also too old.
-            let upgrade = upgrade
-                .filter(|_| unlocked)
-                .and_then(|_| match profile.harness {
-                    Harness::Antigravity => needs.upgrade(newest()),
-                    _ => needs.advice(&group.members, requests.iter().copied()),
-                });
+            let upgrade = gate.advice.filter(|_| unlocked);
             let profiles: IndexSet<&String> =
                 selected.iter().flat_map(|r| r.profiles.iter()).collect();
             let savings = winning
@@ -2624,10 +2673,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             if stale {
                 uncertainty.insert(crate::antigravity::STALE.into());
             }
-            if !supported {
-                uncertainty.insert(format!(
-                    "current client support for this window control is not established (requires {needs})"
-                ));
+            if let Some(held) = &gate.held {
+                uncertainty.insert(unsupported(held));
             }
             if historical_conflict {
                 uncertainty.insert(
@@ -2748,7 +2795,11 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
 /// top-level window and every `modelSettings` row, or the override above them. Codex has no rows.
 /// Antigravity's override has a line whenever it is set, even to a percentage or a value with
 /// no token count.
-fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<CompactionCheck> {
+fn unmeasured(
+    group: &crate::rows::Group<'_>,
+    installs: &[crate::version::Install<'_>],
+    since: Option<Millis>,
+) -> Vec<CompactionCheck> {
     let profile = group.lead;
     let compaction = &profile.compaction;
     // A row that names no window resolves to the setting above it, which has its own line.
@@ -2807,7 +2858,23 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
             if !control.applicable || value.is_none() {
                 base.uncertainty.push(control.reason.clone());
             }
-            let unsettable = (!control.applicable).then(|| control.reason.clone());
+            // With nothing in the window to replay, the whole history still shows which
+            // installs read the window, as the measured line's gate reads it. A profile with
+            // no recorded session has no version to say it waits on.
+            let gate = if installs.is_empty() {
+                crate::version::Gate::default()
+            } else {
+                window_gate(profile, control, installs)
+            };
+            if let Some(held) = &gate.held {
+                base.uncertainty.push(unsupported(held));
+            }
+            let unsettable = if !control.applicable {
+                Some(control.reason.clone())
+            } else {
+                gate.held.as_ref().map(|held| held.why(WINDOW_CONTROL))
+            };
+            base.upgrade = gate.advice.filter(|_| control.applicable);
             CompactionCheck {
                 base,
                 bucket: "all",
@@ -7215,6 +7282,30 @@ mod tests {
         }
 
         #[test]
+        fn a_window_with_no_selected_request_is_gated_on_the_installs_history() {
+            let mut s = data(1);
+            let user = json!({ "autoCompactWindow": 300000 });
+            s.profiles[0].compaction =
+                controls(Harness::Claude, user, &Env::default(), "settings.json");
+            s.profiles[0].updater = Some("claude update");
+            for r in &mut s.requests {
+                r.client = Some("cli".into());
+                r.version = Some("2.1.287".into());
+            }
+            s.cache_context.requests = std::mem::take(&mut s.requests);
+            let report = report(&s);
+            let lines = windows(&report);
+            assert_eq!(
+                lines[0].unsettable.as_deref(),
+                Some(
+                    "this window control needs Claude Code 2.1.288 or later, but its latest session ran 2.1.287"
+                )
+            );
+            let upgrade = lines[0].base.upgrade.as_ref().expect("an upgrade");
+            assert_eq!(upgrade.step(), "upgrade Claude Code with `claude update`");
+        }
+
+        #[test]
         fn an_override_names_the_windows_it_outranks_when_no_request_is_selected() {
             let user = json!({
                 "autoCompactWindow": 300000,
@@ -7484,6 +7575,29 @@ mod tests {
                 panic!("expected one sample");
             };
             assert_eq!((&sample.request.id, sample.prefix), (&resumed, 1_000));
+        }
+
+        #[test]
+        fn a_checkpoint_resets_the_replay_at_its_step_within_its_second() {
+            let w = Workspace::new();
+            let scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let checkpoint = scan
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::Compaction)
+                .unwrap();
+            let boundaries = super::super::SessionBoundaries::new(&scan.events);
+            let session = &*checkpoint.origins.iter().next().unwrap().session;
+            let at = checkpoint.time;
+            // The checkpoint is step 2; steps 1 and 3 share its second.
+            let id = checkpoint.request.as_deref().unwrap();
+            let step = |n: char| format!("{}{n}", &id[..id.len() - 1]);
+            let (one, three) = (step('1'), step('3'));
+            let earlier = (at - 10_000, one.as_str());
+            assert!(!boundaries.passed(session, earlier, (at, &one)));
+            assert!(boundaries.passed(session, (at, &one), (at, &three)));
+            assert!(boundaries.passed(session, earlier, (at, &three)));
+            assert!(!boundaries.passed(session, (at, &three), (at + 1_000, &three)));
         }
 
         #[test]

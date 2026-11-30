@@ -19,8 +19,8 @@ use crossterm::terminal::{
 };
 
 use crate::doctor::{
-    Event, Fix, How, Kind, Proof, Reason, Style, Total, Walking, home_in, section_value, target,
-    why,
+    Event, Fix, How, Kind, Proof, Reason, Style, Total, Walking, home_in, hosted_tag,
+    section_value, target, why,
 };
 use crate::report::{Origin, UP_TO, about, count, plural, share_text};
 use crate::safe::{ScanError, terminal_text};
@@ -51,7 +51,7 @@ pub(crate) struct Hero {
     pub requests: u64,
     pub sessions: u64,
     pub spend_text: String,
-    pub monthly_spend: f64,
+    pub monthly_spend: crate::totals::Rate,
     pub credit: Option<String>,
     pub caveats: Vec<String>,
     pub host_count: usize,
@@ -932,9 +932,12 @@ impl App {
                     .filter(|m| !is_unset_main_ttl(&m.fix) || self.billing != BillingMode::Auto)
                     .filter_map(|m| effective_saving(&m.fix, self.billing))
                     .sum();
-                let pct = (self.hero.monthly_spend > 0.0 && measured > 0.0)
-                    .then(|| share_text(measured / self.hero.monthly_spend))
-                    .flatten()
+                let pct = self
+                    .hero
+                    .monthly_spend
+                    .share(measured)
+                    .filter(|_| measured > 0.0)
+                    .and_then(share_text)
                     .map_or_else(String::new, |s| format!(" ({s} of spend)"));
                 let mut pills = vec![];
                 if self.has_unset_main_ttl {
@@ -1431,11 +1434,22 @@ impl App {
             .as_deref()
             .map(|h| format!("[{h}] "))
             .unwrap_or_default();
-        // Never show settings file paths inside the value summary!
+        // Never show settings file paths inside the value summary! Members on several hosts
+        // name only their host.
+        let spans = g.members.iter().any(|m| m.host != g.members[0].host);
+        let tags: Vec<String> = g
+            .members
+            .iter()
+            .map(|m| match spans {
+                true => hosted_tag(m.host_label.as_deref(), ""),
+                false => String::new(),
+            })
+            .collect();
         let value = section_value(
             g.members
                 .iter()
-                .map(|m| (&m.fix.section, "", m.fix.value.as_str())),
+                .zip(&tags)
+                .map(|(m, tag)| (&m.fix.section, tag.as_str(), m.fix.value.as_str())),
             self.arrow(),
         );
 
@@ -1471,8 +1485,39 @@ impl App {
         let full_title = format!("{host_tag}{name}");
         let name_fit = self.fit_text(&full_title, left_budget);
         let val_budget = left_budget.saturating_sub(cells(&name_fit) + 2);
-        let val_str = if val_budget >= 6 && !value.is_empty() {
-            format!("  {}", self.style(DIM, &self.fit_text(&value, val_budget)))
+        // Where the value starts, after " {rail} {box} {dot} {name}  ".
+        let val_col = 9 + cells(&name_fit) + 2;
+        let rest_budget = w.saturating_sub(val_col + 1);
+        // A TTL section's changes on several hosts that overflow the row continue under it,
+        // each whole, so every host's change shows without splitting the group; when even the
+        // first does not fit the row, they all start under it.
+        let ttl = g.members[0].fix.section.kind == Kind::CacheTtl;
+        let lines = if ttl && spans && cells(&value) > val_budget {
+            // The row's own value, then each line under it.
+            let mut lines = vec![String::new()];
+            for part in value.split(", ") {
+                let budget = match lines.len() {
+                    1 => val_budget,
+                    _ => rest_budget,
+                };
+                let line = lines.last_mut().expect("a line");
+                match line.is_empty() {
+                    true if cells(part) <= budget => *line = part.to_string(),
+                    false if cells(line) + 2 + cells(part) <= budget => {
+                        *line += &format!(", {part}");
+                    }
+                    _ => lines.push(part.to_string()),
+                }
+            }
+            lines
+        } else {
+            vec![value.clone()]
+        };
+        let val_str = if val_budget >= 6 && !lines[0].is_empty() {
+            format!(
+                "  {}",
+                self.style(DIM, &self.fit_text(&lines[0], val_budget))
+            )
         } else {
             String::new()
         };
@@ -1498,6 +1543,12 @@ impl App {
             &format!("{left_part}{}{right_part}", " ".repeat(gap)),
             w,
         )];
+        if val_budget >= 6 {
+            for line in &lines[1..] {
+                let fit = self.fit_text(line, rest_budget);
+                rows.push(format!("{}{}", " ".repeat(val_col), self.style(DIM, &fit)));
+            }
+        }
         if !g.split
             && let Some(line) = self.extras_line(g.members.iter(), "          ", w)
         {
@@ -3146,7 +3197,7 @@ mod tests {
             saving: Some(usd),
             margin: None,
             verb: "saves",
-            share: Some(usd / 1000.0),
+            share: Some((usd / 1000.0).into()),
             what: format!("{name} description."),
             evidence: format!("Measured on 100 requests saving ${usd:.0}/mo."),
             how: How::Edit(Patch {
@@ -3253,7 +3304,7 @@ mod tests {
             ),
         ];
 
-        let owner = Owner::new(fixes, vec![], None, 1000.0);
+        let owner = Owner::new(fixes, vec![], None, 1000.0.into());
         let style = Style {
             width: Some(80),
             color: true,
@@ -3270,7 +3321,7 @@ mod tests {
             requests: 10_000,
             sessions: 120,
             spend_text: "$1,000".into(),
-            monthly_spend: 1000.0,
+            monthly_spend: 1000.0.into(),
             credit: Some("Already saving ~$3,546/mo (9%) vs defaults".into()),
             caveats: vec!["Sample caveat".into()],
             host_count: 1,
@@ -3663,8 +3714,8 @@ mod tests {
             )
         };
         let owners = [
-            Owner::new(vec![fix()], vec![], None, 100.0),
-            Owner::new(vec![fix()], vec![], None, 100.0),
+            Owner::new(vec![fix()], vec![], None, 100.0.into()),
+            Owner::new(vec![fix()], vec![], None, 100.0.into()),
         ];
         let style = Style {
             width: Some(80),
@@ -3689,6 +3740,76 @@ mod tests {
         assert!(!app.groups[0].minor);
         assert_eq!(app.groups[0].host_label, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ttl_section_spanning_hosts_names_each_host_and_continues_under_its_row() {
+        let dir = std::env::temp_dir().join(format!("token-max-tui-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{}\n").unwrap();
+        let file = settings.to_string_lossy().into_owned();
+        let ttl = |value: &str| {
+            let section = Section {
+                kind: Kind::CacheTtl,
+                label: "Prompt cache TTL".into(),
+                member: "main".into(),
+                location: None,
+            };
+            sample_fix("Main TTL", value, 5.0, false, section, &file)
+        };
+        let style = Style {
+            width: Some(80),
+            color: false,
+            unicode: false,
+            home: None,
+            host: None,
+        };
+        // The row of a TTL section changing `here` on this host and `there` on devbox.
+        let rows = |here: &str, there: &str, width: usize| {
+            let owners =
+                [here, there].map(|v| Owner::new(vec![ttl(v)], vec![], None, 100.0.into()));
+            let hosts: Vec<Walking> = owners
+                .iter()
+                .zip([None, Some("devbox")])
+                .map(|(owner, label)| Walking {
+                    label,
+                    offers: owner.offers(),
+                    style: &style,
+                })
+                .collect();
+            let app = App::new(&hosts, Hero::default(), Tab::Measured, false, false);
+            app.render_group_row(0, false, false, 10.0, width)
+        };
+        let short = rows("1h -> 5m", "5m -> 1h", 80);
+        // The first change too long for the row starts the values under it.
+        let long = rows("5m (default) -> 1h", "unset -> 1h", 80);
+        let wide = rows("1h -> 5m", "5m -> 1h", 160);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Each host's change shows whole, the second under the first's.
+        assert!(
+            short[0].contains("  main (this host) 1h -> 5m "),
+            "{short:#?}"
+        );
+        assert_eq!(short[1].trim(), "main (devbox) 5m -> 1h", "{short:#?}");
+        assert_eq!(
+            short[1].find("main"),
+            short[0].find("main (this host)"),
+            "{short:#?}"
+        );
+        assert!(!long[0].contains("main ("), "{long:#?}");
+        assert_eq!(
+            long[1].trim(),
+            "main (this host) 5m (default) -> 1h",
+            "{long:#?}"
+        );
+        assert_eq!(long[1].find("main"), short[1].find("main"), "{long:#?}");
+        assert_eq!(long[2].trim(), "main (devbox) unset -> 1h", "{long:#?}");
+        // Wide enough, they share the row.
+        assert!(
+            wide[0].contains("main (this host) 1h -> 5m, main (devbox) 5m -> 1h"),
+            "{wide:#?}"
+        );
     }
 
     #[test]
@@ -3753,7 +3874,7 @@ mod tests {
                 )
             },
         ];
-        let owner = Owner::new(fixes, vec![], None, 3000.0);
+        let owner = Owner::new(fixes, vec![], None, 3000.0.into());
         let style = Style {
             width: Some(48),
             color: false,
@@ -3767,7 +3888,7 @@ mod tests {
             style: &style,
         }];
         let hero = Hero {
-            monthly_spend: 3000.0,
+            monthly_spend: 3000.0.into(),
             sessions: 1234,
             requests: 123_456,
             spend_text: "$3,000".into(),

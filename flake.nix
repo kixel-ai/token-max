@@ -42,7 +42,6 @@
               ./src
               ./skills/token-audit/SKILL.md
               ./tests/ssh_windows.rs
-              ./tests/upgrade_windows.rs
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
@@ -72,8 +71,13 @@
             pkgs.rust-analyzer
             pkgs.just
             pkgs.jq
+            # `just prices` fetches the public prices, and `just zero-network` builds its
+            # synthetic home with the demo's script and traces the binary on Linux.
+            pkgs.curl
+            pkgs.python3
             quest.packages.${system}.default
-          ];
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
         };
       }
     );

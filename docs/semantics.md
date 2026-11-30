@@ -22,6 +22,24 @@ objects live only through that line's normalization; retained data contains
 counts, opaque identities, times, whitelisted structural metadata, and the first
 sentence of each description a skill or tool ships, which is configuration. A file
 that changes identity or shrinks fails. Appended bytes are outside the snapshot.
+A line longer than 256 MiB is never held whole: it is skipped as unreadable,
+and since it could have named any feature, no feature counts as unused on that
+file's evidence. It could also have changed the model, so the requests after it
+stay unpriced until a readable record names their model again. A settings,
+config or Git metadata file is read only when it is a regular file of at most
+64 MiB (512 MiB for the Claude Code state file a profile uses, such as
+`~/.claude.json`, about the longest string Node holds, whatever another file's
+name); a named pipe, a device or an oversized file is rejected rather than
+hanging the scan or exhausting memory. A rejected file in a project fails the
+scan, except an OpenCode project settings file, which leaves the MCP servers
+and skills under that project with no switch and names the project in the
+report. An
+OpenCode permission pattern or action over 4096 bytes leaves the skill it could
+match unresolved. Of the process environment, only the
+variables some reader reads by name are kept, and the environment readers
+resolve from settings files' `env` blocks keeps only those too, so a
+credential such as `ANTHROPIC_API_KEY` in the shell never enters a scan; a
+settings file is still parsed whole while it is read.
 The report counts skipped lines, and `--details` the files with a deferred final line. Metadata storage grows with requests/events, not transcript text.
 
 Records whose timestamp proves they precede `--since` stay outside selected
@@ -95,7 +113,8 @@ inspected 2026-11-07, defines these counters and their accumulation.
 
 Counts are measured evidence where individually recorded; cumulative differences
 are estimated and unverifiable deltas are unknown. Costs are estimates at the
-catalog's present public API rates. Missing costs have both a known subtotal and
+rates of the catalog the report names: the models.dev snapshot the build bundles,
+or a `--prices-file`. Missing costs have both a known subtotal and
 an unknown total, with reasons. An internal model is never replaced with a public one.
 A Claude profile with a custom `ANTHROPIC_BASE_URL`, such as a gateway or proxy,
 still speaks the Anthropic API and is priced as the public Anthropic API
@@ -1363,8 +1382,9 @@ profile.
 Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is replayed as
 [compaction windows](#compaction-windows) are. Each `CHECKPOINT` step is a
 compaction event on its own request, sized by that request's input, and with
-the request after it, by step when both share a second, is a calibration
-sample: summary output and resumed prefix. Antigravity's normalized input
+the request after it is a calibration sample: summary output and resumed
+prefix. Transcripts record whole seconds, so the checkpoint's step orders it
+among requests of its second, both for the sample and where the replay resets. Antigravity's normalized input
 already counts cache reads, so the prefix is the resumed request's input, as
 for Codex. A Gemini request records no cache writes, so a shorter prefix writes
 nothing; a Claude request records

@@ -38,7 +38,7 @@ impl Totals {
     pub fn new(report: &Report, fixes: &[Fix], credit: Option<Credit>) -> Self {
         let spend = Spend::new(report);
         let mut savings = Total::of(fixes);
-        savings.set_share(spend.monthly());
+        savings.set_share(spend.rate());
         let Counts {
             requests,
             tokens,
@@ -64,7 +64,7 @@ impl Totals {
         self.spend.merge(&other.spend);
         self.monthly += other.monthly;
         self.savings.merge(&other.savings);
-        self.savings.set_share(self.monthly);
+        self.savings.set_share(self.rate());
         // Every host runs with the same `--defaults`, so either both have a credit or neither.
         if let (Some(credit), Some(other)) = (&mut self.credit, &other.credit) {
             credit.merge(other);
@@ -85,7 +85,15 @@ impl Totals {
     /// spend of `whose`, such as "these hosts'"; None under `--defaults`.
     pub fn credit(&self, whose: &str) -> Option<String> {
         let credit = self.credit.as_ref()?;
-        Some(credit.text(self.monthly, whose))
+        Some(credit.text(self.rate(), whose))
+    }
+
+    /// What the hosts spend every 30 days, and what kind of total that is.
+    pub fn rate(&self) -> Rate {
+        Rate {
+            usd: self.monthly,
+            partial: self.spend.partial,
+        }
     }
 }
 
@@ -328,6 +336,84 @@ impl Spent {
     }
 }
 
+/// A figure's share of a spend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Portion {
+    /// The figure divided by the spend.
+    pub of: f64,
+    /// Of a spend to which a group that priced none of its requests adds only what could be
+    /// priced, so the share may be off either way.
+    pub rough: bool,
+}
+
+impl std::ops::Add for Portion {
+    type Output = Portion;
+
+    /// Two shares of one spend added, rough where either is.
+    fn add(self, other: Portion) -> Portion {
+        Portion {
+            of: self.of + other.of,
+            rough: self.rough || other.rough,
+        }
+    }
+}
+
+/// A spend every 30 days, the base of a saving's share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rate {
+    pub usd: f64,
+    /// Whether some group priced none of its requests, so the spend counts only their known
+    /// part.
+    pub partial: bool,
+}
+
+impl Rate {
+    /// `usd` over the same time as a share of this spend; None when the spend is none.
+    pub fn share(&self, usd: f64) -> Option<Portion> {
+        (self.usd > 0.0).then(|| Portion {
+            of: usd / self.usd,
+            rough: self.partial,
+        })
+    }
+}
+
+impl std::ops::Add for Rate {
+    type Output = Rate;
+
+    /// Hosts' rates added up, partial where any is.
+    fn add(self, other: Rate) -> Rate {
+        Rate {
+            usd: self.usd + other.usd,
+            partial: self.partial || other.partial,
+        }
+    }
+}
+
+impl std::iter::Sum for Rate {
+    fn sum<I: Iterator<Item = Rate>>(rates: I) -> Rate {
+        rates.fold(Rate::default(), |a, b| a + b)
+    }
+}
+
+#[cfg(test)]
+impl From<f64> for Portion {
+    /// A share `of` a whole spend.
+    fn from(of: f64) -> Portion {
+        Portion { of, rough: false }
+    }
+}
+
+#[cfg(test)]
+impl From<f64> for Rate {
+    /// A whole spend of `usd` every 30 days.
+    fn from(usd: f64) -> Rate {
+        Rate {
+            usd,
+            partial: false,
+        }
+    }
+}
+
 /// The input and output tokens a request recorded; a count a record left out adds none.
 pub fn tokens(r: &Request) -> u64 {
     r.parts
@@ -467,6 +553,28 @@ mod tests {
             spend(100.0, Some(Margin::Usd(4.0)), 0.0, true).text(),
             "~$100 ± $4 plus requests with no known price"
         );
+    }
+
+    /// A share of hosts' spends added up is rough where any host's spend is partial, and so is
+    /// a sum of shares where any share is.
+    #[test]
+    fn a_share_is_rough_where_any_part_of_its_spend_is_partial() {
+        let floor = Rate {
+            usd: 100.0,
+            partial: true,
+        };
+        let sum = Rate::from(100.0) + floor;
+        assert_eq!(
+            sum.share(20.0),
+            Some(Portion {
+                of: 0.1,
+                rough: true
+            })
+        );
+        assert_eq!(Rate::from(100.0).share(20.0), Some(Portion::from(0.2)));
+        assert_eq!(Rate::default().share(1.0), None);
+        let shares = Portion::from(0.1) + floor.share(20.0).unwrap();
+        assert!(shares.rough && (shares.of - 0.3).abs() < 1e-12);
     }
 
     #[test]

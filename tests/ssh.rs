@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use token_max::DiscoveryOptions;
 use token_max::Env;
+use token_max::load_prices;
 use token_max::{
     Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Report,
 };
 use token_max::{AnalyzeOptions, analyze};
-use token_max::{PriceOptions, load_prices};
 use token_max::{Reach, ScanOptions, scan};
 
 const BIN: &str = env!("CARGO_BIN_EXE_token-max");
@@ -176,7 +176,6 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
             )
             .env("TEST_ROOT", &self.root)
             .env("TEST_PATH", self.root.join("tools"))
-            .env("TOKEN_MAX_RELEASES", support::current())
             .stdin(Stdio::null());
         command
     }
@@ -242,12 +241,7 @@ fn run(command: &mut Command) -> (i32, String, String) {
 /// The analysis a destination runs on its own home, through the library.
 fn analysis(home: &Path, since: Option<i64>, max_cost_per_use_usd: f64) -> Report {
     let home = home.to_str().unwrap();
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     let discovery = DiscoveryOptions {
         home: home.into(),
         env: Env::default(),
@@ -2238,6 +2232,50 @@ fn a_host_that_fails_to_write_stops_the_run_before_later_hosts() {
     for host in ["devbox", "laptop"] {
         assert_eq!(hosts.backup(host), None);
     }
+}
+
+#[test]
+fn a_destination_that_writes_nothing_leaves_doctors_edits_not_written() {
+    let hosts = Hosts::new();
+    hosts.host("devbox");
+    // A 5m TTL on devbox, which doctor offers to raise.
+    let five = HOME_SETTINGS.replace(r#""1h""#, r#""5m""#);
+    let costly = support::costly_prices(&fixture("prices.json"), &hosts.root);
+    let costly = costly.to_str().unwrap();
+    let mut command = hosts.invoke(
+        "doctor",
+        &["--plain", "--ssh", "devbox", "--prices-file", costly],
+    );
+    command.env("NO_COLOR", "1");
+    std::fs::write(hosts.settings("local"), HOME_SETTINGS).unwrap();
+    std::fs::write(hosts.settings("devbox"), &five).unwrap();
+    let mut terminal = Terminal::spawn(command);
+    for profile in ["~/.claude", "devbox:~/.claude"] {
+        terminal.answer(&format!("How is {profile} paid for?"), "a");
+    }
+    terminal.answer("Accept? [y]es, [n]o, [q]uit:", "y");
+    terminal.wait("devbox:~/.claude/settings.json\n  @@");
+    // Another tool writes devbox's settings while the confirm waits.
+    std::fs::write(hosts.settings("devbox"), "{}").unwrap();
+    terminal.answer("[n]o:", "y");
+    let (code, output, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{output}{stderr}");
+    // devbox replied that it wrote nothing, so its edit is left to make, not unknown.
+    let closing = &output[output.rfind("[n]o: ").unwrap()..];
+    assert_eq!(
+        closing,
+        "[n]o: y\n\n  NOT WRITTEN  devbox:~/.claude/settings.json\n    promptCacheTtl = \"1h\"\n",
+        "{output}"
+    );
+    assert!(
+        flat(&stderr).contains("token-max: devbox: ")
+            && flat(&stderr).contains("changed while token-max was running; nothing was written"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(hosts.settings("devbox")).unwrap(),
+        "{}"
+    );
 }
 
 #[test]

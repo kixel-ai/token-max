@@ -57,7 +57,3 @@ Implementation details:
     `debug_assert!`.
 - Cross-repo follow-up to note for `kixel-ai/crabx` if needed: static musl
   builds (for Alpine destinations) or a `crabx` helper for remote execution.
-
-## Required
-
-- [Zero-network binary](/quest/m1/zero-network.md) - removes `upgrade::releases()` and `TOKEN_MAX_RELEASES`

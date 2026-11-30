@@ -32,6 +32,10 @@ use crate::version::Needs;
 /// The CLI's directory under `GEMINI_HOME`.
 pub(crate) const CLI: &str = "antigravity-cli";
 
+/// The environment variables Antigravity discovery reads by name: its home and the
+/// compaction threshold.
+pub(crate) const VARIABLES: &[&str] = &["GEMINI_HOME", OVERRIDE];
+
 /// The ACP server's directory under its `GEMINI_HOME`, which T3 Code gives each instance.
 pub(crate) const ACP: &str = "antigravity-acp";
 
@@ -842,7 +846,7 @@ fn read_transcript(
     history: &mut History,
 ) -> Result<(Option<Millis>, Snapshot), ScanError> {
     let requests = &mut history.requests;
-    let handle = std::fs::File::open(file)
+    let handle = crate::safe::open_regular(file)
         .map_err(|_| error("cannot read Antigravity transcript", file, 0))?;
     let unreadable = |_| error("cannot read Antigravity transcript", file, 0);
     let (device, inode) = crate::reader::file_identity(&handle).map_err(unreadable)?;
@@ -867,36 +871,35 @@ fn read_transcript(
     let mut only: Option<Option<String>> = None;
     let mut line = Vec::new();
     loop {
-        line.clear();
         let line_number = snapshot.lines + 1;
-        let read = reader
-            .read_until(b'\n', &mut line)
+        let read = crate::reader::read_line(&mut reader, &mut line, crate::reader::MAX_LINE)
             .map_err(|_| error("cannot read Antigravity transcript", file, line_number))?;
-        if read == 0 {
+        if read.bytes == 0 {
             break;
         }
-        let finished = line.last() == Some(&b'\n');
-        if finished {
-            line.pop();
-        }
-        if line.iter().all(u8::is_ascii_whitespace) {
+        if !read.oversized && line.iter().all(u8::is_ascii_whitespace) {
             snapshot.lines = line_number;
             continue;
         }
-        let step = match serde_json::from_slice::<Step>(&line) {
-            Ok(step) => step,
+        // A line past the cap reads as one that doesn't parse.
+        let parsed = match read.oversized {
+            true => None,
+            false => serde_json::from_slice::<Step>(&line).ok(),
+        };
+        let step = match parsed {
+            Some(step) => step,
             // A last line without its newline that doesn't parse is still being written: it
             // is left for a later read, and leaves the conversation's export incomplete. A
             // copied transcript's complete last record may lack the newline, so it parses.
-            Err(_) if !finished => {
-                snapshot.deferred_bytes = read as u64;
+            None if !read.finished => {
+                snapshot.deferred_bytes = read.bytes;
                 break;
             }
             // A finished line that doesn't parse, such as a fragment a crash left that the
             // next write continued, is skipped as the transcript reader skips one, leaving
             // the conversation's export incomplete. It may have held a request on another
             // model, so it too ends the proof that one model filled the cache.
-            Err(_) => {
+            None => {
                 snapshot.lines = line_number;
                 snapshot.skipped_lines += 1;
                 only = Some(None);
@@ -1152,8 +1155,9 @@ const FRONTMATTER_BYTES: u64 = 64 * 1024;
 /// Antigravity leaves `mcp_config.json` until a server is added. Comments, trailing commas
 /// and a byte order mark are accepted, as Antigravity accepts them.
 fn config(file: &str) -> Result<Map<String, Value>, ScanError> {
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
+    let text = match crate::safe::read_regular_capped(file, crate::safe::MAX_CONFIG_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map_err(|_| error("cannot read Antigravity config", file, 0))?,
         Err(e) if absent(e.kind()) => return Ok(Map::new()),
         Err(_) => return Err(error("cannot read Antigravity config", file, 0)),
     };
@@ -1213,7 +1217,7 @@ fn base(path: &str) -> &str {
 /// scalar without its comment; none unless the frontmatter closes. Reading stops at the
 /// frontmatter's end, so no body is read.
 fn frontmatter(file: &str, key: &str) -> Result<Option<String>, ScanError> {
-    let handle = match std::fs::File::open(file) {
+    let handle = match crate::safe::open_regular(file) {
         Ok(handle) => handle,
         Err(e) if absent(e.kind()) => return Ok(None),
         Err(_) => return Err(error("cannot read Antigravity file", file, 0)),

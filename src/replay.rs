@@ -717,10 +717,14 @@ fn ttl_check(
     } else {
         TTL_CONTROLS
     };
-    // Each source's current client must honor the setting, since one file sets it for all.
-    let versions = crate::version::latest(&group.members, requests.iter().copied());
-    let upgrade = controls.unmet(versions.iter().copied());
-    let supported = !versions.is_empty() && upgrade.is_none();
+    // Each install must honor the setting, since one file sets it for all, whichever
+    // provider its latest request used.
+    let gate = controls.gate(&crate::version::installs(
+        &group.members,
+        crate::version::history(scan),
+        &scan.sessions,
+    ));
+    let supported = gate.held.is_none();
     // An unset main TTL varies with billing, so pinning the replay's winner is a change either way.
     let pinnable = current.value.is_none() && current.reason == TTL_BILLING_UNKNOWN;
     let settable = current.value.is_some() || pinnable;
@@ -734,9 +738,7 @@ fn ttl_check(
     let applies = supported && settable && !warmed;
     // Advice names only the install an upgrade reaches, and none while an SDK app on the
     // same file is also too old.
-    let upgrade = upgrade
-        .filter(|_| settable)
-        .and_then(|_| controls.advice(&group.members, requests.iter().copied()));
+    let upgrade = gate.advice.filter(|_| settable);
     let action = match recommended {
         Some(recommended) if applies => {
             if Some(recommended) != current.value {
@@ -1297,7 +1299,7 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
         prices: PriceSource {
             source: catalog.source.clone(),
             fetched_at: catalog.fetched_at.clone(),
-            offline: catalog.offline,
+            bundled: catalog.bundled,
         },
         historical,
         compactions,
@@ -1312,8 +1314,8 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
         advisor: crate::advisor::advisor_use(&scan, catalog, since),
         bash,
         assumptions: [
-            "host-local read-only analysis; network access is only for public prices and doctor's check for a newer token-max release",
-            "measured usage is replayed at present public API rates, the closest public measure of a plan's usage, not historical invoices",
+            "host-local read-only analysis that makes no network request of its own; only --ssh connects, to its destinations",
+            "measured usage is replayed at the public API rates of the catalog the report names, the closest public measure of a plan's usage, not historical invoices",
             "compaction summary proxies are separate from recorded request charges",
             "unlogged or unresumed summary generation is unknown; a missing final boundary does not establish zero cost",
             "Claude prompt suggestions and session recaps, and Codex automatic recaps, are not logged; every other check's recorded baseline omits them and their cache refreshes",

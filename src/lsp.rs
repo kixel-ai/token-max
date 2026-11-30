@@ -282,7 +282,8 @@ fn installs(file: &str) -> Result<IndexMap<String, Install>, Unread> {
     if !regular(file)? {
         return Ok(IndexMap::default());
     }
-    let bytes = fs::read(file).map_err(|_| invalid("it can't be read"))?;
+    let bytes = crate::safe::read_regular_capped(file, crate::safe::MAX_CONFIG_BYTES)
+        .map_err(|_| invalid("it can't be read"))?;
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid("it is not valid JSON"))?;
     let Some(Value::Object(plugins)) = value.get("plugins") else {
@@ -1434,7 +1435,7 @@ mod tests {
         assert_eq!(cards[0].value, "off -> on");
         assert!(!cards[0].quiet);
         // The walk writes the one edit, keeping the rest of the file.
-        let owner = crate::vibes::owner(&cards[..1], None, 100.0);
+        let owner = crate::vibes::owner(&cards[..1], None, 100.0.into());
         let plan = owner
             .plan(&[crate::doctor::Event::Choose {
                 offer: 0,

@@ -17,11 +17,11 @@ use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Fix, Found, Offers, Owner, Selection, Style, Total, Walking, ask,
-    ask_upgrade, confirm, finish, opening, preview, stale, upgrade_line, write, wrote,
+    BillingQuestions, Confirm, Fix, Found, Landed, Offers, Owner, Selection, Style, Total, Walking,
+    ask, confirm, finish, opening, preview, write, wrote,
 };
 use crate::model::{Billing, Location, Millis, Scan, Verdict};
-use crate::prices::{Catalog, PriceOptions, cancel_downloads, load_prices};
+use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
 use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
@@ -31,7 +31,6 @@ use crate::ssh::{self, Reply, Scope};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, Look, WrapOptions, paint, wrap_text};
 use crate::totals::{Counts, Totals};
 use crate::tui::{self, Bridge, DiffPreview, ExitKind, Hero, Tab, VibeRow, WriteResult};
-use crate::upgrade::{self, Check, Install};
 use crate::vibes::{self, Item};
 use crate::wire::{Format, Job, Paid, Request};
 
@@ -68,17 +67,13 @@ Usage: token-max doctor [options]
   --details               Show grouped check evidence, assumptions, uncertainty and sources
   --defaults              Report as a user with no settings files would see it, offering nothing
   --plain                 Plain text without color or decorative Unicode, asking line by line
-  --offline               Use cached public prices and skip the release check, without network access
-  --prices-file FILE      Use a local models.dev catalog instead of fetching prices
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -v, --version           Show the package version
   -h, --help              Show this help
 
-Unless --offline, it first asks GitHub for the latest token-max release. When that is
-newer, a terminal run offers to put it in place of this binary, once it runs here as
-that version, and rerun with the same options; a binary Cargo, Nix or crabx installed
-gets that tool's command instead. Without a terminal, or if the check cannot run, it
-says so on stderr and goes on with this build.
+It prices requests with the models.dev prices bundled in this build, dated in the report, and
+makes no network request of its own: only --ssh connects, to each destination, which may
+download this version's release there.
 
 Prints which settings to change, with the evidence for each. When stdin and stdout are
 both a terminal, it then offers the changes it can make in sections, such as never-used
@@ -109,7 +104,7 @@ checks can use different windows and baselines. Independent savings do not add.
 Examples:
   token-max doctor --since 2026-11-01
   token-max doctor --claude-dir ~/.claude-work --codex-dir ~/.codex --details
-  token-max doctor --offline --plain
+  token-max doctor --plain --prices-file api.json
   token-max doctor --ssh devbox --ssh user@laptop
 
 Dollars are public API prices, not an invoice: the closest public measure of what a request
@@ -117,7 +112,8 @@ uses of a Claude or ChatGPT plan's limits, and what Claude's usage credits bill 
 line notes where a provider documents that a plan counts something differently, such as fast
 mode. Which plan a profile is signed in to is never read; on a terminal, doctor asks how
 each Claude profile pays, to price its main-agent cache TTL against the one default that
-applies. Never retains or prints prompt, reply or component text. Color is automatic on
+applies. Never retains or prints prompt or reply text; of a tool or skill it keeps only the
+first sentence of the description it ships, which is configuration. Color is automatic on
 terminals; NO_COLOR disables it. Progress goes to stderr only on interactive terminals,
 never with redirected output.
 SIGINT/SIGTERM cancel with exit 2 and no success report; settings are written only after
@@ -144,9 +140,7 @@ Usage: token-max vibes [options]
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also read an SSH destination, putting this build there first if needed (repeatable)
   --plain                 Plain text without color or decorative Unicode, asking line by line
-  --offline               Use cached public prices without network access
-  --prices-file FILE      Use a local models.dev catalog without network access
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -h, --help              Show this help
 
 Prints one card for each piece of advice token-max doctor leaves out because no transcript
@@ -181,9 +175,7 @@ Usage: token-max sessions [options]
   --antigravity-dir DIR   Select an Antigravity directory, such as ~/.gemini/antigravity-cli (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also export an SSH destination's sessions, putting this build there first if needed (repeatable)
-  --offline               Use cached public prices without network access
-  --prices-file FILE      Use a local models.dev catalog without network access
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -h, --help              Show this help
 
 Prints one JSON object per line for each Claude Code, Codex, OpenCode or Antigravity session with a
@@ -225,9 +217,7 @@ Usage: token-max audit [options]
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also audit an SSH destination, putting this build there first if needed (repeatable)
-  --offline               Use cached public prices without network access
-  --prices-file FILE      Use a local models.dev catalog without network access
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -h, --help              Show this help
 
 Prints one JSON object of where Claude Code and Codex sessions spent tokens they need not
@@ -925,7 +915,7 @@ fn piggy_progress(
         "{}{}  {}",
         s(BOLD, "token-"),
         s(&brand, "max"),
-        s(DIM, crate::upgrade::VERSION)
+        s(DIM, crate::build_info::VERSION)
     );
 
     // Row 3: Active phase with braille spinner
@@ -1062,7 +1052,6 @@ struct Values {
     repo: Option<String>,
     limit: Option<String>,
     all: bool,
-    offline: bool,
     plain: bool,
     details: bool,
     defaults: bool,
@@ -1079,7 +1068,6 @@ struct Values {
     /// Run as an SSH audit destination; the coordinator passes this, not people.
     ssh_scan: bool,
     prices_file: Option<String>,
-    price_cache: Option<String>,
 }
 
 impl Values {
@@ -1097,7 +1085,6 @@ impl Values {
             "t3-dir" => self.t3_dirs.push(value),
             "ssh" => self.ssh.push(value),
             "prices-file" => self.prices_file = Some(value),
-            "price-cache" => self.price_cache = Some(value),
             _ => return None,
         }
         Some(())
@@ -1106,7 +1093,6 @@ impl Values {
     fn flag(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
             "all" => &mut self.all,
-            "offline" => &mut self.offline,
             "plain" => &mut self.plain,
             "details" => &mut self.details,
             "defaults" => &mut self.defaults,
@@ -1133,7 +1119,6 @@ impl Values {
                 | "t3-dir"
                 | "ssh"
                 | "prices-file"
-                | "price-cache"
         )
     }
 }
@@ -1484,7 +1469,7 @@ enum Side {
     Here {
         owner: Owner,
         /// Its spend every 30 days.
-        monthly: f64,
+        monthly: crate::totals::Rate,
         /// The report lines whose changes the walk wrote, which can move what `vibes` advises.
         written: Vec<Origin>,
     },
@@ -1624,9 +1609,7 @@ pub(crate) fn render(scan: Scan, options: Render<'_>) -> Result<Rendered, ScanEr
 /// Whether options that only the coordinator decides were given to a destination, which scans
 /// with its own discovery while only the window crosses SSH.
 fn chosen_here(values: &Values) -> bool {
-    values.offline
-        || values.prices_file.is_some()
-        || values.price_cache.is_some()
+    values.prices_file.is_some()
         || !values.claude_dirs.is_empty()
         || !values.codex_dirs.is_empty()
         || !values.opencode_dirs.is_empty()
@@ -1643,36 +1626,12 @@ fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
     }
 }
 
-/// Where public prices come from.
-fn price_options(
-    prices_file: Option<String>,
-    price_cache: Option<String>,
-    offline: bool,
-) -> Result<PriceOptions, ScanError> {
-    let cache = match price_cache.filter(|cache| !cache.is_empty()) {
-        Some(cache) => PathBuf::from(cache),
-        None => {
-            // The XDG spec ignores an empty or relative base, which would put the cache under
-            // whatever directory the command ran in.
-            let base = env("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .filter(|base| base.is_absolute());
-            let base = match base {
-                Some(base) => base,
-                None => std::env::home_dir()
-                    .ok_or_else(|| ScanError::new("cannot discover home directory"))?
-                    .join(".cache"),
-            };
-            base.join("token-max").join("models.json")
-        }
-    };
-    Ok(PriceOptions {
-        file: prices_file
-            .filter(|file| !file.is_empty())
-            .map(PathBuf::from),
-        cache,
-        offline,
-    })
+/// The catalog `--prices-file` names, or None for the prices this build bundles; an empty value
+/// is absent.
+fn price_file(prices_file: Option<String>) -> Option<PathBuf> {
+    prices_file
+        .filter(|file| !file.is_empty())
+        .map(PathBuf::from)
 }
 
 /// `token-max sessions`: price each session on the selected hosts.
@@ -1704,7 +1663,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         defaults: false,
         discovery,
         destinations,
-        prices: price_options(values.prices_file, values.price_cache, values.offline)?,
+        prices: price_file(values.prices_file),
         job: Job::Sessions,
         home: None,
         progress: None,
@@ -1877,7 +1836,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         defaults: false,
         discovery,
         destinations,
-        prices: price_options(values.prices_file, values.price_cache, values.offline)?,
+        prices: price_file(values.prices_file),
         job: Job::Audit {
             filter: filter.clone(),
             limit,
@@ -1985,7 +1944,7 @@ fn run(args: &[String]) -> Result<(Output, u8), ScanError> {
         return Ok((Output::Text(help(HELP)), 0));
     }
     if values.version {
-        return Ok((Output::Text(format!("{}\n", crate::upgrade::VERSION)), 0));
+        return Ok((Output::Text(format!("{}\n", crate::build_info::VERSION)), 0));
     }
     Err(invalid())
 }
@@ -2019,7 +1978,8 @@ struct Gather {
     /// This host's discovery.
     discovery: DiscoveryOptions,
     destinations: Vec<String>,
-    prices: PriceOptions,
+    /// The `--prices-file` catalog, or None for the prices this build bundles.
+    prices: Option<PathBuf>,
     /// What every host makes of its scan; a report's host label is set per host.
     job: Job,
     /// This host's home directory, which its report shows as `~`.
@@ -2164,7 +2124,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         // The progress line's counts price what the local scan has read once prices load.
         let counting = progress.map(|_| reading.clone());
         thread::spawn(move || {
-            let catalog = panic::catch_unwind(|| load_prices(&prices))
+            let catalog = panic::catch_unwind(|| load_prices(prices.as_deref()))
                 .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
             if let (Some(reading), Ok(catalog)) = (&counting, &catalog) {
                 let _ = reading.catalog.set(catalog.clone());
@@ -2215,7 +2175,6 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         });
     }
     let stop = |error: ScanError| {
-        cancel_downloads();
         ssh::cancel();
         error
     };
@@ -2391,10 +2350,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         Ok(())
     })();
     drop(meter);
-    gathered.inspect_err(|_| {
-        cancel_downloads();
-        ssh::cancel();
-    })?;
+    gathered.inspect_err(|_| ssh::cancel())?;
     Ok(hosts
         .into_iter()
         .zip(replies)
@@ -2432,7 +2388,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         return Ok((Output::Text(help(text)), 0));
     }
     if values.version {
-        return Ok((Output::Text(format!("{}\n", crate::upgrade::VERSION)), 0));
+        return Ok((Output::Text(format!("{}\n", crate::build_info::VERSION)), 0));
     }
     let since = window(&values)?;
     let max_cost_per_use_usd = match values.max_cost_per_use.as_deref() {
@@ -2488,28 +2444,11 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     };
     let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
     let style = format.style(home.clone());
-    upgrade::tidy();
-    // `doctor` alone asks for the latest release, unless offline, alongside discovery on a
-    // terminal and alongside the whole scan otherwise.
-    let mut check = (!values.offline && command == Command::Doctor).then(|| {
-        thread::spawn(|| {
-            let releases = upgrade::releases();
-            let check = upgrade::check(&releases);
-            (releases, check)
-        })
-    });
-    // On a terminal, offer a newer release before anything else, then open with what the run
-    // is about to read, then ask how each host's Claude profiles on the Anthropic API pay,
-    // which picks each one's main TTL default and the advice that follows from it; without a
-    // terminal the report names both defaults.
+    // On a terminal, open with what the run is about to read, then ask how each host's Claude
+    // profiles on the Anthropic API pay, which picks each one's main TTL default and the
+    // advice that follows from it; without a terminal the report names both defaults.
     let ask = if terminal {
         let found = discover(&discovery)?;
-        // A run reporting as a default user would changes nothing, so it only says how.
-        if let Some((releases, check)) = check.take().map(joined)
-            && let Some(code) = offer_upgrade(&releases, check, !values.defaults, &style)?
-        {
-            return Ok((Output::Written, code));
-        }
         let failed = |_| ScanError::new("cannot use the terminal; no report produced");
         let opening = opening(&Found::list(&found), &destinations, &style);
         io::stdout()
@@ -2528,7 +2467,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         defaults: values.defaults,
         discovery,
         destinations,
-        prices: price_options(values.prices_file, values.price_cache, values.offline)?,
+        prices: price_file(values.prices_file),
         job: Job::Report {
             max_cost_per_use_usd,
             format,
@@ -2540,10 +2479,6 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             .then_some(Look { color, unicode }),
         ask,
     })?;
-    // Without a terminal the check ran alongside the scan, and the news goes to stderr.
-    if let Some((_, check)) = check.take().map(joined) {
-        warn_upgrade(check);
-    }
     let sections = replies.len();
     let mut code = 0;
     let mut hosts = vec![];
@@ -2571,7 +2506,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                     fixes,
                     turned_off,
                 } = *rendered;
-                let monthly = printed.totals.monthly;
+                let monthly = printed.totals.rate();
                 let side = walk.then(|| {
                     let (fixes, turned_off) = if advice {
                         (vibes::fixes(&printed.vibes), vec![])
@@ -2731,12 +2666,12 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             if let Some(sum) = &sum {
                 h.requests = sum.requests;
                 h.sessions = sum.sessions;
-                h.monthly_spend = sum.monthly;
+                h.monthly_spend = sum.rate();
                 h.spend_text = sum.spend.text();
                 h.credit = sum
                     .credit
                     .as_ref()
-                    .and_then(|c| c.short_text(sum.monthly));
+                    .and_then(|c| c.short_text(sum.rate()));
             }
             h
         });
@@ -2783,182 +2718,6 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     Ok((Output::Text(format!("{text}{hint}")), code))
 }
 
-/// The release check's result once its thread finishes, with the releases it asked.
-fn joined(handle: thread::JoinHandle<(String, Check)>) -> (String, Check) {
-    handle.join().unwrap_or_else(|_| {
-        let failed = Check::Failed("the check failed".into());
-        (upgrade::releases(), failed)
-    })
-}
-
-/// Say on a terminal what the release check found, offering to upgrade and rerun when `offer`
-/// and a newer release can replace this binary. Returns the rerun's exit code once it has run
-/// in this process's place, and fails when it cannot start; otherwise this run goes on with
-/// this build.
-fn offer_upgrade(
-    releases: &str,
-    check: Check,
-    offer: bool,
-    style: &Style,
-) -> Result<Option<u8>, ScanError> {
-    let failed = |_| ScanError::new("cannot use the terminal; no report produced");
-    let mut stdout = io::stdout().lock();
-    // A leading line break is a blank line before the text, which styling would escape.
-    let say = |stdout: &mut io::StdoutLock, text: &str, note: bool| {
-        let (gap, text) = text
-            .strip_prefix('\n')
-            .map_or(("", text), |text| ("\n", text));
-        let line = format!("{gap}{}", upgrade_line(text, note, style));
-        stdout
-            .write_all(line.as_bytes())
-            .and_then(|()| stdout.flush())
-            .map_err(failed)
-    };
-    let latest = match check {
-        Check::Current => return Ok(None),
-        // A failed check is a diagnostic, so it goes to stderr as it does without a terminal.
-        failed @ Check::Failed(_) => {
-            warn_upgrade(failed);
-            return Ok(None);
-        }
-        Check::Newer(latest) => latest,
-    };
-    let (exe, target) = match upgrade::install() {
-        Install::Replace { .. } if !offer => {
-            let how = "Run token-max doctor without --defaults to upgrade.";
-            let text = format!("\ntoken-max {} {how}", stale(&latest));
-            say(&mut stdout, &text, false)?;
-            return Ok(None);
-        }
-        // Only a run about to ask probes the directory, since probing writes beside the binary.
-        Install::Replace { exe, target } => match upgrade::writable(&exe) {
-            Ok(()) => (exe, target),
-            Err(why) => {
-                let text = format!("\ntoken-max {} {}", stale(&latest), reinstall(&why));
-                say(&mut stdout, &text, false)?;
-                return Ok(None);
-            }
-        },
-        Install::Manager(advice) => {
-            let text = format!("\ntoken-max {} {advice}", stale(&latest));
-            say(&mut stdout, &text, false)?;
-            return Ok(None);
-        }
-        Install::Reinstall(why) => {
-            let text = format!("\ntoken-max {} {}", stale(&latest), reinstall(&why));
-            say(&mut stdout, &text, false)?;
-            return Ok(None);
-        }
-    };
-    enter(Phase::Asking);
-    let yes = ask_upgrade(&latest, style, &mut unbuffered_stdin()?, &mut stdout).map_err(failed)?;
-    enter(Phase::Running);
-    if !yes {
-        return Ok(None);
-    }
-    say(&mut stdout, &format!("Downloading {latest}..."), true)?;
-    let installed = upgrade::stage(releases, &latest, &exe, target).and_then(|staged| {
-        // Windows' swap is two renames, which a cancellation must not split.
-        enter(Phase::Writing);
-        let installed = staged.install();
-        enter(Phase::Running);
-        installed
-    });
-    if let Err(why) = installed {
-        let version = upgrade::VERSION;
-        let text = format!("Could not upgrade: {why}. Continuing with v{version}.");
-        say(&mut stdout, &text, false)?;
-        return Ok(None);
-    }
-    // A Ctrl-C during the swap waited for it to finish, so the upgrade stands but nothing reruns.
-    if ssh::cancelled() {
-        return Err(ScanError::new(format!(
-            "cancelled after upgrading to {latest}; no report produced"
-        )));
-    }
-    say(
-        &mut stdout,
-        &format!("Upgraded to {latest}; rerunning."),
-        false,
-    )?;
-    // This build's binary is gone, and an SSH audit copies the binary at its path, so a rerun
-    // that cannot start ends the run rather than go on with this build.
-    rerun(&exe).map(Some).map_err(|error| {
-        ScanError::new(format!(
-            "could not rerun {latest}: {error}; it is installed, so run token-max doctor again"
-        ))
-    })
-}
-
-/// Stdin read a byte at a time, so the answer takes no more than its own line: the rerun
-/// reads the same input, and anything typed ahead is its.
-fn unbuffered_stdin() -> Result<io::BufReader<std::fs::File>, ScanError> {
-    let failed = |_| ScanError::new("cannot use the terminal; no report produced");
-    #[cfg(unix)]
-    let owned = std::os::fd::AsFd::as_fd(&io::stdin())
-        .try_clone_to_owned()
-        .map_err(failed)?;
-    #[cfg(windows)]
-    let owned = std::os::windows::io::AsHandle::as_handle(&io::stdin())
-        .try_clone_to_owned()
-        .map_err(failed)?;
-    Ok(io::BufReader::with_capacity(1, std::fs::File::from(owned)))
-}
-
-/// Run the upgraded binary at `exe` with this run's arguments, in this process's place.
-#[cfg(unix)]
-fn rerun(exe: &std::path::Path) -> io::Result<u8> {
-    use std::os::unix::process::CommandExt;
-    Err(std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .exec())
-}
-
-/// Run the upgraded binary at `exe` with this run's arguments, and wait for its exit code:
-/// Windows cannot replace a running process's program.
-#[cfg(windows)]
-fn rerun(exe: &std::path::Path) -> io::Result<u8> {
-    // The rerun owns the console and cancels itself on Ctrl-C, so this process only waits.
-    enter(Phase::Writing);
-    let status = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .status();
-    enter(Phase::Running);
-    Ok(status?
-        .code()
-        .map_or(2, |code| u8::try_from(code).unwrap_or(2)))
-}
-
-/// How to upgrade a binary this run cannot replace, for the reason `why`, and no package
-/// manager owns.
-fn reinstall(why: &str) -> String {
-    let mut why = why.to_string();
-    if let Some(first) = why.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    format!(
-        "{why}, so install it again as {} describes.",
-        upgrade::INSTALL
-    )
-}
-
-/// Say on stderr what the release check found when there is no terminal to offer an upgrade on.
-fn warn_upgrade(check: Check) {
-    let line = match check {
-        Check::Current => return,
-        Check::Failed(why) => format!("could not check for a newer release: {why}"),
-        Check::Newer(latest) => {
-            let how = match upgrade::install() {
-                Install::Replace { .. } => "Run token-max doctor on a terminal to upgrade.".into(),
-                Install::Manager(advice) => advice.into(),
-                Install::Reinstall(why) => reinstall(&why),
-            };
-            format!("{} {how}", stale(&latest))
-        }
-    };
-    eprintln!("token-max: {}", crate::safe::terminal_text(&line));
-}
-
 /// Walk through every host's changes, as the checklist or line by line; the line-by-line walk
 /// prints each host's report with the accepted ones first. Write them once the person confirms. After `doctor`'s walk, offer `vibes`' advice
 /// from the same scan and walk through it the same way.
@@ -2994,26 +2753,15 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             let settling = Settle {
                 listing: listing.as_deref(),
                 style: &style,
+                left: Some(ReportOptions {
+                    width: style.width,
+                    color: style.color,
+                    unicode: style.unicode,
+                    details,
+                    host: None,
+                }),
             };
             settle(&mut hosts, &selections, &settling, &mut stdin, &mut stdout)?;
-            // Every edit not written, declined at its card or at the confirm, so it can still
-            // be made by hand.
-            let options = ReportOptions {
-                width: style.width,
-                color: style.color,
-                unicode: style.unicode,
-                details,
-                host: None,
-            };
-            let unwritten: String = hosts
-                .iter()
-                .zip(&selections)
-                .map(|(h, s)| {
-                    let left = s.unwritten(h.offers(), h.wrote, &h.style);
-                    crate::report::closing(&left, "NOT WRITTEN", options)
-                })
-                .collect();
-            write!(stdout, "{unwritten}").map_err(|_| unusable(hosts.iter().any(|h| h.wrote)))?;
             let wrote = hosts.iter().any(|h| h.wrote);
             let pending = vibes_after(&mut hosts)?;
             if pending == 0 {
@@ -3048,6 +2796,7 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             let settling = Settle {
                 listing: None,
                 style: &style,
+                left: None,
             };
             settle(&mut hosts, &selections, &settling, &mut stdin, &mut stdout)?;
         }
@@ -3267,20 +3016,22 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     (Side::There { remote, .. }, None) => remote.write(),
                     _ => unreachable!("a plan for each local host"),
                 };
-                match result {
+                // A failed write's files written before it stand, so they print too.
+                let files = match result {
                     Ok(files) => {
                         host.wrote = true;
-                        files_written += files.len();
-                        let formatted = wrote(&files, &host.style);
-                        for line in formatted.lines() {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                lines.push(trimmed.to_string());
-                            }
-                        }
+                        files
                     }
                     Err(failed) => {
-                        error = Some(failed);
+                        error = Some(failed.error);
+                        failed.written
+                    }
+                };
+                files_written += files.len();
+                for line in wrote(&files, &host.style).lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        lines.push(trimmed.to_string());
                     }
                 }
             }
@@ -3527,11 +3278,14 @@ fn unusable(wrote: bool) -> ScanError {
 struct Settle<'a> {
     listing: Option<&'a Listing>,
     style: &'a Style,
+    /// How the edits left to make print after the write, for `doctor`'s walk.
+    left: Option<ReportOptions<'a>>,
 }
 
 /// Print the report with the walk's `selections` marked on it, show what the accepted changes
 /// would write, and write them once the person confirms: this host's first, then each
-/// destination's there, stopping at the first host that fails.
+/// destination's there, stopping at the first host that fails. Whatever the write came to,
+/// say what it wrote and, for `doctor`'s walk, what it left to make.
 fn settle(
     hosts: &mut [WalkHost],
     selections: &[Selection],
@@ -3595,12 +3349,16 @@ fn settle(
     let yes = confirm(&request, style, stdin, stdout).map_err(failed)?;
     enter(Phase::Writing);
     let mut written = vec![];
+    let mut landed = vec![];
     let mut error = None;
     // Hosts left unwritten after one fails.
     let mut skipped = vec![];
-    for ((host, plan), summary) in hosts.iter_mut().zip(plans).zip(&summaries) {
+    for (((host, plan), summary), selection) in
+        hosts.iter_mut().zip(plans).zip(&summaries).zip(selections)
+    {
         if !yes || !summary.accepted() {
             written.push(vec![]);
+            landed.push(Landed::default());
             continue;
         }
         // Ctrl-C while writing lets the write under way finish and starts no other.
@@ -3610,6 +3368,7 @@ fn settle(
         if error.is_some() {
             skipped.push(host.label.clone().unwrap_or_else(|| "this host".into()));
             written.push(vec![]);
+            landed.push(Landed::default());
             continue;
         }
         let result = match (&mut host.side, plan) {
@@ -3623,10 +3382,26 @@ fn settle(
             Ok(files) => {
                 host.wrote = true;
                 written.push(files);
+                landed.push(Landed {
+                    written: selection.targets(),
+                    unknown: vec![],
+                });
             }
             Err(failed) => {
-                written.push(vec![]);
-                error = Some(failed);
+                written.push(failed.written);
+                // A write cut short, such as a destination's whose reply was lost, may have
+                // made any change it was asked to.
+                landed.push(match failed.targets {
+                    Some(targets) => Landed {
+                        written: targets,
+                        unknown: vec![],
+                    },
+                    None => Landed {
+                        written: vec![],
+                        unknown: selection.targets(),
+                    },
+                });
+                error = Some(failed.error);
             }
         }
     }
@@ -3637,8 +3412,8 @@ fn settle(
         .map(|((summary, written), (_, style))| (summary, written.as_slice(), *style))
         .collect();
     // After a failure, only what was written for certain: the failed host may have written
-    // some of its files, which its error names, so nothing may read as nothing written.
-    let closing = if error.is_some() {
+    // some of its files, so nothing may read as nothing written.
+    let mut closing = if error.is_some() {
         let lines: String = done.iter().map(|(_, w, style)| wrote(w, style)).collect();
         if lines.is_empty() {
             lines
@@ -3648,16 +3423,30 @@ fn settle(
     } else {
         finish(&done, style)
     };
-    // The settings are written, so a failure to say so must not read as nothing changed.
-    let _ = stdout.write_all(closing.as_bytes());
-    let _ = stdout.flush();
+    // Every edit not written, declined at its card or at the confirm or left by a failed
+    // write, so it can still be made by hand, and every one a failed write may have made,
+    // listed first so a host's steps by hand close its sections.
+    if let Some(options) = settling.left {
+        for ((host, selection), landed) in hosts.iter().zip(selections).zip(&landed) {
+            let unknown = selection.unconfirmed(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
+            let left = selection.unwritten(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&left, "NOT WRITTEN", options);
+        }
+    }
+    // The settings are written, so a failure to say so must not read as nothing changed;
+    // only `doctor`'s edits left to make, which the person may still need, fail the run.
+    let said = stdout
+        .write_all(closing.as_bytes())
+        .and_then(|()| stdout.flush())
+        .or_else(|e| settling.left.map_or(Ok(()), |_| Err(e)));
     match error {
         Some(mut error) if !skipped.is_empty() => {
             error.message += &format!("; nothing was written on {}", skipped.join(", "));
             Err(error)
         }
         Some(error) => Err(error),
-        None => Ok(()),
+        None => said.map_err(|_| unusable(hosts.iter().any(|h| h.wrote))),
     }
 }
 
@@ -3689,10 +3478,9 @@ pub fn main() -> ExitCode {
             Phase::Running => "cancelled; no report produced",
         };
         // The analysis may be blocked in I/O, so exit now, holding the lock so nothing else
-        // is written, after deleting any partial price download it would have cleaned up.
+        // is written.
         // Always leave the terminal out of raw mode with cursor visible if TUI was active.
         tui::restore_if_active();
-        cancel_downloads();
         ssh::cancel();
         diagnose(json, &ScanError::new(message));
         std::process::exit(2);
@@ -3786,6 +3574,96 @@ mod tests {
         assert_eq!(error.message, "devbox: gone");
         // What arrived before the failure is kept.
         assert!(asking.profiles[2].is_some());
+    }
+
+    #[test]
+    fn a_write_that_fails_part_way_still_says_what_it_wrote_and_left() {
+        use crate::doctor::{Edit, Event, How, Op, Patch};
+        let w = crate::test_support::Workspace::new();
+        let settings = w.claude.join("settings.json");
+        let config = w.codex.join("config.toml");
+        std::fs::write(&settings, "{}\n").unwrap();
+        std::fs::write(&config, "a = 1\n").unwrap();
+        let set = |file: &std::path::Path, harness, name: &str| crate::vibes::Item {
+            name: name.into(),
+            value: "none -> 1".into(),
+            what: String::new(),
+            text: String::new(),
+            sources: vec![],
+            how: Some(How::Edit(Patch {
+                file: file.to_string_lossy().into_owned(),
+                harness,
+                edits: vec![Edit {
+                    path: vec![name.into()],
+                    value: 1.into(),
+                    op: Op::Set,
+                }],
+            })),
+            quiet: false,
+            after: vec![],
+            defers: None,
+        };
+        let items = [
+            set(&settings, crate::model::Harness::Claude, "first"),
+            set(&config, crate::model::Harness::Codex, "second"),
+        ];
+        let style = Style {
+            color: false,
+            unicode: false,
+            width: None,
+            home: Some(w.home.to_string_lossy().into_owned()),
+            host: None,
+        };
+        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0.into());
+        let mut selection = Selection::default();
+        for offer in 0..2 {
+            let yes = Event::Choose { offer, yes: true };
+            selection.apply(owner.offers(), yes).unwrap();
+        }
+        let mut hosts = [WalkHost {
+            label: None,
+            side: Side::Here {
+                owner,
+                monthly: 100.0.into(),
+                written: vec![],
+            },
+            style: style.clone(),
+            items: vec![],
+            wrote: false,
+        }];
+        // Something already sits where the second file's new text is staged.
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
+        std::fs::write(&blocker, "theirs").unwrap();
+        let settling = Settle {
+            listing: None,
+            style: &style,
+            left: Some(ReportOptions::default()),
+        };
+        let mut printed = vec![];
+        let error = settle(
+            &mut hosts,
+            &[selection],
+            &settling,
+            &mut "y\n".as_bytes(),
+            &mut printed,
+        )
+        .unwrap_err();
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(error.message.starts_with("cannot write "), "{error:?}");
+        let sep = std::path::MAIN_SEPARATOR;
+        let shown = |dir: &str, file: &str| format!("~{sep}{dir}{sep}{file}");
+        // The first file is written and says so; the second's edit is left to make.
+        let tail = &printed[printed.find("\n  Wrote").expect(&printed)..];
+        assert_eq!(
+            tail,
+            format!(
+                "\n  Wrote 1 edit to {}. Backed up the old file to {}.\n\n  NOT WRITTEN  {}\n    second = 1\n",
+                shown(".claude", "settings.json"),
+                shown(".claude", "settings.json.token-max.bak"),
+                shown(".codex", "config.toml"),
+            ),
+        );
     }
 
     #[test]

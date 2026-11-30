@@ -1,10 +1,10 @@
-# [M] Release 0.1.0 and deploy max.kixel.me
+# [M] Release 0.1.0
 
 ## Goal
 
-`token-max` 0.1.0 is on crates.io and is the latest GitHub Release, and
-max.kixel.me serves the page from `main` whose demo matches that binary, so
-the maintainer can promote the site.
+`token-max` 0.1.0 is on crates.io and is the latest GitHub Release, and an
+unpinned crabx runs it. [Release 0.1.1](/quest/m1/release-0.1.1.md) deploys
+max.kixel.me.
 
 ## Plan
 
@@ -30,23 +30,22 @@ crates.io at 2026-11-29T23:35:14Z (the sparse index's `pubtime`) and made the
 archives, the latest. max.kixel.me serves `site/` from 7f2a822 with `run.sh`, `run.ps1` and
 `_redirects` pinned to `v0.0.1`, deployed just before the publish and never committed.
 
-What remains, once an unpinned crabx takes 0.1.0 (it runs only a release whose `pubtime` is at
-least 24 hours old, and refuses 0.0.1, so main's `/install.sh` fails until then):
+Decided 2026-11-30 (maintainer, /quest-run): ✅ deploy max.kixel.me only with 0.1.1
+(rejected: deploy main's page for 0.1.0 once crabx takes it). The announcement uses
+[Release 0.1.1](/quest/m1/release-0.1.1.md), whose last step deploys the page and runs the
+clean-home install checks, so this quest no longer does either.
 
-1. Deploy main's `site/` with `nix shell nixpkgs#wrangler -c wrangler deploy` from `site/`
-   (`docs/releasing.md`'s max.kixel.me section), with Kixel's `cloudflare-admin-token` from
-   Bitwarden Secrets Manager as `CLOUDFLARE_API_TOKEN`, which reaches the account
-   `site/wrangler.jsonc` names. Check that `curl -sSf https://max.kixel.me/run.sh` no longer
-   holds `tag=v0.0.1` and that `/install.sh` answers 200 with `site/public/install.sh` (the
-   wrapper that runs crabx's installer for `token-max`) rather than a redirect.
-2. Check that `curl -LsSf https://max.kixel.me/install.sh | sh` installs crabx and token-max from
-   a clean home with no Rust tools or other `token-max` on `PATH` (a fresh container, or
-   `HOME=$(mktemp -d)` with a bare `PATH`), and that the installed binary, run by its path in that
-   home, prints `0.1.0` for `--version`; and `install.ps1` the same way on Windows (a temporary
-   `on: push` workflow on a throwaway branch, deleted after, is fine).
-3. Open a kixel-ai/quest PR dropping "the release's checksums" from `SETUP.md`, since the run
-   scripts no longer check any. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here
-   (rejected: a separate quest in kixel-ai/quest; drop).
+What remains:
+
+1. Once an unpinned crabx takes 0.1.0 (the `## Waiting` item), which the
+   [crabx tabs](/quest/m1/crabx.md) need, delete that item.
+2. After step 1, open a kixel-ai/quest PR replacing `SETUP.md`'s `run.sh`/`run.ps1` lines
+   (and their "the release's checksums" claim) with `npx @kixel/crabx token-max doctor`,
+   checked from a clean home first. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here
+   (rejected: a separate quest in kixel-ai/quest; drop). Decided 2026-11-30 (maintainer,
+   /quest-run): ✅ switch to crabx (rejected: drop only the checksums phrase), since the
+   [crabx tabs](/quest/m1/crabx.md) retire the run scripts into stubs that exit non-zero, which
+   would break SETUP.md's command for every agent.
 
 The rest passed on 2026-11-29: `gh attestation verify --signer-workflow
 kixel-ai/crabx/.github/workflows/crabx.yml` on all eight archives; `npx @kixel/crabx
@@ -74,7 +73,7 @@ main.
 
 ## Waiting
 
-- kixel-ai/crabx: an unpinned crabx runs 0.1.0 only from 2026-11-30T23:35:14Z (15:35 PST), 24 hours after its crates.io `pubtime`; deploy main's `site/` and run the checks above only after it. Verify with `d=$(mktemp -d); HOME=$d XDG_CACHE_HOME=$d/.cache npm_config_cache=$d/.npm npx -y @kixel/crabx token-max --version`, which must print `0.1.0` (before then it takes 0.0.1 and refuses it: `attestation from branch "refs/heads/main" is not signed by the crabx pipeline`), then delete this item.
+- kixel-ai/crabx: an unpinned crabx runs 0.1.0 only from 2026-11-30T23:35:14Z (15:35 PST), 24 hours after its crates.io `pubtime`. Verify with `d=$(mktemp -d); HOME=$d XDG_CACHE_HOME=$d/.cache npm_config_cache=$d/.npm npx -y @kixel/crabx token-max --version`, which must print `0.1.0` (before then it takes 0.0.1 and refuses it: `attestation from branch "refs/heads/main" is not signed by the crabx pipeline`), then delete this item.
 
 ## Scheduled
 

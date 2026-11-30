@@ -35,7 +35,3 @@ Implementation details:
     `docs/reference.md` and `docs/semantics.md`.
   - Refresh stale "Claude Code and Codex" copy in `Cargo.toml:6` and
     `docs/reference.md:1790`.
-
-## Required
-
-- [Zero-network binary](/quest/m1/zero-network.md) - edits `src/cli.rs` flags and docs

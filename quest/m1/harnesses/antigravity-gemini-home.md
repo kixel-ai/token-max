@@ -21,3 +21,5 @@ variable.
   where T3's instances need it.
 - Never run `agy` against the real `~/.gemini`: even a read-only `-p "/model"`
   writes its log and state there. Use a scratch `HOME`.
+- Maintainer decision (2026-11-30, [PR #343](https://github.com/kixel-ai/token-max/pull/343)): ✅ keep this follow-up (rejected:
+  drop it).

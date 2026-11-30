@@ -20,6 +20,9 @@ unknown once `orchestrator` is set.
 - `antigravity::effort` in `src/antigravity.rs` names `orchestrator` today and
   leaves the line unknown when it is set; read the roles there, and keep the
   line's recorded pairs, which already show both roles' requests.
+- Maintainer decision (2026-11-30, [PR #343](https://github.com/kixel-ai/token-max/pull/343)): ✅ keep this follow-up (rejected:
+  drop it); the PR lands with the line unknown while `orchestrator` is set
+  (rejected: hold it until the keys are captured).
 
 ## Waiting
 

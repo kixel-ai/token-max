@@ -1075,12 +1075,7 @@ impl<'r, 'x> Runner<'r, 'x> {
                         linked,
                     } => {
                         let billed: Vec<&BillingPart> = linked
-                            .map(|l| {
-                                l.parts
-                                    .iter()
-                                    .filter(|p| p.kind == PartKind::Compaction)
-                                    .collect()
-                            })
+                            .map(|l| l.parts.iter().filter(|p| p.kind.is_compaction()).collect())
                             .unwrap_or_default();
                         let summary_request = summary
                             .and_then(|s| s.request.as_deref())
@@ -1200,7 +1195,7 @@ impl<'r, 'x> Runner<'r, 'x> {
                         let summary = self.summaries.requests.contains(&*r.id);
                         for state in &mut states {
                             for p in &r.parts {
-                                if p.kind == PartKind::Compaction && summary {
+                                if p.kind.is_compaction() && summary {
                                     continue;
                                 }
                                 if r.agent == Agent::Subagent || p.kind == PartKind::Advisor {
@@ -1225,7 +1220,7 @@ impl<'r, 'x> Runner<'r, 'x> {
                                 let next = if invalid {
                                     None
                                 } else if messages == 1 {
-                                    let ttl = if p.kind == PartKind::Compaction {
+                                    let ttl = if p.kind.is_compaction() {
                                         ttls.subagent
                                     } else {
                                         ttls.main
@@ -1398,7 +1393,7 @@ impl<'a> Profiled<'a> {
                                     cost,
                                 }),
                                 Charges::Stretches(stretches) => {
-                                    if item.p.kind == PartKind::Compaction {
+                                    if item.p.kind.is_compaction() {
                                         stretches.push(Stretch {
                                             others: std::mem::take(&mut others).cost(),
                                             compaction: Some((item.request.id.clone(), cost)),
@@ -3080,15 +3075,11 @@ fn t3_replay(
                     let idle_run = r.t3.as_ref().is_some_and(|t| t.idle_mode.is_some())
                         && !kept.requests.contains(&*r.id);
                     for (part, p) in r.parts.iter().enumerate() {
-                        if idle_run
-                            || (idle_requests.contains(&*r.id) && p.kind == PartKind::Compaction)
-                        {
+                        if idle_run || (idle_requests.contains(&*r.id) && p.kind.is_compaction()) {
                             continue;
                         }
                         let selected = options.since.is_none_or(|s| r.time >= s);
-                        if p.kind == PartKind::Compaction
-                            || (r.agent == Agent::Main && is_message(p))
-                        {
+                        if p.kind.is_compaction() || (r.agent == Agent::Main && is_message(p)) {
                             let altered = if offset == 0 && !changed {
                                 Some(p.clone())
                             } else {
@@ -3102,7 +3093,7 @@ fn t3_replay(
                                     .input
                                     .and_then(|n| n.checked_add(offset))
                                     .filter(|n| *n >= 0);
-                                let part_ttl = if p.kind == PartKind::Compaction {
+                                let part_ttl = if p.kind.is_compaction() {
                                     ttls.subagent
                                 } else {
                                     ttl

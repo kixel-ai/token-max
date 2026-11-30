@@ -430,6 +430,19 @@ pub enum PartKind {
     Compaction,
     Advisor,
     Unknown,
+    UnknownCompaction,
+}
+
+impl PartKind {
+    /// Whether this part belongs to a compaction summary, regardless of billing semantics.
+    pub fn is_compaction(self) -> bool {
+        matches!(self, Self::Compaction | Self::UnknownCompaction)
+    }
+
+    /// Whether this iteration has unsupported billing semantics.
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::UnknownCompaction)
+    }
 }
 
 /// One non-overlapping billed sampling iteration.
@@ -498,6 +511,19 @@ pub struct Request {
     /// Shared with every request the same T3 provider turn ran.
     pub t3: Option<std::sync::Arc<T3Request>>,
     pub meta: std::sync::Arc<RequestMeta>,
+}
+
+impl Request {
+    /// Attribute the executor's iterations to a summary while keeping unknown kinds unpriced.
+    pub fn mark_compaction(&mut self) {
+        for p in &mut self.parts {
+            p.kind = match p.kind {
+                PartKind::Message => PartKind::Compaction,
+                PartKind::Unknown => PartKind::UnknownCompaction,
+                kind => kind,
+            };
+        }
+    }
 }
 
 /// What requests recorded alike share: everything but their identity, time, usage and location.

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Request, Text,
+    Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Pricing, Request, Text,
     TierScenario, Usd,
 };
 use crate::safe::{ScanError, iso, label, object, truthy};
@@ -143,24 +143,50 @@ pub(crate) fn tier_name(tier: &str) -> &str {
 /// The tier each executor iteration of `r` records, normalized. A summary request's executor
 /// iterations are compaction, so those count only when it has no message iteration.
 fn executor_tiers(r: &Request) -> impl Iterator<Item = Option<&str>> {
-    let kind = if r.parts.iter().any(|e| e.kind == PartKind::Message) {
-        PartKind::Message
-    } else {
-        PartKind::Compaction
-    };
+    let has_messages = r.parts.iter().any(|e| e.kind == PartKind::Message);
     r.parts
         .iter()
-        .filter(move |e| e.kind == kind)
+        .filter(move |e| {
+            if has_messages {
+                e.kind == PartKind::Message
+            } else {
+                e.kind.is_compaction()
+            }
+        })
         .map(|e| e.tier.as_deref().map(tier_name))
 }
 
-/// Whether `r` is priced as Anthropic's API and every tier its parts record is standard.
+fn nonstandard_tier<'a>(parts: impl Iterator<Item = &'a BillingPart>) -> Option<&'a Text> {
+    parts
+        .filter_map(|p| p.tier.as_ref())
+        .find(|t| tier_name(t) != "default")
+}
+
 fn standard_request(r: &Request) -> bool {
-    r.provider.as_deref() == Some("anthropic")
-        && r.parts
-            .iter()
-            .filter_map(|e| e.tier.as_deref().map(tier_name))
-            .all(|t| t == "default")
+    r.provider.as_deref() == Some("anthropic") && nonstandard_tier(r.parts.iter()).is_none()
+}
+
+/// Billing metadata an unmatched Claude compaction can borrow from its preceding reply.
+pub(crate) fn claude_proxy_pricing(r: &Request) -> Pricing {
+    let executor = || r.parts.iter().filter(|p| p.kind != PartKind::Advisor);
+    let tier = nonstandard_tier(executor())
+        .or_else(|| executor().find_map(|p| p.tier.as_ref()))
+        // A tierless executor cannot establish Standard if the reply shows another tier.
+        .or_else(|| nonstandard_tier(r.parts.iter()));
+    let speed = executor()
+        .filter_map(|p| p.speed.as_ref())
+        .min_by_key(|s| match s.as_ref() {
+            "standard" => 2,
+            "fast" => 1,
+            _ => 0,
+        });
+    Pricing {
+        model: r.model.clone(),
+        provider: r.provider.clone(),
+        tier: tier.cloned(),
+        speed: speed.cloned(),
+        geo: executor().find_map(|p| p.geo.clone()),
+    }
 }
 
 /// Whether `p` records no service tier yet prices at an assumed one: a Codex scenario tier, or
@@ -173,12 +199,7 @@ pub(crate) fn assumed_tier(r: &Request, p: &BillingPart) -> bool {
 /// from `original` records, such as an idle summary's Priority, so they don't fall back to
 /// standard. An advisor call keeps resolving from its executors, as it did on `original`.
 pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
-    let other = original
-        .parts
-        .iter()
-        .filter_map(|p| p.tier.as_ref())
-        .find(|t| tier_name(t) != "default");
-    if let Some(tier) = other {
+    if let Some(tier) = nonstandard_tier(original.parts.iter()) {
         for p in kept
             .iter_mut()
             .filter(|p| p.tier.is_none() && p.kind != PartKind::Advisor)
@@ -1270,7 +1291,7 @@ fn selected_rates(
     if model.invalid {
         return Err("unsupported catalog tier dimensions");
     }
-    if p.kind == PartKind::Unknown {
+    if p.kind.is_unknown() {
         return Err("unknown sampling iteration semantics");
     }
     let mut assumptions = Vec::new();
@@ -1512,7 +1533,7 @@ fn ordinary_charge(cost: &mut Cost, tokens: Option<i64>, rate: Option<f64>) {
 /// Price cache, ordinary input and output at the whole request's context tier.
 pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Components {
     let u = &p.usage;
-    let empty_cache = p.kind != PartKind::Unknown && u.read == Some(0) && u.write == Some(0);
+    let empty_cache = !p.kind.is_unknown() && u.read == Some(0) && u.write == Some(0);
     let selected =
         if u.input.is_none() && u.output.is_none() && u.read.is_none() && u.write.is_none() {
             Err("request usage is not recorded")

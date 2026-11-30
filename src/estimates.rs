@@ -3,8 +3,8 @@
 use crate::collections::{HashMap, HashSet, IndexMap};
 
 use crate::model::{
-    BillingPart, EstimateEvidence, EventKind, Harness, Millis, PartKind, Request, RequestEvidence,
-    Scan, Text, Usage, UsageEstimate,
+    BillingPart, EstimateEvidence, EventKind, Harness, Millis, Request, RequestEvidence, Scan,
+    Text, Usage, UsageEstimate,
 };
 
 fn same_input(a: &BillingPart, b: &BillingPart) -> bool {
@@ -146,7 +146,7 @@ fn estimate(
         return;
     }
     let contradicts = |a: &Option<Text>, b: &Option<Text>| a.is_some() && a != b;
-    if p.kind == PartKind::Unknown
+    if p.kind.is_unknown()
         || p.kind != pending.kind
         || p.model != r.model
         || p.kind != next.kind

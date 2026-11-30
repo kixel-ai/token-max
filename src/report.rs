@@ -21,7 +21,7 @@ use crate::model::{
     RequestEvidence, RetentionControl, ReturnTiming, Scalar, Scan, Share, SubagentCost,
     T3IdleCheck, T3TextGeneration, Ttl, UsageEstimate, Verdict,
 };
-use crate::prices::{TIER_SENSITIVITY, TIER_SIGNS, add_costs};
+use crate::prices::{STANDARD_ASSUMED, TIER_SENSITIVITY, TIER_SIGNS, add_costs};
 use crate::safe::{display, iso, parse_instant, terminal_text};
 use crate::terminal::{
     BOLD, DIM, GREEN, RED, WrapOptions, YELLOW, cells, wrap_escaped, wrap_spans,
@@ -4788,6 +4788,8 @@ fn coverage_note(r: &Common<'_>, items: &str) -> String {
 fn assumed_tier(r: &Common<'_>) -> &'static str {
     if r.assumptions.iter().any(|s| s == TIER_SIGNS) {
         " Its dollars are at an assumed service tier, since none was recorded, but every session moved the same way, so no tier could reverse this unless one changed within a session."
+    } else if r.assumptions.iter().any(|s| s == STANDARD_ASSUMED) {
+        " Some Claude charges in this comparison assume Standard rates because their service tier was unrecorded."
     } else {
         ""
     }
@@ -10994,6 +10996,7 @@ pub(crate) mod tests {
         base.owner =
             format!("{ROOT}/settings.json:modelSettings.claude-opus-5-5.autoCompactWindow");
         base.savings_usd = Some(1.0);
+        base.assumptions.push(STANDARD_ASSUMED.into());
         let mut check = compaction_check(base);
         if let CheckResult::Compaction(c) = &mut check {
             c.setting = Some(400_000);
@@ -11001,6 +11004,7 @@ pub(crate) mod tests {
         report.checks = vec![check];
         let line = report_line(&text(&report, None, true), "Auto-compact window");
         assert!(line.head.contains("200k -> 100k"), "{line:?}");
+        assert!(crate::doctor::why(&line.evidence).contains("assume Standard rates"));
         assert!(
             line.evidence.starts_with(
                 "Set to 400,000 tokens, which the model's context window caps at 200k. "

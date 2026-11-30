@@ -71,10 +71,12 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
     let (Some(pre), Some(post)) = (event.pre_tokens, event.post_tokens) else {
         return None;
     };
-    let (model, tier, speed, geo) = match (&event.pricing, previous.and_then(|r| r.parts.last())) {
-        (Some(p), _) => (&p.model, &p.tier, &p.speed, &p.geo),
-        (None, Some(p)) => (&p.model, &p.tier, &p.speed, &p.geo),
-        (None, None) => return None,
+    let preceding;
+    let pricing = if let Some(pricing) = &event.pricing {
+        pricing.as_ref()
+    } else {
+        preceding = crate::prices::claude_proxy_pricing(previous?);
+        &preceding
     };
     Some(Request {
         evidence: RequestEvidence::Estimated,
@@ -86,10 +88,10 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
         locations: vec![event.location.clone()].into(),
         t3: event.t3.clone(),
         parts: vec![BillingPart {
-            model: model.clone(),
-            tier: tier.clone(),
-            speed: speed.clone(),
-            geo: geo.clone(),
+            model: pricing.model.clone(),
+            tier: pricing.tier.clone(),
+            speed: pricing.speed.clone(),
+            geo: pricing.geo.clone(),
             kind: PartKind::Compaction,
             usage: Usage {
                 input: Some(pre),
@@ -108,11 +110,8 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
             session: event.session.clone(),
             agent: Agent::Subagent,
             mode: None,
-            model: model.clone(),
-            provider: event
-                .pricing
-                .as_ref()
-                .and_then(|p| p.provider.clone())
+            model: pricing.model.clone(),
+            provider: pricing.provider.clone()
                 .or_else(|| previous.and_then(|r| r.provider.clone())),
             api: Api::Messages,
             source: Some("compaction".into()),
@@ -164,13 +163,12 @@ struct Plan {
 }
 
 fn has_compaction(r: &Request) -> bool {
-    r.parts.iter().any(|p| p.kind == PartKind::Compaction)
+    r.parts.iter().any(|p| p.kind.is_compaction())
 }
 
 /// Associate summaries with recorded usage or estimate each unmatched boundary once.
 ///
-/// A linked request whose parts record no summary iteration is converted to compaction parts in
-/// `scan`, so later checks attribute it to the outside-main bucket.
+/// Attribute linked executor parts to the outside-main bucket when no part already marks a summary.
 pub fn compaction_charges(scan: &mut Scan, catalog: &Catalog) -> Vec<CompactionCharge> {
     let Scan {
         requests,
@@ -273,12 +271,8 @@ pub fn compaction_charges(scan: &mut Scan, catalog: &Catalog) -> Vec<CompactionC
         ];
         if let Some(i) = linked {
             let r = all.get_mut(i);
-            // A summary request's advisor call is still the advisor's, at its own model, and
-            // an iteration of unknown type stays unknown, so it isn't priced as a summary.
             if !has_compaction(r) {
-                for p in r.parts.iter_mut().filter(|p| p.kind == PartKind::Message) {
-                    p.kind = PartKind::Compaction;
-                }
+                r.mark_compaction();
             }
             let r = all.get(i);
             let cost = if claimed[i] {
@@ -287,7 +281,7 @@ pub fn compaction_charges(scan: &mut Scan, catalog: &Catalog) -> Vec<CompactionC
                 let costs: Vec<Cost> = r
                     .parts
                     .iter()
-                    .filter(|p| p.kind == PartKind::Compaction)
+                    .filter(|p| p.kind.is_compaction())
                     .map(|p| price_part(catalog, r, p))
                     .collect();
                 if costs.is_empty() {
@@ -382,7 +376,7 @@ fn default_since(requests: &[&Request], selected: Bucket) -> Window {
     let mut ambiguous = false;
     for r in requests {
         for p in &r.parts {
-            if cache_bucket(r, p) != Some(selected) {
+            if p.kind == PartKind::UnknownCompaction || cache_bucket(r, p) != Some(selected) {
                 continue;
             }
             let Some(ttl) = observed_ttl(p) else {
@@ -402,7 +396,7 @@ fn default_since(requests: &[&Request], selected: Bucket) -> Window {
                 PartKind::Message => "message",
                 PartKind::Compaction => "compaction",
                 PartKind::Advisor => "advisor",
-                PartKind::Unknown => "unknown",
+                PartKind::Unknown | PartKind::UnknownCompaction => "unknown",
             };
             let key = format!(
                 "{}:{agent}:{kind}:{}",
@@ -2043,10 +2037,33 @@ mod tests {
         // An iteration of unknown type isn't priced as summary work.
         assert_eq!(
             kinds,
-            [PartKind::Compaction, PartKind::Advisor, PartKind::Unknown]
+            [
+                PartKind::Compaction,
+                PartKind::Advisor,
+                PartKind::UnknownCompaction
+            ]
         );
         // Still priced at its executor's standard tier, which is now the summary's.
         assert!(price_part(&prices(), r, &r.parts[1]).total_usd.is_some());
+    }
+
+    #[test]
+    fn an_unknown_summary_iteration_claims_its_unlinked_boundary() {
+        let mut summary = assistant(0, "summary", 0, 0);
+        summary["querySource"] = json!("compact");
+        let mut iteration = summary["message"]["usage"].clone();
+        iteration["type"] = json!("unrecognized_iteration");
+        summary["message"]["usage"]["iterations"] = json!([iteration]);
+        let event = compact_boundary(1, "boundary", json!({"preTokens": 1000, "postTokens": 100}));
+        let w = profile_with(&[summary, event]);
+        let mut scan = scan(&options(&w, None)).unwrap();
+        let charges = compaction_charges(&mut scan, &prices());
+        assert_eq!(charges[0].request.as_ref(), Some(&scan.requests[0].id));
+        assert_eq!(total(&charges[0].cost), None);
+        assert_eq!(total(&charges[0].ttl_cost.five_minutes), Some(0.0));
+        assert!(!crate::compaction::is_conversation(
+            &scan.requests[0].parts[0]
+        ));
     }
 
     #[test]

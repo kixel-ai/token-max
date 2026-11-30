@@ -1858,9 +1858,9 @@ connection that then runs the audit:
   build. Pinning the version makes crabx skip its 24-hour wait on unpinned
   releases, and requiring the attestation makes it refuse a release without a
   verified GitHub Artifact Attestation, rather than only one whose attestation
-  fails. crabx falls back to the attested static musl build on older glibc.
-  token-max never downloads anything on its own. crabx itself runs only on glibc
-  2.28 or later; for an older or musl Linux destination, run a statically linked
+  fails. token-max never downloads anything on its own. crabx itself runs only on glibc
+  2.28 or later and does not retry with a build that fails to start, so for an
+  older or musl Linux destination, run a statically linked
   (musl) build of token-max here, which copies there and runs, or install this
   build there with `cargo install`.
 - **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`

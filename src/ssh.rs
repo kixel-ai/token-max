@@ -91,7 +91,7 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=ma
 /// `npx -y @kixel/crabx token-max@<version>`, which fetch this version's release into their
 /// own cache, refusing one without a verified attestation, where it must answer the same. Each rejected candidate produces a
 /// `skipped <fingerprint or ?> <what it ran>` line. With no match, `nocrabx` says neither
-/// `crabx` is there, and `none` that it was and neither fetched this build.
+/// `crabx` nor `npx` is there, and `none` that one was and neither fetched this build.
 ///
 /// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
 /// bin directories. Only `PATH` is a colon-separated list, and only its absolute entries
@@ -158,7 +158,7 @@ if [ -z "$bin" ]; then
         elif [ -n "$npx" ] && probe "$npx -y @kixel/crabx --require-attestation $ver" "$npx" -y @kixel/crabx --require-attestation "$ver"; then
             via=npx;
         else
-            if [ -z "$crab" ]; then echo nocrabx; else echo none; fi;
+            if [ -z "$crab$npx" ]; then echo nocrabx; else echo none; fi;
             exit 0;
         fi;
     fi;
@@ -538,7 +538,8 @@ const MAX_SKIPPED: usize = 32;
 fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>, bool), bool> {
     let mut skipped: Vec<Skipped> = vec![];
     let mut rejected = false;
-    for lines in 0..=MAX_SKIPPED {
+    // The `rejected` line comes before the rest, and is no skipped binary.
+    for lines in 0..=MAX_SKIPPED + 1 {
         let mut line = String::new();
         match stdout.take(PATH_MAX + 160).read_line(&mut line) {
             Ok(0) => return Err(lines == 0),
@@ -652,6 +653,18 @@ fn stand_in(ran: &str, binary: &Binary) -> bool {
     !ran.ends_with(&format!("/{}", binary.name))
 }
 
+/// Where crabx cannot help a Linux destination whose copy did not run: it needs glibc 2.28 or
+/// later and does not retry a build that fails to start, so an older or musl system takes a
+/// static build run here, which copies there, or this build installed there.
+fn static_build(copied: Copied) -> &'static str {
+    match copied {
+        Copied::Rejected if cfg!(target_os = "linux") => {
+            "; a statically linked (musl) build of token-max run here would copy there and run"
+        }
+        _ => "",
+    }
+}
+
 /// The failure when no binary there is this build, naming each that was skipped and why, and
 /// the commands that get one there, which include `crabx`'s when it was not there to fetch it.
 fn no_match(skipped: &[Skipped], copied: Copied, no_crabx: bool) -> String {
@@ -659,13 +672,7 @@ fn no_match(skipped: &[Skipped], copied: Copied, no_crabx: bool) -> String {
         Copied::Rejected => format!("{COPY_REJECTED}, and "),
         Copied::Untried | Copied::Put => String::new(),
     };
-    // crabx needs glibc 2.28 or later, so an older or musl system takes a static build.
-    let static_build = match copied {
-        Copied::Rejected => {
-            "; a statically linked (musl) build of token-max run here would copy there and run"
-        }
-        Copied::Untried | Copied::Put => "",
-    };
+    let static_build = static_build(copied);
     let how = if no_crabx {
         format!(
             "neither crabx nor npx is there to fetch it; install crabx there with `{CRABX_INSTALL}` or `cargo install crabx`, or {}",
@@ -774,7 +781,10 @@ pub fn connect(
                         no_match(&skipped, copied, true)
                     )));
                 }
-                install_crabx(destination)?;
+                install_crabx(destination).map_err(|mut error| {
+                    error.message.push_str(static_build(copied));
+                    error
+                })?;
                 installed = true;
             }
         }

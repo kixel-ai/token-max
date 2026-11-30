@@ -33,8 +33,7 @@ Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
 holding only the binary in a `token-max-<target>-v<version>/` directory, which
 is also `cargo binstall`'s default layout. `run.sh` takes the musl archive on
 Linux, so it runs on any distribution; `doctor --ssh` fetches releases with
-`crabx`, which falls back to it on older glibc but itself needs glibc 2.28 or
-later. The archives' attestation names crabx's pipeline workflow as
+`crabx`, which needs glibc 2.28 or later. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max
 --signer-workflow kixel-ai/crabx/.github/workflows/crabx.yml` checks. There
 are no checksum files: one from the same release would show only that the

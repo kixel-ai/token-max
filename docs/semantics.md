@@ -1402,7 +1402,7 @@ the script looks for an installed `token-max` that is this build, then runs
 `crabx --require-attestation token-max@<version>`, then `npx -y @kixel/crabx
 --require-attestation token-max@<version>`, which fetch this version's release
 into their own cache, refusing one without a verified attestation. `nocrabx`
-means neither is there; a terminal run of `doctor` or `vibes` then asks whether
+means neither is there, and `none` that one was and neither fetched this build; a terminal run of `doctor` or `vibes` then asks whether
 to install crabx there, and every other run fails naming the commands. All
 stand-ins must print this build's analyzer fingerprint with `--ssh-build`. The
 fingerprint covers the sources, manifest and lockfile. When there is no match,

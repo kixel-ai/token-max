@@ -1375,8 +1375,9 @@ the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
 each conversation the run opens, with a time of day; the start in its name
 supplies the date, rolling to the next year past December. A request takes the
 version of the run that most recently opened its conversation at or before it,
-an open's time floored to the second, since transcripts record whole seconds. A subagent
-takes its parent's runs, since its conversation is opened by the parent's run.
+an open's time floored to the second, since transcripts record whole seconds. A
+subagent with no logged open of its own takes its nearest ancestor's runs,
+since it runs in its parent's process, whose log may name only the parent.
 A request no logged open precedes has no version. The newest run, the one whose
 log's start is latest, is the agy that will read the variable. A percentage
 resolves against the catalog's context window for the model across every

@@ -1626,7 +1626,7 @@ to some models, so the line also stays advisory when the newest log runs an
 older agy, with an upgrade line, or when a request the change affects ran one,
 or ran a version its logs don't show. Each request takes the version of the agy
 run that last opened its conversation, from the profile's `log/`;
-a subagent takes its parent's. The change is a step by hand: export the value in
+a subagent with none of its own takes its parent's. The change is a step by hand: export the value in
 the shell that starts agy, or set the T3 instance's entry, since token-max edits
 neither a shell profile nor T3's settings. Gemini's implicit cache has no
 documented lifetime, so each candidate is priced twice, once with the current

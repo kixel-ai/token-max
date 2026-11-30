@@ -192,7 +192,10 @@ fn newest_run(root: &str) -> Result<Option<Text>, ScanError> {
 /// When a log line was written, from its glog prefix (`I1123 15:58:37.651683`) in local time
 /// and the year its run started in, rolling over to the next year when the month falls back.
 fn logged_time(line: &[u8], started: &str) -> Option<Millis> {
-    let prefix = std::str::from_utf8(line.get(..21)?).ok()?;
+    // ASCII, so every slice below falls on a character boundary.
+    let prefix = std::str::from_utf8(line.get(..21)?)
+        .ok()
+        .filter(|p| p.is_ascii())?;
     let (month, day, time) = (&prefix[1..3], &prefix[3..5], &prefix[6..21]);
     let shaped = matches!(line[0], b'I' | b'W' | b'E' | b'F')
         && line[5] == b' '
@@ -2246,6 +2249,7 @@ mod tests {
             log.join("cli-20251231_000000.log"),
             "I1231 00:00:00.000000       1 server.go:2840] Language server version: 1.5.14\n\
              noise without a prefix\n\
+             I€ä 00:00:01.000000 not a glog prefix; Starting conversation update stream for lost\n\
              I1231 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c1\n\
              I0101 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c2\n",
         )

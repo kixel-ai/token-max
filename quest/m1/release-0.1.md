@@ -1,10 +1,10 @@
-# [M] Release 0.1.0 and deploy max.kixel.me
+# [M] Release 0.1.0
 
 ## Goal
 
-`token-max` 0.1.0 is on crates.io and is the latest GitHub Release, and
-max.kixel.me serves the page from `main` whose demo matches that binary, so
-the maintainer can promote the site.
+`token-max` 0.1.0 is on crates.io and is the latest GitHub Release, and an
+unpinned crabx runs it. [Release 0.1.1](/quest/m1/release-0.1.1.md) deploys
+max.kixel.me.
 
 ## Plan
 

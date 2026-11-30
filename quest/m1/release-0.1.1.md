@@ -26,12 +26,13 @@ the repeat-run cache, which has open measurement work and ships in a later relea
 
 Steps:
 
-0. Re-record the page's terminal with `assets/demo/site.py` on `nixos`
-   (`docs/releasing.md`'s max.kixel.me section) once the PRs above are on
-   `main`, since #338 and #332 change the report it shows; read the result for
-   private repository, customer or project names and land it before step 1.
-1. Refresh the bundled `models.dev` price snapshot and bump `Cargo.toml` and
-   `Cargo.lock` to `0.1.1` through a reviewed squash PR.
+1. Once the PRs above are on `main`, refresh the bundled `models.dev` price
+   snapshot and bump `Cargo.toml` and `Cargo.lock` to `0.1.1`, then run
+   `cargo build --release` and re-record the page's terminal with
+   `assets/demo/site.py` on `nixos` (`docs/releasing.md`'s max.kixel.me
+   section), since #338 and #332 change the report it shows and the demo must
+   show the 0.1.1 binary and prices. Read the result for private repository,
+   customer or project names, and land it all through one reviewed squash PR.
 2. Dispatch the **Release** workflow on `main` with `version=0.1.1` and
    `authentication=trusted` (`docs/releasing.md`), and verify all eight
    archives carry crabx attestations.

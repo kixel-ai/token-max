@@ -1919,8 +1919,8 @@ Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
 when that is an absolute path; a relative one is ignored, as the XDG
 specification says), named by their digest and readable by their user only.
 Later runs refresh their last-used time. Each new upload prunes digest-named
-copies that have gone unused for at least 30 days, skipping copies held by an
-active audit. Linux destinations need util-linux `flock` to use this cache.
+copies that have gone unused for more than 30 whole days, skipping copies held
+by an active audit. Linux destinations need `flock` to use this cache.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

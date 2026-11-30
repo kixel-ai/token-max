@@ -75,14 +75,15 @@ fn install() -> String {
 const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; "#;
 
 /// Lock the given descriptor. macOS ships Perl, whose shared and exclusive locks use flock(2).
-/// A busy nonblocking lock exits 75; other failures must stop cache maintenance.
+/// GNU and BusyBox flock both use status 1 for a busy nonblocking lock. BusyBox also uses
+/// it for lock errors, in which case leaving the copy in place is safe.
 const LOCK: &str = r#"
 lock() {
     case "$os:$1" in
         linux:shared) flock -s "$2" ;;
         linux:exclusive) flock -x "$2" ;;
-        linux:try) flock -xn -E 75 "$2" ;;
-        *) /usr/bin/perl -e 'use Fcntl qw(:flock); use Errno qw(EWOULDBLOCK); my $mode = shift; my $flags = $mode eq "shared" ? LOCK_SH : $mode eq "try" ? LOCK_EX | LOCK_NB : LOCK_EX; exit(flock(STDIN, $flags) ? 0 : $! == EWOULDBLOCK ? 75 : 1)' "$1" <&"$2" ;;
+        linux:try) flock -xn "$2" ;;
+        *) /usr/bin/perl -e 'use Fcntl qw(:flock); use Errno qw(EWOULDBLOCK); my $mode = shift; my $flags = $mode eq "shared" ? LOCK_SH : $mode eq "try" ? LOCK_EX | LOCK_NB : LOCK_EX; exit(flock(STDIN, $flags) ? 0 : $! == EWOULDBLOCK ? 1 : 2)' "$1" <&"$2" ;;
     esac;
 };
 "#;
@@ -245,10 +246,12 @@ if [ ! -f "$own" ]; then
     [ ! -e "$own" ] && mv -f "$tmp" "$own" || exit 1;
 fi;
 touch -m "$own" || exit 1;
+status=0;
+"$own" --version >/dev/null 2>&1 </dev/null || status=4;
 hex="[0123456789abcdef]";
 hex=$hex$hex$hex$hex;
-find -H "$cache" -maxdepth 1 -type f -name "token-max-$hex$hex$hex$hex" -mtime +30 -exec sh -c "$3" sh "$os" "$cache/.locks" {} + || exit 1;
-"$own" --version >/dev/null 2>&1 </dev/null || exit 4"#;
+find -H "$cache" -maxdepth 1 -type f -name "token-max-$hex$hex$hex$hex" -mtime +30 -exec sh -c "$3" sh "$os" "$cache/.locks" {} + || [ "$status" = 4 ] || exit 1;
+exit "$status""#;
 
 /// The copy script holds the guard through traversal, so no newly opened lock or refreshed
 /// timestamp can race removal. Older audits still holding a shared lock are skipped.
@@ -262,7 +265,7 @@ for path do
     lock try 9;
     case $? in
         0) rm -f "$path" "$use" || exit 1 ;;
-        75) ;;
+        1) ;;
         *) exit 1 ;;
     esac;
     exec 9>&-;
@@ -707,7 +710,7 @@ fn copy(destination: &str) -> Result<Copied, ScanError> {
         Some(SSH_FAILED) => connection_failed(destination),
         Some(NO_CHECKSUM) => "needs sha256sum or shasum to check this token-max".to_string(),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
-        Some(NO_FLOCK) => "needs util-linux flock to use the token-max SSH cache".to_string(),
+        Some(NO_FLOCK) => "needs flock to use the token-max SSH cache".to_string(),
         status => format!("could not put this token-max there ({})", exit(status)),
     };
     Err(ScanError::new(format!("{destination}: {message}")))
@@ -848,7 +851,7 @@ pub fn connect(
             Err(empty) => {
                 return Err(session.fail(!empty, |status| match status {
                     Some(SSH_FAILED) => connection_failed(destination),
-                    Some(NO_FLOCK) => "needs util-linux flock to use the token-max SSH cache".into(),
+                    Some(NO_FLOCK) => "needs flock to use the token-max SSH cache".into(),
                     Some(UNSUPPORTED) => {
                         "unsupported platform; SSH audits support Linux and macOS destinations on x86_64 or arm64".into()
                     }

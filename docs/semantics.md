@@ -25,11 +25,12 @@ that changes identity or shrinks fails. Appended bytes are outside the snapshot.
 A line longer than 256 MiB is never held whole: it is skipped as unreadable,
 and since it could have named any feature, no feature counts as unused on that
 file's evidence. A settings, config or Git metadata file is read only when it
-is a regular file of at most 64 MiB (512 MiB for Claude Code's `.claude.json`,
-about the longest string Node holds), so a named pipe, a device or an oversized
-file in a project fails the scan rather than hanging it or exhausting memory.
-An OpenCode permission pattern over 4096 bytes leaves the skill it could match
-unresolved. Of the process environment, only the
+is a regular file of at most 64 MiB (512 MiB for the Claude Code state file a
+profile uses, such as `~/.claude.json`, about the longest string Node holds,
+whatever another file's name), so a named pipe, a device or an oversized file
+in a project fails the scan rather than hanging it or exhausting memory. An
+OpenCode permission pattern or action over 4096 bytes leaves the skill it could
+match unresolved. Of the process environment, only the
 variables some reader reads by name are kept, and the environment readers
 resolve from settings files' `env` blocks keeps only those too, so a
 credential such as `ANTHROPIC_API_KEY` in the shell never enters a scan; a

@@ -340,8 +340,8 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
     let rules = skill_rules(config.get(RULES));
     let named: IndexMap<&str, ()> = rules
         .iter()
-        .filter(|(resource, _)| !resource.contains(['*', '?']))
-        .map(|(resource, _)| (*resource, ()))
+        .filter(|rule| !rule.resource.contains(['*', '?']))
+        .map(|rule| (rule.resource, ()))
         .collect();
     for id in named.keys() {
         if effect(&rules, id) == Some("deny") {
@@ -351,30 +351,41 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
     result
 }
 
+/// A rule of a `permissions` list that can match the `skill` action.
+#[derive(Clone, Copy, Debug)]
+struct SkillRule<'a> {
+    resource: &'a str,
+    effect: &'a str,
+    /// Whether its action matches `skill`; None for one too long to tell.
+    skill: Option<bool>,
+}
+
 /// Each rule of a `permissions` list that can match the `skill` action, a wildcard
-/// action's included: its resource pattern and effect, in order.
-fn skill_rules(rules: Option<&Value>) -> Vec<(&str, &str)> {
+/// action's included, in order.
+fn skill_rules(rules: Option<&Value>) -> Vec<SkillRule<'_>> {
     let rules = rules.and_then(Value::as_array);
     rules
         .into_iter()
         .flatten()
-        .filter(|rule| {
-            rule.get("action")
-                .and_then(Value::as_str)
-                // One too long to match could be a skill rule.
-                .is_some_and(|action| glob(action, "skill") != Some(false))
-        })
         .filter_map(|rule| {
             let field = |key: &str| rule.get(key).and_then(Value::as_str);
-            Some((field("resource")?, field("effect")?))
+            let skill = glob(field("action")?, "skill");
+            // One too long to match could be a skill rule.
+            (skill != Some(false)).then_some(SkillRule {
+                resource: field("resource")?,
+                effect: field("effect")?,
+                skill,
+            })
         })
         .collect()
 }
 
 /// The effect of the last rule whose pattern matches `id`; OpenCode's last match wins.
-/// None when no rule matches, or a later one is too long to tell.
-fn effect<'a>(rules: &[(&str, &'a str)], id: &str) -> Option<&'a str> {
-    last_match(rules.iter().rev(), |(pattern, _)| glob(pattern, id)).map(|(_, effect)| *effect)
+/// None when no rule matches, a later one's pattern is too long to tell, or the deciding
+/// rule's action is too long to tell is `skill`.
+fn effect<'a>(rules: &[SkillRule<'a>], id: &str) -> Option<&'a str> {
+    let rule = last_match(rules.iter().rev(), |rule| glob(rule.resource, id))?;
+    rule.skill.map(|_| rule.effect)
 }
 
 /// The first of `items` that `matches`, or None at the first it can't tell.
@@ -444,9 +455,7 @@ pub(crate) fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
 
 /// Whether a list of `permissions` holds a skill rule that is not a denial.
 fn allows(rules: Option<&Value>) -> bool {
-    skill_rules(rules)
-        .iter()
-        .any(|(_, effect)| *effect != "deny")
+    skill_rules(rules).iter().any(|rule| rule.effect != "deny")
 }
 
 /// Whether an agent a config defines has its own rule that could allow a skill.
@@ -1681,9 +1690,22 @@ mod tests {
         // effect unknown rather than letting an earlier rule's stand.
         let long = "*".repeat(MAX_GLOB + 1);
         assert_eq!(glob(&long, "a"), None);
-        let rules = [("s", "allow"), (long.as_str(), "deny")];
+        let rules = serde_json::json!([
+            {"action": "skill", "resource": "s", "effect": "allow"},
+            {"action": "skill", "resource": long, "effect": "deny"},
+        ]);
+        let rules = skill_rules(Some(&rules));
         assert_eq!(effect(&rules, "s"), None);
         assert_eq!(effect(&rules[..1], "s"), Some("allow"));
+        // So does a deciding rule whose action can't be told to match `skill`, rather than
+        // standing as a definite deny that may not apply.
+        let rules = serde_json::json!([
+            {"action": "skill", "resource": "s", "effect": "allow"},
+            {"action": long, "resource": "s", "effect": "deny"},
+        ]);
+        let rules = skill_rules(Some(&rules));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(effect(&rules, "s"), None);
     }
 
     #[test]

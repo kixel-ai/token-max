@@ -2098,8 +2098,9 @@ struct Target {
     harness: Harness,
     /// Its text when the walk began; None when it did not exist.
     before: Option<String>,
-    /// Whether it is written under Claude Code's lock, re-read first, since Claude Code
-    /// rewrites it while it runs.
+    /// Whether it is a profile's Claude Code state file: read up to
+    /// [`crate::safe::MAX_STATE_BYTES`] and written under Claude Code's lock, re-read
+    /// first, since Claude Code rewrites it while it runs.
     lock: bool,
 }
 
@@ -2112,8 +2113,9 @@ struct Refused {
 }
 
 impl Target {
-    /// The file as it is now, or why the doctor cannot write it.
-    fn open(file: &str, harness: Harness) -> Result<Target, Refused> {
+    /// The file as it is now, or why the doctor cannot write it. `state` says whether it
+    /// is a profile's Claude Code state file, which its MCP server entries name.
+    fn open(file: &str, harness: Harness, state: bool) -> Result<Target, Refused> {
         let path = Path::new(file);
         let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         let resolved = if link {
@@ -2132,7 +2134,7 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match crate::safe::read_config(&resolved) {
+        let before = match crate::safe::read_regular_capped(&resolved, Self::budget(state)) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes)
                     .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
@@ -2151,30 +2153,42 @@ impl Target {
             resolved,
             harness,
             before,
-            lock: false,
+            lock: state,
         })
     }
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before = match crate::safe::read_config(&self.resolved) {
-            Ok(bytes) => Some(
-                String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8 text"))?,
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        self.before =
+            match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
+                Ok(bytes) => Some(
+                    String::from_utf8(bytes)
+                        .map_err(|_| io::Error::other("it is not UTF-8 text"))?,
+                ),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
         Ok(())
     }
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match crate::safe::read_config(&self.resolved) {
+        let now = match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
         Ok(now.as_deref() == self.before.as_deref().map(str::as_bytes))
+    }
+
+    /// The most of the file the doctor reads: a profile's Claude Code state file may grow
+    /// far past any settings file.
+    fn budget(state: bool) -> u64 {
+        if state {
+            crate::safe::MAX_STATE_BYTES
+        } else {
+            crate::safe::MAX_CONFIG_BYTES
+        }
     }
 
     /// Where the backup of this file goes, when doctor is to make one: beside the file
@@ -2362,7 +2376,7 @@ pub(crate) const ASKED_USD: f64 = 1.0;
 /// step by hand, outside its section's question.
 pub(crate) fn offered(fix: &Fix) -> bool {
     match &fix.how {
-        How::Edit(patch) => Target::open(&patch.file, patch.harness)
+        How::Edit(patch) => Target::open(&patch.file, patch.harness, false)
             .is_ok_and(|target| apply(&target, &patch.edits, &[]).is_ok()),
         How::Manual { .. } => false,
     }
@@ -3230,12 +3244,13 @@ struct Targets {
 }
 
 impl Targets {
-    /// The index of `file`'s target, opening it the first time.
-    fn open(&mut self, file: &str, harness: Harness) -> usize {
+    /// The index of `file`'s target, opening it the first time, as a Claude Code state file
+    /// when `state`.
+    fn open(&mut self, file: &str, harness: Harness, state: bool) -> usize {
         if let Some((_, index)) = self.files.iter().find(|(f, _)| f == file) {
             return *index;
         }
-        let target = Target::open(file, harness);
+        let target = Target::open(file, harness, state);
         let shared = target.as_ref().ok().and_then(|t| {
             self.all.iter().position(|o| {
                 o.as_ref()
@@ -3253,10 +3268,11 @@ impl Targets {
     /// The target of an MCP server's entry, or the step by hand when the doctor cannot
     /// remove it there.
     fn entry(&mut self, entry: &Entry) -> Result<usize, Definition> {
-        let index = self.open(&entry.file, entry.harness);
+        let index = self.open(&entry.file, entry.harness, entry.live());
         let refused = match &mut self.all[index] {
             Err(refused) => Some((refused.reason.clone(), refused.file.clone())),
             Ok(target) => {
+                // One a settings edit opened first is still Claude Code's to rewrite.
                 target.lock |= entry.live();
                 apply(target, &[], std::slice::from_ref(entry))
                     .err()
@@ -3405,7 +3421,7 @@ impl Owner {
                 manual_fixes.push(fix);
                 continue;
             };
-            let index = targets.open(&patch.file, patch.harness);
+            let index = targets.open(&patch.file, patch.harness, false);
             // Check the edit applies before offering it.
             let refused = match &targets.all[index] {
                 Err(refused) => Some((refused.reason.clone(), refused.file.clone())),

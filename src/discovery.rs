@@ -195,7 +195,7 @@ impl DiscoveryOptions {
         }
         let paths = project_directories(cwd, &[".git".into()])?;
         let root = paths.last().map_or(cwd, String::as_str);
-        let state = settings(file, Harness::Claude)?;
+        let state = self::state(file)?;
         let mut found = vec![];
         for (project, entry) in members(state.get("projects")) {
             if project != cwd && project != root {
@@ -593,7 +593,17 @@ fn toml_json(value: toml::Value) -> Option<Value> {
 
 /// Read a settings file; a missing file is empty, anything unreadable or malformed fails.
 pub(crate) fn settings(file: &str, harness: Harness) -> Result<Map<String, Value>, ScanError> {
-    let bytes = match crate::safe::read_config(file) {
+    read_settings(file, harness, crate::safe::MAX_CONFIG_BYTES)
+}
+
+/// Read a profile's Claude Code state file, its `claude_config`, as [`settings`] does but
+/// up to [`crate::safe::MAX_STATE_BYTES`].
+pub(crate) fn state(file: &str) -> Result<Map<String, Value>, ScanError> {
+    read_settings(file, Harness::Claude, crate::safe::MAX_STATE_BYTES)
+}
+
+fn read_settings(file: &str, harness: Harness, max: u64) -> Result<Map<String, Value>, ScanError> {
+    let bytes = match crate::safe::read_regular_capped(file, max) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
         Err(_) => return Err(error("cannot read settings", file, 1)),
@@ -2936,7 +2946,7 @@ pub(crate) fn profile(
     // leaves the install unknown, as a missing one does, rather than failing the scan.
     let updater = claude_config
         .as_ref()
-        .and_then(|state| self::settings(state, Harness::Claude).ok())
+        .and_then(|state| self::state(state).ok())
         .and_then(|state| updater(&state));
     let mut profile = Profile {
         id: identity(key),
@@ -3670,6 +3680,27 @@ mod tests {
         }
         write(w.home.join(".claude.json"), "{");
         assert_eq!(updater(), None);
+    }
+
+    #[test]
+    fn only_a_state_file_read_as_one_gets_its_larger_budget() {
+        let w = Workspace::new();
+        // Named as Claude Code's state file but past a settings file's budget, as an
+        // `OPENCODE_CONFIG` could name it: the name alone buys no larger read.
+        let file = w.home.join("project").join(".claude.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(crate::safe::MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        let file = native_path(&file);
+        let message = |r: Result<Map<String, Value>, ScanError>| r.unwrap_err().message;
+        assert_eq!(
+            message(settings(&file, Harness::OpenCode)),
+            "cannot read settings"
+        );
+        // Read as a profile's state file it is read whole, and then fails as not JSON.
+        assert_eq!(message(state(&file)), "invalid settings file");
     }
 
     // Current environment overrides are scoped to the active config root.

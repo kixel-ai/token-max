@@ -1750,6 +1750,9 @@ struct Found {
     disabled: HashSet<String>,
 }
 
+/// A plugin's rule files, and its agents by name and file.
+type Bundle = (Vec<String>, Vec<(String, String)>);
+
 /// What finds an Antigravity root's features.
 struct Finder<'a> {
     user_home: &'a str,
@@ -1764,7 +1767,7 @@ struct Finder<'a> {
     real: HashMap<String, String>,
     /// The rule files and agents each plugin bundles, by the bound it was read in and its
     /// resolved directory, once it was read.
-    plugins: HashMap<(Option<String>, String), (Vec<String>, Vec<(String, String)>)>,
+    plugins: HashMap<(Option<String>, String), Bundle>,
     /// The agents the plugin being read adds, by name and file, to replay where another
     /// workspace reaches it.
     bundled: Option<Vec<(String, String)>>,

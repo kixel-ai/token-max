@@ -908,10 +908,10 @@ struct Context {
 }
 
 impl Context {
-    /// Forget what earlier records established that prices a later one.
+    /// Forget what earlier records established that prices a later one, except the provider:
+    /// Codex names it once per session, so forgetting it would leave the rest unpriced.
     fn forget_pricing(&mut self) {
         self.model = None;
-        self.provider = None;
         self.tier = None;
         self.effort = None;
         self.usable_window = None;
@@ -3723,14 +3723,14 @@ mod tests {
             line(
                 "token_usage_record",
                 second,
-                json!({ "response_id": id, "usage": { "input_tokens": 10, "output_tokens": 1 } }),
+                json!({ "response_id": id, "usage": { "input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1 } }),
             )
         };
         // A model change too long to read, which must not leave "a2" priced as the old model.
         let unread = line(
             "turn_context",
             2,
-            json!({ "model": "gpt-6.1-sol", "pad": "x".repeat(MAX_LINE) }),
+            json!({ "model": "gpt-5.6", "pad": "x".repeat(MAX_LINE) }),
         );
         write(
             w.codex.join("sessions/long.jsonl"),
@@ -3738,20 +3738,32 @@ mod tests {
                 line(
                     "session_meta",
                     0,
-                    json!({ "id": "thread-a", "source": "cli" }),
+                    json!({ "id": "thread-a", "source": "cli", "model_provider": "openai" }),
                 ),
-                line("turn_context", 0, json!({ "model": "gpt-6-luna" })),
+                line("turn_context", 0, json!({ "model": "gpt-5.4" })),
                 usage("a1", 1),
                 unread,
                 usage("a2", 3),
-                line("turn_context", 4, json!({ "model": "gpt-6.1-sol" })),
+                line("turn_context", 4, json!({ "model": "gpt-5.4" })),
                 usage("a3", 5),
             ]),
         );
         let data = scan(&options(&w)).unwrap();
         let models: Vec<Option<&str>> = data.requests.iter().map(|r| r.model.as_deref()).collect();
-        assert_eq!(models, [Some("gpt-6-luna"), None, Some("gpt-6.1-sol")]);
+        assert_eq!(models, [Some("gpt-5.4"), None, Some("gpt-5.4")]);
         assert_eq!(data.coverage.skipped_lines, 1);
+        // The session's provider outlives the reset, so a readable model prices again.
+        let catalog = crate::test_support::prices();
+        let priced: Vec<bool> = data
+            .requests
+            .iter()
+            .map(|r| {
+                crate::prices::price_request(&catalog, r)
+                    .total_usd
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(priced, [true, false, true]);
     }
 
     #[test]

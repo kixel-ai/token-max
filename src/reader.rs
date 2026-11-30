@@ -908,8 +908,9 @@ struct Context {
 }
 
 impl Context {
-    /// Forget what earlier records established that prices a later one, except the provider:
-    /// Codex names it once per session, so forgetting it would leave the rest unpriced.
+    /// Forget what earlier records established that prices a later one, except the last
+    /// recorded provider: later Codex records rarely restate it, so forgetting it would leave
+    /// the rest of the session unpriced.
     fn forget_pricing(&mut self) {
         self.model = None;
         self.tier = None;

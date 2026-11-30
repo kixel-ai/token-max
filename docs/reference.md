@@ -580,7 +580,8 @@ keepalive or effort line. Its compaction threshold gets a
 ## Prices
 
 Each build bundles a snapshot of `https://models.dev/api.json`, keeping every
-provider and model with only the fields pricing reads, and prices with it
+provider and model with only the fields pricing reads, plus each model's context
+window, which resolves a percentage compaction threshold, and prices with it
 without reaching a network; the report's footer names the day it was fetched,
 as `Prices: bundled from https://models.dev/api.json (2026-11-30).`, and
 `--details` its exact time. The binary holds no HTTP or TLS client, and

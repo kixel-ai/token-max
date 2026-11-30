@@ -341,7 +341,8 @@ struct SessionBoundaries {
 
 /// Where a boundary falls: its time, and for an Antigravity compaction, whose transcripts
 /// record whole seconds, its checkpoint's request ID, which orders it by step among the
-/// requests of its second. Without one, it falls after every request of its second.
+/// requests of its second. Without one, every request at its time has reached it, as a
+/// time-only check counts a boundary at a request's own time as already crossed.
 type Place = (Millis, Option<Text>);
 
 /// Whether a boundary at `place` falls at or before the request at `time` with ID `id`.

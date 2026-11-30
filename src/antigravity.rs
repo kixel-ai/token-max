@@ -2194,6 +2194,20 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_resolves_through_the_bundled_catalog() {
+        let catalog = crate::prices::load_prices(None).unwrap();
+        assert!(catalog.bundled);
+        let controls = compaction(Override {
+            owner: OVERRIDE.into(),
+            value: Some(Some("80%")),
+        });
+        let (provider, model) = catalog_entry("gemini-2.5-flash");
+        let context = catalog.context(provider, &model).unwrap();
+        let control = window_control(&controls, Some(&model), [provider], &catalog);
+        assert_eq!(control.value, Some((context as f64 * 0.8).floor() as i64));
+    }
+
+    #[test]
     fn the_override_takes_only_the_spellings_agy_documents() {
         assert_eq!(threshold("700000"), Some(Threshold::Tokens(700_000)));
         assert_eq!(threshold("800K"), Some(Threshold::Tokens(800_000)));

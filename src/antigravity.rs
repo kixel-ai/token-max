@@ -710,6 +710,12 @@ fn usage(input: Option<i64>, read: Option<i64>, output: Option<i64>, claude: boo
     }
 }
 
+/// A request's ID, its step zero-padded so requests created in the same second, which tie on
+/// time, sort by step.
+fn request_id(session: &str, step: u64) -> Text {
+    format!("antigravity:{session}:{step:020}").into()
+}
+
 /// The conversation a transcript belongs to: the `brain/<id>` directory it is under.
 fn conversation(file: &str) -> Option<&str> {
     let mut parts = file.rsplit(['/', '\\']);
@@ -962,7 +968,7 @@ fn read_transcript(
         let step_index = step.step_index.unwrap_or(line_number - 1);
         let time = time.or(created).unwrap_or(0);
         meta.version = version_at(runs, time);
-        let id: Text = format!("antigravity:{}:{step_index}", shared.session).into();
+        let id = request_id(&shared.session, step_index);
         let location = Location {
             file: location_file.clone(),
             line: line_number,
@@ -2295,6 +2301,15 @@ mod tests {
         // A subagent runs in its parent's process.
         assert_eq!(versions("child"), [Some("1.5.17")]);
         assert_eq!(versions("lost"), [None]);
+    }
+
+    #[test]
+    fn requests_tied_on_time_sort_by_step() {
+        let (nine, ten) = (request_id("c", 9), request_id("c", 10));
+        assert_eq!(
+            crate::discovery::locale_compare(&nine, &ten),
+            std::cmp::Ordering::Less
+        );
     }
 
     #[test]

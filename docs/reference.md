@@ -544,7 +544,8 @@ them:
 - `GEMINI_HOME`: `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
   is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
   the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
-  the user's cross-tool skills, unless `GEMINI_HOME` has a skill of that name.
+  the user's cross-tool skills, unless `GEMINI_HOME` or the profile offers a
+  skill of that name, wherever its manifest lists it from.
 - Each directory from a conversation's workspace up to its repository's root:
   `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
   `_agents/` and `_agent/`.
@@ -570,7 +571,8 @@ it, while a malformed file in `GEMINI_HOME` fails the scan. Rule files are
 through two paths, such as a symlink, is one rule. Custom agents, Markdown
 files whose frontmatter has a `name`, are found for the model settings but get
 no line. An `mcp_config.json` server that is `disabled` gets no line, even with
-tools cached, except under `--defaults`, and a
+tools cached, except under `--defaults`, though it still owns its tools' names,
+so another server whose name prefixes its own isn't credited with them; and a
 server's line names the tools its `tools.<tool>.eager` sends in every prompt
 rather than loading on use, among its `enabledTools` when it lists them.
 

@@ -3632,9 +3632,8 @@ mod tests {
             wrote: false,
         }];
         // Something already sits where the second file's new text is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
         std::fs::write(&blocker, "theirs").unwrap();
         let settling = Settle {
             listing: None,

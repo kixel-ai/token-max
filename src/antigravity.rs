@@ -33,8 +33,12 @@ pub(crate) const CLI: &str = "antigravity-cli";
 /// The ACP server's directory under its `GEMINI_HOME`, which T3 Code gives each instance.
 pub(crate) const ACP: &str = "antigravity-acp";
 
-/// The models.dev provider every Antigravity model is priced under.
-const PROVIDER: &str = "google";
+/// The models.dev provider Antigravity's Gemini models are priced under.
+pub(crate) const PROVIDER: &str = "google";
+
+/// The models.dev provider of the Google Cloud catalog that serves the Claude and GPT-OSS
+/// models Antigravity also offers, which `google` lacks.
+const PARTNER: &str = "google-vertex";
 
 /// The reasoning efforts a recorded model slug can end in, such as `gemini-4-neon-high`.
 const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
@@ -45,6 +49,9 @@ const SUMMARIES: &str = "conversation_summaries.db";
 /// What an Antigravity request's pricing assumes, since Antigravity records no tier.
 const STANDARD_TIER: &str =
     "Antigravity records no service tier; priced at Google's standard catalog rate";
+
+/// What a Claude request's pricing assumes, since Antigravity records no cache writes.
+const CLAUDE_WRITES: &str = "Antigravity records no cache writes; Claude on Google Cloud writes the prompt it did not read from its cache, so all uncached input is priced as 5-minute cache writes, an upper bound";
 
 /// Why a request with no recorded model is priced at its conversation's.
 const CACHED_MODEL: &str = "Antigravity recorded no model for this request; it read the conversation's cache, which Gemini keeps per model, and every earlier request in the conversation ran one model, so it is priced at that model";
@@ -348,15 +355,29 @@ fn split_model(slug: &str) -> (String, Option<String>) {
     }
 }
 
+/// Where a model is priced: its models.dev provider and its ID there. Google Cloud lists
+/// `claude-sonnet-5-5` as `claude-sonnet-5-5@default` and `gpt-oss-120b` as
+/// `openai/gpt-oss-120b-maas`.
+fn catalog_entry(model: &str) -> (&'static str, String) {
+    if model.starts_with("claude-") {
+        (PARTNER, format!("{model}@default"))
+    } else if model.starts_with("gpt-oss-") {
+        (PARTNER, format!("openai/{model}-maas"))
+    } else {
+        (PROVIDER, model.into())
+    }
+}
+
 /// The usage Antigravity records, normalized: its input excludes cache reads, which are
-/// added back, and its output already counts thinking. Gemini's implicit cache writes
-/// nothing billed.
-fn usage(input: Option<i64>, read: Option<i64>, output: Option<i64>) -> Usage {
+/// added back, and its output already counts thinking. Gemini's implicit cache and
+/// GPT-OSS's bill no writes; a Claude request's uncached input is all writes, as
+/// [`CLAUDE_WRITES`] assumes.
+fn usage(input: Option<i64>, read: Option<i64>, output: Option<i64>, claude: bool) -> Usage {
     Usage {
         input: input.zip(read).map(|(input, read)| input + read),
         output,
         read,
-        write: Some(0),
+        write: if claude { input } else { Some(0) },
         ..Usage::default()
     }
 }
@@ -570,6 +591,15 @@ fn read_transcript(
                 }
             },
         };
+        let claude = model.as_deref().is_some_and(|m| m.starts_with("claude-"));
+        if claude {
+            meta.issues.push(CLAUDE_WRITES.into());
+        }
+        let priced = model.as_deref().map(|m| {
+            let (provider, id) = catalog_entry(m);
+            meta.provider = Some(provider.into());
+            Text::from(id)
+        });
         meta.model = model.map(Text::from);
         let compaction = step.kind.as_deref() == Some("CHECKPOINT");
         if compaction {
@@ -590,8 +620,8 @@ fn read_transcript(
                 } else {
                     PartKind::Message
                 },
-                model: meta.model.clone(),
-                usage: usage(input, read, output),
+                model: priced,
+                usage: usage(input, read, output, claude),
                 tier: Some("standard".into()),
                 speed: None,
                 geo: None,
@@ -1110,6 +1140,64 @@ mod tests {
         if cfg!(unix) {
             assert_eq!(session.cwd.as_deref(), Some("/work/repo"));
         }
+    }
+
+    #[test]
+    fn claude_and_gpt_oss_requests_are_priced_at_google_clouds_catalog() {
+        let w = crate::test_support::Workspace::new();
+        let root = w.home.join(".gemini").join(CLI);
+        let dir = root.join("brain/partner/.system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = |index: u64, model: &str, [input, read, output]: [u64; 3]| {
+            serde_json::json!({"step_index": index, "type": "PLANNER_RESPONSE",
+                "created_at": "2026-01-01T00:00:01Z", "model": model, "input_tokens": input,
+                "cache_read_tokens": read, "output_tokens": output})
+            .to_string()
+                + "\n"
+        };
+        // The first is the counts `agy` recorded for a one-line prompt on Claude Sonnet 5.5.
+        let lines = [
+            step(0, "claude-sonnet-5-5-low", [11_230, 8_581, 4]),
+            step(1, "gpt-oss-120b-medium", [1_000, 0, 100]),
+            step(2, "gpt-oss-120b-medium", [8_037, 3_264, 27]),
+            step(3, "claude-opus-5-5-high", [100, 0, 10]),
+        ];
+        let file = dir.join("transcript.jsonl");
+        std::fs::write(&file, lines.concat()).unwrap();
+        let root = root.to_string_lossy().into_owned();
+        let files = [file.to_string_lossy().into_owned()];
+        let history = read(&root, &files, &["key".into()]).unwrap();
+        let catalog = crate::test_support::prices();
+        let cost = |r: &Request| crate::prices::price_request(&catalog, r).total_usd;
+        let [claude, oss, oss_read, opus] = &history.requests[..] else {
+            panic!("four requests");
+        };
+        assert_eq!(claude.provider.as_deref(), Some(PARTNER));
+        assert_eq!(claude.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(claude.effort.as_deref(), Some("low"));
+        assert_eq!(
+            claude.parts[0].model.as_deref(),
+            Some("claude-sonnet-5-5@default")
+        );
+        assert!(claude.issues.iter().any(|i| &**i == CLAUDE_WRITES));
+        let u = &claude.parts[0].usage;
+        assert_eq!((u.input, u.write), (Some(19_811), Some(11_230)));
+        // 11,230 written at $2.50, 8,581 read at $0.20 and 4 output at $10 per million.
+        assert!((cost(claude).unwrap().to_f64() - 0.029_831_2).abs() < 1e-12);
+        assert_eq!(
+            oss.parts[0].model.as_deref(),
+            Some("openai/gpt-oss-120b-maas")
+        );
+        assert!(!oss.issues.iter().any(|i| &**i == CLAUDE_WRITES));
+        // 1,000 input at $0.10 and 100 output at $0.40 per million.
+        assert!((cost(oss).unwrap().to_f64() - 0.000_14).abs() < 1e-12);
+        // The catalog has no cache-read rate for GPT-OSS, nor any entry for Opus.
+        assert_eq!(cost(oss_read), None);
+        assert_eq!(
+            opus.parts[0].model.as_deref(),
+            Some("claude-opus-5-5@default")
+        );
+        assert_eq!(cost(opus), None);
     }
 
     #[test]

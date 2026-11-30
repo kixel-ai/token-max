@@ -1402,7 +1402,12 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
             sample.add_cost(&c);
             cost.add(&c);
         }
-        let provider = requests.iter().find_map(|r| r.provider.as_deref());
+        // Google Cloud's catalog lists models Antigravity can't run, so its subagents compare
+        // only within Gemini's.
+        let provider = match harness {
+            Harness::Antigravity => Some(crate::antigravity::PROVIDER),
+            _ => requests.iter().find_map(|r| r.provider.as_deref()),
+        };
         let cheapest = provider.and_then(|p| catalog.cheapest(p));
         let on_cheapest = |r: &&Request| {
             cheapest.is_some_and(|c| r.parts.iter().all(|p| p.model.as_deref() == Some(c)))

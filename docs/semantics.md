@@ -1278,7 +1278,22 @@ and tool calls on every request, and for all 100 requests of one conversation,
 Antigravity's own per-request metadata (`gen_metadata` in the conversation's
 database) splits it into reply and thinking tokens that sum to it. Gemini's implicit
 cache bills reads at the catalog's cache-read rate and charges nothing to
-write, so every request records zero writes.
+write, so a Gemini request records zero writes, as does a GPT-OSS one, whose
+catalog lists no write rate.
+
+Antigravity also offers Claude and GPT-OSS models, which Google Cloud serves,
+so they are priced at models.dev's `google-vertex` catalog (see
+[Prices](reference.md#prices)). Claude on Google Cloud bills cache writes, at
+1.25 times input for the 5-minute cache, and Antigravity records no write
+count. A one-line `agy -p --model claude-sonnet-5-5-low` conversation on the
+maintainer's host (2026-11-29) recorded 11,230 input and 8,581 cache-read
+tokens on its first request, and its next request read 10,951 more tokens from
+the cache than the first had: the writes hide in `input_tokens`. A Claude
+request's uncached input is therefore priced as 5-minute cache writes, an
+upper bound, since some of it may never be written, and the request names that
+assumption. Which cache lifetime Antigravity asks for is not recorded.
+Antigravity's subagent cheapest-model comparison stays in the `google`
+catalog: `google-vertex` lists models Antigravity can't run.
 
 A step that records no model is priced at the conversation's model only when
 it read the conversation's cache and every earlier request in the conversation

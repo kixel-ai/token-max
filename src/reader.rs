@@ -1531,8 +1531,9 @@ impl Reader {
     }
 
     /// Read every Antigravity root's transcripts once, as the profiles that read it, and for a
-    /// report, given `--defaults`, the MCP servers, skills and rule files each root offers. A
-    /// T3 instance's root is its own, so its sessions need no join to T3's threads.
+    /// report, given `--defaults`, the MCP servers, skills, rule files and custom agents each
+    /// root offers, the agents into its profiles' controls. A T3 instance's root is its own,
+    /// so its sessions need no join to T3's threads.
     fn antigravity(
         &mut self,
         profiles: &mut [Profile],
@@ -1558,6 +1559,7 @@ impl Reader {
             entry.1.extend(homes);
             entry.2.push(p.id.clone());
         }
+        let mut agents: Vec<(Vec<String>, crate::model::AgentControls)> = vec![];
         // Each root's newest run version, for its profiles once the roots are read.
         let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
@@ -1574,8 +1576,9 @@ impl Reader {
                     since: self.since,
                     defaults,
                 };
-                self.antigravity
-                    .extend(crate::antigravity::features(&at, &history)?);
+                let (features, controls) = crate::antigravity::features(&at, &history)?;
+                self.antigravity.extend(features);
+                agents.push((ids, controls));
             }
             for (session, file) in &history.sessions {
                 self.sessions.recorded(session, file);
@@ -1591,11 +1594,21 @@ impl Reader {
             }
             snapshots.extend(history.snapshots);
         }
+        // Antigravity's agent controls are only these files, which `subagents::discover`
+        // reads after the transcripts.
+        for (ids, controls) in agents {
+            for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
+                p.agents.clone_from(&controls);
+            }
+        }
         for p in profiles.iter_mut() {
-            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root)
-                && let Some(agy) = p.compaction.antigravity.as_mut()
-            {
-                agy.newest = version.clone();
+            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root) {
+                if let Some(agy) = p.compaction.antigravity.as_mut() {
+                    agy.newest = version.clone();
+                }
+                if let Some(effort) = p.effort.as_mut() {
+                    crate::antigravity::gate_effort(effort, version.as_deref());
+                }
             }
         }
         Ok(())

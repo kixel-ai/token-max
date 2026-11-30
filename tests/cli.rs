@@ -1170,6 +1170,50 @@ fn sessions_exports_antigravity_conversations_the_directory_flag_selects() {
     assert_eq!(line["complete"], false);
 }
 
+/// An Antigravity profile's `Main-session effort` line reads the label `/model` saved in
+/// its `settings.json`, byte order mark and all, with no verdict, and `vibes` has no pick
+/// for it.
+#[test]
+fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
+    let w = Workspace::new();
+    let root = w.home.join("agy");
+    let logs = root.join("brain/conv-1/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let step = json!({"step_index": 1, "type": "PLANNER_RESPONSE",
+        "created_at": "2026-01-01T00:00:01Z", "model": "gemini-4-neon-medium",
+        "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 10});
+    std::fs::write(logs.join("transcript.jsonl"), format!("{step}\n")).unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        "\u{feff}{\"model\": \"Gemini 4 Neon (High)\"}",
+    )
+    .unwrap();
+    w.fixture();
+    let prices = native_path(fixture("prices.json"));
+    let dir = native_path(&root);
+    let invoke = |extra: &[&str]| {
+        let mut args = extra.to_vec();
+        args.extend(["--antigravity-dir", &dir, "--prices-file", &prices]);
+        run(&mut command(&w, &args))
+    };
+    let (status, report, stderr) = invoke(&["doctor", "--details"]);
+    assert_eq!((status, &*stderr), (0, ""), "{report}");
+    let line = report
+        .lines()
+        .find(|l| l.contains("The default is set to"))
+        .expect(&report);
+    assert!(
+        line.contains(
+            "The default is set to high on gemini-4-neon. Ran gemini-4-neon at medium 1 time"
+        ),
+        "{line}"
+    );
+    assert!(line.contains("settings.json:model."), "{line}");
+    let (status, vibes, stderr) = invoke(&["vibes"]);
+    assert_eq!((status, &*stderr), (0, ""), "{vibes}");
+    assert!(!vibes.contains("Main-session default"), "{vibes}");
+}
+
 /// `vibes` advises an OpenCode upgrade only when a plain version before 2.3.2 created the
 /// profile's latest session, which sent a request to gpt-6.2, citing the issue and pricing
 /// nothing.

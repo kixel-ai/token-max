@@ -492,7 +492,8 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
     if e.base.action != Action::Keep || c.model.is_none() {
         return None;
     }
-    let ((model, effort), others) = crate::effort::pick(e.harness);
+    // A harness Kixel picked no default for, such as Antigravity, gets no card.
+    let ((model, effort), others) = crate::effort::pick(e.harness)?;
     let pick = default_pair(Some(model), Some(effort));
     let fine: Vec<String> = others
         .iter()
@@ -592,7 +593,7 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
             &[OPENAI_REASONING],
         ),
         Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity have no effort control")
+            unreachable!("Kixel picks no OpenCode or Antigravity default")
         }
     };
     Some(Item {
@@ -2684,6 +2685,9 @@ fn figure(estimate: Option<Estimate>) -> String {
 fn reprice_text(c: &SubagentCost) -> String {
     match (&c.cheapest, &c.reprice) {
         (None, _) => "The price catalog has no cheapest current model for its provider.".into(),
+        (Some(model), None) if c.harness == Harness::Antigravity => {
+            format!("It already ran on {model}, the cheapest current model Antigravity offers.")
+        }
         (Some(model), None) => {
             format!("It already ran on {model}, its provider's cheapest current model.")
         }
@@ -6365,7 +6369,7 @@ fn allowlist_note(p: &Profile, model: &str, main: Option<&str>) -> Option<String
 /// Kixel's pick, named by the setting the edit writes. None when the edit leaves the
 /// model as it is.
 fn written_default(control: &EffortControl, p: &Profile) -> Option<EffortControl> {
-    let ((model, _), _) = crate::effort::pick(p.harness);
+    let ((model, _), _) = crate::effort::pick(p.harness)?;
     if control.model.as_deref() == Some(model) {
         return None;
     }

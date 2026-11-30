@@ -1693,7 +1693,7 @@ fn codex_catalog_allocation_preserves_aggregate_charges_and_priceability() {
         .as_ref()
         .unwrap();
     let patch = crate::doctor::apply_toml("", &[control.into(), control.into()]).unwrap();
-    let parsed: toml::Value = toml::from_str(&patch).unwrap();
+    let parsed = crate::discovery::parse_toml(&patch).unwrap();
     assert_eq!(parsed["skills"]["config"].as_array().unwrap().len(), 1);
     assert_eq!(
         parsed["skills"]["config"][0]["path"].as_str(),
@@ -1705,7 +1705,7 @@ fn codex_catalog_allocation_preserves_aggregate_charges_and_priceability() {
     );
     let inline = control_text(control, Harness::Codex);
     assert!(!inline.contains('\n'));
-    let inline: toml::Value = toml::from_str(&inline).unwrap();
+    let inline = crate::discovery::parse_toml(&inline).unwrap();
     assert_eq!(
         inline["skills"]["config"][0]["enabled"].as_bool(),
         Some(false)
@@ -1899,7 +1899,7 @@ fn codex_skills_and_mcp_details_keep_independent_evidence_controls_and_prices() 
             ],
         )
         .unwrap();
-        let parsed: toml::Value = toml::from_str(&patch).unwrap();
+        let parsed = crate::discovery::parse_toml(&patch).unwrap();
         assert_eq!(
             parsed["skills"]["config"][0]["path"].as_str(),
             Some("/skills/b/SKILL.md")
@@ -2158,7 +2158,7 @@ fn windows_aliases_match_loads_and_detail_controls_remain_single_line() {
     let control = control_text(c.control.as_ref().unwrap(), Harness::Codex);
     assert!(!control.contains('\n'));
     assert_eq!(
-        toml::from_str::<toml::Value>(&control).unwrap()["skills"]["config"][0]["path"].as_str(),
+        crate::discovery::parse_toml(&control).unwrap()["skills"]["config"][0]["path"].as_str(),
         Some(r"C:\skills\pdf\SKILL.md")
     );
 }

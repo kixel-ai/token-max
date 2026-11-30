@@ -1403,7 +1403,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
             cost.add(&c);
         }
         // Google Cloud's catalog lists models Antigravity can't run, so its subagents compare
-        // only within Gemini's.
+        // with Gemini's cheapest, each Claude or GPT-OSS request's tokens priced as Gemini's.
         let provider = match harness {
             Harness::Antigravity => Some(crate::antigravity::PROVIDER),
             _ => requests.iter().find_map(|r| r.provider.as_deref()),
@@ -1420,6 +1420,8 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                 for r in &requests {
                     let cost = if r.provider.as_deref() == provider {
                         reprice(catalog, r, model)
+                    } else if harness == Harness::Antigravity {
+                        reprice(catalog, &crate::antigravity::as_gemini(r), model)
                     } else {
                         crate::prices::unknown_cost(
                             "a request from another provider has no cheapest model to compare",

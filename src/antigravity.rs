@@ -50,9 +50,6 @@ const SUMMARIES: &str = "conversation_summaries.db";
 const STANDARD_TIER: &str =
     "Antigravity records no service tier; priced at Google's standard catalog rate";
 
-/// What a Claude request's pricing assumes, since Antigravity records no cache writes.
-const CLAUDE_WRITES: &str = "Antigravity records no cache writes or their lifetime; Claude on Google Cloud writes the prompt it did not read from its cache, so all uncached input is priced as 5-minute cache writes, an upper bound only if Antigravity asks for the 5-minute cache, since a 1-hour write costs 2x input instead of 1.25x";
-
 /// Why a request with no recorded model is priced at its conversation's.
 const CACHED_MODEL: &str = "Antigravity recorded no model for this request; it read the conversation's cache, which Gemini keeps per model, and every earlier request in the conversation ran one model, so it is priced at that model";
 
@@ -373,16 +370,27 @@ fn catalog_entry(model: &str) -> (&'static str, String) {
     }
 }
 
+/// `r` priced in Gemini's catalog, to compare its recorded tokens on a Gemini model: its
+/// uncached input is ordinary, since Gemini's implicit cache bills no writes.
+pub(crate) fn as_gemini(r: &Request) -> Request {
+    let mut r = r.clone();
+    Arc::make_mut(&mut r.meta).provider = Some(PROVIDER.into());
+    for p in &mut r.parts {
+        p.usage.write = Some(0);
+    }
+    r
+}
+
 /// The usage Antigravity records, normalized: its input excludes cache reads, which are
 /// added back, and its output already counts thinking. Gemini's implicit cache and
-/// GPT-OSS's bill no writes; a Claude request's uncached input is all writes, as
-/// [`CLAUDE_WRITES`] assumes.
+/// GPT-OSS's bill no writes. Claude's bill writes Antigravity doesn't record, which pricing
+/// assumes (see [`crate::prices::UNRECORDED_WRITES`]).
 fn usage(input: Option<i64>, read: Option<i64>, output: Option<i64>, claude: bool) -> Usage {
     Usage {
         input: input.zip(read).map(|(input, read)| input + read),
         output,
         read,
-        write: if claude { input } else { Some(0) },
+        write: if claude { None } else { Some(0) },
         ..Usage::default()
     }
 }
@@ -600,9 +608,6 @@ fn read_transcript(
             },
         };
         let claude = model.as_deref().is_some_and(claude);
-        if claude {
-            meta.issues.push(CLAUDE_WRITES.into());
-        }
         let priced = model.as_deref().map(|m| {
             let (provider, id) = catalog_entry(m);
             meta.provider = Some(provider.into());
@@ -1193,16 +1198,29 @@ mod tests {
             claude.parts[0].model.as_deref(),
             Some("claude-sonnet-5-5@default")
         );
-        assert!(claude.issues.iter().any(|i| &**i == CLAUDE_WRITES));
+        // Writes stay unrecorded; pricing assumes them.
         let u = &claude.parts[0].usage;
-        assert_eq!((u.input, u.write), (Some(19_811), Some(11_230)));
+        assert_eq!((u.input, u.write), (Some(19_811), None));
+        let writes = |r: &Request| {
+            let priced = crate::prices::price_request(&catalog, r);
+            priced
+                .assumptions
+                .iter()
+                .any(|a| a == crate::prices::UNRECORDED_WRITES)
+        };
+        assert!(writes(claude));
         // 11,230 written at $2.50, 8,581 read at $0.20 and 4 output at $10 per million.
         assert!((cost(claude).unwrap().to_f64() - 0.029_831_2).abs() < 1e-12);
+        // On Gemini the same tokens bill no writes: 11,230 uncached at $3, 8,581 cached at
+        // $0.15 and 4 output at $15 per million.
+        let mut gemini = as_gemini(claude);
+        gemini.parts[0].model = Some("gemini-4-neon".into());
+        assert!((cost(&gemini).unwrap().to_f64() - 0.035_037_15).abs() < 1e-12);
         assert_eq!(
             oss.parts[0].model.as_deref(),
             Some("openai/gpt-oss-120b-maas")
         );
-        assert!(!oss.issues.iter().any(|i| &**i == CLAUDE_WRITES));
+        assert!(!writes(oss));
         let u = &oss.parts[0].usage;
         assert_eq!(
             (u.input, u.read, u.write),

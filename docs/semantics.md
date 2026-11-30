@@ -1296,12 +1296,14 @@ Antigravity records no write count for Claude. A one-line
 (2026-11-29) recorded 11,230 input and 8,581 cache-read tokens on its first
 request, and its next request read 10,951 more tokens from the cache than the
 first had: the writes hide in `input_tokens`. A Claude request's uncached
-input is therefore counted and priced as 5-minute cache writes. Which cache
+input is therefore priced as 5-minute cache writes, though `sessions` exports it as the uncached input it was recorded as. Which cache
 lifetime Antigravity asks for is not recorded, so this is an upper bound only
 for the 5-minute cache, since some input may never be written; a 1-hour write
 would cost 2 times input instead of 1.25. The request names that assumption.
-Antigravity's subagent cheapest-model comparison stays in the `google`
-catalog: `google-vertex` lists models Antigravity can't run.
+Antigravity's subagent cheapest-model comparison uses the `google` catalog's
+cheapest model, since `google-vertex` lists models Antigravity can't run, and
+prices a Claude or GPT-OSS request's recorded tokens there as Gemini's, its
+uncached input as ordinary input.
 
 A step that records no model is priced at the conversation's model only when
 that model is a Gemini one, it read the conversation's cache, and every

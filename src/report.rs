@@ -7473,7 +7473,7 @@ fn preamble(report: &Report, conditional: u64, out: &mut Out<'_>) {
     if conditional > 0 {
         out.line(
             &format!(
-                "{} Codex requests are priced at an assumed service tier, which their records leave unclear; Recorded usage and coverage below shows each tier's cost.",
+                "{} requests are priced at an assumed service tier, which their records leave unclear; Recorded usage and coverage below names each assumption and, for Codex, each tier's cost.",
                 count(conditional)
             ),
             0,
@@ -7644,7 +7644,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     let conditional: u64 = report
         .historical
         .iter()
-        .filter(|g| !g.tier_sensitivity.is_empty())
         .map(|g| g.conditional_requests)
         .sum();
     // Only --details explains what was read and what was left out or assumed; the short

@@ -140,6 +140,27 @@ fn standard_request(r: &Request) -> bool {
             .all(|t| t == "default")
 }
 
+/// Whether `p` records no service tier yet prices at an assumed one: a Codex scenario tier, or
+/// standard for a Claude part on a request that shows no other tier.
+pub(crate) fn assumed_tier(r: &Request, p: &BillingPart) -> bool {
+    p.tier.is_none() && service_tier(r, p).is_ok()
+}
+
+/// Carry onto the tierless parts a replay keeps any other tier that a part it drops from
+/// `original` records, such as an idle summary's Priority, so they don't fall back to standard.
+pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
+    let other = original
+        .parts
+        .iter()
+        .filter_map(|p| p.tier.as_ref())
+        .find(|t| tier_name(t) != "default");
+    if let Some(tier) = other {
+        for p in kept.iter_mut().filter(|p| p.tier.is_none()) {
+            p.tier = Some(tier.clone());
+        }
+    }
+}
+
 /// Choose a pricing scenario without promoting requested controls into billing evidence.
 fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'static str> {
     if r.issues
@@ -1895,6 +1916,34 @@ mod tests {
             &[(message, Some("standard")), (message, None), advisor],
         );
         assert!(price_part(&catalog, &r, &r.parts[2]).total_usd.is_some());
+    }
+
+    /// A replay that drops a Priority summary keeps its evidence on the tierless parts it keeps.
+    #[test]
+    fn dropped_tier_evidence_stays_on_the_kept_parts() {
+        let catalog = prices();
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        r.parts.push(BillingPart {
+            kind: PartKind::Compaction,
+            tier: Some("priority".into()),
+            ..r.parts[0].clone()
+        });
+        let mut kept = r.clone();
+        kept.parts.retain(|p| p.kind != PartKind::Compaction);
+        assert!(
+            price_part(&catalog, &kept, &kept.parts[0])
+                .total_usd
+                .is_some()
+        );
+        keep_tier_evidence(&r, &mut kept.parts);
+        assert_eq!(price_part(&catalog, &kept, &kept.parts[0]).total_usd, None);
+        // A dropped standard summary leaves the fallback in place.
+        r.parts[1].tier = Some("standard".into());
+        let mut kept = r.clone();
+        kept.parts.truncate(1);
+        keep_tier_evidence(&r, &mut kept.parts);
+        assert_eq!(kept.parts[0].tier, None);
     }
 
     /// Recorded Codex usage, normalized as the reader does.

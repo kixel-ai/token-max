@@ -339,6 +339,7 @@ impl Replayer<'_> {
                     if idle_summaries.contains(&&*r.id) {
                         adjusted.parts.retain(|p| p.kind != PartKind::Compaction);
                     }
+                    crate::prices::keep_tier_evidence(r, &mut adjusted.parts);
                     if adjusted.parts.is_empty() {
                         continue;
                     }

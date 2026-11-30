@@ -22,8 +22,8 @@ use crate::model::{
     Usage, UsageEstimate, Usd, WindowBasisKind,
 };
 use crate::prices::{
-    Catalog, PRICE_SOURCES, PairedSavings, Pairs, Sample, Sum, add_costs, conditional_tier,
-    price_part, price_request, server_cost, tier_sensitivity, unknown_cost, zero_cost,
+    Catalog, PRICE_SOURCES, PairedSavings, Pairs, Sample, Sum, add_costs, assumed_tier, price_part,
+    price_request, server_cost, tier_sensitivity, unknown_cost, zero_cost,
 };
 use crate::rows::Group;
 use crate::safe::{ScanError, identity, iso};
@@ -1025,8 +1025,7 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
                 if let Some(usd) = c.total_usd {
                     sample.add(usd);
                     priced_requests += 1;
-                    conditional_requests +=
-                        u64::from(r.parts.iter().any(|p| conditional_tier(r, p)));
+                    conditional_requests += u64::from(r.parts.iter().any(|p| assumed_tier(r, p)));
                 }
                 cost.add(&c);
             }

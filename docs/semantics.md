@@ -1363,10 +1363,11 @@ profile.
 Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is replayed as
 [compaction windows](#compaction-windows) are. Each `CHECKPOINT` step is a
 compaction event on its own request, sized by that request's input, and with
-the request after it is a calibration sample: summary output and resumed
-prefix. Antigravity's normalized input already counts cache reads, so the
-prefix is the resumed request's input, as for Codex. A Gemini request records
-no cache writes, so a shorter prefix writes nothing; a Claude request records
+the request after it, by step when both share a second, is a calibration
+sample: summary output and resumed prefix. Antigravity's normalized input
+already counts cache reads, so the prefix is the resumed request's input, as
+for Codex. A Gemini request records no cache writes, so a shorter prefix writes
+nothing; a Claude request records
 none either, so its unknown writes leave its session unpriced under the
 candidate. Before 1.5.15 the variable applied to only some models, so each
 request needs its agy version. Transcripts record none, but each run's log in

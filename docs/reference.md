@@ -498,10 +498,9 @@ model came through the provider it names. Subagent model lines name `agents.<nam
 OpenCode 1's `agent.<name>.model` and `variant`. Requests OpenCode sent
 straight to Anthropic (provider `anthropic`) get an Anthropic prompt cache TTL
 line, which replays 5m against 1h and edits
-`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). The
-compaction, keepalive, audit and effort checks replay only Claude Code and
-Codex, so an OpenCode profile's spend counts in the report's totals but gets
-none of those lines.
+`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). An
+OpenCode profile's spend counts in the report's totals, but it gets no
+compaction window, keepalive, audit or effort line.
 See [Replay semantics](semantics.md#opencode) for what each piece assumes.
 
 ### Antigravity
@@ -1558,8 +1557,10 @@ at that context window, as Claude Code caps it. Unresolved defaults, disabled
 compaction, unsupported versions/scopes, and ambiguous named Codex profiles stay
 advisory. A window that is set still gets its line when no selected request
 exists, such as under a `--since` that excludes every one: the value and its
-setting, with no verdict and no edit, since nothing replays it. An unset window,
-or Claude's `"auto"`, gets none. With no request to name a model, Claude gets one
+setting, with no verdict and no edit, since nothing replays it; Antigravity's
+override keeps its line even as a percentage or a value with no token count. An
+unset window, or Claude's `"auto"`, gets none. With no request to name a model,
+Claude gets one
 line per setting in force: the top-level `autoCompactWindow` and each
 `modelSettings` row that names a window, or the single override above them,
 such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, whose evidence names the settings it

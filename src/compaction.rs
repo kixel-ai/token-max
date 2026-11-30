@@ -566,11 +566,28 @@ pub fn compaction_samples<'a>(
             .iter()
             .filter_map(|alias| boundaries.first_after(alias, event.time))
             .min();
+        // Antigravity records whole seconds, so a checkpoint's first resumed request may share
+        // its second; the checkpoint's own request, ordered by step among them, orders it.
+        let linked = event
+            .request
+            .as_deref()
+            .and_then(|id| by_id.get(id))
+            .filter(|_| event.harness == Harness::Antigravity);
         let Some(next) = aliases
             .iter()
             .filter_map(|alias| {
                 let (list, sorted) = sessions.get(alias)?;
-                first_between(requests, list, *sorted, event.time, next_boundary)
+                match linked {
+                    Some(linked) if *sorted => {
+                        let at = |i: &usize| (requests[*i].time, &*requests[*i].id);
+                        let start = list.partition_point(|i| at(i) <= (linked.time, &*linked.id));
+                        let i = *list.get(start)?;
+                        next_boundary
+                            .is_none_or(|b| requests[i].time < b)
+                            .then_some(i)
+                    }
+                    _ => first_between(requests, list, *sorted, event.time, next_boundary),
+                }
             })
             .min()
             .map(|i| requests[i])
@@ -2707,17 +2724,21 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
 /// Each window that is set, with no selected request to replay it against. Claude's window is
 /// per model and no request names one, so each setting in force gets its own line: the
 /// top-level window and every `modelSettings` row, or the override above them. Codex has no rows.
+/// Antigravity's override has a line whenever it is set, even to a percentage or a value with
+/// no token count.
 fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<CompactionCheck> {
     let profile = group.lead;
     let compaction = &profile.compaction;
     // A row that names no window resolves to the setting above it, which has its own line.
-    let mut lines: IndexMap<&str, (Option<&str>, i64, &WindowControl)> = IndexMap::default();
+    let mut lines: IndexMap<&str, (Option<&str>, Option<i64>, &WindowControl)> =
+        IndexMap::default();
     let rows = compaction.models.iter().map(|(m, c)| (Some(m.as_str()), c));
+    let antigravity = profile.harness == Harness::Antigravity;
     for (model, control) in std::iter::once((None, &compaction.default)).chain(rows) {
-        if let Some(value) = control.value.filter(|_| !control.unset) {
+        if !control.unset && (antigravity || control.value.is_some()) {
             lines
                 .entry(&control.owner)
-                .or_insert((model, value, control));
+                .or_insert((model, control.value, control));
         }
     }
     // Settings an override such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks, which would
@@ -2761,7 +2782,7 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
                 ));
             }
             base.uncertainty.extend(percent.clone());
-            if !control.applicable {
+            if !control.applicable || value.is_none() {
                 base.uncertainty.push(control.reason.clone());
             }
             let unsettable = (!control.applicable).then(|| control.reason.clone());
@@ -7379,6 +7400,47 @@ mod tests {
                 "{:?}",
                 c.base.uncertainty
             );
+        }
+
+        #[test]
+        fn a_set_antigravity_threshold_keeps_its_line_when_no_request_is_selected() {
+            let lines = |threshold: Option<&str>| -> Vec<CompactionCheck> {
+                let w = Workspace::new();
+                let mut scan = agy_scan(&w, threshold, "1.5.17", "1.5.17");
+                scan.cache_context.requests = std::mem::take(&mut scan.requests);
+                windows(&report(&scan)).into_iter().cloned().collect()
+            };
+            assert!(lines(None).is_empty());
+            let [line] = &lines(Some("80%"))[..] else {
+                panic!("expected the override's line");
+            };
+            assert_eq!(
+                (line.base.current, &*line.base.owner, line.base.action),
+                (None, crate::antigravity::OVERRIDE, Action::Advisory)
+            );
+            assert!(
+                line.base.uncertainty.iter().any(|u| u.contains("80%")),
+                "{:?}",
+                line.base.uncertainty
+            );
+        }
+
+        #[test]
+        fn a_resumed_request_in_its_checkpoints_second_calibrates_it() {
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let checkpoint = scan.events.iter().find(|e| e.kind == EventKind::Compaction);
+            let at = checkpoint.unwrap().time;
+            let resumed = scan.requests.iter().position(|r| r.time == 30_000).unwrap();
+            scan.requests[resumed].time = at;
+            let resumed = scan.requests[resumed].id.clone();
+            let requests: Vec<&Request> = scan.requests.iter().collect();
+            let events: Vec<&StructuralEvent> = scan.events.iter().collect();
+            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let [sample] = &samples.samples[..] else {
+                panic!("expected one sample");
+            };
+            assert_eq!((&sample.request.id, sample.prefix), (&resumed, 1_000));
         }
 
         #[test]

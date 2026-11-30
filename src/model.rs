@@ -1883,11 +1883,11 @@ pub struct CheckBase<V> {
 }
 
 impl<V> CheckBase<V> {
-    /// A line for a set value that no selected request measures: the value and its owner, no
-    /// verdict, no saving, and no edit to offer.
+    /// A line for a set value that no selected request measures: the value, when it names one,
+    /// and its owner, no verdict, no saving, and no edit to offer.
     pub fn unmeasured(
         group: &crate::rows::Group<'_>,
-        current: V,
+        current: Option<V>,
         owner: String,
         since: Option<Millis>,
     ) -> Self {
@@ -1897,7 +1897,7 @@ impl<V> CheckBase<V> {
             history_profiles: vec![],
             evidence: Evidence::Unknown,
             action: Action::Advisory,
-            current: Some(current),
+            current,
             recommended: None,
             owner,
             since,

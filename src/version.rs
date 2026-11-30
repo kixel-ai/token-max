@@ -212,7 +212,8 @@ impl fmt::Display for Needs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Upgrade {
     pub needs: Needs,
-    /// The version the latest session recorded; None when it recorded none.
+    /// The version the latest session recorded, or for Antigravity its newest run logged;
+    /// None when it recorded none.
     pub ran: Option<String>,
     /// The command that upgrades every install that is too old, when one does.
     pub command: Option<&'static str>,
@@ -231,10 +232,12 @@ impl Upgrade {
             Some(v) if plain(v).is_none() => "a version token-max cannot read",
             Some(v) => v,
         };
-        format!(
-            "{what} needs {} or later, but its latest session ran {ran}",
-            self.needs
-        )
+        // agy's version comes from its newest run log, which may have opened no session.
+        let latest = match self.needs.harness {
+            Harness::Antigravity => "its newest run logged",
+            _ => "its latest session ran",
+        };
+        format!("{what} needs {} or later, but {latest} {ran}", self.needs)
     }
 
     /// The step, such as "upgrade Claude Code with `claude update`".

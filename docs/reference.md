@@ -1619,8 +1619,11 @@ no row holds their trigger. No recorded compaction shows a trigger under the
 changed settings, so an unset window there rests on the tuned default.
 
 Candidates come from current controls, price-tier boundaries, provider limits,
-and measured resumed-prefix geometry. Added compactions use observed summary and resumed-prefix sizes in matching
-cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
+and measured resumed-prefix geometry. For a setting that covers only models with
+untiered prices, the replay also tries up to three evenly spaced windows across
+the range of recorded input sizes above the resumed-prefix candidates and below
+the current threshold. Added compactions use observed summary and resumed-prefix
+sizes in matching cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
 charged once, including when earlier hypothetical passes might replace them.
 Summary generation and cold resumed prefixes are included in net savings. Larger
 observed summaries/prefixes, cold-summary costs, and the extra re-read spend that

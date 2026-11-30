@@ -386,9 +386,14 @@ checked 2026-11-07.
 
 Candidate windows use catalog tier boundaries, the current explicit limit,
 and cohort median resumed-prefix sizes plus ordinary input, within provider bounds.
-Claude also includes its documented 100k minimum. Candidate count follows
-pricing/cohort metadata rather than the number of distinct input counts. This finite empirical search does not claim the optimum over every
-integer threshold. It evaluates only earlier compactions; lost historical context
+Claude also includes its documented 100k minimum. If every recorded
+provider/model on the line has a catalog price without a context tier, the
+replay also tries the quarter, midpoint and three-quarter points of the range
+of recorded conversation input sizes in the comparison period. The range uses
+inputs above the largest resumed-prefix candidate below the current threshold,
+and below the current threshold, within provider bounds. The range needs at
+least two distinct sizes, and equal windows are deduplicated. This finite search
+samples integer thresholds. It evaluates only earlier compactions; lost historical context
 cannot be reconstructed to price larger windows. Every observed compaction remains
 once, whether linked usage or an unmatched proxy, including when an earlier pass
 might replace it. Those replacement effects are not claimed as observed savings.

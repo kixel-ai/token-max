@@ -5847,9 +5847,13 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             format!("Skill {}", f.name),
             "A skill Antigravity loads only when the user types its /name, since disable-model-invocation keeps it off the model's list.",
         ),
+        (ContextKind::Skill, _) if f.read_only => (
+            format!("Skill {}", f.name),
+            "A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.",
+        ),
         (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
-            "A skill found on disk or by a read of its SKILL.md, which Antigravity lists for the model to read, unless a server-side experiment holds a built-in one back.",
+            "A skill found on disk, which Antigravity lists for the model to read its SKILL.md, unless a server-side experiment holds a built-in one back.",
         ),
         (_, Some(Trigger::ModelDecision)) => (
             out.home(&f.name),
@@ -10343,6 +10347,7 @@ pub(crate) mod tests {
             last_used,
             trigger: None,
             eager: vec![],
+            read_only: false,
         };
         let rule = |name: &str, sources: &[&str], uses, trigger| Feature {
             trigger: Some(trigger),
@@ -10367,6 +10372,16 @@ pub(crate) mod tests {
                 1,
                 Some(NOV1),
             ),
+            Feature {
+                read_only: true,
+                ..feature(
+                    ContextKind::Skill,
+                    "deploy",
+                    &["/gone/.agents/skills/deploy/SKILL.md"],
+                    1,
+                    Some(NOV1),
+                )
+            },
             Feature {
                 trigger: Some(Trigger::Manual),
                 ..feature(ContextKind::Skill, "swarm", &["/b/swarm/SKILL.md"], 0, None)
@@ -10426,6 +10441,9 @@ pub(crate) mod tests {
                 "Its SKILL.md was never read, and a typed /name may load it without a read. {unmeasured}"
             )
         );
+        // Only a skill found where Antigravity looks is said to be listed for the model.
+        let known = "What: A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.";
+        assert_eq!(details.matches(known).count(), 1);
         let rules = report_line(&details, "/work/repo/AGENTS.md");
         assert_eq!(rules.setting, "the file itself");
         assert_eq!(

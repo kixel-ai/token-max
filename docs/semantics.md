@@ -1349,7 +1349,9 @@ server off while another turns it on leaves it on. A read of a `SKILL.md` credit
 any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
 no longer exists, the skill it is. A skill is named as `agy`'s `/skills` names
 it: by its `SKILL.md` frontmatter's `name`, else by its directory, which is also
-the name of a read whose file is gone. So one skill in many workspaces is one
+the name of a read whose file is gone. A skill known only from such reads,
+not found where Antigravity looks, says whether Antigravity listed it for the
+model is unverified, since a recorded call proves neither. So one skill in many workspaces is one
 line, and the built-in `native_swarm` is `swarm`. A skill with
 `disable-model-invocation: true` stays off the model's list and loads only when
 the user types its `/name`, so its line says so; whether such a load leaves a

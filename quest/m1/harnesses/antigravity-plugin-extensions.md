@@ -13,6 +13,8 @@ shipped `agy` loads them, as its `agy plugin validate` shows.
 ignored"), and 1.5.17's rejects the 1.1.0 `$schema`. Decided 2026-11-29
 (maintainer, /quest-run): ✅ defer until a shipped agy reads them (rejected:
 implement now; drop)
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ keep this parked follow-up
+  (rejected: drop)
 
 - Check with a synthetic plugin: `agy plugin validate <dir>` counts the
   listed items instead of warning that the field is ignored.

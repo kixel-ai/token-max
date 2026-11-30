@@ -1121,6 +1121,9 @@ pub struct Feature {
     pub trigger: Option<Trigger>,
     /// A server's tools that Antigravity sends in every prompt rather than loading on use.
     pub eager: Vec<String>,
+    /// A skill known only from transcripts' reads of its `SKILL.md`, as in a workspace that
+    /// no longer exists, so whether Antigravity listed it for the model is unverified.
+    pub read_only: bool,
 }
 
 /// Where an Antigravity root's features are read from, and for whom.
@@ -1573,6 +1576,8 @@ struct Skill {
     sources: IndexSet<String>,
     /// Whether any of its files is offered to the model, not only to the user's `/name`.
     listed: bool,
+    /// Known only from transcripts' reads of its `SKILL.md`, not found where Antigravity looks.
+    read_only: bool,
 }
 
 /// A rule file found, by when it loads and what adds it.
@@ -2138,6 +2143,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         let skill = found.skills.entry(name).or_default();
         if only_read {
             skill.listed |= offered;
+            skill.read_only = true;
         }
         skill.sources.insert(path.clone());
         skill.files.insert(path);
@@ -2184,6 +2190,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
             last_used: (uses > 0).then_some(last),
             trigger: None,
             eager: vec![],
+            read_only: false,
         }
     };
     let mut features: Vec<Feature> = vec![];
@@ -2196,6 +2203,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
     for (name, skill) in found.skills {
         let mut line = feature(ContextKind::Skill, name, skill.sources);
         line.trigger = (!skill.listed).then_some(Trigger::Manual);
+        line.read_only = skill.read_only;
         features.push(line);
     }
     for (file, rule) in found.rules {
@@ -2879,18 +2887,20 @@ mod tests {
             since: None,
             defaults: false,
         };
-        let triggers: HashMap<String, Option<Trigger>> = features(&at, &history)
+        let triggers: HashMap<String, (Option<Trigger>, bool)> = features(&at, &history)
             .unwrap()
             .into_iter()
             .filter(|f| f.kind == ContextKind::Skill)
-            .map(|f| (f.name, f.trigger))
+            .map(|f| (f.name, (f.trigger, f.read_only)))
             .collect();
-        assert_eq!(triggers["swarm"], Some(Trigger::Manual));
-        assert_eq!(triggers["guide"], None);
-        assert_eq!(triggers["formatter"], None);
+        assert_eq!(triggers["swarm"], (Some(Trigger::Manual), false));
+        assert_eq!(triggers["guide"], (None, false));
+        assert_eq!(triggers["formatter"], (None, true));
         // A read doesn't make a user-only skill one the model is offered.
-        assert_eq!(triggers["solo"], Some(Trigger::Manual));
-        assert_eq!(triggers["dup"], None);
+        assert_eq!(triggers["solo"], (Some(Trigger::Manual), true));
+        assert_eq!(triggers["dup"], (None, true));
+        assert_eq!(triggers["deploy"], (None, true));
+        assert_eq!(triggers["linter"], (None, false));
         // A rule file applies to every conversation under its directory.
         assert_eq!(
             get(ContextKind::Instructions, &join(&[&home, "GEMINI.md"])).0,

@@ -23,10 +23,11 @@ Steps:
    `authentication=trusted` (`docs/releasing.md`), and verify all eight
    archives carry crabx attestations.
 3. Wait 24 hours after 0.1.2's crates.io `pubtime` for unpinned `crabx` to
-   select 0.1.2, and verify `npx @kixel/crabx token-max --version` prints
-   `0.1.2` and `token-max audit slice --help` works from a clean home.
+   select 0.1.2, and verify from a clean home that
+   `npx @kixel/crabx token-max --version` prints `0.1.2` and
+   `npx @kixel/crabx token-max audit slice --help` succeeds.
 
 ## Required
 
 - [Release 0.1.1](/quest/m1/release-0.1.1.md) - previous release
-- [Native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md) - ships `token-max audit slice` and drops `jq`
+- [Agent ergonomics](/quest/m2/agent-ergonomics/README.md) - ships native `token-max audit slice` (without `jq`), non-interactive `doctor`, and CLI ergonomics improvements

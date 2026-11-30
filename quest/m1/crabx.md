@@ -4,11 +4,12 @@
 
 max.kixel.me opens on a `node` tab showing `npx @kixel/crabx token-max doctor`,
 followed by a `crabx` tab and `macOS / Linux` and `Windows` install tabs using
-`install.sh` / `install.ps1` (which delegate to crabx's installers). The old
-downloading `run.sh` and `run.ps1` scripts (and their `Cargo.toml` `include`
-entries) are retired and replaced on `site/public/` by small stubs that print
-the `crabx` / `install.sh` replacement and exit non-zero so already-published
-0.1.0 links never hit a silent 404. An HTML comment stub in `site/public/index.html`
+`install.sh` / `install.ps1` (which delegate to crabx's installers). The old downloading `run.sh` and `run.ps1` scripts (and their `Cargo.toml`
+`include` entries) are retired and replaced on `site/public/` by small stubs
+that print the `crabx` / `install.sh` replacement (`run.sh` exits non-zero;
+`run.ps1` throws an error instead of calling `exit` so `irm ... | iex` keeps
+the caller's PowerShell session open) so already-published 0.1.0 links never
+hit a silent 404. An HTML comment stub in `site/public/index.html`
 holds bullet notes for the maintainer's zero-network selling point without
 exposing placeholder text on the live page. The README and `docs/reference.md`
 list the same install/run paths (`crabx`, Cargo, Nix). Run through crabx,
@@ -59,13 +60,16 @@ are needed there.
 
 Recommendations:
 
-- Replace `site/public/run.sh` and `site/public/run.ps1` with small non-zero
-  stubs that print the replacement commands (`npx @kixel/crabx token-max doctor`
+- Replace `site/public/run.sh` and `site/public/run.ps1` with small retirement
+  stubs that name the replacement commands (`npx @kixel/crabx token-max doctor`
   and `install.sh` / `install.ps1`) so links in the published 0.1.0 README,
-  the 0.1.0 binary, and shared URLs never hit a 404; drop them from
-  `Cargo.toml` `include` and update `tests/run_script.rs` to test the stubs
-  (or remove the old download-server harness). Keep `install.sh` and
-  `install.ps1` (which delegate directly to `crabx`'s attested installers).
+  the 0.1.0 binary, and shared URLs never hit a 404: `run.sh` prints to stderr
+  and exits non-zero; `run.ps1` calls `throw` (never `exit 1`, which closes
+  the caller's PowerShell session under `irm ... | iex`), verified through
+  `iex`. Drop both from `Cargo.toml` `include` and update `tests/run_script.rs`
+  to test the stubs (or replace the old download-server harness). Keep
+  `install.sh` and `install.ps1` (which delegate directly to `crabx`'s
+  attested installers).
 - The README's "Run this:" leads with `npx @kixel/crabx token-max doctor` and
   names `crabx`, `install.sh`/`install.ps1`, Cargo, and Nix for hosts without
   Node.

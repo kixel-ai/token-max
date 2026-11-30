@@ -44,13 +44,17 @@ Implementation details:
   1. Assert `Cargo.lock` contains no HTTP or TLS client crate (`ureq`,
      `reqwest`, `hyper`, `rustls`, `native-tls`, `curl`).
   2. On Linux CI (`ubuntu-24.04`, where AppArmor blocks unprivileged
-     `unshare -rn`), run `token-max doctor`, `vibes`, `sessions`, and `audit`
-     on synthetic fixtures inside `sudo -E unshare -n` (preserving `HOME` and
-     fixture env) AND trace `token-max` and its child processes (for example,
-     with `strace -f -e trace=connect,sendto,sendmsg`) to assert zero outbound
-     `AF_INET`/`AF_INET6` network attempts, including unsuccessful ones. Keep
-     `just check` runnable locally without `sudo` (running the `Cargo.lock`
-     check everywhere and the namespace/trace check in CI or when available).
+     `unshare -rn`), create the isolated empty network namespace with
+     `sudo -E unshare -n`, then drop back to the runner's own UID/GID (for
+     example, via `setpriv --reuid=$(id -u) --regid=$(id -g) --init-groups` or
+     `sudo -u "$USER" -E`) so fixture-owner checks like `claude_local_root`
+     (`src/discovery.rs:1071`) exercise the normal user path rather than
+     skipping as root, and trace `token-max doctor`, `vibes`, `sessions`, and
+     `audit` and their child processes (for example, with
+     `strace -f -e trace=%network`) to assert zero outbound `AF_INET`/`AF_INET6`
+     network attempts, including unsuccessful ones. Keep `just check` runnable
+     locally without `sudo` (running the `Cargo.lock` check everywhere and the
+     namespace/trace check in CI or when available).
 - Update `README.md`, `docs/reference.md` (remove `Newer releases` and
   `--offline`, document bundled prices and `--prices-file`),
   `docs/semantics.md`, and `quest/m1/doctor-speed/README.md` (updating its

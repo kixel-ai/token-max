@@ -1449,7 +1449,7 @@ fn walk_here(
                 })))
             }
             Answer::Write => match plan.take() {
-                Some(plan) => write_plan(&plan).map(|written| {
+                Some(plan) => write_plan(&plan).map_err(|f| f.error).map(|written| {
                     walked.written.extend(plan.accepted());
                     Some(Outcome::Wrote { written })
                 }),

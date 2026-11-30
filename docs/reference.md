@@ -134,7 +134,9 @@ whose most-used copy stays. Each reason is its own section, so a yes to
 never-used features never also removes one in use, and so is each offered
 value: skills set to typed only and skills turned off are two sections. The
 main-agent and subagent prompt cache TTLs are one section, whose value names
-each change, such as `main 5m -> 1h, subagent 1h -> 5m`. Any other setting,
+each change, such as `main 5m -> 1h, subagent 1h -> 5m`, with its profile when
+the changes span several, and its host, such as `main (devbox) unset -> 1h`,
+when they span hosts under `--ssh`. Any other setting,
 such as auto memory, is a section of its own across profiles.
 
 A section is one question ranked by its combined saving. Its card names how
@@ -185,7 +187,12 @@ lists every edit left unwritten, whether declined at its question or at the
 confirm, one line per key as the report's closing sections show them, including
 the MCP server removals and `deniedMcpServers` entries offered after a yes and
 the cleanup of servers off already, then the steps by hand, so each can still be made by hand, which also suits a file
-another tool rewrites, such as a dotfiles manager. Either answer exits 0.
+another tool rewrites, such as a dotfiles manager. Either answer exits 0. A
+write that fails still prints the files written before it and these sections,
+then the error: an edit reads as not written only when it is known to be
+unapplied. An edit a destination was asked to write when its write failed or its
+reply was lost may or may not be made, so it is listed under `UNKNOWN IF
+WRITTEN` instead.
 
 Only a profile's own `settings.json` or Codex `config.toml` is edited,
 including Claude's `env` block. An edit sets the setting that decides the
@@ -260,11 +267,12 @@ checked, shows its rebuilt version, as the walk would ask it after a yes.
 `Enter` shows the checked edits as the diff the confirm above describes, its
 long lines wrapped. `y` writes them; `Esc` goes back and `q` leaves with
 nothing written. A held or repeated Enter never writes, since `y` is its own
-key. After a write the checklist prints what each host wrote; when a later
-host's write fails, the earlier hosts' receipts print before the error. `q`,
+key. After a write the checklist prints what each host wrote; when a write
+fails, the files written before it print before the error. `q`,
 `Esc` or Ctrl-C at the list writes nothing. Once the checklist closes, `doctor`
 asks whether to show `vibes`' advice, as the walk does, and a `y` opens it as a
-checklist of its own.
+checklist of its own. A card written from the `vibes` tab is neither counted
+nor shown again there, and a card rebuilt on it reads as rebuilt.
 
 ### Backups
 

@@ -171,20 +171,55 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
     })
 }
 
-/// `items` as they read once `doctor`'s walk has written the changes of the lines `written`.
-/// The cards that wait on `vibes`' own walk are kept for it.
+/// `items` as they read once a walk has written the changes of the lines `written`, which
+/// may include `vibes`' own cards, written from `doctor`'s Vibes tab. A card whose change
+/// was written is gone; a card rebuilt on a written card, or on a `doctor` line's write,
+/// replaces its own. The cards that wait on `vibes`' own walk are kept for it, renumbered
+/// to the cards that remain.
 pub fn settled(items: Vec<Item>, written: &[Origin]) -> Vec<Item> {
+    let done = |index: usize| {
+        written
+            .iter()
+            .any(|o| matches!(o, Origin::Vibe(i) | Origin::Walked(i, _) if *i == index))
+    };
+    // Each card's index once the written ones are gone.
+    let kept: Vec<Option<usize>> = (0..items.len())
+        .scan(0, |next, index| {
+            Some((!done(index)).then(|| {
+                *next += 1;
+                *next - 1
+            }))
+        })
+        .collect();
+    let written_on = |a: &After| a.origins.iter().any(|o| written.contains(o));
     items
         .into_iter()
-        .map(|mut item| {
-            let (walked, after): (Vec<After>, Vec<After>) = std::mem::take(&mut item.after)
+        .enumerate()
+        .filter(|(index, _)| kept[*index].is_some())
+        .map(|(_, mut item)| {
+            let (mut walked, after): (Vec<After>, Vec<After>) = std::mem::take(&mut item.after)
                 .into_iter()
                 .partition(After::walked);
-            item.after = walked;
-            let after = after
+            let fired = after.into_iter().find(written_on).or_else(|| {
+                let at = walked.iter().position(written_on)?;
+                Some(walked.swap_remove(at))
+            });
+            if let Some(a) = fired {
+                return *a.item;
+            }
+            // No card these wait on was written, so each still names one that remains.
+            item.after = walked
                 .into_iter()
-                .find(|a| a.origins.iter().any(|o| written.contains(o)));
-            after.map_or(item, |a| *a.item)
+                .map(|mut a| {
+                    for origin in &mut a.origins {
+                        if let Origin::Vibe(i) = origin {
+                            *i = kept[*i].expect("an unwritten card is kept");
+                        }
+                    }
+                    a
+                })
+                .collect();
+            item
         })
         .collect()
 }
@@ -779,6 +814,29 @@ mod tests {
         assert!(text.contains("The same edit as a card above."), "{text}");
         assert_eq!(text.matches("none -> fable").count(), 2, "{text}");
         assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn a_card_written_from_doctors_vibes_tab_is_gone_and_its_rebuilt_cards_apply() {
+        let rebuilt = |name: &str, on: usize| After {
+            origins: vec![Origin::Vibe(on)],
+            item: Box::new(card(&format!("{name}, rebuilt"))),
+        };
+        let mut advisor = card("Advisor");
+        advisor.after.push(rebuilt("Advisor", 0));
+        let mut waiting = card("Waiting");
+        waiting.after.push(rebuilt("Waiting", 3));
+        let items = vec![card("Default"), advisor, waiting, card("Later")];
+        let names = |items: &[Item]| items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        // The default written, its card is gone and the advisor reads as built on it; the card
+        // waiting on an unwritten one keeps it, renumbered past the card gone.
+        let read = settled(items.clone(), &[Origin::Check(9), Origin::Vibe(0)]);
+        assert_eq!(names(&read), ["Advisor, rebuilt", "Waiting", "Later"]);
+        assert_eq!(read[1].after[0].origins, [Origin::Vibe(2)]);
+        // A card written as rebuilt is gone too.
+        let written = settled(items, &[Origin::Walked(1, 0), Origin::Vibe(0)]);
+        assert_eq!(names(&written), ["Waiting", "Later"]);
+        assert_eq!(written[0].after[0].origins, [Origin::Vibe(1)]);
     }
 
     #[test]

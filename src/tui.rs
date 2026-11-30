@@ -19,8 +19,8 @@ use crossterm::terminal::{
 };
 
 use crate::doctor::{
-    Event, Fix, How, Kind, Proof, Reason, Style, Total, Walking, home_in, section_value, target,
-    why,
+    Event, Fix, How, Kind, Proof, Reason, Style, Total, Walking, home_in, hosted_tag,
+    section_value, target, why,
 };
 use crate::report::{Origin, UP_TO, about, count, plural, share_text};
 use crate::safe::{ScanError, terminal_text};
@@ -1431,11 +1431,22 @@ impl App {
             .as_deref()
             .map(|h| format!("[{h}] "))
             .unwrap_or_default();
-        // Never show settings file paths inside the value summary!
+        // Never show settings file paths inside the value summary! Members on several hosts
+        // name only their host.
+        let spans = g.members.iter().any(|m| m.host != g.members[0].host);
+        let tags: Vec<String> = g
+            .members
+            .iter()
+            .map(|m| match spans {
+                true => hosted_tag(m.host_label.as_deref(), ""),
+                false => String::new(),
+            })
+            .collect();
         let value = section_value(
             g.members
                 .iter()
-                .map(|m| (&m.fix.section, "", m.fix.value.as_str())),
+                .zip(&tags)
+                .map(|(m, tag)| (&m.fix.section, tag.as_str(), m.fix.value.as_str())),
             self.arrow(),
         );
 

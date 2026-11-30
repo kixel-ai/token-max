@@ -522,7 +522,7 @@ not read.
 Every transcript step that records token counts is one request: each
 `PLANNER_RESPONSE`, and each `CHECKPOINT`, which compacts the conversation and
 counts as compaction. Only each step's type, index, time, model and counts,
-its tool calls' names, and the `SKILL.md` a `read_file` call names are read.
+its tool calls' names, and the Markdown file a `read_file` call names are read.
 Its model, such as `gemini-4-neon-high`, is split into the model,
 `gemini-4-neon`, and the effort, `high`, and priced at Google's catalog entry
 (see [Prices](#prices)). A main conversation and each subagent it started are
@@ -532,21 +532,65 @@ token-max reads none that chooses one.
 Each MCP server, skill and rule file Antigravity offers gets a line with the
 uses its transcripts record and says its cost is unmeasured, since no
 transcript records the prompt that carried it; none gets a verdict or a switch.
-Servers are those `config/mcp_config.json` under `GEMINI_HOME` and each enabled
-plugin's `mcp_config.json` declare, and those whose tools Antigravity cached in
-the profile's `mcp/`, as T3 Code's `t3-code` is; a server's uses are its
-`mcp_<server>_<tool>` calls. Skills are those in `config/skills` and
-`antigravity-cli/skills` under `GEMINI_HOME`, the profile's `builtin/skills`,
-each enabled plugin's `skills` and each conversation's workspace's
-`.agents/skills`; a skill's uses are `read_file` calls on its `SKILL.md`. Rule
-files are `GEMINI.md` and `AGENTS.md` in `GEMINI_HOME`, in each enabled
-plugin's `rules`, and in each directory from a conversation's workspace up to
-its repository's root; a rule file's uses are the window's conversations whose
-workspace it applies to now, with no date, since the file's history is not kept. A plugin is enabled unless `plugins.<dir>.enabled` in
-`config/config.json` turns it off or, with no entry there, its `plugin.json`
-ships it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is
-the parent of each path the directory was selected by, before any symlink to it
-is resolved, and a skill read through either spelling of its path counts. The
+Each line names what adds it: the setting that declares a server, a skill's
+`SKILL.md`, or the manifest or plugin that adds a skill or rule file found
+elsewhere.
+
+What `agy` loads as of 1.5.20 is read from these places, where a customization
+root holds `skills/`, `rules/`, `agents/` and `plugins/` folders and the
+`skills.json`, `rules.json`, `agents.json` and `plugins.json` manifests beside
+them:
+
+- `GEMINI_HOME`: `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
+  is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
+  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
+  the user's cross-tool skills, unless `GEMINI_HOME` or the profile offers a
+  skill of that name, wherever its manifest lists it from.
+- Each directory from a conversation's workspace up to its repository's root:
+  `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
+  `_agents/` and `_agent/`.
+- Each enabled plugin: its servers, and its own `skills/`, `rules/` and `agents/`
+  folders and their manifests. A plugin whose `plugin.json` (or
+  `.antigravity-plugin/plugin.json` or `.gemini-plugin/plugin.json`) declares
+  an Agent Plugins `$schema` declares its servers in `mcp.json`, and Antigravity's
+  own fields for them in `com.google.antigravity/mcp_config.json`; any other
+  declares them in `mcp_config.json`.
+
+A manifest's `entries` each name a directory whose items directly inside it
+load, or one item, or only the nested items its `include_only` names, less
+those its `exclude` names; `inherits` takes another manifest's entries, each
+read once. A path starting `~/` is in the user's home, and a relative one is
+under the manifest's directory, or in a workspace's own manifest, the directory
+holding its customization root, else the repository's root. A workspace's
+manifests and plugins load nothing that resolves, through `../`, an absolute
+path or a symlink, outside its repository's root, or its workspace outside a
+repository, and one that doesn't parse loads nothing, as Antigravity ignores
+it, while a malformed file in `GEMINI_HOME` fails the scan. Rule files are
+`GEMINI.md`, `AGENTS.md` and each other Markdown file whose frontmatter
+`trigger` is `always_on`, `model_decision`, `glob` or `manual`; a file reached
+through two paths, such as a symlink, is one rule. Custom agents, Markdown
+files whose frontmatter has a `name`, are found for the model settings but get
+no line. An `mcp_config.json` server that is `disabled` gets no line, even with
+tools cached, except under `--defaults`, though it still owns its tools' names,
+so another server whose name prefixes its own isn't credited with them; and a
+server's line names the tools its `tools.<tool>.eager` sends in every prompt
+rather than loading on use, among its `enabledTools` when it lists them.
+
+A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
+Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
+Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
+`always_on` rule file's uses are the window's conversations it applies to now,
+every one for `GEMINI_HOME`'s and a `GEMINI_HOME` plugin's and those in the
+workspace for a workspace's, with no date, since the file's history is not
+kept; a `model_decision` rule file's are `read_file` calls on it; and a `glob`
+or `manual` rule file's are unrecorded, since no transcript records when one
+loads. A plugin is enabled unless `plugins.<dir>.enabled` in
+`config/config.json` turns it off or, with no entry there, its manifest ships
+it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is the
+parent of each path the directory was selected by, before any symlink to it is
+resolved, and a skill or rule file read through either spelling of its path
+counts. Only names, paths, manifest entries and frontmatter `trigger` and
+`name` values are read, never a rule's, skill's or agent's body. The
 `sessions` export reads none of these files. Its cache lifetime is not
 replayed, so its spend counts in the report's totals but gets no cache TTL,
 keepalive or effort line. Its compaction threshold gets a
@@ -1146,8 +1190,10 @@ Unicode decorations require a UTF-8 locale. Progress is one line that shows each
 phase in turn and clears itself before the report. With Unicode on a stderr at
 least 65 columns by 14 rows, it is instead a ten-row panel beside an animated
 piggy bank: the phase, a bar of the bytes read or the checks done, the
-sessions, requests and spend, and what the changes found so far save; the rest
-of this section describes the line. While this host's
+sessions, requests and spend, and what the changes found so far save, with a
+saving that depends on how usage is paid on a row of its own, written short,
+such as `up to ~$200/mo ± $7.52 by billing`; the rest of this section
+describes the line. While this host's
 transcripts are read it is a bar of the bytes read out of the total discovery
 found, with the time left to read them at the rate so far; the analysis after
 reading has no measured fraction, so its phases show a spinner and how long
@@ -1169,8 +1215,10 @@ join them as its report arrives. The line `doctor` clears shows the header's
 figures, or the total across hosts. Under `vibes --ssh` the destinations send
 no usage, so the line counts this host alone and says so. On a narrow
 terminal the line keeps the most useful figures that fit: while reading, the
-spend, the requests, the time left to read, the sessions, the tokens, then
-the bytes read.
+spend, the requests, the time left to read, the sessions, the tokens, the
+bytes read, then the savings of SSH hosts whose reports have arrived, which
+stay last until the scan's step after reading, such as reading T3 Code's
+database, ends.
 A figure too wide for the room left is skipped, and narrower ones after it
 still show.
 
@@ -1325,9 +1373,10 @@ The object holds:
   request's usage, so they can sit before the `previous` pointer. The causes are
   `tool_wait_ttl`, a tool call outlasting the cache; `idle_ttl`, a gap
   outlasting it with no tool call that did; `control_change`, a model, effort,
-  speed, compaction or truncation `change`; and `prefix_bust`, a prefix that
-  changed within the cache's lifetime with nothing else changed, such as an
-  edited `CLAUDE.md` or a tool list that moved.
+  speed, compaction or truncation `change`; and `prefix_bust`, reuse lost
+  within the cache's lifetime with nothing else changed, which the transcript
+  cannot explain: a changed prefix, such as an edited `CLAUDE.md` or a tool
+  list that moved, or the provider evicting the cache early.
 - `toolOutputs`: each tool's results (`byTool`), with their estimated tokens and
   what the requests that carried them paid for them, and the results carried
   the most (`hotspots`), each pointing at its call and its result.
@@ -1379,9 +1428,16 @@ transcript audit in any harness that reads Agent Skills.
 The installed `SKILL.md` only runs `token-max skill audit`, which prints the
 instructions from the installed `token-max`, so updating `token-max` updates
 the skill. When `token-max` is not on `PATH`, or is a release without
-`token-max skill`, the skill runs it through `npx @kixel/crabx`, and when that
-fails too, says it needs token-max 0.1.0 or newer, the first release with
-`token-max skill` and the first crabx runs. The agent needs `jq`.
+`token-max skill`, the skill runs it through `npx @kixel/crabx` from the home
+directory, giving `token-max audit` the checkout with `--repo` unless it
+audits the whole host, since npx in a checkout resolves packages through that
+checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
+command: the skill pre-approves only an installed `token-max skill audit` and
+`token-max audit`, with or without arguments. When that fails too, it says it
+needs token-max 0.1.0 or newer, the first release with `token-max skill` and
+the first crabx runs. An earlier release's `SKILL.md` pre-approved the npx
+fallback, so `vibes` counts it as missing and `token-max skill install`
+replaces it. The agent needs `jq`.
 
 The agent reads every transcript line through the `jq` program
 `token-max skill filter` prints, locally or piped from `ssh` for a remote
@@ -1412,22 +1468,28 @@ nowhere else. `--project` writes the current directory's `.agents`, and
 its `.claude` when that exists. A directory two of them reach through a
 symlink is written once. A `SKILL.md` that already matches is left alone; one
 that differs, such as an edited copy, stops the install before anything is
-written, unless `--force` replaces it. A `SKILL.md` that is a link and
+written, unless `--force` replaces it; an earlier release's copy holds no
+edits and is replaced without it. A `SKILL.md` that is a link and
 differs stops it even with `--force`, which never writes through a link, and
 under `--project` so does one that links outside the current directory. Exit 0: printed or installed. Exit 2:
 argument, read or write failure.
 
 `token-max vibes` has a `Token audit skill` card for each host,
 Kixel's pick, since what the audit saves is not measured. It looks for
-`skills/token-audit/SKILL.md`, through any link and without reading it, in
-each Claude Code home, and for Codex in `~/.agents` or its home. A copy in a
+`skills/token-audit/SKILL.md`, through any link, in each Claude Code
+home, and for Codex in `~/.agents` or its home. An earlier release's copy,
+which pre-approves the `npx` fallback a checkout can redirect, counts as
+missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
-profiles missing it and, as a step by hand, `token-max skill install`, with
-`--claude-dir` for each Claude Code home the shell doesn't select, a T3
-instance's included, quoted when its path needs it, or `npx skills add` when
-none needs it. When Codex is missing it and neither `~/.agents` nor the shell's
+profiles missing it and, as a step by hand, `token-max skill install` with
+`--claude-dir` for each Claude Code home missing it, quoted when its path needs
+it. A bare `token-max skill install` joins it only when Codex is missing the
+skill, since a bare install also writes `~/.agents` and refuses the whole run
+when the copy there differs; the shell's own Claude Code home then rides along
+with it rather than being named, but a T3 instance's never does. When no home
+needs naming, `npx skills add` is offered beside it. When Codex is missing it and neither `~/.agents` nor the shell's
 Codex home (`CODEX_HOME` or `~/.codex`) exists, the step first creates
 `~/.agents`, which a bare install then writes.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
@@ -1681,7 +1743,11 @@ including retained histories of disabled instances. An OpenCode instance owns
 the sessions its threads name and the subagent sessions they spawned; the rest
 of the database stays native OpenCode's. An OpenCode instance with a
 `serverUrl` runs on a server whose history token-max does not read, so its
-spend is an explicit coverage gap. An Antigravity instance owns every
+spend is an explicit coverage gap. An OpenCode instance reads
+`OPENCODE_CONFIG_CONTENT` from its own environment, never this shell's, and
+names that entry in T3's settings where the lifetime it sets is changed; a
+secret value leaves its cache TTL unknown. Only an enabled instance the settings
+name counts toward the missing history homes. An Antigravity instance owns every
 conversation in the private directory T3 gives it. Shared homes, Codex shadow-home
 symlinks and request identities are deduplicated. T3 Usage aggregates are never
 added to native billed requests. Unsupported providers are explicit coverage
@@ -2288,13 +2354,18 @@ directory and its user and managed settings, read when the report is built:
   directory (`CLAUDE_CODE_PLUGIN_CACHE_DIR`, `~` read as home, else `plugins`
   in the profile) holds a user or managed record of
   `<plugin>@claude-plugins-official`. A project or local record installs it
-  only for the project it names, which the card names too; one for every
-  project the sessions ran in, when each session recorded its directory,
-  serves them as well as a user install.
+  only for the project holding the directory it names, found as a session's
+  is, so a record made from a worktree, a subdirectory or a linked path counts
+  for its checkout; the card names the directory as recorded. Outside a Git
+  checkout, a record counts only for its own directory, and for none once
+  that directory is removed, as Claude Code matches it. Records for
+  every project the sessions ran in, when each session recorded its directory,
+  serve them as well as a user install.
 - **On**, for a user or managed install, by the `enabledPlugins` entry that
   wins: managed settings, then the user's. A project or local install is
-  turned on in that project's settings, which the card doesn't read. An entry may be `true`, `false` or a list of version constraints,
-  which keeps it on. With no entry, a plugin is on: its
+  turned on in that project's settings, which the card doesn't read. An entry
+  may be `true`, `false` or a list of version constraints; only `true` turns
+  the plugin on, as Claude Code loads it. With no entry, a plugin is on: its
   [`defaultEnabled`](https://code.claude.com/docs/en/plugins-reference#defaultenabled)
   defaults to `true`, and no official language server plugin sets it.
 

@@ -37,8 +37,3 @@ silently cut off on every turn". `agy plugin validate` warns about a
 and skills. A card names whose advice it is, so a limit with no public
 source gets no card. Card text names the file and its size, never its
 contents.
-
-## Required
-
-- [Sources](/quest/m1/harnesses/antigravity-sources.md) - finds every rule
-  file and skill whose size the cards check

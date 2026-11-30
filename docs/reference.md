@@ -1143,8 +1143,10 @@ Unicode decorations require a UTF-8 locale. Progress is one line that shows each
 phase in turn and clears itself before the report. With Unicode on a stderr at
 least 65 columns by 14 rows, it is instead a ten-row panel beside an animated
 piggy bank: the phase, a bar of the bytes read or the checks done, the
-sessions, requests and spend, and what the changes found so far save; the rest
-of this section describes the line. While this host's
+sessions, requests and spend, and what the changes found so far save, with a
+saving that depends on how usage is paid on a row of its own, written short,
+such as `up to ~$200/mo ± $7.52 by billing`; the rest of this section
+describes the line. While this host's
 transcripts are read it is a bar of the bytes read out of the total discovery
 found, with the time left to read them at the rate so far; the analysis after
 reading has no measured fraction, so its phases show a spinner and how long
@@ -1166,8 +1168,8 @@ join them as its report arrives. The line `doctor` clears shows the header's
 figures, or the total across hosts. Under `vibes --ssh` the destinations send
 no usage, so the line counts this host alone and says so. On a narrow
 terminal the line keeps the most useful figures that fit: while reading, the
-spend, the requests, the time left to read, the sessions, the tokens, then
-the bytes read.
+spend, the requests, the time left to read, the sessions, the tokens, the
+bytes read, then the savings of SSH hosts whose reports have arrived.
 A figure too wide for the room left is skipped, and narrower ones after it
 still show.
 

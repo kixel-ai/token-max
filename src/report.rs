@@ -3619,11 +3619,16 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             out.cost("Existing summaries", &c.observed_summary_cost);
             for scenario in c.scenarios.iter().chain(&c.cap) {
                 // `vibes`' cap is listed for its card's figure, never weighed for the verdict.
-                let cap = if c.cap.as_ref().is_some_and(|k| k.window == scenario.window) {
+                let listed = c.cap.as_ref().is_some_and(|k| k.window == scenario.window);
+                let cap = if listed {
                     "; vibes' cap, priced for its card and never recommended"
                 } else {
                     ""
                 };
+                // A replay of the cap's window that may not have honored the override prices
+                // nothing, whether it is listed for the card or is an ordinary candidate.
+                let stale = c.cap_stale
+                    && Some(scenario.window) == crate::vibes::window_cap(Harness::Antigravity);
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3633,6 +3638,14 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                         scenario.added.len()
                     ),
                 );
+                if stale {
+                    out.field(
+                        "Candidate prices",
+                        &format!("unknown: {}", crate::antigravity::STALE),
+                    );
+                    out.witnesses(&scenario.cache_evidence);
+                    continue;
+                }
                 out.cost("Candidate full cost", &scenario.cost);
                 out.cost(
                     "Candidate baseline comparison",
@@ -5969,6 +5982,31 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
     row
 }
 
+/// The size past which Antigravity truncates a rule file, counted after its includes expand.
+const AGY_RULE_BYTES: u64 = 24_000;
+/// Google's page documenting [`AGY_RULE_BYTES`].
+const AGY_RULES_DOCS: &str = "https://antigravity.google/docs/rules (checked 2026-11-30)";
+
+/// A card for an Antigravity rule file past the per-file limit Google documents, which agy
+/// enforces by cutting off the file's end every time it loads it. It names the file's size,
+/// never its contents.
+fn rule_warning(f: &crate::antigravity::Feature, profile: &str, out: &Out<'_>) -> Option<Item> {
+    let bytes = f
+        .bytes
+        .filter(|&b| f.kind == ContextKind::Instructions && b > AGY_RULE_BYTES)?;
+    Some(guidance(
+        out.home(&f.name),
+        profile,
+        format!(
+            "{} bytes on disk, {} past the {} bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured.",
+            count(bytes),
+            count(bytes - AGY_RULE_BYTES),
+            count(AGY_RULE_BYTES)
+        ),
+        &[AGY_RULES_DOCS],
+    ))
+}
+
 /// What an average 100 lines of an instruction file cost every 30 days, each line taking an
 /// even share of its revision, so about what shortening it by that much saves; for a file
 /// now under 100 lines, what the whole file cost, which removing it saves. Neither exceeds
@@ -6552,20 +6590,21 @@ enum Doctor {
 fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out<'_>) -> Item {
     let cap =
         crate::vibes::window_cap(profile.harness).expect("only a capped harness has a window card");
-    let codex = profile.harness == Harness::Codex;
+    // Only Anthropic says how output changes as a context grows.
+    let claude = profile.harness == Harness::Claude;
     let line = "doctor's auto-compact window line";
     let mut item = Item {
         name: String::new(),
         value: String::new(),
         what: String::new(),
         text: String::new(),
-        sources: if codex {
-            vec![WINDOW_PICK.to_string()]
-        } else {
+        sources: if claude {
             vec![
                 format!("{WINDOW_PICK} Anthropic's docs on context rot:"),
                 CONTEXT_ROT.into(),
             ]
+        } else {
+            vec![WINDOW_PICK.to_string()]
         },
         how: None,
         quiet: true,
@@ -6613,11 +6652,22 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         },
         // A smaller default would rise to the cap, so an unknown window is not advised down.
         (_, None) => {
-            item.text = format!(
-                "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
-                tokens(cap),
-                out.home(&c.base.owner)
-            );
+            item.text = if profile.harness == Harness::Antigravity
+                && profile.compaction.default.unset
+            {
+                format!(
+                    "{} is unset, {}, so token-max cannot tell whether it is above the {} window Kixel caps it at.",
+                    crate::antigravity::OVERRIDE,
+                    crate::antigravity::SERVER_DEFAULT,
+                    tokens(cap)
+                )
+            } else {
+                format!(
+                    "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
+                    tokens(cap),
+                    out.home(&c.base.owner)
+                )
+            };
             return item;
         }
     };
@@ -6628,10 +6678,14 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         );
         return item;
     }
-    let why = if codex {
-        "No OpenAI page says how output changes with the window, so this rests on Kixel's pick alone."
-    } else {
-        "Anthropic's docs say accuracy and recall degrade as a context grows."
+    let why = match profile.harness {
+        Harness::Claude => "Anthropic's docs say accuracy and recall degrade as a context grows.",
+        Harness::Antigravity => {
+            "No Google page says how output changes with the window, so this rests on Kixel's pick alone."
+        }
+        _ => {
+            "No OpenAI page says how output changes with the window, so this rests on Kixel's pick alone."
+        }
     };
     // The line's own replay of the cap, against the window it compared every candidate with.
     // A cap priced at an assumed service tier is unmeasured even when the line's winner is
@@ -6659,6 +6713,12 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         (_, None) => "the recorded requests".into(),
     };
     let cost = match priced {
+        // A replay over requests that may not have honored the override prices nothing.
+        _ if c.cap_stale => format!(
+            "Its replay of a {} window changes a request that ran agy before 1.5.15, when {} applied only to some models, or on a version its logs don't show, so what the cap costs is not measured.",
+            tokens(cap),
+            crate::antigravity::OVERRIDE
+        ),
         // Every recorded context stayed under the cap, so its replay is the window's own.
         Some((_, _, true)) => format!(
             "Against {against}, its replay of a {} window changes no recorded request, so it costs the same at API prices.",
@@ -6729,7 +6789,8 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
     item.quiet = false;
-    item.how = Some(match &c.unsettable {
+    let stale = c.cap_stale.then_some(crate::antigravity::STALE);
+    item.how = Some(match c.unsettable.as_deref().or(stale) {
         // As the line would, the change goes by hand where no edit is known to hold, after
         // any upgrade the window control needs.
         Some(reason) => match (
@@ -8897,6 +8958,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     for feature in &report.scan.exposure.antigravity {
         let mut row = antigravity_row(feature, out);
         row.profile = tag(&feature.profiles, &|_| String::new(), out);
+        vibes.extend(rule_warning(feature, &row.profile, out));
         rows.push(row);
     }
     let loading = mcp_guidance(report.context.iter().filter(|c| c.current));
@@ -9807,6 +9869,7 @@ pub(crate) mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
+            cap_stale: false,
         })
     }
 
@@ -10367,6 +10430,7 @@ pub(crate) mod tests {
             last_used,
             trigger: None,
             eager: vec![],
+            bytes: None,
             read_only: false,
         };
         let rule = |name: &str, sources: &[&str], uses, trigger| Feature {
@@ -10497,6 +10561,32 @@ pub(crate) mod tests {
                 "No transcript records when it loads, so its uses are unrecorded. {unmeasured}"
             )
         );
+        // `vibes` cites Google's per-file limit for a rule file past it, naming its size alone.
+        let sized = |bytes| Feature {
+            bytes: Some(bytes),
+            ..rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn)
+        };
+        let cards = |report: &Report| -> Vec<Item> {
+            advice(report, ReportOptions::default())
+                .into_iter()
+                .filter(|i| i.name.ends_with("AGENTS.md"))
+                .collect()
+        };
+        report.scan.exposure.antigravity = vec![sized(24_000)];
+        assert!(cards(&report).is_empty());
+        report.scan.exposure.antigravity = vec![sized(30_500)];
+        let cards = cards(&report);
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0].name, "/work/repo/AGENTS.md");
+        assert_eq!(
+            cards[0].text,
+            "30,500 bytes on disk, 6,500 past the 24,000 bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured."
+        );
+        assert_eq!(
+            cards[0].sources,
+            ["https://antigravity.google/docs/rules (checked 2026-11-30)"]
+        );
+        assert_eq!(cards[0].how, None);
     }
 
     /// A section's lines on one host can price the same requests, so their margins add; hosts'

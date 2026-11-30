@@ -1679,7 +1679,7 @@ on counts; see [Replay semantics](semantics.md#antigravity).
 
 The line weighs cost alone. A smaller window for output quality is a
 [`vibes`](#auto-compact-window-cap) card beside it, which never changes the
-line's verdict. Antigravity gets no such card.
+line's verdict.
 
 ## Turn-end compaction
 
@@ -2120,10 +2120,10 @@ an exit code.
 | --- | --- |
 | [Bash timeout cap](#bash-timeout-cap) | Every Claude settings file: the cap beside the long waits measured under it. |
 | [Transcript retention](#transcript-retention) | A Claude profile whose `cleanupPeriodDays` is under 365, the default of 30 included: the disk its transcripts take, and the change to 365. |
-| [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and 240K for Codex, beside `doctor`'s replay of it. |
+| [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and Antigravity and 240K for Codex, beside `doctor`'s replay of it. |
 | [Main-session default](#main-session-default) | Every resolved Claude Code and Codex main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
 | [Subagent default](#subagent-default) | A profile that sets `CLAUDE_CODE_SUBAGENT_EFFORT` or Codex's `agents.default_subagent_reasoning_effort`: past `high` the provider's guidance and the change to `high`, and an upgrade when the latest Claude Code ignores the variable. |
-| An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. |
+| An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. An [Antigravity rule file](#antigravity-rule-file-size) past the 24,000 bytes Google documents. |
 | Explore subagent | Claude's built-in Explore ran off Haiku: what it cost, the same tokens on the cheapest model, the model guide's tip, and the agent file that follows it as a step by hand. |
 | Fable weekly use | Any Fable request in the window: what they cost, and Anthropic's [plan rule](https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan). |
 | [Advisor model](#advisor-model) | Every Claude settings file: with no `advisorModel`, the advisor one rank above the main-session default, citing Claude Code's [advisor page](https://code.claude.com/docs/en/advisor). |
@@ -2222,18 +2222,22 @@ lists no setting that deletes old `sessions/`.
 ### Auto-compact window cap
 
 Every [compaction window](#compaction-window) line gets a card capping the
-window at 400K tokens for Claude Code and 240K for Codex. The cap is for output
-quality, not cost, and it is Kixel's pick. For Claude the card also
+window at 400K tokens for Claude Code and Antigravity and 240K for Codex. The
+cap is for output quality, not cost, and it is Kixel's pick. For Claude the card also
 cites Anthropic's [context windows](https://platform.claude.com/docs/en/build-with-claude/context-windows)
 page, which says accuracy and recall degrade as a context grows. No OpenAI page
-says how Codex's output changes with the window, so its card rests on
-Kixel's pick alone and says so.
+says how Codex's output changes with the window, and Google's
+[long-context guide](https://aistudio.google.com/docs/long-context) (checked
+2026-11-30) speaks only of retrieving several facts at once, so those cards rest
+on Kixel's pick alone and say so. Gemini 4's 1M window matches Claude's
+native-1M models, hence the same cap.
 
 The card advises the cap when the window is above it, including an unset
 window on a native-1M Claude model, which compacts near 967K. A window at or
 under the cap, such as a 200K model's, gets a card that advises nothing, and
-so does one token-max can't resolve, such as an unset Codex limit: setting the
-cap there could raise a smaller default.
+so does one token-max can't resolve, such as an unset Codex limit or an unset
+`AGY_CLI_AUTO_COMPACT_OVERRIDE`, whose default Google's server sends and no
+record shows: setting the cap there could raise a smaller default.
 
 The card names the line's verdict, which weighs cost alone, and stays apart
 from it. Where the window is above the cap, the line's replay prices the cap
@@ -2251,7 +2255,12 @@ owner holds it, as a model's `modelSettings` row, or, under
 other model's trigger. A change the line would leave by hand is left by hand
 here too, and so is one that would move another model's trigger. So is a
 window the line can't rely on its owner to set, such as a Codex limit under
-named profiles or a `body_after_prefix` scope.
+named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
+step by hand, exporting the variable or setting a T3 instance's entry, after
+any agy upgrade the line names. When the cap's replay changes a request that
+ran agy before 1.5.15 or on a version its logs don't show, the card says what
+the cap costs is not measured and its step gives that reason, and the cap's
+row in `--details` shows the reason in place of its prices.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one
@@ -2261,6 +2270,23 @@ a written change on another window line of the same harness, leaves edits the
 scan can't check, so the card advises nothing and asks for a fresh
 `token-max vibes`. A change declined, or never confirmed, leaves the card as
 the scan read it.
+
+### Antigravity rule file size
+
+Google's [rules page](https://antigravity.google/docs/rules) (checked
+2026-11-30) says Antigravity truncates any rule file past 24,000 bytes, counted
+after its `@[label](path)` includes expand, and `agy changelog` says the end was
+cut off silently on every turn. Each [rule file](#antigravity)
+larger than that on disk gets a card naming its size and how far past the
+limit it is; it never quotes the file. token-max doesn't expand includes, so
+the card says the end is cut off unless the includes expand to less than they
+take on disk, and a file under the limit whose includes take it over gets no
+card. What the
+cut-off rules cost or would have changed is not measured, so the card has no
+change to offer.
+
+Skills get no card: Google publishes no size limit for a `SKILL.md`, though
+`agy plugin validate` warns past 24 KB.
 
 ### Main-session default
 

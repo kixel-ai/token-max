@@ -109,9 +109,9 @@ pub struct After {
 /// cost; None where `vibes` has no cap card.
 pub fn window_cap(harness: Harness) -> Option<i64> {
     match harness {
-        Harness::Claude => Some(400_000),
+        Harness::Claude | Harness::Antigravity => Some(400_000),
         Harness::Codex => Some(240_000),
-        Harness::OpenCode | Harness::Antigravity => None,
+        Harness::OpenCode => None,
     }
 }
 

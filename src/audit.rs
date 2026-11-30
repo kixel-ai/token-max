@@ -1872,6 +1872,8 @@ mod tests {
 
     #[test]
     fn a_repository_matches_by_remote_in_any_form_or_by_its_shared_git_directory() {
+        use crate::repository::Address;
+
         let w = Workspace::new();
         let dir = |path: &str| {
             let path = w.home.join(path);
@@ -1882,7 +1884,10 @@ mod tests {
         std::fs::create_dir_all(w.home.join("remote/.git")).unwrap();
         std::fs::write(
             w.home.join("remote/.git/config"),
-            "[remote \"origin\"]\n\turl = git@GitHub.com:o/r.git\n[remote \"helper\"]\n\turl = ext::ssh host -i SYNTHETIC_PRIVATE_TOKEN\n",
+            "[remote \"origin\"]\n\turl = git@GitHub.com:o/r.git\n\
+             [remote \"helper\"]\n\turl = ext::ssh host -i SYNTHETIC_PRIVATE_TOKEN\n\
+             [remote \"forced\"]\n\turl = ssh host -i SYNTHETIC_PRIVATE_TOKEN\n\
+             [Remote.FORCED]\n\tvcs = ext\n",
         )
         .unwrap();
         let sub = dir("remote/sub");
@@ -1914,7 +1919,10 @@ mod tests {
             scope
                 .covers(
                     Some("/gone"),
-                    Some("ssh://git@github.com:22/o/r.git?token=SYNTHETIC_PRIVATE_TOKEN#x"),
+                    Address::parse(
+                        "ssh://git@github.com:22/o/r.git?token=SYNTHETIC_PRIVATE_TOKEN#x"
+                    )
+                    .as_ref(),
                 )
                 .unwrap()
         );

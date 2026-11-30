@@ -12,7 +12,7 @@ use crate::collections::{HashMap, IndexMap};
 use crate::model::{Harness, Millis, Request, Scan, Text, Usd};
 use crate::prices::{Catalog, add_costs, price_part, request_evidence, server_cost};
 use crate::reader::CodexThread;
-use crate::repository::{self, Filter, Scope, Source};
+use crate::repository::{Address, Filter, Scope, Source};
 use crate::safe::{ScanError, iso, label};
 
 /// What one transcript record says about its session.
@@ -63,7 +63,7 @@ struct Facts {
     parent: Option<String>,
     cwd: Option<Text>,
     /// The remote URL Codex recorded when the session started.
-    repository: Option<String>,
+    repository: Option<Address>,
     /// Branches the selected records name.
     branches: Vec<Branch>,
     /// The last branch named before the window, listed when no selected record names one,
@@ -125,8 +125,8 @@ impl Sessions {
     }
 
     /// The remote URL Codex recorded when the session started.
-    pub(crate) fn recorded_repository(&self, session: &str) -> Option<&str> {
-        self.facts.get(session)?.repository.as_deref()
+    pub(crate) fn recorded_repository(&self, session: &str) -> Option<&Address> {
+        self.facts.get(session)?.repository.as_ref()
     }
 
     /// Note a session its harness's own module read whole, such as an OpenCode database row,
@@ -216,7 +216,7 @@ impl Sessions {
                 let git = meta.get("git");
                 facts.repository = facts.repository.take().or_else(|| {
                     let url = git?.get("repository_url")?.as_str()?;
-                    repository::url(url)
+                    Address::parse(url)
                 });
                 branch(git.and_then(|git| git.get("branch")))
             }
@@ -477,12 +477,12 @@ pub fn export(
     for (key, totals) in sessions {
         let facts = facts.get(key);
         let cwd = facts.and_then(|f| f.cwd.as_deref());
-        let recorded = facts.and_then(|f| f.repository.as_deref());
+        let recorded = facts.and_then(|f| f.repository.as_ref());
         if !scope.covers(cwd, recorded)? {
             continue;
         }
         let repositories = match (recorded, cwd) {
-            (Some(recorded), _) => Some((vec![recorded.to_string()], Source::Recorded)),
+            (Some(recorded), _) => Some((vec![recorded.printed.clone()], Source::Recorded)),
             (None, Some(cwd)) => scope
                 .checkout(cwd)?
                 .filter(|found| !found.urls.is_empty())

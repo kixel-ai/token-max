@@ -574,8 +574,11 @@ pub fn discover(
                 agents
             }
             // Discovery read OpenCode's global layers, and the scan Antigravity's agent
-            // files; project layers do not change agents yet.
-            Harness::OpenCode | Harness::Antigravity => profile.agents.clone(),
+            // files with each workspace's own; OpenCode's project layers do not change agents yet.
+            Harness::OpenCode | Harness::Antigravity => {
+                scoped_dirs = profile.agents.directories.clone();
+                profile.agents.clone()
+            }
             Harness::Codex => {
                 let system_file = options.codex_system_config_file.as_str();
                 let system = settings(system_file, Harness::Codex)?;

@@ -1762,9 +1762,12 @@ struct Finder<'a> {
     found: Found,
     /// Each rule file's key by its resolved path, so one reached twice is one rule.
     real: HashMap<String, String>,
-    /// The rule files each plugin bundles, by the bound it was read in and its resolved
-    /// directory, once it was read.
-    plugins: HashMap<(Option<String>, String), Vec<String>>,
+    /// The rule files and agents each plugin bundles, by the bound it was read in and its
+    /// resolved directory, once it was read.
+    plugins: HashMap<(Option<String>, String), (Vec<String>, Vec<(String, String)>)>,
+    /// The agents the plugin being read adds, by name and file, to replay where another
+    /// workspace reaches it.
+    bundled: Option<Vec<(String, String)>>,
     /// The workspace being read, whose conversations alone find the agents it adds.
     workspace: Option<String>,
 }
@@ -1806,6 +1809,9 @@ impl Finder<'_> {
                 scope.push(key);
             }
             Item::Agent { name, file } => {
+                if let Some(bundled) = &mut self.bundled {
+                    bundled.push((name.clone(), file.clone()));
+                }
                 let agents = match &self.workspace {
                     Some(cwd) => self.found.workspace_agents.entry(cwd.clone()).or_default(),
                     None => &mut self.found.agents,
@@ -1933,8 +1939,11 @@ impl Finder<'_> {
         // Read once per bound: another workspace may reach the same plugin but not its files.
         let real = crate::discovery::realpath(dir).unwrap_or_else(|_| dir.into());
         let key = (bound.clone(), real);
-        if let Some(rules) = self.plugins.get(&key) {
-            scope.extend(rules.iter().cloned());
+        if let Some((rules, agents)) = self.plugins.get(&key).cloned() {
+            scope.extend(rules);
+            for (name, file) in agents {
+                self.add(Item::Agent { name, file }, None, scope)?;
+            }
             return Ok(());
         }
         let mut rules = vec![];
@@ -1950,8 +1959,11 @@ impl Finder<'_> {
             )?,
             false => self.servers(&join(&[dir, "mcp_config.json"]), None, &place)?,
         }
-        self.root(dir, &place, Some(&file), &mut rules)?;
-        self.plugins.insert(key, rules.clone());
+        self.bundled = Some(vec![]);
+        let read = self.root(dir, &place, Some(&file), &mut rules);
+        let agents = self.bundled.take().unwrap_or_default();
+        read?;
+        self.plugins.insert(key, (rules.clone(), agents));
         scope.extend(rules);
         Ok(())
     }
@@ -2131,6 +2143,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
         real: HashMap::default(),
         plugins: HashMap::default(),
         workspace: None,
+        bundled: None,
     };
     // Each home's plugins follow its own choices.
     for (home, choices) in at.homes.iter().zip(&chosen) {
@@ -3524,13 +3537,26 @@ mod tests {
             real: HashMap::default(),
             plugins: HashMap::default(),
             workspace: None,
+            bundled: None,
         };
+        // A repository's plugin bundles an agent every workspace under it finds.
+        let two = repo("two");
+        let kit = join(&[&two, ".agents", "plugins", "kit"]);
+        write(&[&kit, "plugin.json"], "{}");
+        write(&[&kit, "agents", "helper.md"], "---\nname: helper\n---\n");
+        let (x, y) = (join(&[&two, "x"]), join(&[&two, "y"]));
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
         let (a, b) = (join(&[&both, "a"]), join(&[&both, "b"]));
-        for cwd in [&mine, &theirs, &a, &b] {
+        for cwd in [&mine, &theirs, &a, &b, &x, &y] {
             finder.workspace(cwd).unwrap();
         }
         let rules = |cwd: &str| finder.found.workspaces[cwd].len();
         assert_eq!([&mine, &theirs, &a, &b].map(|cwd| rules(cwd)), [1, 0, 1, 0]);
+        for cwd in [&x, &y] {
+            let agents = &finder.found.workspace_agents[cwd.as_str()];
+            assert_eq!(agents["helper"].len(), 1, "{cwd}");
+        }
     }
 
     /// A root selected through a symlink reads the settings of the home it was selected in,

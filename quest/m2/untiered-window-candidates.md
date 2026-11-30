@@ -10,6 +10,10 @@ resumed prefix.
 
 ## Plan
 
+Kept 2026-11-30 (maintainer, /quest-run, at the pick of
+[kixel-ai/token-max#330](https://github.com/kixel-ai/token-max/pull/330)): ✅
+keep this follow-up in m2 (rejected: drop it).
+
 Found while replaying Antigravity's threshold on the maintainer's host
 (2026-11-29): with no tier boundary in the catalog, `src/compaction.rs`'s
 candidates for a Gemini profile reduce to the current threshold and the

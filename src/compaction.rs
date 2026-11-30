@@ -7697,14 +7697,20 @@ mod tests {
             );
             assert!(!item.quiet);
             // A cap replay over a request that may not have honored the override prices
-            // nothing and goes by hand for that reason.
+            // nothing and goes by hand for that reason: here `b` grows past 400k on 1.5.14.
             let w = Workspace::new();
-            let mut analyzed = report(&agy_scan(&w, Some("500K"), "1.5.17", "1.5.17"));
-            for check in &mut analyzed.checks {
-                if let CheckResult::Compaction(c) = check {
-                    c.cap_stale = true;
+            let mut scan = agy_scan(&w, Some("500K"), "1.5.17", "1.5.17");
+            let b = |r: &crate::model::Request| r.session.ends_with('b');
+            assert!(scan.requests.iter().any(b));
+            for r in scan.requests.iter_mut().filter(|r| b(r)) {
+                r.version = Some("1.5.14".into());
+                for p in &mut r.parts {
+                    p.usage.input = p.usage.input.map(|n| n * 30);
                 }
             }
+            let analyzed = report(&scan);
+            let c = agy_check(&analyzed);
+            assert!(c.cap_stale, "{:?}", c.cap);
             let item = crate::report::advice(&analyzed, ReportOptions::default())
                 .into_iter()
                 .find(|i| i.name.starts_with("Auto-compact window"))

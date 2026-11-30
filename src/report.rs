@@ -3615,11 +3615,14 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             out.cost("Existing summaries", &c.observed_summary_cost);
             for scenario in c.scenarios.iter().chain(&c.cap) {
                 // `vibes`' cap is listed for its card's figure, never weighed for the verdict.
-                let cap = if c.cap.as_ref().is_some_and(|k| k.window == scenario.window) {
+                let listed = c.cap.as_ref().is_some_and(|k| k.window == scenario.window);
+                let cap = if listed {
                     "; vibes' cap, priced for its card and never recommended"
                 } else {
                     ""
                 };
+                // The card leaves a cap replay that may not have honored the override unpriced.
+                let stale = listed && c.cap_stale;
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3637,9 +3640,13 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 out.cost("Candidate comparison", &scenario.comparison_cost);
                 out.field(
                     "Candidate net saving vs baseline",
-                    &scenario
-                        .savings_usd
-                        .map_or_else(|| "unknown".into(), |v| approx_usd(v, scenario.margin)),
+                    &if stale {
+                        format!("unknown: {}", crate::antigravity::STALE)
+                    } else {
+                        scenario
+                            .savings_usd
+                            .map_or_else(|| "unknown".into(), |v| approx_usd(v, scenario.margin))
+                    },
                 );
                 out.field(
                     "Candidate sensitivity",

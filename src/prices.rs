@@ -318,6 +318,9 @@ fn rate(value: Option<&Value>) -> Result<Option<f64>, ScanError> {
 /// rather than a price; it keeps every charge far inside [`Usd`]'s range.
 const MAX_RATE: f64 = 1e6;
 
+/// What an Antigravity request's price assumes when its catalog has no cache-read rate.
+const INPUT_READS: &str = "the catalog lists no cache-read price for this model, as Google Cloud lists no cache-hit price for GPT-OSS 120B, so the cache reads Antigravity records are priced as input";
+
 fn rates(value: &Value) -> Result<Rates, ScanError> {
     let c = object(value);
     let price = |key| match rate(c.get(key))? {
@@ -1585,7 +1588,16 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
             .unknown
             .push("output tokens/rate unknown".to_string()),
     }
-    charge(&mut result, u.read, rates.read, "cache reads/rate unknown");
+    // Google Cloud lists no cache-hit price for some models Antigravity runs, such as
+    // GPT-OSS 120B, though Antigravity records reads for them: they bill as input.
+    let read_rate = match rates.read {
+        None if r.harness == Harness::Antigravity && u.read.is_some_and(|n| n > 0) => {
+            result.assumptions.push(INPUT_READS.into());
+            rates.input
+        }
+        rate => rate,
+    };
+    charge(&mut result, u.read, read_rate, "cache reads/rate unknown");
     if r.harness == Harness::Claude {
         let ordinary = match (u.input, u.read, u.write) {
             (Some(input), Some(read), Some(write)) => Some(input - read - write),

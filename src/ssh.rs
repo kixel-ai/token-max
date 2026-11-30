@@ -104,6 +104,8 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=ma
 /// `npx` first, so a `token-max` that is the same file as a `crabx` is crabx's launcher, which
 /// runs the release it saved without requiring an attestation, and is left to the pinned run. A
 /// candidate reads no stdin, which the one that runs inherits.
+/// Use `touch -c` on the hard link because GNU touch otherwise opens it for writing,
+/// which can invalidate the executable's cached signature on macOS.
 const RUN: &str = r#"
 want=$5;
 ver=token-max@$4;
@@ -173,7 +175,6 @@ if [ "$os $arch" = "$1 $2" ]; then
         fi;
         pin_failed;
     fi;
-    # GNU touch opens its operand for writing unless asked to leave missing files alone.
     touch -c -m "$pin" || pin_failed;
     if "$pin" --version >/dev/null 2>&1 </dev/null; then
         shift 5;

@@ -49,7 +49,7 @@ impl Hosts {
         // Linux ships sha256sum and macOS shasum; either checks a copy.
         let optional = ["sha256sum", "shasum", "gzip"];
         for tool in [
-            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar",
+            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "tee",
         ]
         .into_iter()
         .chain(optional)
@@ -1860,8 +1860,11 @@ fn destinations_and_directory_flags_are_unambiguous() {
         ),
         (&["--ssh", "two words"], "--ssh requires a destination"),
         (&["--ssh", "a", "--ssh", "a"], "--ssh a is selected twice"),
-        (&["--ssh-scan", "--plain"], "invalid arguments"),
-        (&["--ssh", "-x"], "invalid arguments"),
+        (
+            &["--ssh-scan", "--plain"],
+            "--ssh-scan conflicts with --prices-file",
+        ),
+        (&["--ssh", "-x"], "--ssh requires a value"),
     ] {
         let (status, stdout, stderr) = hosts.run(args);
         assert_eq!(status, 2, "{args:?}");
@@ -1927,6 +1930,34 @@ fn sessions_from_every_host_interleave_by_first_request() {
     assert_eq!(found[0]["repositories"], json!(["https://host/o/r.git"]));
     assert_eq!(found[0]["repositoriesSource"], "checkout");
 
+    hosts.fake(
+        "devbox",
+        &format!(r#"'{BIN}' "$@" | tee "$TEST_ROOT/reply""#),
+    );
+    // The newest remote row alone is enough for a global limit of one. A limit of
+    // two keeps the local and remote rows at the same start, in host order.
+    for (filters, expected, expected_remote) in [
+        (&["--limit", "1"][..], &found[2..], vec![&found[2]]),
+        (&["--limit", "2"], &found[1..], vec![&found[0], &found[2]]),
+        (&["--harness", "codex", "--limit", "1"], &found[..0], vec![]),
+    ] {
+        let args = [&["--ssh", "devbox"][..], filters].concat();
+        let (status, stdout, stderr) = run_sessions(&args);
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        let reply = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+        let sent = &lines(&reply)[1]["sessions"]["sessions"];
+        let expected_remote: Vec<_> = expected_remote
+            .into_iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row["host"] = Value::Null;
+                row
+            })
+            .collect();
+        assert_eq!(sent, &json!(expected_remote));
+        assert_eq!(lines(&stdout), expected);
+    }
+
     // The destination's lines are what it prints itself, under its name.
     let (status, there, stderr) = run(hosts.invoke("sessions", &[]).env("HOME", &home));
     assert_eq!(status, 0, "{stderr}");
@@ -1939,6 +1970,11 @@ fn sessions_from_every_host_interleave_by_first_request() {
         })
         .collect();
     assert_eq!(remote, lines(&there));
+    let (status, newest, stderr) = run(hosts
+        .invoke("sessions", &["--limit", "1"])
+        .env("HOME", &home));
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    assert_eq!(lines(&newest), remote[1..]);
     let (_, windowed, stderr) = run_sessions(&["--ssh", "devbox", "--since", "2026-11-01"]);
     assert_eq!(stderr, "");
     // The window drops devbox's early session; this host's session-a starts inside it.
@@ -1975,7 +2011,10 @@ fn a_failed_host_fails_the_whole_session_export() {
             "unreachable: SSH connection failed",
         ),
         (&["--ssh", "devbox", "--ssh", "broken"], "broken: "),
-        (&["--ssh", "devbox", "--ssh-scan"], "invalid arguments"),
+        (
+            &["--ssh", "devbox", "--ssh-scan"],
+            "--ssh-scan conflicts with --prices-file",
+        ),
     ] {
         let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", args));
         assert_eq!((status, &*stdout), (2, ""), "{args:?}: {stderr}");

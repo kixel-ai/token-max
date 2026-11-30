@@ -1,5 +1,12 @@
 # Replay semantics
 
+- [Shared component measurements](#shared-component-measurements) · [MCP exposure and instruction budgets](#mcp-exposure-and-instruction-budgets)
+- [Compaction windows](#compaction-windows) · [Native idle compaction](#native-idle-compaction) · [Keepalive pings](#keepalive-pings)
+- [Auto memory](#auto-memory) · [Background generation](#background-generation) · [Speed controls and premiums](#speed-controls-and-premiums)
+- [OpenCode](#opencode) · [Antigravity](#antigravity) · [SSH hosts](#ssh-hosts) · [Transcript audit](#transcript-audit)
+- [Transcript retention](#transcript-retention) · [Bash timeout cap](#bash-timeout-cap) · [Main-session effort](#main-session-effort) · [Subagent models](#subagent-models)
+- [Fable weekly use](#fable-weekly-use) · [Advisor model](#advisor-model) · [Messages from other sessions](#messages-from-other-sessions)
+
 Checks and context rows resolve per line, not per profile: a line is every
 selected profile whose setting the same settings file owns, after symlinks
 resolve. Each check replays the union of its line's requests, keeping each

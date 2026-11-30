@@ -389,9 +389,21 @@ impl<'s> Owners<'s> {
     }
 }
 
-/// Price each session with a selected request, ordered by its first request, and resolve
-/// its repositories on this host.
-pub fn export(scan: &Scan, catalog: &Catalog) -> Result<Vec<Session>, ScanError> {
+/// Which sessions a host should export.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Options {
+    /// Restrict the export to this harness when selected.
+    pub harness: Option<Harness>,
+    /// Return the newest matching rows up to this limit, ordered by first request.
+    pub limit: Option<usize>,
+}
+
+/// Export matching sessions on this host, ordered by first request.
+pub fn export(
+    scan: &Scan,
+    catalog: &Catalog,
+    options: &Options,
+) -> Result<Vec<Session>, ScanError> {
     struct Totals<'a> {
         harness: Harness,
         start: Millis,
@@ -401,7 +413,11 @@ pub fn export(scan: &Scan, catalog: &Catalog) -> Result<Vec<Session>, ScanError>
     let facts = &scan.sessions.facts;
     let owners = Owners::new(&scan.sessions);
     let mut sessions: IndexMap<&Text, Totals> = IndexMap::default();
-    for r in &scan.requests {
+    for r in scan
+        .requests
+        .iter()
+        .filter(|r| options.harness.is_none_or(|harness| r.harness == harness))
+    {
         let key = owners.of(r);
         let totals = sessions.entry(key).or_insert_with(|| Totals {
             harness: r.harness,
@@ -518,7 +534,14 @@ pub fn export(scan: &Scan, catalog: &Catalog) -> Result<Vec<Session>, ScanError>
         })
         .collect::<Result<_, ScanError>>()?;
     result.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.session.cmp(&b.1.session)));
-    Ok(result.into_iter().map(|(_, session)| session).collect())
+    let skip = options
+        .limit
+        .map_or(0, |limit| result.len().saturating_sub(limit));
+    Ok(result
+        .into_iter()
+        .skip(skip)
+        .map(|(_, session)| session)
+        .collect())
 }
 
 #[cfg(test)]
@@ -594,7 +617,7 @@ mod tests {
         );
         let mut options = w.scan_options();
         options.since = Some(1_793_491_200_000);
-        let sessions = export(&scan(&options).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&options).unwrap(), &prices(), &Options::default()).unwrap();
         let ids: Vec<_> = sessions.iter().map(|s| s.session.as_deref()).collect();
         assert_eq!(ids, [Some("session-a"), Some("x1"), Some("session-b")]);
 
@@ -676,8 +699,8 @@ mod tests {
         assert_eq!((total, read), (bytes, bytes));
         assert_eq!(window.requests, history.requests);
         assert_eq!(
-            export(&window, &prices()).unwrap(),
-            export(&history, &prices()).unwrap()
+            export(&window, &prices(), &Options::default()).unwrap(),
+            export(&history, &prices(), &Options::default()).unwrap()
         );
         let mut read: Vec<_> = window
             .snapshots
@@ -775,7 +798,7 @@ mod tests {
                 "stream-old"
             ]
         );
-        let sessions = export(&scan(&options).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&options).unwrap(), &prices(), &Options::default()).unwrap();
         let resumed = sessions
             .iter()
             .find(|s| s.session.as_deref() == Some("resumed"))
@@ -829,7 +852,7 @@ mod tests {
         // The window opens after `session_meta`, the only record naming the branch.
         let mut options = w.scan_options();
         options.since = Some(1_793_491_200_500);
-        let sessions = export(&scan(&options).unwrap(), &prices()).unwrap();
+        let sessions = export(&scan(&options).unwrap(), &prices(), &Options::default()).unwrap();
         let found: Vec<_> = sessions
             .iter()
             .map(|s| (s.session.as_deref(), s.parent.as_deref(), s.review))
@@ -886,7 +909,7 @@ mod tests {
         thread("mid", spawn("root"));
         thread("leaf", spawn("mid"));
         let scan = scan(&w.scan_options()).unwrap();
-        let mut found: Vec<_> = export(&scan, &prices())
+        let mut found: Vec<_> = export(&scan, &prices(), &Options::default())
             .unwrap()
             .into_iter()
             .map(|s| (s.session, s.parent))
@@ -965,7 +988,12 @@ mod tests {
                 &[meta("root", "00:00", None)],
                 "",
             );
-            let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+            let sessions = export(
+                &scan(&w.scan_options()).unwrap(),
+                &prices(),
+                &Options::default(),
+            )
+            .unwrap();
             // A window after the copy still reads the source sharing it, and the root its
             // lineage names, which rank the copy's owner.
             let window = crate::reader::ScanOptions {
@@ -1005,7 +1033,12 @@ mod tests {
             ],
             "",
         );
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
         assert_eq!(sessions[0].models[0].effort.as_deref(), Some("max"));
     }
 
@@ -1032,7 +1065,12 @@ mod tests {
             &[reply],
             "",
         );
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
         let rows: Vec<_> = sessions[0]
             .models
             .iter()
@@ -1081,7 +1119,12 @@ mod tests {
             &[reply],
             "",
         );
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
         let advisor = sessions[0]
             .models
             .iter()
@@ -1125,7 +1168,12 @@ mod tests {
                 "input_tokens": 1000, "cached_input_tokens": 0,
                 "cache_write_input_tokens": 0, "output_tokens": 100}}});
         write(&w.codex.join("sessions/rollout.jsonl"), &[meta, usage], "");
-        let sessions = export(&scan(&w.scan_options()).unwrap(), &prices()).unwrap();
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
         let found: Vec<_> = sessions
             .iter()
             .map(|s| {

@@ -47,8 +47,8 @@ first asks the user to accept its Terms of Service and data-use setting.
 - Decided 2026-11-30 (maintainer, /quest-run): ✅ keep in m1 (rejected: move
   to m2; drop)
 - Decided 2026-11-30 (maintainer, /quest-run): ✅ a skill's line uses its
-  frontmatter `name`, falling back to the folder name only when the file is
-  gone (rejected: folder name)
+  frontmatter `name`, falling back to the folder name, as `agy` does, when
+  the frontmatter has no `name` or the file is gone (rejected: folder name)
 
 - `agy` 1.5.17's validator ignores `skills`, `agents`, `rules` and `hooks`
   under `extensions["com.google.antigravity"]` in an Agent Plugins

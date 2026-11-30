@@ -67,12 +67,36 @@ fn install() -> String {
 }
 
 /// The scripts run on the destination through its login shell, which may not be POSIX: only
-/// `sh` reads them, and they hold no single quotes or backslashes. Each starts by naming the
+/// `sh` reads them. Each starts by naming the
 /// destination's platform as Rust's `std::env::consts` does, exiting 3 on any other, and its
 /// cache directory, which holds only binaries these scripts put there. A relative
 /// `XDG_CACHE_HOME` is ignored, as the XDG specification says, since it would name a directory
 /// under whatever the login shell started in.
 const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; "#;
+
+/// Lock the given descriptor. macOS ships Perl, whose shared and exclusive locks use flock(2).
+/// A busy nonblocking lock exits 75; other failures must stop cache maintenance.
+const LOCK: &str = r#"
+lock() {
+    case "$os:$1" in
+        linux:shared) flock -s "$2" ;;
+        linux:exclusive) flock -x "$2" ;;
+        linux:try) flock -xn -E 75 "$2" ;;
+        *) /usr/bin/perl -e 'use Fcntl qw(:flock); use Errno qw(EWOULDBLOCK); my $mode = shift; my $flags = $mode eq "shared" ? LOCK_SH : $mode eq "try" ? LOCK_EX | LOCK_NB : LOCK_EX; exit(flock(STDIN, $flags) ? 0 : $! == EWOULDBLOCK ? 75 : 1)' "$1" <&"$2" ;;
+    esac;
+};
+"#;
+
+/// Opening a copy's lock and removing it must be serialized on a lock that stays in place.
+/// An audit releases this guard before probing the binary and inherits only its copy's lock.
+const GUARD: &str = r#"
+guard() {
+    if [ "$os" = linux ]; then command -v flock >/dev/null || exit 10; fi;
+    mkdir -p "$cache/.locks" || exit 1;
+    exec 8<>"$cache/.locks/guard" || exit 1;
+    lock exclusive 8 || exit 1;
+};
+"#;
 
 /// Finds this build on the destination and runs it, or says how to get it. Takes the
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
@@ -153,14 +177,19 @@ npx=;
 broken=0;
 if [ "$os $arch" = "$1 $2" ]; then
     own=$cache/$3;
-    if [ -f "$own" ] && "$own" --version >/dev/null 2>&1 </dev/null; then
+    if [ ! -f "$own" ]; then echo copy; exit 0; fi;
+    guard;
+    if [ ! -f "$own" ]; then echo copy; exit 0; fi;
+    exec 9<>"$cache/.locks/$3" || exit 1;
+    lock shared 9 || exit 1;
+    touch -m "$own" || exit 1;
+    exec 8>&-;
+    if "$own" --version >/dev/null 2>&1 </dev/null; then
         bin=$own;
-    elif [ -f "$own" ]; then
+    else
+        exec 9>&-;
         broken=1;
         echo rejected;
-    else
-        echo copy;
-        exit 0;
     fi;
 fi;
 if [ -z "$bin" ]; then
@@ -200,9 +229,44 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 /// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2`, then exits 4 when it
 /// does not run there. A binary that does not run stays cached, so the run script finds it
 /// there rather than being sent it again, and decides by running it each time, wherever the
-/// cache is shared. Each step writes beside the cache so the final move is an atomic rename.
-/// Nothing else there is removed, since another audit may be running one of them.
-const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 700 "$tmp" || exit 1; mv -f "$tmp" "$cache/$1" || exit 1; "$cache/$1" --version >/dev/null 2>&1 </dev/null || exit 4"#;
+/// cache is shared. Installation and pruning are serialized with readers opening their locks.
+/// A concurrent upload of this same build leaves the copy already installed in place.
+const COPY: &str = r#"
+tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1;
+clean() { rm -f "$tmp"; };
+trap clean EXIT;
+cat >"$tmp" || exit 1;
+actual=$($sum <"$tmp") || exit 1;
+[ "${actual%% *}" = "$2" ] || exit 6;
+chmod 700 "$tmp" || exit 1;
+guard;
+own=$cache/$1;
+if [ ! -f "$own" ]; then
+    [ ! -e "$own" ] && mv -f "$tmp" "$own" || exit 1;
+fi;
+touch -m "$own" || exit 1;
+hex="[0123456789abcdef]";
+hex=$hex$hex$hex$hex;
+find -H "$cache" -maxdepth 1 -type f -name "token-max-$hex$hex$hex$hex" -mtime +30 -exec sh -c "$3" sh "$os" "$cache/.locks" {} + || exit 1;
+"$own" --version >/dev/null 2>&1 </dev/null || exit 4"#;
+
+/// The copy script holds the guard through traversal, so no newly opened lock or refreshed
+/// timestamp can race removal. Older audits still holding a shared lock are skipped.
+const PRUNE: &str = r#"
+os=$1;
+locks=$2;
+shift 2;
+for path do
+    use=$locks/${path##*/};
+    exec 9<>"$use" || exit 1;
+    lock try 9;
+    case $? in
+        0) rm -f "$path" "$use" || exit 1 ;;
+        75) ;;
+        *) exit 1 ;;
+    esac;
+    exec 9>&-;
+done"#;
 
 /// Installs `crabx` for the destination's user with its own installer. The installer is
 /// fetched whole before it runs, so a failed download runs nothing, and it installs only
@@ -220,6 +284,7 @@ const MISMATCH: i32 = 6;
 const NO_CURL: i32 = 7;
 const NOT_FETCHED: i32 = 8;
 const NOT_INSTALLED: i32 = 9;
+const NO_FLOCK: i32 = 10;
 const SSH_FAILED: i32 = 255;
 
 /// The most a script's own output may be before this host stops reading it: login scripts
@@ -255,12 +320,18 @@ fn remote(script: &str, args: &[&str]) -> String {
     // tcsh rejects quoted newlines and expands history even inside single quotes. Escape
     // each exclamation mark outside the surrounding quotes so every login shell passes it on.
     let escape = |text: &str| text.replace('\'', "'\\''").replace('!', "'\\!'");
-    let script = format!("{PLATFORM}{script}").replace('\n', " ");
+    let script = format!("{PLATFORM}{LOCK}{GUARD}{script}").replace('\n', " ");
     let mut command = format!("sh -c '{}' sh", escape(&script));
     for arg in args {
         command.push_str(&format!(" '{}'", escape(arg)));
     }
     command
+}
+
+fn copy_command(name: &str, sha256: &str) -> String {
+    // The script passed to find must also fit on the login shell's single command line.
+    let prune = format!("{LOCK}{PRUNE}").replace('\n', " ");
+    remote(&format!("{SUM}{COPY}"), &[name, sha256, &prune])
 }
 
 /// What a destination scans for, which it must know before its job arrives.
@@ -629,13 +700,14 @@ fn copy(destination: &str) -> Result<Copied, ScanError> {
     let file = std::env::current_exe()
         .and_then(std::fs::File::open)
         .map_err(|_| ScanError::new("cannot read this token-max binary to copy it"))?;
-    let command = remote(&format!("{SUM}{COPY}"), &[&binary.name, &binary.sha256]);
+    let command = copy_command(&binary.name, &binary.sha256);
     let message = match execute(destination, command, Stdio::from(file))? {
         Some(0) => return Ok(Copied::Put),
         Some(DOES_NOT_RUN) => return Ok(Copied::Rejected),
         Some(SSH_FAILED) => connection_failed(destination),
         Some(NO_CHECKSUM) => "needs sha256sum or shasum to check this token-max".to_string(),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
+        Some(NO_FLOCK) => "needs util-linux flock to use the token-max SSH cache".to_string(),
         status => format!("could not put this token-max there ({})", exit(status)),
     };
     Err(ScanError::new(format!("{destination}: {message}")))
@@ -776,6 +848,7 @@ pub fn connect(
             Err(empty) => {
                 return Err(session.fail(!empty, |status| match status {
                     Some(SSH_FAILED) => connection_failed(destination),
+                    Some(NO_FLOCK) => "needs util-linux flock to use the token-max SSH cache".into(),
                     Some(UNSUPPORTED) => {
                         "unsupported platform; SSH audits support Linux and macOS destinations on x86_64 or arm64".into()
                     }
@@ -1571,13 +1644,14 @@ fn walk_here(
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use sha2::{Digest, Sha256};
 
-    use super::{COPY, CRABX, PLATFORM, RUN, SUM, remote};
+    use super::{COPY, CRABX, PLATFORM, RUN, SUM, copy_command, remote};
     use crate::test_support::Workspace;
 
     fn script(path: &Path, body: &str) {
@@ -1631,11 +1705,13 @@ mod tests {
             let path = std::env::var_os("PATH").unwrap();
             // Linux ships sha256sum and macOS shasum; either checks a binary.
             let sums = ["sha256sum", "shasum"];
-            for tool in ["sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm"]
-                .into_iter()
-                .chain(["getconf"])
-                .chain(sums)
-            {
+            let mut required = vec![
+                "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "find", "touch",
+            ];
+            if cfg!(target_os = "linux") {
+                required.push("flock");
+            }
+            for tool in required.into_iter().chain(["getconf"]).chain(sums) {
                 let Some(found) = std::env::split_paths(&path)
                     .map(|dir| dir.join(tool))
                     .find(|file| file.is_file())
@@ -1655,10 +1731,14 @@ mod tests {
 
     /// `script` as a destination's `sh` runs it, with `home` and only [`tools`].
     fn command(home: &Path, script: &str, args: &[&str]) -> Command {
+        login(home, &remote(script, args))
+    }
+
+    fn login(home: &Path, command_line: &str) -> Command {
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg(remote(script, args))
+            .arg(command_line)
             .env_clear()
             .env("HOME", home)
             .env("PATH", tools(home))
@@ -1691,6 +1771,7 @@ mod tests {
         let mut names: Vec<_> = std::fs::read_dir(cache(home))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with('.'))
             .collect();
         names.sort();
         names
@@ -2136,7 +2217,7 @@ mod tests {
         let bytes = std::fs::read(&binary).unwrap();
         let hash = crate::safe::hex(&Sha256::digest(&bytes));
         let copy = |name: &str, sha256: &str, binary: &Path| {
-            let output = command(home, &format!("{SUM}{COPY}"), &[name, sha256])
+            let output = login(home, &copy_command(name, sha256))
                 .stdin(std::fs::File::open(binary).unwrap())
                 .output()
                 .unwrap();
@@ -2173,6 +2254,62 @@ mod tests {
                 "token-max-copy"
             ]
         );
+    }
+
+    #[test]
+    fn pruning_preserves_a_recent_copy_and_an_expired_copy_still_in_use() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let recent = "token-max-0000000000000000";
+        let active = "token-max-1111111111111111";
+        let expired = "token-max-2222222222222222";
+        let installed = "token-max-3333333333333333";
+        let age = |name: &str| {
+            std::fs::File::open(cache(home).join(name))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        };
+        release(&cache(home).join(recent), "0.0.1", BUILD);
+        age(recent);
+        let run = |name| command(home, RUN, &[os, arch, name, "0.0.1", BUILD, "doctor"]);
+        assert!(run(recent).output().unwrap().status.success());
+
+        script(
+            &cache(home).join(active),
+            r#"if [ "$1" = --version ]; then exit 0; fi; echo ready; read -r reply; echo "$reply""#,
+        );
+        let mut child = run(active)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(stdout.next().unwrap().unwrap().starts_with("run "));
+        assert_eq!(stdout.next().unwrap().unwrap(), "ready");
+        // Simulate 30 days passing while the audit is open.
+        age(active);
+        script(&cache(home).join(expired), "exit 2");
+        age(expired);
+
+        let binary = home.join("binary");
+        release(&binary, "0.0.1", BUILD);
+        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&binary).unwrap()));
+        let copy = || {
+            let output = login(home, &copy_command(installed, &hash))
+                .stdin(std::fs::File::open(&binary).unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        copy();
+        assert_eq!(cached(home), [recent, active, installed]);
+        writeln!(child.stdin.take().unwrap(), "still running").unwrap();
+        assert_eq!(stdout.next().unwrap().unwrap(), "still running");
+        assert!(child.wait().unwrap().success());
+        copy();
+        assert_eq!(cached(home), [recent, installed]);
     }
 
     #[test]

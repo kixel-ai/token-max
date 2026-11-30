@@ -48,12 +48,14 @@ impl Hosts {
         let path = std::env::var_os("PATH").unwrap();
         // Linux ships sha256sum and macOS shasum; either checks a copy.
         let optional = ["sha256sum", "shasum", "gzip"];
-        for tool in [
-            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar",
-        ]
-        .into_iter()
-        .chain(optional)
-        {
+        let mut required = vec![
+            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "find",
+            "touch",
+        ];
+        if cfg!(target_os = "linux") {
+            required.push("flock");
+        }
+        for tool in required.into_iter().chain(optional) {
             let Some(found) = std::env::split_paths(&path)
                 .map(|dir| dir.join(tool))
                 .find(|file| file.is_file())
@@ -1124,13 +1126,21 @@ fn background_controls_and_estimates_keep_their_remote_history() {
 }
 
 #[test]
-fn the_coordinator_copies_itself_once_and_leaves_other_builds_copies() {
+fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
     let hosts = Hosts::new();
     hosts.host("devbox");
-    // Another build's copy, which a concurrent audit there may be running.
     let cache = hosts.cache("devbox");
     std::fs::create_dir_all(&cache).unwrap();
     script(&cache.join("token-max-0000000000000000"), "exit 2");
+    let expired = cache.join("token-max-1111111111111111");
+    let unrelated = cache.join("token-max-not-a-digest");
+    for file in [&expired, &unrelated] {
+        script(file, "exit 2");
+        std::fs::File::open(file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
     // An installed development build may be any commit, so it is not run.
     hosts.replace("devbox", "token-max", "exit 2");
     let copies = || {
@@ -1148,12 +1158,9 @@ fn the_coordinator_copies_itself_once_and_leaves_other_builds_copies() {
         );
         assert_eq!(copies(), 1);
     }
-    let cached: Vec<_> = std::fs::read_dir(&cache)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(cached.len(), 2, "{cached:?}");
-    assert!(cached.contains(&copy_name()));
+    assert!(!expired.exists());
+    assert!(unrelated.is_file());
+    assert!(cache.join("token-max-0000000000000000").is_file());
     assert_eq!(
         std::fs::read(cache.join(copy_name())).unwrap(),
         std::fs::read(BIN).unwrap()
@@ -1599,6 +1606,7 @@ fn any_failed_destination_fails_the_whole_report() {
     let left: Vec<_> = std::fs::read_dir(hosts.cache("static"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.starts_with('.'))
         .collect();
     assert!(left == [copy_name()], "{left:?}");
     let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);

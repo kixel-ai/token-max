@@ -123,6 +123,7 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
             profiles: event.profiles.clone(),
             attempt: None,
             server_tools: Some(crate::model::ServerTools::default()),
+            reply_tier: None,
             requested_speed: None,
             issues: vec![
                 "summary model/tier/provider assumed from preceding metadata in its own file; public API equivalent if endpoint is unrecorded".into(),
@@ -271,8 +272,8 @@ pub fn compaction_charges(scan: &mut Scan, catalog: &Catalog) -> Vec<CompactionC
         ];
         if let Some(i) = linked {
             let r = all.get_mut(i);
-            if !has_compaction(r) {
-                r.mark_compaction();
+            if plan.explicit.is_some() {
+                r.mark_compaction(!has_compaction(r));
             }
             let r = all.get(i);
             let cost = if claimed[i] {
@@ -2031,7 +2032,8 @@ mod tests {
         let mut event = boundary("boundary", &summary.session, summary.time + 1);
         event.request = Some(summary.id.clone());
         let mut scan = data(vec![summary], vec![event]);
-        compaction_charges(&mut scan, &prices());
+        let charges = compaction_charges(&mut scan, &prices());
+        assert_eq!(total(&charges[0].cost), None);
         let r = &scan.requests[0];
         let kinds: Vec<_> = r.parts.iter().map(|p| p.kind).collect();
         // An iteration of unknown type isn't priced as summary work.
@@ -2045,6 +2047,24 @@ mod tests {
         );
         // Still priced at its executor's standard tier, which is now the summary's.
         assert!(price_part(&prices(), r, &r.parts[1]).total_usd.is_some());
+    }
+
+    #[test]
+    fn an_explicitly_linked_summary_keeps_messages_and_attributes_unknown_iterations() {
+        let mut summary = make_request();
+        let mut known = summary.parts[0].clone();
+        known.kind = PartKind::Compaction;
+        let mut unknown = known.clone();
+        unknown.kind = PartKind::Unknown;
+        summary.parts.extend([known, unknown]);
+        let mut event = boundary("boundary", &summary.session, summary.time + 1);
+        event.request = Some(summary.id.clone());
+        let mut scan = data(vec![summary], vec![event]);
+        let charges = compaction_charges(&mut scan, &prices());
+        assert_eq!(total(&charges[0].cost), None);
+        let parts = &scan.requests[0].parts;
+        assert_eq!(parts[0].kind, PartKind::Message);
+        assert_eq!(parts[2].kind, PartKind::UnknownCompaction);
     }
 
     #[test]

@@ -2658,7 +2658,7 @@ pub(crate) fn enrich(
             if let Some((_, joined)) = unique {
                 r.t3 = Some(joined.evidence.clone());
                 if joined.evidence.idle_mode.is_some() {
-                    r.mark_compaction();
+                    r.mark_compaction(true);
                 }
                 if let Some(requested) = &joined.requested {
                     let native = r.requested_speed.get_or_insert_with(|| requested.clone());

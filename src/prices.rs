@@ -170,7 +170,9 @@ fn standard_request(r: &Request) -> bool {
 pub(crate) fn claude_proxy_pricing(r: &Request) -> Pricing {
     let executor = || r.parts.iter().filter(|p| p.kind != PartKind::Advisor);
     let tier = nonstandard_tier(executor())
+        .or_else(|| r.reply_tier.as_ref().filter(|t| tier_name(t) != "default"))
         .or_else(|| executor().find_map(|p| p.tier.as_ref()))
+        .or(r.reply_tier.as_ref())
         // A tierless executor cannot establish Standard if the reply shows another tier.
         .or_else(|| nonstandard_tier(r.parts.iter()));
     let speed = executor()
@@ -181,7 +183,12 @@ pub(crate) fn claude_proxy_pricing(r: &Request) -> Pricing {
             _ => 0,
         });
     Pricing {
-        model: r.model.clone(),
+        model: r.model.clone().or_else(|| {
+            executor()
+                .filter(|p| p.model.is_some())
+                .min_by_key(|p| p.kind != PartKind::Message)
+                .and_then(|p| p.model.clone())
+        }),
         provider: r.provider.clone(),
         tier: tier.cloned(),
         speed: speed.cloned(),

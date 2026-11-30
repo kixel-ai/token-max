@@ -1118,6 +1118,7 @@ fn request(
             server_tools: None,
             profiles: context.profiles.clone(),
             attempt: None,
+            reply_tier: None,
             requested_speed: Some(RequestedSpeed {
                 tier: context.tier.clone(),
                 speed: None,
@@ -1866,6 +1867,7 @@ impl Reader {
                 Agent::Main
             };
             let usage = member(m, "usage");
+            r.reply_tier = text(member(object(usage), "service_tier"));
             match claude_parts(usage, r.model.clone()) {
                 Ok(parts) => r.parts = parts,
                 Err(error) if selected => return Err(error),
@@ -1888,13 +1890,11 @@ impl Reader {
                 r.issues.push("request usage is absent".into());
             }
             let request_id = r.id.clone();
-            let recorded_model = r.model.clone();
             let merged = self.add(r);
             // A later boundary uses the reply's merged billing metadata, even before --since.
-            if let Some(model) = recorded_model.or_else(|| merged.model.clone()) {
-                context.model = Some(model.clone());
-                let mut pricing = crate::prices::claude_proxy_pricing(merged);
-                pricing.model = Some(model);
+            let mut pricing = crate::prices::claude_proxy_pricing(merged);
+            if pricing.model.is_some() {
+                context.model = pricing.model.clone();
                 pricing.provider = context.provider.clone();
                 if context.pricing.as_deref() != Some(&pricing) {
                     context.pricing = Some(Arc::new(pricing));
@@ -2567,6 +2567,9 @@ fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> (usize, O
         }
         previous.parts = parts;
         previous.evidence = evidence;
+        if incoming.reply_tier.is_some() {
+            meta.reply_tier = incoming.reply_tier.clone();
+        }
         if incoming.server_tools.is_some() {
             meta.server_tools = incoming.server_tools.clone();
         }
@@ -2583,6 +2586,12 @@ fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> (usize, O
     if previous.reference.is_none() {
         previous.reference = reference;
         answered = previous.reference.clone();
+    }
+    if meta.reply_tier.is_none() {
+        meta.reply_tier = incoming.reply_tier.clone();
+    }
+    if meta.model.is_none() {
+        meta.model = incoming.model.clone();
     }
     if meta.source.is_none() {
         meta.source = incoming.source.clone();
@@ -2862,7 +2871,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             r.agent = Agent::Subagent;
         }
         if matches!(r.source.as_deref(), Some("compact" | "compaction")) {
-            r.mark_compaction();
+            r.mark_compaction(true);
         }
         if r.provider.is_none()
             && let Some(Some(provider)) = agreed(&sharing(&profiles, &r.profiles))
@@ -4532,6 +4541,29 @@ mod tests {
         let after = stream(Some("standard"));
         let merged = pricing(&[fast, after, boundary.clone()]);
         assert_eq!(merged.speed.as_deref(), Some("fast"));
+
+        let mut advisor = reply("advisor", None);
+        advisor["message"]["usage"]["iterations"][0]["type"] = json!("advisor_message");
+        let mut earlier = advisor.clone();
+        earlier["message"]["usage"]["service_tier"] = json!("priority");
+        assert_eq!(
+            tier(&[earlier, advisor, boundary.clone()]),
+            Some("priority".into())
+        );
+
+        let mut only_iteration_model = reply("iteration-model", None);
+        only_iteration_model["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        only_iteration_model["message"]["usage"]["iterations"][0]["model"] =
+            json!("claude-opus-5-5");
+        assert_eq!(
+            pricing(&[only_iteration_model, boundary.clone()])
+                .model
+                .as_deref(),
+            Some("claude-opus-5-5")
+        );
 
         // Another reply records its own tier, or none.
         let other = reply("other", None);

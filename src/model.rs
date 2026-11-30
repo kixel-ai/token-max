@@ -124,6 +124,7 @@ impl Interner {
         meta.session = self.text(&meta.session);
         for slot in [
             &mut meta.model,
+            &mut meta.reply_tier,
             &mut meta.provider,
             &mut meta.source,
             &mut meta.trigger,
@@ -515,10 +516,10 @@ pub struct Request {
 
 impl Request {
     /// Attribute the executor's iterations to a summary while keeping unknown kinds unpriced.
-    pub fn mark_compaction(&mut self) {
+    pub fn mark_compaction(&mut self, message_is_summary: bool) {
         for p in &mut self.parts {
             p.kind = match p.kind {
-                PartKind::Message => PartKind::Compaction,
+                PartKind::Message if message_is_summary => PartKind::Compaction,
                 PartKind::Unknown => PartKind::UnknownCompaction,
                 kind => kind,
             };
@@ -549,6 +550,8 @@ pub struct RequestMeta {
     pub profiles: Profiles,
     pub attempt: Option<Attempt>,
     pub requested_speed: Option<RequestedSpeed>,
+    /// A Claude reply's usage-level tier, even if no executor iteration inherits it.
+    pub reply_tier: Option<Text>,
     pub issues: Vec<Text>,
 }
 

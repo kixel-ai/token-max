@@ -220,6 +220,15 @@ fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value>
     a.filter(|v| !v.is_null()).or(b)
 }
 
+/// A Claude reply's identity, `message.id` then `requestId` then `requestRef`; snapshots
+/// sharing it merge into one request.
+fn reply_key<'a>(raw: &'a Map<String, Value>, m: &'a Map<String, Value>) -> Option<&'a Value> {
+    coalesce(
+        coalesce(m.get("id"), raw.get("requestId")),
+        raw.get("requestRef"),
+    )
+}
+
 /// A member that is a string.
 fn string<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     map.get(key).and_then(Value::as_str)
@@ -1826,7 +1835,9 @@ impl Reader {
                 set(&mut context.model, Some(&model));
                 // Another snapshot of the same reply keeps a tier an earlier one recorded, as
                 // its merged request does.
-                let id = string(m, "id");
+                let id = reply_key(raw, m)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
                 let same = id.is_some() && context.reply.as_deref() == id;
                 set(&mut context.reply, id);
                 let tier = text(member(u, "service_tier"))
@@ -1867,10 +1878,7 @@ impl Reader {
             if selected && m.is_empty() {
                 return Err(ScanError::new("missing assistant message"));
             }
-            let recorded = coalesce(
-                coalesce(m.get("id"), raw.get("requestId")),
-                raw.get("requestRef"),
-            );
+            let recorded = reply_key(raw, m);
             let name = match recorded {
                 Some(Value::String(s)) if !s.is_empty() => identity(s),
                 _ if !selected => identity(&line_key(snapshot, location)),
@@ -4515,7 +4523,35 @@ mod tests {
         );
         // Another reply records its own tier, or none.
         let other = reply("other", None);
-        assert_eq!(tier(&[first, other, boundary]), None);
+        assert_eq!(tier(&[first, other, boundary.clone()]), None);
+        // Snapshots without `message.id` are one reply by `requestId` or `requestRef`, as their
+        // merged request is.
+        for key in ["requestId", "requestRef"] {
+            let without = |tier: Option<&str>, value: &str| {
+                let mut record = reply("unused", tier);
+                record["message"].as_object_mut().unwrap().remove("id");
+                record[key] = value.into();
+                record
+            };
+            assert_eq!(
+                tier(&[
+                    without(Some("priority"), "same"),
+                    without(None, "same"),
+                    boundary.clone()
+                ]),
+                Some("priority".into()),
+                "{key}"
+            );
+            assert_eq!(
+                tier(&[
+                    without(Some("priority"), "one"),
+                    without(None, "two"),
+                    boundary.clone()
+                ]),
+                None,
+                "{key}"
+            );
+        }
     }
 
     #[test]

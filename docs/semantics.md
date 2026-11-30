@@ -1413,7 +1413,7 @@ cache is priced from the checkpoints the profile recorded. Every recorded
 first request after a checkpoint read its prefix uncached, so the first
 request after a modeled compaction does too. For each model, the longest gap
 after which a conversation's very next request, on the same model, provider and
-agent with no checkpoint between them or at either one's time, read that fresh
+agent with no checkpoint between them in step order, read that fresh
 prefix back from the cache bounds how long a recorded hit on that model carries
 over to the shorter prefix: a later request on it within that gap of its
 conversation's previous one keeps its recorded hit, never reading more than

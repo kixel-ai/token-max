@@ -1569,8 +1569,9 @@ exists, such as under a `--since` that excludes every one: the value and its
 setting, with no verdict and no edit, since nothing replays it. Earlier
 requests still gate it on the version, as a replayed line is, so `vibes`'
 window cap card waits on the same upgrade; a profile with no recorded request
-at all has no version to wait on. Antigravity's override keeps its line even
-as a percentage or a value with no token count. An unset window, or Claude's
+at all has no version to wait on, except an Antigravity profile, whose newest
+run log still names one. Antigravity's override keeps its line even as a
+percentage or a value with no token count. An unset window, or Claude's
 `"auto"`, gets none. With no request to name a model, Claude gets one
 line per setting in force: the top-level `autoCompactWindow` and each
 `modelSettings` row that names a window, or the single override above them,

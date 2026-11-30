@@ -1567,8 +1567,9 @@ run that last opened its conversation, from the profile's `log/`;
 a subagent takes its parent's. The change is a step by hand: export the value in
 the shell that starts agy, or set the T3 instance's entry, since token-max edits
 neither a shell profile nor T3's settings. Gemini's implicit cache has no
-documented lifetime, so each candidate is priced twice, once assuming a resumed
-prefix's later reads hit and once that they miss, and only a saving both agree
+documented lifetime, so each candidate is priced twice, once with the current
+window keeping every uncertain cache hit and the candidate losing it, and once
+the reverse, and only a saving both agree
 on counts; see [Replay semantics](semantics.md#antigravity).
 
 The line weighs cost alone. A smaller window for output quality is a

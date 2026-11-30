@@ -695,6 +695,8 @@ pub struct Simulation<'r> {
     /// Sessions whose replay is unknown from this time on; other sessions stay priced.
     pub uncertain: IndexMap<Text, Millis>,
     pub affected: IndexSet<Text>,
+    /// Whether a request reached the window, or could have, even where it went unmodeled.
+    pub(crate) crossed: bool,
     /// Modeled compaction boundaries, to replay after the given events.
     pub events: Vec<StructuralEvent>,
     pub estimated_parts: HashSet<(Text, usize)>,
@@ -760,14 +762,19 @@ fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Opt
         .iter()
         .filter_map(|s| {
             let start = *position.get(&*s.request.id)?;
+            // The conversation's very next request, which must read the same model's cache:
+            // past another checkpoint or a model switch, its read is no evidence.
             let next = requests[start + 1..]
                 .iter()
-                .find(|r| r.session == s.request.session && r.parts.iter().any(is_message))?;
-            let mut messages = next.parts.iter().filter(|p| is_message(p));
-            let (Some(p), None) = (messages.next(), messages.next()) else {
+                .find(|r| r.session == s.request.session)?;
+            let [p] = next.parts.as_slice() else {
                 return None;
             };
-            (p.usage.read? >= s.prefix).then(|| next.time - s.request.time)
+            let same = is_message(p)
+                && p.model == s.p.model
+                && next.provider == s.request.provider
+                && next.agent == s.request.agent;
+            (same && p.usage.read? >= s.prefix).then(|| next.time - s.request.time)
         })
         .max()
 }
@@ -783,39 +790,41 @@ fn fresh_assumption(survives: Option<Millis>) -> String {
         None => "no fresh post-checkpoint prefix was seen read back, so no later recorded cache hit is known to carry over to the shorter prefix".into(),
     };
     format!(
-        "Gemini's implicit cache lifetime is undocumented: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced both as a hit and as a miss, and a window gets a price only where both agree, at the smaller saving"
+        "Gemini's implicit cache lifetime is undocumented: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
     )
 }
 
-/// Each Antigravity window's run with later cache hits counted as hits, `hits`, against its
-/// run with them counted as misses, `misses`: the run with the smaller saving when both are
-/// priced and agree whether the window saves, else an unpriced run saying why.
-fn agree(hits: [Vec<Run>; 3], misses: [Vec<Run>; 3]) -> [Vec<Run>; 3] {
-    let pick = |hit: Run, miss: Run| {
-        let old = hit.old || miss.old;
-        let run = match (hit.savings_usd, miss.savings_usd) {
-            (Some(h), Some(m)) if (h > 0.0) == (m > 0.0) => {
-                if m <= h {
-                    miss
+/// Each Antigravity window's run saving least, `least`, where the current value keeps every
+/// uncertain cache hit and the window loses it, against its run saving most, `most`, the
+/// reverse: the least saving when both are priced and agree whether the window saves, else
+/// an unpriced run saying why. A tie keeps `least`, whose current value replays as the
+/// baseline does.
+fn agree(least: [Vec<Run>; 3], most: [Vec<Run>; 3]) -> [Vec<Run>; 3] {
+    let pick = |low: Run, high: Run| {
+        let old = low.old || high.old;
+        let run = match (low.savings_usd, high.savings_usd) {
+            (Some(l), Some(h)) if (l > 0.0) == (h > 0.0) => {
+                if h < l {
+                    high
                 } else {
-                    hit
+                    low
                 }
             }
             (Some(_), Some(_)) => Run {
                 savings_usd: None,
                 margin: None,
-                comparison_cost: add_costs([&hit.comparison_cost, &unknown_cost(FRESH_DISAGREE)]),
-                ..hit
+                comparison_cost: add_costs([&low.comparison_cost, &unknown_cost(FRESH_DISAGREE)]),
+                ..low
             },
-            (None, _) => hit,
-            (_, None) => miss,
+            (None, _) => low,
+            (_, None) => high,
         };
         Run { old, ..run }
     };
-    let [h0, h1, h2] = hits;
-    let [m0, m1, m2] = misses;
-    let zip = |h: Vec<Run>, m: Vec<Run>| h.into_iter().zip(m).map(|(h, m)| pick(h, m)).collect();
-    [zip(h0, m0), zip(h1, m1), zip(h2, m2)]
+    let [l0, l1, l2] = least;
+    let [h0, h1, h2] = most;
+    let zip = |l: Vec<Run>, h: Vec<Run>| l.into_iter().zip(h).map(|(l, h)| pick(l, h)).collect();
+    [zip(l0, h0), zip(l1, h1), zip(l2, h2)]
 }
 
 /// One candidate window applied to the models it owns.
@@ -1158,6 +1167,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                         && (st.removed > 0 || input > window || ended_due != Some(false))
                 })
             {
+                self.result.crossed = true;
                 self.result.fail(
                     &req.session,
                     req.time,
@@ -1212,6 +1222,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                 && due
                 && let Some(input) = u.input
             {
+                self.result.crossed = true;
                 let matches = options.samples.cohort(&req, &req.parts[index]);
                 match (old_prefix, matches) {
                     (Some(old_prefix), Some(matches)) if messages == 1 => {
@@ -1326,6 +1337,11 @@ impl<'r, 'o> Simulator<'r, 'o> {
                     );
                 }
                 let read = match st.prefix {
+                    // Gemini's implicit cache may match only part of a prefix, so a shorter
+                    // one reads back no more than the recorded request did.
+                    Some(prefix) if warm && req.harness == Harness::Antigravity => {
+                        prefix.min(remaining).min(u.read.unwrap_or(0))
+                    }
                     Some(prefix) if warm => prefix.min(remaining),
                     _ => 0,
                 };
@@ -1509,6 +1525,7 @@ pub fn replay_windows<'r>(
             *entry = time.min(*entry);
         }
         result.affected.extend(next.affected);
+        result.crossed |= next.crossed;
         result.estimated_parts.extend(next.estimated_parts);
     }
     result
@@ -1612,10 +1629,13 @@ impl<'r, 'o, 'b> Stream<'r, 'o, 'b> {
             .collect();
         // Request ids are unique within a profile, so counting each step's counts each once.
         self.affected += result.affected.len();
+        // A request that reached the window counts even when its pass went unmodeled, since
+        // other sessions' savings can still recommend the change.
         self.old |= r.harness == Harness::Antigravity
-            && !result.affected.is_empty()
+            && (!result.affected.is_empty() || result.crossed)
             && !crate::antigravity::OVERRIDE_SINCE.met(r.version.as_deref());
         result.affected.clear();
+        result.crossed = false;
         self.errors.extend(result.errors.drain(..));
         (m, estimated)
     }
@@ -2327,7 +2347,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 unknown: control.comparison_unknown.as_deref(),
                 skipped,
             };
-            let run = |window_options: &WindowOptions| {
+            // `current` models the current value's stream and `candidate` every other's.
+            let run = |current: &WindowOptions, candidate: &WindowOptions| {
                 lockstep.runs(
                     control.value,
                     &values,
@@ -2341,7 +2362,11 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                                     larger: scenario == 1,
                                     cold: scenario == 2,
                                 },
-                                window_options,
+                                if Some(window) == control.value {
+                                    current
+                                } else {
+                                    candidate
+                                },
                             ),
                             PartReplay::new(
                                 [&index.cache],
@@ -2352,9 +2377,14 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     || PartReplay::new([&index.cache], &replayer.options(options.estimates)),
                 )
             };
-            let (runs, current_cost) = run(&window_options);
+            // Antigravity's least saving has the current value keep every uncertain hit and
+            // each candidate lose it; its most saving, the reverse.
+            let (runs, current_cost) = match &missed {
+                Some(missed) => run(&window_options, missed),
+                None => run(&window_options, &window_options),
+            };
             let runs = match &missed {
-                Some(missed) => agree(runs, run(missed).0),
+                Some(missed) => agree(runs, run(missed, &window_options).0),
                 None => runs,
             };
             let baseline_cost = current_cost.unwrap_or_else(|| recorded_cost.clone());
@@ -2671,7 +2701,12 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
         .into_values()
         .map(|(model, value, control)| {
             let mut base = CheckBase::unmeasured(group, value, control.owner.clone(), since);
-            base.sources = SOURCES.iter().map(|s| s.to_string()).collect();
+            let sources: &[&str] = if profile.harness == Harness::Antigravity {
+                &AGY_SOURCES
+            } else {
+                &SOURCES
+            };
+            base.sources = sources.iter().map(|s| s.to_string()).collect();
             let overrides = matches!(
                 locate(&control.owner),
                 Some((Source::Instance { .. }, _) | (_, Setting::Env(_)))
@@ -5271,7 +5306,7 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_windows_are_priced_only_where_hits_and_misses_agree() {
+    fn antigravity_windows_are_priced_only_where_least_and_most_savings_agree() {
         let run = |savings: Option<f64>, old: bool| Run {
             cost: zero_cost(),
             baseline_comparison_cost: zero_cost(),
@@ -5294,9 +5329,9 @@ mod tests {
             (None, Some(1.0), None),
             (Some(1.0), None, None),
         ];
-        let hits = pairs.iter().map(|&(h, _, _)| run(h, false)).collect();
-        let misses = pairs.iter().map(|&(_, m, _)| run(m, true)).collect();
-        let [agreed, ..] = agree([hits, vec![], vec![]], [misses, vec![], vec![]]);
+        let least = pairs.iter().map(|&(l, _, _)| run(l, false)).collect();
+        let most = pairs.iter().map(|&(_, m, _)| run(m, true)).collect();
+        let [agreed, ..] = agree([least, vec![], vec![]], [most, vec![], vec![]]);
         for (run, (_, _, expected)) in agreed.iter().zip(pairs) {
             assert_eq!(run.savings_usd, expected);
             assert!(run.old);
@@ -7146,6 +7181,17 @@ mod tests {
         /// compacts at a checkpoint whose next two requests calibrate the replay; `b` grows
         /// from 10,000 to 18,700 uncached tokens over 30 requests and never compacts.
         fn agy_scan(w: &Workspace, threshold: Option<&str>, opened: &str, newest: &str) -> Scan {
+            agy_scan_next(w, threshold, opened, newest, "gemini-4-neon-high")
+        }
+
+        /// [`agy_scan`] with `next` the model of the request after the resumed one.
+        fn agy_scan_next(
+            w: &Workspace,
+            threshold: Option<&str>,
+            opened: &str,
+            newest: &str,
+            next: &str,
+        ) -> Scan {
             let root = w.home.join(".gemini").join(crate::antigravity::CLI);
             let at = |seconds: u64| {
                 format!(
@@ -7169,7 +7215,7 @@ mod tests {
                 step(1, "PLANNER_RESPONSE", 10, model, [20_000, 0, 100]),
                 step(2, "CHECKPOINT", 20, None, [1_000, 19_000, 10]),
                 step(3, "PLANNER_RESPONSE", 30, model, [1_000, 0, 10]),
-                step(4, "PLANNER_RESPONSE", 35, model, [100, 1_000, 10]),
+                step(4, "PLANNER_RESPONSE", 35, Some(next), [100, 1_000, 10]),
             ];
             let b: Vec<Value> = (0..30)
                 .map(|k| {
@@ -7278,6 +7324,22 @@ mod tests {
             let analyzed = report(&agy_scan(&w, Some("2%"), "1.5.17", "1.5.17"));
             // 2% of gemini-4-neon's 1,048,576-token context.
             assert_eq!(agy_check(&analyzed).base.current, Some(20_971));
+        }
+
+        #[test]
+        fn a_cache_read_on_another_model_is_no_evidence_a_fresh_prefix_survived() {
+            let w = Workspace::new();
+            let scan = agy_scan_next(&w, Some("25K"), "1.5.17", "1.5.17", "gemini-4-other-high");
+            let c = agy_check(&report(&scan)).clone();
+            assert!(!c.base.assumptions.iter().any(|a| a.contains("within 5s")));
+            assert!(
+                c.base
+                    .assumptions
+                    .iter()
+                    .any(|a| a.contains("no fresh post-checkpoint prefix was seen read back")),
+                "{:?}",
+                c.base.assumptions
+            );
         }
 
         #[test]

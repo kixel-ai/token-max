@@ -264,15 +264,23 @@ impl<'de> Deserialize<'de> for Instance {
             .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
             .unwrap_or_default();
         let (config_enabled, custom_models) = common_config(raw.config.as_deref());
-        if !matches!(
-            driver.as_str(),
-            "claudeAgent" | "codex" | "opencode" | "antigravity"
-        ) {
+        if !matches!(driver.as_str(), "claudeAgent" | "codex" | "opencode") {
+            // An Antigravity instance's environment matters only for its compaction
+            // threshold, so a malformed field leaves that alone unread.
+            let environment = if driver == "antigravity" {
+                raw.environment
+                    .as_deref()
+                    .map(agy_environment)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
             return Ok(Self {
                 enabled: raw.enabled.and_then(|v| serde_json::from_str(v.get()).ok()),
                 driver,
                 config_enabled,
                 custom_models,
+                environment,
                 ..Self::default()
             });
         }
@@ -396,6 +404,39 @@ fn launch_flags(args: &str) -> HashSet<String> {
     flags
 }
 
+/// An Antigravity instance's `AGY_CLI_AUTO_COMPACT_OVERRIDE` entries, read leniently: a
+/// secret, sensitive or non-string value keeps its entry with no value, so the threshold it
+/// sets is unresolved rather than failing the scan.
+fn agy_environment(raw: &RawValue) -> Vec<Environment> {
+    #[derive(Deserialize)]
+    struct Entry<'a> {
+        name: String,
+        #[serde(borrow)]
+        value: Option<&'a RawValue>,
+        #[serde(default)]
+        sensitive: Value,
+        #[serde(borrow)]
+        secret: Option<&'a RawValue>,
+    }
+    let entries: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
+    entries
+        .into_iter()
+        .filter_map(|e| serde_json::from_str::<Entry>(e.get()).ok())
+        .filter(|e| e.name == crate::antigravity::OVERRIDE)
+        .map(|e| {
+            let readable = e.sensitive == Value::Bool(false) || e.sensitive.is_null();
+            let readable = readable && e.secret.is_none();
+            Environment {
+                value: e
+                    .value
+                    .filter(|_| readable)
+                    .and_then(|v| serde_json::from_str(v.get()).ok()),
+                name: e.name,
+            }
+        })
+        .collect()
+}
+
 /// Unknown environment values and secret references are skipped, not deserialized as strings.
 struct Environment {
     name: String,
@@ -428,8 +469,7 @@ impl<'de> Deserialize<'de> for Environment {
             });
         }
         let allowed = (readable_variable(&entry.name)
-            || OPENCODE_LOCATIONS.contains(&entry.name.as_str())
-            || entry.name == crate::antigravity::OVERRIDE)
+            || OPENCODE_LOCATIONS.contains(&entry.name.as_str()))
             && readable;
         let value = if allowed {
             entry
@@ -5299,6 +5339,38 @@ mod tests {
                 state.exclusions
             );
         }
+    }
+
+    #[test]
+    fn an_antigravity_instance_reads_only_its_threshold_and_never_fails_on_it() {
+        let parse = |instance: serde_json::Value| -> Vec<(String, Option<String>)> {
+            let instance: Instance = serde_json::from_value(instance).unwrap();
+            instance
+                .environment
+                .into_iter()
+                .map(|e| (e.name, e.value))
+                .collect()
+        };
+        let key = crate::antigravity::OVERRIDE;
+        assert_eq!(
+            parse(json!({"driver": "antigravity", "environment": [
+                {"name": "OTHER", "value": "x"},
+                {"name": key, "value": "300K"},
+            ]})),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        // A value token-max can't read leaves the threshold unresolved, not the scan failed.
+        for entry in [
+            json!({"name": key, "value": 700000}),
+            json!({"name": key, "value": "300K", "sensitive": true}),
+            json!({"name": key, "value": "300K", "sensitive": "yes"}),
+            json!({"name": key, "secret": {"ref": "x"}}),
+        ] {
+            let instance =
+                json!({"driver": "antigravity", "enabled": "false", "environment": [entry]});
+            assert_eq!(parse(instance), [(key.to_string(), None)]);
+        }
+        assert!(parse(json!({"driver": "antigravity", "environment": {"x": 1}})).is_empty());
     }
 
     #[test]

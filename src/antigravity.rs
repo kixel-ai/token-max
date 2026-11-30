@@ -265,11 +265,11 @@ pub(crate) const OVERRIDE_SINCE: Needs = Needs::antigravity(5, 15);
 pub(crate) const SERVER_DEFAULT: &str =
     "so agy compacts at a default its server sends, which no record shows";
 
-/// Why a window change waits when a request it affects may not have honored [`OVERRIDE`].
-pub(crate) const STALE: &str = "a request this change affects ran agy before 1.5.15, when AGY_CLI_AUTO_COMPACT_OVERRIDE applied only to some models, or on a version its logs don't show";
+/// Why a window waits when a request its replay changes may not have honored [`OVERRIDE`].
+pub(crate) const STALE: &str = "a request whose replay this window or the current one changes ran agy before 1.5.15, when AGY_CLI_AUTO_COMPACT_OVERRIDE applied only to some models, or on a version its logs don't show";
 
 /// Where an Antigravity profile's [`OVERRIDE`] is set, and its value there: None when it is
-/// unset, `Some(None)` when it is a secret token-max doesn't read.
+/// unset, `Some(None)` when it is a secret or a value token-max doesn't read.
 pub(crate) struct Override<'a> {
     pub owner: String,
     pub value: Option<Option<&'a str>>,
@@ -333,7 +333,9 @@ fn compaction(source: Override<'_>, newest: Option<Text>) -> CompactionControls 
         Some(None) => (
             None,
             None,
-            format!("{owner} is a secret token-max doesn't read, so the trigger is unresolved"),
+            format!(
+                "{owner} is a secret or a value token-max doesn't read, so the trigger is unresolved"
+            ),
         ),
         Some(Some(text)) => match threshold(text) {
             Some(Threshold::Tokens(n)) => (

@@ -1348,7 +1348,7 @@ the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
 each conversation the run opens, with a time of day; the start in its name
 supplies the date, rolling to the next year past December. A request takes the
 version of the run that most recently opened its conversation at or before it,
-an open's time floored to the second, its log's own precision. A subagent
+an open's time floored to the second, since transcripts record whole seconds. A subagent
 takes its parent's runs, since its conversation is opened by the parent's run.
 A request no logged open precedes has no version. The newest run, the one whose
 log's start is latest, is the agy that will read the variable. A percentage
@@ -1360,13 +1360,19 @@ Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
 cache is priced from the checkpoints the profile recorded. Every recorded
 first request after a checkpoint read its prefix uncached, so the first
 request after a modeled compaction does too. The longest gap after which a
-conversation's next request read that fresh prefix back from the cache bounds
-how long a recorded hit carries over to the shorter prefix: a later request
-within that gap of its conversation's previous one keeps its recorded hit, and
-any other recorded hit, such as one after a longer idle gap or on a prefix
-another conversation warmed, is priced both as a hit and as a miss. A window
-gets a price only where both runs are priced and agree on whether it saves,
-taking the smaller saving; otherwise the comparison is unpriced and says why.
+conversation's very next request, on the same model, provider and agent, read
+that fresh prefix back from the cache bounds how long a recorded hit carries
+over to the shorter prefix: a later request within that gap of its
+conversation's previous one keeps its recorded hit, never reading more than
+the request recorded, since an implicit cache may match only part of a prefix.
+Any other recorded hit, such as one after a longer idle gap or on a prefix
+another conversation warmed, is uncertain. Each window is priced twice: once
+with the current window keeping every uncertain hit and the candidate losing
+it, which saves least, and once the reverse, which saves most. A window gets a
+price only where both runs are priced and agree on whether it saves, taking
+the smaller saving; otherwise the comparison is unpriced and says why. A
+request that reaches either window, even one whose pass goes unmodeled, counts
+toward the version check.
 
 ## SSH hosts
 

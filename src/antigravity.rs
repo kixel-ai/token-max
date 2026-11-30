@@ -3772,7 +3772,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_home_leaves_the_cli_in_the_users_gemini_directory() {
+    fn the_cli_is_read_from_the_users_gemini_directory() {
         let w = crate::test_support::Workspace::new();
         let moved = w.home.join("gemini");
         crate::test_support::antigravity_root(&moved.join(CLI));
@@ -3787,11 +3787,10 @@ mod tests {
                 .map(|p| p.root)
                 .collect()
         };
-        // agy ignores `GEMINI_HOME`, so the directory it names holds no CLI history.
+        // agy ignores `GEMINI_HOME`, so no reader takes it and the directory it would name
+        // holds no CLI history.
+        assert!(!crate::controls::readable("GEMINI_HOME"));
         let mut options = w.scan_options().discovery;
-        options
-            .env
-            .insert("GEMINI_HOME".into(), moved.to_string_lossy().into_owned());
         let default = crate::discovery::realpath(&default.to_string_lossy()).unwrap();
         assert_eq!(antigravity(&options), [default]);
         // The audit reads no Antigravity history.
@@ -3810,10 +3809,6 @@ mod tests {
         options.antigravity_dirs = [&other, &default]
             .map(|d| d.to_string_lossy().into_owned())
             .into();
-        options.env.insert(
-            "GEMINI_HOME".into(),
-            w.home.join("gemini").to_string_lossy().into_owned(),
-        );
         options.env.insert(OVERRIDE.into(), "25K".into());
         let other = crate::discovery::realpath(&other.to_string_lossy()).unwrap();
         let thresholds: Vec<(bool, Option<i64>)> = crate::discovery::discover(&options)

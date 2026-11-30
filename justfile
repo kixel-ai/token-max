@@ -87,7 +87,7 @@ prices:
     curl --fail --silent --show-error --proto =https --max-redirs 0 -o "$stage/api.json" https://models.dev/api.json
     date -u +%Y-%m-%dT%H:%M:%S.000Z > "$stage/fetched"
     jq -r '
-        def keep: {family, release_date, tool_call, status, modalities: (.modalities | if . == null then null else {output} end), cost}
+        def keep: {family, release_date, tool_call, status, modalities: (.modalities | if . == null then null else {output} end), limit: (.limit | if . == null then null else {context} end), cost}
             | with_entries(select(.value != null));
         to_entries | sort_by(.key)
         | map("\(.key | tojson): {\"models\": {\n"

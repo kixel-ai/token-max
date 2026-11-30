@@ -1019,6 +1019,7 @@ pub(crate) fn profile(
             contexts: IndexMap::default(),
             percent: None,
             layers: None,
+            antigravity: None,
         },
         idle: None,
         speed: None,

@@ -161,12 +161,21 @@ impl Needs {
         }
     }
 
+    /// Antigravity's CLI 1.`minor`.`patch`.
+    pub const fn antigravity(minor: u64, patch: u64) -> Self {
+        Needs {
+            harness: Harness::Antigravity,
+            minor,
+            patch,
+        }
+    }
+
     fn major(self) -> u64 {
         match self.harness {
             Harness::Claude => 2,
             Harness::Codex => 0,
             Harness::OpenCode => 2,
-            Harness::Antigravity => unreachable!("no check needs an Antigravity version"),
+            Harness::Antigravity => 1,
         }
     }
 
@@ -264,7 +273,8 @@ impl fmt::Display for Needs {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Upgrade {
     pub needs: Needs,
-    /// The version the latest session recorded; None when it recorded none.
+    /// The version the latest session recorded, or for Antigravity its newest run logged;
+    /// None when it recorded none.
     pub ran: Option<String>,
     /// The command that upgrades every install that is too old, when one does.
     pub command: Option<&'static str>,
@@ -285,8 +295,11 @@ impl Upgrade {
             Some(v) if plain(v).is_none() => "a version token-max cannot read",
             Some(v) => v,
         };
+        // agy's version comes from its newest run log, which may have opened no session.
         let session = if self.pinned {
             "a client that pins its own Claude Code, such as an Agent SDK app, last ran"
+        } else if self.needs.harness == Harness::Antigravity {
+            "its newest run logged"
         } else {
             "its latest session ran"
         };

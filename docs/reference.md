@@ -479,10 +479,9 @@ model came through the provider it names. Subagent model lines name `agents.<nam
 OpenCode 1's `agent.<name>.model` and `variant`. Requests OpenCode sent
 straight to Anthropic (provider `anthropic`) get an Anthropic prompt cache TTL
 line, which replays 5m against 1h and edits
-`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). The
-compaction, keepalive, audit and effort checks replay only Claude Code and
-Codex, so an OpenCode profile's spend counts in the report's totals but gets
-none of those lines.
+`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). An
+OpenCode profile's spend counts in the report's totals, but it gets no
+compaction window, keepalive, audit or effort line.
 See [Replay semantics](semantics.md#opencode) for what each piece assumes.
 
 ### Antigravity
@@ -572,15 +571,17 @@ parent of each path the directory was selected by, before any symlink to it is
 resolved, and a skill or rule file read through either spelling of its path
 counts. Only names, paths, manifest entries and frontmatter `trigger` and
 `name` values are read, never a rule's, skill's or agent's body. The
-`sessions` export reads none of these files. Its cache lifetime and compaction are not
+`sessions` export reads none of these files. Its cache lifetime is not
 replayed, so its spend counts in the report's totals but gets no cache TTL,
-compaction, keepalive or effort line. See
+keepalive or effort line. Its compaction threshold gets a
+[compaction window](#compaction-window) line. See
 [Replay semantics](semantics.md#antigravity) for what each piece assumes.
 
 ## Prices
 
 Each build bundles a snapshot of `https://models.dev/api.json`, keeping every
-provider and model with only the fields pricing reads, and prices with it
+provider and model with only the fields pricing reads, plus each model's context
+window, which resolves a percentage compaction threshold, and prices with it
 without reaching a network; the report's footer names the day it was fetched,
 as `Prices: bundled from https://models.dev/api.json (2026-11-30).`, and
 `--details` its exact time. The binary holds no HTTP or TLS client, and
@@ -903,13 +904,15 @@ no applicable changes does not imply complete visibility or optimal settings.
 
 ### Harness upgrades
 
-Some settings need a newer Claude Code or Codex than the profile's latest
+Some settings need a newer Claude Code, Codex or Antigravity than the profile's latest
 session ran: the cache TTLs Claude Code 2.1.242, the idle compaction toggle
 2.1.290 (2.1.314 without the server flag that earlier versions needed), a
 per-model compaction window 2.1.288 (2.1.304 for a `k` or `m` suffix), a
 `deniedMcpServers` entry 2.1.0 to 2.1.330 by the server's kind,
 `CLAUDE_CODE_SUBAGENT_EFFORT` 2.1.316, and Codex's turn-end compaction
-threshold 0.156.0. When the version is the only thing
+threshold 0.156.0, and Antigravity's `AGY_CLI_AUTO_COMPACT_OVERRIDE` 1.5.15,
+the release that applied it to every model. Antigravity's version is the one
+its newest log in the profile's `log/` records, since its transcripts record none. When the version is the only thing
 holding a verdict back, its line keeps its unknown mark and exit code, and the
 line under it says which version the setting needs, which version the latest
 session ran, and to upgrade. `vibes`' window cap and
@@ -980,7 +983,7 @@ one that cannot be measured is counted, never priced at zero.
 | --- | --- | --- |
 | Subagent prompt cache TTL | 5m | The TTL replay's gap, when the line has a verdict; otherwise not measured. |
 | Main-agent prompt cache TTL | 1h on a Claude plan within its included usage, 5m on usage credits or an API key; 5m under a cloud provider | The replay's gap as "up to", saved only while the default would be the other value; against the answered default alone when `doctor` asked [how the profile pays](#how-a-profile-pays); under a cloud provider, the replay's gap against 5m. "Up to" savings and costs are bounded apart, never netted. |
-| Compaction window | The model's tuned window (see [Compaction window](#compaction-window)), or Codex's per-model limit | Not measured: a window smaller than the default can't be replayed at the default, since the detail its summaries dropped is gone. |
+| Compaction window | The model's tuned window (see [Compaction window](#compaction-window)), Codex's per-model limit, or the threshold Antigravity's server sends | Not measured: a window smaller than the default can't be replayed at the default, since the detail its summaries dropped is gone. |
 | Turn-end compaction | Off | Not measured: a threshold in force can't be replayed off, since the detail its summaries dropped is gone. |
 | Idle compaction | On | The on and off replay under the current settings. |
 | T3 idle compaction | `onReturn` | The difference between the two modes' replays. |
@@ -1566,8 +1569,10 @@ exists, such as under a `--since` that excludes every one: the value and its
 setting, with no verdict and no edit, since nothing replays it. Earlier
 requests still gate it on the version, as a replayed line is, so `vibes`'
 window cap card waits on the same upgrade; a profile with no recorded request
-at all has no version to wait on. An unset window,
-or Claude's `"auto"`, gets none. With no request to name a model, Claude gets one
+at all has no version to wait on, except an Antigravity profile, whose newest
+run log still names one. Antigravity's override keeps its line even as a
+percentage or a value with no token count. An unset window, or Claude's
+`"auto"`, gets none. With no request to name a model, Claude gets one
 line per setting in force: the top-level `autoCompactWindow` and each
 `modelSettings` row that names a window, or the single override above them,
 such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, whose evidence names the settings it
@@ -1620,9 +1625,32 @@ remain unmeasured risks, not zero-cost observations. Requests priced at an
 assumed service tier decide only as
 [Tier-sensitive verdicts](#tier-sensitive-verdicts) describes.
 
+An [Antigravity](#antigravity) profile's window is `AGY_CLI_AUTO_COMPACT_OVERRIDE`,
+read from the shell that runs token-max for the CLI root that shell's
+`GEMINI_HOME` selects, and unset for any other root, or, for a T3 instance, from
+the instance's `environment` entry, else the shell. `agy changelog`
+(1.5.15, checked
+2026-11-29) documents a token count, `K` and `M` suffixes, and a percentage of
+the model's context window, which resolves against the price catalog's context
+window for the model, so a model the catalog gives none leaves the line
+advisory. Unset, agy compacts at a default its server sends, which no record
+shows, so the line stays advisory and names no default; so does a secret T3
+entry or a value agy doesn't document. Before 1.5.15 the variable applied only
+to some models, so the line also stays advisory when the newest log runs an
+older agy, with an upgrade line, or when a request the change affects ran one,
+or ran a version its logs don't show. Each request takes the version of the agy
+run that last opened its conversation, from the profile's `log/`;
+a subagent with none of its own takes its parent's. The change is a step by hand: export the value in
+the shell that starts agy, or set the T3 instance's entry, since token-max edits
+neither a shell profile nor T3's settings. Gemini's implicit cache has no
+documented lifetime, so each candidate is priced twice, once with the current
+window keeping every uncertain cache hit and the candidate losing it, and once
+the reverse, and only a saving both agree
+on counts; see [Replay semantics](semantics.md#antigravity).
+
 The line weighs cost alone. A smaller window for output quality is a
 [`vibes`](#auto-compact-window-cap) card beside it, which never changes the
-line's verdict.
+line's verdict. Antigravity gets no such card.
 
 ## Turn-end compaction
 

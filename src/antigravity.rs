@@ -20,18 +20,21 @@ use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::Env;
 use crate::discovery::{absent, error, join, resolve};
 use crate::model::{
-    Agent, AgentControls, Api, BillingPart, CompactionControls, ContextKind, Few, Harness,
-    Location, Millis, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta,
-    Snapshot, Subagent, Text, TtlControl, Usage, WindowControl,
+    Agent, AgentControls, AgyCompaction, Api, BillingPart, CompactionControls, ContextKind,
+    EventKind, EventMeta, Few, Harness, IdleAttribution, Location, Millis, Origin, PartKind,
+    PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot, StructuralEvent, Subagent,
+    Text, TtlControl, Usage, WindowControl,
 };
-use crate::safe::{ScanError, count, identity, label, parse_instant};
+use crate::safe::{ScanError, count, digest, identity, label, parse_instant};
 use crate::sessions::Native;
+use crate::version::Needs;
 
 /// The CLI's directory under `GEMINI_HOME`.
 pub(crate) const CLI: &str = "antigravity-cli";
 
-/// The environment variables Antigravity discovery reads by name.
-pub(crate) const VARIABLES: &[&str] = &["GEMINI_HOME"];
+/// The environment variables Antigravity discovery reads by name: its home and the
+/// compaction threshold.
+pub(crate) const VARIABLES: &[&str] = &["GEMINI_HOME", OVERRIDE];
 
 /// The ACP server's directory under its `GEMINI_HOME`, which T3 Code gives each instance.
 pub(crate) const ACP: &str = "antigravity-acp";
@@ -99,9 +102,352 @@ fn transcripts(root: &str) -> Result<Vec<String>, ScanError> {
     Ok(files)
 }
 
-/// One Antigravity root's profile: its transcripts, and no setting token-max changes, since
-/// no record says what Antigravity sent besides the conversation.
-pub(crate) fn profile(canonical: String, alias: String, key: &str) -> Result<Profile, ScanError> {
+/// The line a run's log opens with, naming its agy version.
+const VERSION_LINE: &[u8] = b"Language server version: ";
+
+/// The line a run's log writes when it opens or resumes a conversation, before its ID.
+const OPENED_LINE: &[u8] = b"Starting conversation update stream for ";
+
+/// One run's log in `log/`, such as `cli-20261123_155835.log` or
+/// `acp-server-20261122_074523-3091207.log`, by the local time its name says it started.
+struct RunLog {
+    file: String,
+    /// `YYYYMMDD_HHMMSS`, which orders runs.
+    started: String,
+}
+
+/// Every run's log in the root, oldest first; none when it keeps no `log/`.
+fn run_logs(root: &str) -> Result<Vec<RunLog>, ScanError> {
+    let dir = join(&[root, "log"]);
+    let mut logs: Vec<RunLog> = entries(&dir, false)?
+        .into_iter()
+        .filter_map(|name| {
+            let stem = name.strip_suffix(".log")?;
+            let started = stem.split('-').find(|part| {
+                let b = part.as_bytes();
+                b.len() == 15
+                    && b[8] == b'_'
+                    && b.iter()
+                        .enumerate()
+                        .all(|(i, c)| i == 8 || c.is_ascii_digit())
+            })?;
+            Some(RunLog {
+                started: started.into(),
+                file: join(&[&dir, &name]),
+            })
+        })
+        .collect();
+    logs.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.file.cmp(&b.file)));
+    Ok(logs)
+}
+
+/// The version a log line names after `VERSION_LINE`, when it is a plain release label.
+fn logged_version(rest: &[u8]) -> Option<Text> {
+    let text = std::str::from_utf8(rest).ok()?.trim_end();
+    let valid = (1..=32).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b));
+    valid.then(|| text.into())
+}
+
+/// Read `log` line by line, handing each line to `visit` until it returns false.
+fn each_line(log: &str, mut visit: impl FnMut(&[u8]) -> bool) -> Result<(), ScanError> {
+    let unreadable = || error("cannot read Antigravity log", log, 0);
+    let handle = match std::fs::File::open(log) {
+        Ok(handle) => handle,
+        // A log rotated away since the listing has nothing left to say.
+        Err(e) if absent(e.kind()) => return Ok(()),
+        Err(_) => return Err(unreadable()),
+    };
+    let mut reader = std::io::BufReader::new(handle);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| unreadable())?
+            == 0
+        {
+            return Ok(());
+        }
+        if !visit(&line) {
+            return Ok(());
+        }
+    }
+}
+
+/// The version the root's newest logged run logged, which the next run most likely matches.
+fn newest_run(root: &str) -> Result<Option<Text>, ScanError> {
+    let Some(log) = run_logs(root)?.pop() else {
+        return Ok(None);
+    };
+    let mut version = None;
+    each_line(&log.file, |line| {
+        if let Some(at) = memchr::memmem::find(line, VERSION_LINE) {
+            version = logged_version(&line[at + VERSION_LINE.len()..]);
+            return false;
+        }
+        true
+    })?;
+    Ok(version)
+}
+
+/// When a log line was written, from its glog prefix (`I1123 15:58:37.651683`) in local time
+/// and the year its run started in, rolling over to the next year when the month falls back.
+fn logged_time(line: &[u8], started: &str) -> Option<Millis> {
+    // ASCII, so every slice below falls on a character boundary.
+    let prefix = std::str::from_utf8(line.get(..21)?)
+        .ok()
+        .filter(|p| p.is_ascii())?;
+    let (month, day, time) = (&prefix[1..3], &prefix[3..5], &prefix[6..21]);
+    let shaped = matches!(line[0], b'I' | b'W' | b'E' | b'F')
+        && line[5] == b' '
+        && month.bytes().chain(day.bytes()).all(|b| b.is_ascii_digit());
+    if !shaped {
+        return None;
+    }
+    let year: i32 = started.get(..4)?.parse().ok()?;
+    let year = if month < started.get(4..6)? {
+        year + 1
+    } else {
+        year
+    };
+    parse_instant(&format!("{year:04}-{month}-{day}T{time}"))
+}
+
+/// When a logged run opened or resumed a conversation, and the version it logged.
+type Run = (Millis, Option<Text>);
+
+/// A conversation's [`Run`]s, in time order.
+type Runs = Vec<Run>;
+
+/// When each conversation was opened or resumed by a logged run, and that run's version, in
+/// time order, from the root's run logs. Only those two lines are read from a log.
+fn opens(root: &str) -> Result<HashMap<String, Runs>, ScanError> {
+    let mut found: HashMap<String, Runs> = HashMap::default();
+    for log in run_logs(root)? {
+        let mut version: Option<Text> = None;
+        each_line(&log.file, |line| {
+            if version.is_none()
+                && let Some(at) = memchr::memmem::find(line, VERSION_LINE)
+            {
+                version = logged_version(&line[at + VERSION_LINE.len()..]);
+            } else if let Some(at) = memchr::memmem::find(line, OPENED_LINE) {
+                let rest = &line[at + OPENED_LINE.len()..];
+                let end = rest
+                    .iter()
+                    .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))
+                    .unwrap_or(rest.len());
+                if let (Ok(id), Some(time)) = (
+                    std::str::from_utf8(&rest[..end]),
+                    logged_time(line, &log.started),
+                ) && !id.is_empty()
+                {
+                    found
+                        .entry(id.into())
+                        .or_default()
+                        .push((time, version.clone()));
+                }
+            }
+            true
+        })?;
+    }
+    for list in found.values_mut() {
+        list.sort_by_key(|(time, _)| *time);
+    }
+    Ok(found)
+}
+
+/// The variable that sets Antigravity's compaction threshold, which no settings file holds.
+pub(crate) const OVERRIDE: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
+/// The release from which [`OVERRIDE`] applies to every eligible model; before it, only to
+/// some.
+pub(crate) const OVERRIDE_SINCE: Needs = Needs::antigravity(5, 15);
+
+/// What an unset [`OVERRIDE`] leaves the threshold at: the 1.5.20 binary's `/context` has an
+/// "Auto-compact at server default" row, and its harness configuration, which Google's server
+/// sends, carries a `compaction_threshold`.
+pub(crate) const SERVER_DEFAULT: &str =
+    "so agy compacts at a default its server sends, which no record shows";
+
+/// Why a window waits when a request its replay changes may not have honored [`OVERRIDE`].
+pub(crate) const STALE: &str = "a request whose replay this window or the current one changes ran agy before 1.5.15, when AGY_CLI_AUTO_COMPACT_OVERRIDE applied only to some models, or on a version its logs don't show";
+
+/// Where an Antigravity profile's [`OVERRIDE`] is set, and its value there: None when it is
+/// unset, `Some(None)` when it is a secret or a value token-max doesn't read.
+pub(crate) struct Override<'a> {
+    pub owner: String,
+    pub value: Option<Option<&'a str>>,
+}
+
+impl<'a> Override<'a> {
+    /// The override as the environment token-max runs in sets it, for the CLI.
+    pub(crate) fn shell(env: &'a Env) -> Self {
+        Override {
+            owner: OVERRIDE.into(),
+            value: env.get(OVERRIDE).map(|v| Some(v.as_str())),
+        }
+    }
+}
+
+/// A threshold [`OVERRIDE`] sets, as agy reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Threshold {
+    Tokens(i64),
+    /// A percentage of the model's context window, above zero and at most 100.
+    Percent(f64),
+}
+
+/// A plain decimal: digits, with at most one point between digits.
+fn decimal(text: &str) -> Option<f64> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(whole) && digits(fraction)) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The threshold `text` sets: a token count (`700000`), a `K` or `M` shorthand (`800K`,
+/// `0.5M`) or a percentage (`80%`), as agy's changelog spells them; None for anything else.
+fn threshold(text: &str) -> Option<Threshold> {
+    if let Some(number) = text.strip_suffix('%') {
+        return decimal(number)
+            .filter(|&p| p > 0.0 && p <= 100.0)
+            .map(Threshold::Percent);
+    }
+    let (number, scale) = match (text.strip_suffix('K'), text.strip_suffix('M')) {
+        (Some(number), _) => (number, 1e3),
+        (_, Some(number)) => (number, 1e6),
+        // A bare count is whole: only a shorthand takes a fraction.
+        _ if text.contains('.') => return None,
+        _ => (text, 1.0),
+    };
+    let tokens = (decimal(number)? * scale).floor();
+    // A count past a trillion is no context window.
+    (1.0..1e12)
+        .contains(&tokens)
+        .then_some(Threshold::Tokens(tokens as i64))
+}
+
+/// An Antigravity profile's compaction controls: the threshold `source` sets. The reader fills
+/// in the version its newest logged run logged, which [`OVERRIDE_SINCE`] gates, for a report.
+fn compaction(source: Override<'_>) -> CompactionControls {
+    let Override { owner, value } = source;
+    let unset = value.is_none();
+    let (value, percent, reason) = match value {
+        None => (None, None, format!("{OVERRIDE} is unset, {SERVER_DEFAULT}")),
+        Some(None) => (
+            None,
+            None,
+            format!(
+                "{owner} is a secret or a value token-max doesn't read, so the trigger is unresolved"
+            ),
+        ),
+        Some(Some(text)) => match threshold(text) {
+            Some(Threshold::Tokens(n)) => (
+                Some(n),
+                None,
+                format!("{owner} sets the threshold at {n} tokens"),
+            ),
+            Some(Threshold::Percent(p)) => (
+                None,
+                Some(p),
+                format!("{owner} sets the threshold at {p}% of each model's context window"),
+            ),
+            None => (
+                None,
+                None,
+                format!("{owner} is not a threshold agy documents, so the trigger is unresolved"),
+            ),
+        },
+    };
+    CompactionControls {
+        default: WindowControl {
+            value,
+            owner,
+            reason,
+            applicable: value.is_some() || percent.is_some(),
+            minimum_claude_patch: None,
+            comparison_unknown: None,
+            unset,
+            setting: None,
+        },
+        models: IndexMap::default(),
+        capped: false,
+        declared: None,
+        tuned: IndexMap::default(),
+        contexts: IndexMap::default(),
+        percent: None,
+        layers: None,
+        antigravity: Some(AgyCompaction {
+            percent,
+            newest: None,
+        }),
+    }
+}
+
+/// The window `model`'s requests compact at under `compaction`: a percentage override
+/// resolves against the model's context window, which every provider in `providers` that
+/// priced it must agree on.
+pub(crate) fn window_control<'p>(
+    compaction: &CompactionControls,
+    model: Option<&str>,
+    providers: impl IntoIterator<Item = &'p str>,
+    catalog: &crate::prices::Catalog,
+) -> WindowControl {
+    let mut control = compaction.default.clone();
+    let Some(percent) = compaction.antigravity.as_ref().and_then(|a| a.percent) else {
+        return control;
+    };
+    let contexts: HashSet<Option<u64>> = providers
+        .into_iter()
+        .map(|provider| catalog.context(provider, model?))
+        .collect();
+    let mut contexts = contexts.into_iter();
+    let context = match (contexts.next(), contexts.next()) {
+        (Some(Some(context)), None) => Some(context),
+        _ => None,
+    };
+    // A percentage that floors below one token names no window, as a count of zero doesn't.
+    let window = context.map(|context| (context as f64 * percent / 100.0).floor() as i64);
+    match (context, window) {
+        (Some(context), Some(window)) if window >= 1 => {
+            control.value = Some(window);
+            control.reason = format!(
+                "{}, so this {context}-token context compacts at {window} tokens",
+                control.reason
+            );
+        }
+        (Some(context), _) => {
+            control.applicable = false;
+            control.reason = format!(
+                "{}, which is under one token of this {context}-token context, so the trigger is unresolved",
+                control.reason
+            );
+        }
+        _ => {
+            control.applicable = false;
+            control.reason = format!(
+                "{}, and the price catalog gives no one context window for this model, so the trigger is unresolved",
+                control.reason
+            );
+        }
+    }
+    control
+}
+
+/// One Antigravity root's profile: its transcripts, and the compaction threshold `threshold`
+/// sets, the only setting token-max changes, since no record says what else Antigravity sent
+/// besides the conversation.
+pub(crate) fn profile(
+    canonical: String,
+    alias: String,
+    key: &str,
+    threshold: Override<'_>,
+) -> Result<Profile, ScanError> {
     let histories = transcripts(&canonical)?;
     let unset = |reason: &str| TtlControl {
         value: None,
@@ -124,25 +470,7 @@ pub(crate) fn profile(canonical: String, alias: String, key: &str) -> Result<Pro
         billing: None,
         settings: Default::default(),
         mcp_servers: vec![],
-        compaction: CompactionControls {
-            default: WindowControl {
-                value: None,
-                owner: String::new(),
-                reason: "Antigravity's compaction is not replayed".into(),
-                applicable: false,
-                minimum_claude_patch: None,
-                comparison_unknown: None,
-                unset: true,
-                setting: None,
-            },
-            models: IndexMap::default(),
-            capped: false,
-            declared: None,
-            tuned: IndexMap::default(),
-            contexts: IndexMap::default(),
-            percent: None,
-            layers: None,
-        },
+        compaction: compaction(threshold),
         idle: None,
         speed: None,
         bash: None,
@@ -181,6 +509,8 @@ pub(crate) fn profile(canonical: String, alias: String, key: &str) -> Result<Pro
 #[derive(Debug, Default)]
 pub(crate) struct History {
     pub requests: Vec<Request>,
+    /// A compaction boundary for each checkpoint, linked to its request.
+    pub events: Vec<StructuralEvent>,
     /// Each conversation, with its transcript.
     pub sessions: Vec<(Native, Text)>,
     pub subagents: Vec<Subagent>,
@@ -188,6 +518,8 @@ pub(crate) struct History {
     pub snapshots: Vec<Snapshot>,
     /// Every tool call the transcripts record.
     pub calls: Vec<Call>,
+    /// The version the root's newest logged run logged, read only with versions.
+    pub newest: Option<Text>,
 }
 
 /// One tool call a transcript records: its tool, and the Markdown file it read, if any, such
@@ -400,6 +732,12 @@ fn usage(input: Option<i64>, read: Option<i64>, output: Option<i64>, claude: boo
     }
 }
 
+/// A request's ID, its step zero-padded so requests created in the same second, which tie on
+/// time, sort by step.
+fn request_id(session: &str, step: u64) -> Text {
+    format!("antigravity:{session}:{step:020}").into()
+}
+
 /// The conversation a transcript belongs to: the `brain/<id>` directory it is under.
 fn conversation(file: &str) -> Option<&str> {
     let mut parts = file.rsplit(['/', '\\']);
@@ -408,15 +746,26 @@ fn conversation(file: &str) -> Option<&str> {
 }
 
 /// Every request, conversation and subagent `root`'s transcripts record. `profiles` are the
-/// profiles that read the root.
+/// profiles that read the root; with `versions`, each request's agy version and the newest
+/// run's come from the run logs.
 pub(crate) fn read(
     root: &str,
     files: &[String],
     profiles: &[String],
+    versions: bool,
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
+    // Only a report weighs versions, so a session export reads no run log.
+    let (opens, newest) = if versions {
+        (opens(root)?, newest_run(root)?)
+    } else {
+        Default::default()
+    };
     let profiles: crate::model::Profiles = profiles.into();
-    let mut history = History::default();
+    let mut history = History {
+        newest,
+        ..History::default()
+    };
     for file in files {
         let Some(id) = conversation(file) else {
             return Err(error("unexpected Antigravity transcript path", file, 0));
@@ -450,7 +799,20 @@ pub(crate) fn read(
             requested_speed: None,
             issues: vec![STANDARD_TIER.into()],
         };
-        let (created, snapshot) = read_transcript(file, &shared, &mut history)?;
+        // A subagent runs in its parent's process, whose log may name only the parent.
+        let mut runs = &[][..];
+        let mut at = Some(id);
+        for _ in 0..=summaries.len() {
+            let Some(conversation) = at else { break };
+            if let Some(found) = opens.get(conversation) {
+                runs = found.as_slice();
+                break;
+            }
+            at = summaries
+                .get(conversation)
+                .and_then(|s| s.parent.as_deref());
+        }
+        let (created, snapshot) = read_transcript(file, &shared, runs, &mut history)?;
         history.snapshots.push(snapshot);
         if let Some(parent) = &parent {
             history.subagents.push(Subagent {
@@ -478,12 +840,23 @@ pub(crate) fn read(
     Ok(history)
 }
 
+/// The version of the run whose logged open or resume of a conversation most recently
+/// precedes `time`, from `runs`, in time order; None when no logged one does. Transcripts
+/// record whole seconds, so an open counts from the start of its second.
+fn version_at(runs: &[Run], time: Millis) -> Option<Text> {
+    let after = runs.partition_point(|(open, _)| open - open.rem_euclid(1000) <= time);
+    runs[..after]
+        .last()
+        .and_then(|(_, version)| version.clone())
+}
+
 /// Add one transcript's requests to `history`, each sharing `shared` but for its model,
-/// effort and source, and its tool calls, and return when the conversation began and what
-/// was read.
+/// effort, source and version, which `runs` ties it to, with a compaction event for each
+/// checkpoint and its tool calls, and return when the conversation began and what was read.
 fn read_transcript(
     file: &str,
     shared: &RequestMeta,
+    runs: &[Run],
     history: &mut History,
 ) -> Result<(Option<Millis>, Snapshot), ScanError> {
     let requests = &mut history.requests;
@@ -625,9 +998,53 @@ fn read_transcript(
         }
         let step_index = step.step_index.unwrap_or(line_number - 1);
         let time = time.or(created).unwrap_or(0);
+        meta.version = version_at(runs, time);
+        let id = request_id(&shared.session, step_index);
+        let location = Location {
+            file: location_file.clone(),
+            line: line_number,
+        };
+        let usage = usage(input, read, output, claude);
+        // A checkpoint is the summary pass and the boundary the next request resumes after.
+        if compaction {
+            history.events.push(StructuralEvent {
+                id: digest(&format!("antigravity:compaction:{id}")),
+                origins: Few::One(Origin {
+                    session: shared.session.clone(),
+                    location: location.clone(),
+                }),
+                time,
+                kind: EventKind::Compaction,
+                location: location.clone(),
+                request: Some(id.clone()),
+                tool_id: None,
+                settings: Default::default(),
+                idle_attribution: IdleAttribution::Unknown,
+                shell: None,
+                file: None,
+                bytes: None,
+                meta: Arc::new(EventMeta {
+                    harness: Harness::Antigravity,
+                    session: shared.session.clone(),
+                    profiles: shared.profiles.clone(),
+                    model: priced.clone(),
+                    version: meta.version.clone(),
+                    client: None,
+                    cwd: shared.cwd.clone(),
+                    trigger: None,
+                    pre_tokens: usage.input,
+                    post_tokens: None,
+                    tool: None,
+                    usable_window: None,
+                    pricing: None,
+                    t3: None,
+                    thread: None,
+                }),
+            });
+        }
         requests.push(Request {
             evidence: RequestEvidence::Measured,
-            id: format!("antigravity:{}:{step_index}", shared.session).into(),
+            id,
             time,
             end_time: time,
             reference: None,
@@ -639,15 +1056,12 @@ fn read_transcript(
                     PartKind::Message
                 },
                 model: priced,
-                usage: usage(input, read, output, claude),
+                usage,
                 tier: Some("standard".into()),
                 speed: None,
                 geo: None,
             }],
-            locations: Few::One(Location {
-                file: location_file.clone(),
-                line: line_number,
-            }),
+            locations: Few::One(location),
             t3: None,
             meta: Arc::new(meta),
         });
@@ -1794,6 +2208,160 @@ mod tests {
     }
 
     #[test]
+    fn a_percentage_resolves_through_the_bundled_catalog() {
+        let catalog = crate::prices::load_prices(None).unwrap();
+        assert!(catalog.bundled);
+        let controls = compaction(Override {
+            owner: OVERRIDE.into(),
+            value: Some(Some("80%")),
+        });
+        let (provider, model) = catalog_entry("gemini-2.5-flash");
+        let context = catalog.context(provider, &model).unwrap();
+        let control = window_control(&controls, Some(&model), [provider], &catalog);
+        assert_eq!(control.value, Some((context as f64 * 0.8).floor() as i64));
+        // A percentage under one token of the context names no window.
+        let tiny = compaction(Override {
+            owner: OVERRIDE.into(),
+            value: Some(Some("0.00001%")),
+        });
+        let control = window_control(&tiny, Some(&model), [provider], &catalog);
+        assert_eq!((control.value, control.applicable), (None, false));
+    }
+
+    #[test]
+    fn the_override_takes_only_the_spellings_agy_documents() {
+        assert_eq!(threshold("700000"), Some(Threshold::Tokens(700_000)));
+        assert_eq!(threshold("800K"), Some(Threshold::Tokens(800_000)));
+        assert_eq!(threshold("0.5M"), Some(Threshold::Tokens(500_000)));
+        assert_eq!(threshold("80%"), Some(Threshold::Percent(80.0)));
+        assert_eq!(threshold("12.5%"), Some(Threshold::Percent(12.5)));
+        for bad in [
+            "", "0", "800k", "0.5m", "-5", "101%", "0%", "80 %", " 80%", "1.2.3", "1e6", "K",
+            ".5M", "700000.9",
+        ] {
+            assert_eq!(threshold(bad), None, "{bad:?}");
+        }
+        let controls = |value| {
+            compaction(Override {
+                owner: OVERRIDE.into(),
+                value,
+            })
+        };
+        let tokens = controls(Some(Some("800K")));
+        assert_eq!(
+            (tokens.default.value, tokens.default.applicable),
+            (Some(800_000), true)
+        );
+        // A percentage waits for each model's context window.
+        let percent = controls(Some(Some("80%")));
+        assert_eq!(percent.default.value, None);
+        assert_eq!(percent.antigravity.unwrap().percent, Some(80.0));
+        // Unset, secret or unreadable, no threshold is known.
+        for value in [None, Some(None), Some(Some("lots"))] {
+            let c = controls(value);
+            assert_eq!((c.default.value, c.default.applicable), (None, false));
+        }
+    }
+
+    #[test]
+    fn requests_take_the_version_of_the_run_that_last_opened_their_conversation() {
+        use serde_json::json;
+        let w = crate::test_support::Workspace::new();
+        let root = w.home.join(".gemini").join(CLI);
+        let db = root.join(SUMMARIES);
+        std::fs::create_dir_all(&root).unwrap();
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT,
+                   agent_name TEXT, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('child', '[]', 'research', 'c1');",
+            )
+            .unwrap();
+        let transcript = |id: &str, times: &[&str]| {
+            let dir = root.join("brain").join(id).join(".system_generated/logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            let lines: Vec<String> = times
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    json!({"step_index": i, "type": "PLANNER_RESPONSE", "created_at": t,
+                           "model": "gemini-4-neon", "input_tokens": 10,
+                           "cache_read_tokens": 0, "output_tokens": 1})
+                    .to_string()
+                        + "\n"
+                })
+                .collect();
+            std::fs::write(dir.join("transcript.jsonl"), lines.concat()).unwrap();
+        };
+        // Days apart, so a local log time falls between them in every time zone.
+        transcript("c1", &["2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z"]);
+        transcript("c2", &["2026-01-02T12:00:00Z"]);
+        transcript("child", &["2026-01-04T00:00:00Z"]);
+        transcript("lost", &["2026-01-04T00:00:00Z"]);
+        let log = root.join("log");
+        std::fs::create_dir_all(&log).unwrap();
+        // The first run started on December 31, so its January line is in the next year.
+        std::fs::write(
+            log.join("cli-20251231_000000.log"),
+            "I1231 00:00:00.000000       1 server.go:2840] Language server version: 1.5.14\n\
+             noise without a prefix\n\
+             I€ä 00:00:01.000000 not a glog prefix; Starting conversation update stream for lost\n\
+             I1231 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c1\n\
+             I0101 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            log.join("cli-20260102_000000.log"),
+            "I0102 00:00:00.000000       1 server.go:2840] Language server version: 1.5.17\n\
+             I0102 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c1\n",
+        )
+        .unwrap();
+        // A newer ACP run that opened nothing is still the newest run.
+        std::fs::write(
+            log.join("acp-server-20260110_000000-42.log"),
+            "I0110 00:00:00.000000       1 server.go:2711] Language server version: 1.5.20\n",
+        )
+        .unwrap();
+        let root = root.to_string_lossy().into_owned();
+        let unset = Override {
+            owner: OVERRIDE.into(),
+            value: None,
+        };
+        let profile = profile(root.clone(), root.clone(), "key", unset).unwrap();
+        let ids = std::slice::from_ref(&profile.id);
+        // A session export reads no run log.
+        let export = read(&root, &profile.histories, ids, false).unwrap();
+        assert_eq!(export.newest, None);
+        assert!(export.requests.iter().all(|r| r.version.is_none()));
+        let history = read(&root, &profile.histories, ids, true).unwrap();
+        assert_eq!(history.newest.as_deref(), Some("1.5.20"));
+        let versions = |id: &str| -> Vec<Option<&str>> {
+            let key = identity(id);
+            history
+                .requests
+                .iter()
+                .filter(|r| *r.session == *key)
+                .map(|r| r.version.as_deref())
+                .collect()
+        };
+        assert_eq!(versions("c1"), [Some("1.5.14"), Some("1.5.17")]);
+        assert_eq!(versions("c2"), [Some("1.5.14")]);
+        // A subagent runs in its parent's process.
+        assert_eq!(versions("child"), [Some("1.5.17")]);
+        assert_eq!(versions("lost"), [None]);
+    }
+
+    #[test]
+    fn requests_tied_on_time_sort_by_step() {
+        let (nine, ten) = (request_id("c", 9), request_id("c", 10));
+        assert_eq!(
+            crate::discovery::locale_compare(&nine, &ten),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
     fn a_transcript_names_its_conversation() {
         let file =
             "/home/u/.gemini/antigravity-cli/brain/abc/.system_generated/logs/transcript.jsonl";
@@ -1806,9 +2374,19 @@ mod tests {
         let root = w.home.join(".gemini").join(CLI);
         crate::test_support::antigravity_root(&root);
         let root = root.to_string_lossy().into_owned();
-        let profile = profile(root.clone(), root.clone(), "key").unwrap();
+        let unset = Override {
+            owner: OVERRIDE.into(),
+            value: None,
+        };
+        let profile = profile(root.clone(), root.clone(), "key", unset).unwrap();
         assert_eq!(profile.histories.len(), 2);
-        let history = read(&root, &profile.histories, std::slice::from_ref(&profile.id)).unwrap();
+        let history = read(
+            &root,
+            &profile.histories,
+            std::slice::from_ref(&profile.id),
+            true,
+        )
+        .unwrap();
         (root, history)
     }
 
@@ -1898,7 +2476,7 @@ mod tests {
         std::fs::write(&file, lines.concat()).unwrap();
         let root = root.to_string_lossy().into_owned();
         let files = [file.to_string_lossy().into_owned()];
-        let history = read(&root, &files, &["key".into()]).unwrap();
+        let history = read(&root, &files, &["key".into()], true).unwrap();
         let catalog = crate::test_support::prices();
         let cost = |r: &Request| crate::prices::price_request(&catalog, r).total_usd;
         let [claude, checkpoint, oss, opus] = &history.requests[..] else {
@@ -2013,7 +2591,7 @@ mod tests {
             std::fs::write(file(id), text).unwrap();
         }
         let files: Vec<String> = ids.into_iter().map(file).collect();
-        let history = read(&root, &files, &["p".into()]).unwrap();
+        let history = read(&root, &files, &["p".into()], true).unwrap();
         let unknown: Vec<&Request> = history
             .requests
             .iter()
@@ -2163,7 +2741,7 @@ mod tests {
         let user_home = w.home.to_string_lossy().into_owned();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
-        let history = read(&root, &files, &ids).unwrap();
+        let history = read(&root, &files, &ids, true).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let found = |since, defaults| {
             let at = Inventory {
@@ -2463,7 +3041,7 @@ mod tests {
         write(&[&config, "plugins", "kit", "plugin.json"], "{");
 
         let ids = vec!["p".to_string()];
-        let history = read(&root, &transcripts(&root).unwrap(), &ids).unwrap();
+        let history = read(&root, &transcripts(&root).unwrap(), &ids, true).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let at = Inventory {
             root: &root,
@@ -2768,6 +3346,34 @@ mod tests {
     }
 
     #[test]
+    fn the_shell_override_reaches_only_the_root_gemini_home_selects() {
+        let w = crate::test_support::Workspace::new();
+        let moved = w.home.join("gemini");
+        crate::test_support::antigravity_root(&moved.join(CLI));
+        crate::test_support::antigravity_root(&w.home.join(".gemini").join(CLI));
+        let mut options = w.scan_options().discovery;
+        options
+            .env
+            .insert("GEMINI_HOME".into(), moved.to_string_lossy().into_owned());
+        options.env.insert(OVERRIDE.into(), "25K".into());
+        let moved = crate::discovery::realpath(&moved.to_string_lossy()).unwrap();
+        let thresholds: Vec<(bool, Option<i64>)> = crate::discovery::discover(&options)
+            .unwrap()
+            .profiles
+            .iter()
+            .filter(|p| p.harness == Harness::Antigravity)
+            .map(|p| {
+                let moved = p.root.starts_with(&moved);
+                (moved, p.compaction.default.value)
+            })
+            .collect();
+        assert_eq!(thresholds.len(), 2, "{thresholds:?}");
+        for (moved, value) in thresholds {
+            assert_eq!(value, moved.then_some(25_000));
+        }
+    }
+
+    #[test]
     fn a_malformed_line_is_skipped_and_only_an_unfinished_last_line_waits() {
         let w = crate::test_support::Workspace::new();
         let (root, _) = synthetic(&w);
@@ -2781,28 +3387,28 @@ mod tests {
         ]);
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{text}{{\"type\":\"PLANNER_RES")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
         assert_eq!(history.requests.len(), 3);
         // Left for a later read, it leaves the conversation's export incomplete.
         let deferred = "{\"type\":\"PLANNER_RES".len() as u64;
         assert_eq!(history.snapshots[0].deferred_bytes, deferred);
         // A copied transcript's complete last record may lack its newline.
         std::fs::write(&file, text.trim_end()).unwrap();
-        let copied = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+        let copied = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
         assert_eq!(copied.requests.len(), 3);
         let s = &copied.snapshots[0];
         assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 0));
         // A finished line that doesn't parse, last or not, is skipped and the rest kept.
         for text in [format!("{text}{{\"type\":\n"), format!("{{\"type\":{text}")] {
             std::fs::write(&file, text).unwrap();
-            let history = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+            let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
             assert_eq!(history.requests.len(), 3);
             let s = &history.snapshots[0];
             assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 1));
         }
         // A blank line is no record, and nothing is skipped.
         std::fs::write(&file, format!("\n{text}")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
         assert_eq!(history.requests.len(), 3);
         assert_eq!(history.snapshots[0].skipped_lines, 0);
         // A record that parses but counts tokens in no whole number fails the read at its line,
@@ -2815,7 +3421,7 @@ mod tests {
                 1,
             );
             std::fs::write(&file, bad).unwrap();
-            let error = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap_err();
+            let error = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap_err();
             assert_eq!(error.message, "invalid Antigravity token count", "{count}");
             assert_eq!(error.location.unwrap().line, 2, "{count}");
         }

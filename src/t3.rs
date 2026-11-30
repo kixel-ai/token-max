@@ -5387,7 +5387,11 @@ mod tests {
         // Named by the instance's entry in T3's settings, where it is changed, not this shell's.
         let entry = format!(
             "{}:providerInstances.opencode.environment.OPENCODE_CONFIG_CONTENT",
-            w.home.join(".t3/userdata/settings.json").display()
+            w.home
+                .join(".t3")
+                .join("userdata")
+                .join("settings.json")
+                .display()
         );
         assert_eq!(
             own.owner,

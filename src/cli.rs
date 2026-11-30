@@ -1520,7 +1520,7 @@ fn join(hosts: &mut [WalkHost]) {
 /// One host before its job runs here: this host's scan, or a destination's reply.
 enum Scanned {
     Local(Box<Scan>),
-    Remote(Reply),
+    Remote(Reply, Option<&'static str>),
 }
 
 /// What reaches the coordinator while hosts scan, in whatever order it finishes.
@@ -2248,17 +2248,21 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     None => Paid::default(),
                 };
-                connected.audit(paid, receiver)
+                let prune_warning = connected.prune_warning;
+                let reply = connected.audit(paid, receiver)?;
+                Ok(Scanned::Remote(reply, prune_warning))
             };
             let result = panic::catch_unwind(AssertUnwindSafe(audit))
                 .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
             // Counted as it arrives, even while this host's report is still being rendered.
-            if let (Some(shown), Ok(Reply::Report(printed) | Reply::Walk { printed, .. })) =
-                (&shown, &result)
+            if let (
+                Some(shown),
+                Ok(Scanned::Remote(Reply::Report(printed) | Reply::Walk { printed, .. }, _)),
+            ) = (&shown, &result)
             {
                 shown.settle(index, &printed.totals);
             }
-            let _ = sender.send(Arrival::Host(index, result.map(Scanned::Remote)));
+            let _ = sender.send(Arrival::Host(index, result));
         });
     }
     let stop = |error: ScanError| {
@@ -2351,6 +2355,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     });
     let local_job = labeled(remote.then_some("this host"));
     let mut replies: Vec<Option<Reply>> = hosts.iter().map(|_| None).collect();
+    let mut prune_warnings = vec![None; hosts.len()];
     let gathered = (|| {
         let inline = inline
             .map(|(index, job)| job().map(|scan| (index, scan)))
@@ -2428,7 +2433,10 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                             Reply::Audit(Box::new(crate::audit::audit(&scan, catalog, &options)?))
                         }
                     },
-                    Scanned::Remote(reply) => reply,
+                    Scanned::Remote(reply, warning) => {
+                        prune_warnings[index] = warning;
+                        reply
+                    }
                 });
                 // The line ends on what the report's header or total counts; a
                 // destination's totals counted when they arrived.
@@ -2441,6 +2449,21 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     })();
     drop(meter);
     gathered.inspect_err(|_| ssh::cancel())?;
+    for (host, warning) in hosts.iter().zip(prune_warnings) {
+        if let (Some(host), Some(reason)) = (host, warning) {
+            let message = format!(
+                "{}: SSH cache pruning skipped ({reason})",
+                crate::safe::terminal_text(host)
+            );
+            let mut stderr = io::stderr().lock();
+            let _ = match scope {
+                Scope::Report { .. } => writeln!(stderr, "token-max: {message}"),
+                Scope::Sessions | Scope::Audit => {
+                    write_json(&mut stderr, &serde_json::json!({ "warning": message }))
+                }
+            };
+        }
+    }
     Ok(hosts
         .into_iter()
         .zip(replies)

@@ -73,11 +73,25 @@ host=$2
 echo "login noise from $host" >&2
 [ "$host" = unreachable ] && exit 255
 echo $$ > "$TEST_ROOT/$host.pid"
-HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh -c "$3""#,
+export HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH"
+if [ -f "$TEST_ROOT/remote/$host/separate-client" ]; then
+    sh -c "$3"
+    exit $?
+fi
+exec sh -c "$3""#,
         );
         let hosts = Self { root };
         hosts.home("local");
         hosts
+    }
+
+    /// Keep the SSH client PID separate from a real destination's executable. Killing
+    /// OpenSSH may close the remote stdin, but it cannot SIGKILL the remote exec while
+    /// macOS checks the executable's signature.
+    fn separate_ssh_client(&self, host: &str) {
+        let dir = self.root.join("remote").join(host);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("separate-client"), "").unwrap();
     }
 
     /// A destination with the synthetic transcript, where the coordinator copies itself.
@@ -1190,6 +1204,59 @@ fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
 }
 
 #[test]
+fn a_skipped_cache_prune_warns_without_failing_the_audit() {
+    let hosts = Hosts::new();
+    std::fs::remove_file(hosts.root.join("tools/find")).unwrap();
+    hosts.host("missing");
+    hosts.host("failed");
+    hosts.replace("failed", "find", "exit 1");
+
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "missing"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("token-max: total over 2 hosts  "),
+        "{stdout}"
+    );
+    assert_eq!(
+        stderr,
+        "token-max: missing: SSH cache pruning skipped (find is unavailable on the destination)\n"
+    );
+
+    let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &["--ssh", "failed"]));
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!stdout.is_empty());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+        serde_json::json!({
+            "warning": "failed: SSH cache pruning skipped (could not check or remove expired entries on the destination)"
+        })
+    );
+}
+
+#[test]
+fn an_unpinnable_copy_names_the_cache_and_its_requirements() {
+    let hosts = Hosts::new();
+    for tool in ["mktemp", "ln", "touch"] {
+        hosts.fake(tool, "exit 0");
+        hosts.replace(tool, tool, "exit 1");
+        let (status, stdout, stderr) = hosts.run(&["--ssh", tool]);
+        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "token-max: {tool}: cannot pin token-max in the SSH cache at {}; the directory must be writable and support hard links\n",
+                hosts.cache(tool).display()
+            )
+        );
+        let names: Vec<_> = std::fs::read_dir(hosts.cache(tool))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [copy_name()]);
+    }
+}
+
+#[test]
 fn another_platform_runs_its_installed_build() {
     let hosts = Hosts::new();
     let home = hosts.home("installed");
@@ -1333,16 +1400,22 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
             script(&cache.join(copy_name()), "exit 127");
         } else {
             hosts.missing_loader(host);
+            hosts.replace(host, "find", "exit 1");
         }
         hosts.fetcher(host, "crabx", ANALYZER);
         let log = hosts.root.join("ssh.args");
         std::fs::write(&log, "").unwrap();
-        for _ in 0..2 {
+        for run in 0..2 {
             let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
             assert_eq!(status, 0, "{host}: {stderr}");
             assert!(
                 stdout.starts_with("token-max: total over 2 hosts  "),
                 "{host}: {stdout}"
+            );
+            assert_eq!(
+                stderr.contains("SSH cache pruning skipped"),
+                host == "fetched" && run == 0,
+                "{host}: {stderr}"
             );
         }
         let args = std::fs::read_to_string(&log).unwrap();
@@ -1523,6 +1596,7 @@ fn a_stand_in_that_fails_before_its_header_is_not_this_build() {
 fn any_failed_destination_fails_the_whole_report() {
     let hosts = Hosts::new();
     hosts.host("devbox");
+    hosts.separate_ssh_client("devbox");
     hosts.home("bare");
     hosts.elsewhere("bare");
     hosts.host("windows");
@@ -1674,6 +1748,7 @@ fn a_destination_that_strays_from_the_protocol_fails_the_report() {
 fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
     let hosts = Hosts::new();
     hosts.host("devbox");
+    hosts.separate_ssh_client("devbox");
     // A MiB of whitespace, which a value may hold anywhere and costs nothing to parse.
     let pad = hosts.root.join("pad");
     std::fs::write(&pad, vec![b' '; 1 << 20]).unwrap();

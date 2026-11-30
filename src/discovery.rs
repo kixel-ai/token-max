@@ -2595,6 +2595,25 @@ fn file_key(info: &fs::Metadata, canonical: &str) -> (FileKey, u64) {
     ((0, 0, canonical.to_string()), info.len())
 }
 
+/// An open file's identity as a [`Snapshot`] of `canonical` records it, read from the open
+/// file itself so a path swapped since cannot stand in; None when it can't be read.
+#[cfg(unix)]
+pub(crate) fn opened(file: &fs::File, canonical: &str) -> Option<(u64, u64)> {
+    let ((device, inode, _), _) = file_key(&file.metadata().ok()?, canonical);
+    Some((device, inode))
+}
+
+#[cfg(windows)]
+pub(crate) fn opened(file: &fs::File, _canonical: &str) -> Option<(u64, u64)> {
+    let info = winapi_util::file::information(file).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn opened(_file: &fs::File, _canonical: &str) -> Option<(u64, u64)> {
+    Some((0, 0))
+}
+
 /// Snapshots in discovery order, and the directories each profile has already walked.
 #[derive(Default)]
 struct Walk {
@@ -3305,7 +3324,7 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             continue;
         }
         let shell = if canonical == active_agy { env } else { &empty };
-        let profile = match root.harness {
+        let mut profile = match root.harness {
             Harness::Claude | Harness::Codex => {
                 profile(options, root.harness, canonical, root.path.clone(), &key)?
             }
@@ -3328,6 +3347,21 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 profile
             }
         };
+        // OpenCode and Antigravity read the token-audit skill from `~/.agents`, which a bare
+        // install writes when it or the shell's Codex home exists; `--defaults` looks for none.
+        if matches!(root.harness, Harness::OpenCode | Harness::Antigravity) && !options.defaults {
+            let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
+            let codex = resolve(
+                codex
+                    .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
+                    .as_str(),
+            );
+            let homes = crate::skill::Homes {
+                user: home,
+                active: &codex,
+            };
+            profile.skill = Some(crate::skill::found(root.harness, &profile.root, &homes));
+        }
         profiles.insert(key, profile);
     }
     let mut profiles: Vec<Profile> = profiles.into_values().collect();

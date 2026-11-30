@@ -24,10 +24,6 @@ const RELEASED: &[&str] = &[include_str!("skill/released/0.1.0.md")];
 /// What `token-max skill audit` prints: the audit's instructions.
 pub const PROMPT: &str = include_str!("skill/audit.md");
 
-/// What `token-max skill filter` prints: a `jq` program that keeps a transcript line's
-/// structure and drops its text, for the agent to read flagged lines through.
-pub const FILTER: &str = include_str!("skill/slice.jq");
-
 /// Where to install the stub.
 #[derive(Debug, Default)]
 pub struct Install {
@@ -252,14 +248,17 @@ pub struct Homes<'a> {
     /// The user's home, holding `~/.agents`.
     pub user: &'a str,
     /// The harness's home the shell selects, by its variable or the default; for a T3
-    /// instance, the one its own environment selects.
+    /// instance, the one its own environment selects. For OpenCode and Antigravity, which
+    /// read `~/.agents` as Codex does, the shell's Codex home, whose presence has a bare
+    /// install write `~/.agents`.
     pub active: &'a str,
 }
 
 /// Whether the profile rooted at `root` finds the skill: Claude Code in its home's `skills`,
-/// Codex in `~/.agents/skills` or its deprecated `$CODEX_HOME/skills`, through any link. An
-/// earlier release's copy, which pre-approves an `npx` that a checkout can redirect, doesn't
-/// count; nothing else is read past its metadata.
+/// Codex in `~/.agents/skills` or its deprecated `$CODEX_HOME/skills`, OpenCode in
+/// `~/.agents/skills` or `~/.claude/skills`, and Antigravity in `~/.agents/skills` or its
+/// root's `skills`, through any link. An earlier release's copy, which pre-approves an `npx`
+/// that a checkout can redirect, doesn't count; nothing else is read past its metadata.
 pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Found {
     let agents = Path::new(homes.user).join(".agents");
     let at = |dir: &Path| {
@@ -273,17 +272,29 @@ pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Found {
             installed: at(Path::new(root)),
             default: homes.active == root,
         },
-        Harness::Codex => Found {
+        Harness::Codex | Harness::Antigravity => Found {
             installed: at(&agents) || at(Path::new(root)),
             default: agents.is_dir() || Path::new(homes.active).is_dir(),
         },
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity profiles look for no skill")
-        }
+        // OpenCode reads Claude Code's user skills from `~/.claude` whatever Claude Code's home.
+        Harness::OpenCode => Found {
+            installed: at(&agents) || at(&Path::new(homes.user).join(".claude")),
+            default: agents.is_dir() || Path::new(homes.active).is_dir(),
+        },
     }
 }
 
-const WHAT: &str = "An agent skill for Claude Code and Codex that audits their transcripts for token waste beyond settings.";
+const WHAT: &str = "An agent skill for Claude Code, Codex, OpenCode and Antigravity that audits Claude Code's and Codex's transcripts for token waste beyond settings.";
+
+/// A harness's name, and how a person asks it for the skill.
+fn asked(harness: Harness) -> (&'static str, &'static str) {
+    match harness {
+        Harness::Claude => ("Claude Code", "/token-audit in Claude Code"),
+        Harness::Codex => ("Codex", "$token-audit in Codex"),
+        Harness::OpenCode => ("OpenCode", "a token audit in OpenCode"),
+        Harness::Antigravity => ("Antigravity", "a token audit in Antigravity"),
+    }
+}
 
 const PICK: &str = "Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill";
 
@@ -320,26 +331,37 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
         defers: None,
     };
     if missing.is_empty() {
+        // Claude Code and Codex always, as before any other harness looked for the skill.
+        let mut harnesses = vec![Harness::Claude, Harness::Codex];
+        for harness in [Harness::OpenCode, Harness::Antigravity] {
+            if seen.iter().any(|(p, _)| p.harness == harness) {
+                harnesses.push(harness);
+            }
+        }
+        let names: Vec<String> = harnesses.iter().map(|&h| asked(h).0.into()).collect();
+        let asks: Vec<&str> = harnesses.iter().map(|&h| asked(h).1).collect();
+        let asks = match asks.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => unreachable!("Claude Code and Codex are always named"),
+        };
         return Some(card(
-            "Installed for every Claude Code and Codex profile here: ask for /token-audit in Claude Code or $token-audit in Codex.".into(),
+            format!(
+                "Installed for every {} profile here: ask for {asks}.",
+                crate::report::list(&names)
+            ),
             None,
         ));
     }
     let names: Vec<String> = missing
         .iter()
-        .map(|(p, _)| match p.harness {
-            Harness::Claude => format!("Claude Code in {}", shown(&p.root)),
-            Harness::Codex => format!("Codex in {}", shown(&p.root)),
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity profiles look for no skill")
-            }
-        })
+        .map(|(p, _)| format!("{} in {}", asked(p.harness).0, shown(&p.root)))
         .collect();
-    // A bare install writes the shell's Claude Code home and ~/.agents, which Codex reads, and
-    // refuses the whole run when the copy there differs, so only a Codex profile missing it
-    // earns one. A Claude Code home it writes rides along; a T3 instance's own environment
-    // selects its home, which the shell may not.
-    let codex = missing.iter().any(|(p, _)| p.harness == Harness::Codex);
+    // A bare install writes the shell's Claude Code home and ~/.agents, which Codex, OpenCode
+    // and Antigravity read, and refuses the whole run when the copy there differs, so only a
+    // profile of theirs missing it earns one. A Claude Code home it writes rides along; a T3
+    // instance's own environment selects its home, which the shell may not.
+    let codex = missing.iter().any(|(p, _)| p.harness != Harness::Claude);
     let named: String = missing
         .iter()
         .filter(|(p, f)| p.harness == Harness::Claude && !(codex && f.default && p.t3.is_none()))
@@ -355,14 +377,18 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
     // With neither ~/.agents nor ~/.codex, a bare install has nowhere to put Codex's copy.
     let agents = missing
         .iter()
-        .any(|(p, f)| p.harness == Harness::Codex && !f.default);
+        .any(|(p, f)| p.harness != Harness::Claude && !f.default);
     let create = match (agents, home) {
         (false, _) => String::new(),
         (true, Some(dir)) => format!(
-            "create {}, where Codex reads skills, then ",
-            shown(&Path::new(dir).join(".agents").to_string_lossy())
+            "create {}, where {} skills, then ",
+            shown(&Path::new(dir).join(".agents").to_string_lossy()),
+            readers(&missing)
         ),
-        (true, None) => "create .agents in your home, where Codex reads skills, then ".into(),
+        (true, None) => format!(
+            "create .agents in your home, where {} skills, then ",
+            readers(&missing)
+        ),
     };
     let text = format!(
         "Missing or out of date for {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.",
@@ -386,6 +412,20 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
             reason: "doctor and vibes write only settings files, not skills".into(),
         }),
     ))
+}
+
+/// The harnesses missing the skill that read `~/.agents`, with the verb, such as "Codex reads"
+/// or "OpenCode and Antigravity read".
+fn readers(missing: &[&(&Profile, Found)]) -> String {
+    let mut names: Vec<String> = vec![];
+    for (p, _) in missing {
+        let name = asked(p.harness).0;
+        if p.harness != Harness::Claude && !names.iter().any(|n| n == name) {
+            names.push(name.into());
+        }
+    }
+    let verb = if names.len() == 1 { "reads" } else { "read" };
+    format!("{} {verb}", crate::report::list(&names))
 }
 
 /// `path` as one argument for its host's shell, by its separator: `shown` when it needs no
@@ -588,6 +628,93 @@ mod tests {
             crate::test_support::native_path("~/.agents")
         );
         assert!(step(card).starts_with(&create));
+    }
+
+    #[test]
+    fn opencode_and_antigravity_find_the_skill_where_they_read_skills() {
+        let w = Workspace::new();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let home = text(&w.home);
+        let agy = w.home.join(".gemini/antigravity-cli");
+        let opencode = w.home.join(".local/share/opencode");
+        let gone = text(&w.home.join("gone"));
+        let look = |h, root: &Path, active: &str| {
+            found(
+                h,
+                &text(root),
+                &Homes {
+                    user: &home,
+                    active,
+                },
+            )
+        };
+        let installed = |h, root: &Path| look(h, root, &gone).installed;
+        assert!(!installed(Harness::OpenCode, &opencode));
+        assert!(!installed(Harness::Antigravity, &agy));
+        // Antigravity reads its root's skills, OpenCode Claude Code's in ~/.claude.
+        put(&agy);
+        assert!(installed(Harness::Antigravity, &agy));
+        assert!(!installed(Harness::OpenCode, &opencode));
+        put(&w.home.join(".claude"));
+        assert!(installed(Harness::OpenCode, &opencode));
+        fs::remove_dir_all(w.home.join(".claude/skills")).unwrap();
+        fs::remove_dir_all(agy.join("skills")).unwrap();
+        // Both read ~/.agents, which a bare install writes once it or the Codex home exists.
+        assert!(!look(Harness::OpenCode, &opencode, &gone).default);
+        assert!(look(Harness::OpenCode, &opencode, &text(&w.codex)).default);
+        put(&w.home.join(".agents"));
+        assert!(installed(Harness::OpenCode, &opencode));
+        assert!(installed(Harness::Antigravity, &agy));
+        assert!(look(Harness::Antigravity, &agy, &gone).default);
+    }
+
+    #[test]
+    fn the_card_names_opencode_and_antigravity_beside_claude_code_and_codex() {
+        let profile = |id: &str, harness, root: &str, installed, default| {
+            let mut p = make_profile(id, root);
+            p.harness = harness;
+            p.skill = Some(Found { installed, default });
+            p
+        };
+        let home = Some("/home/me");
+        let claude = profile("a", Harness::Claude, "/home/me/.claude", true, true);
+        let opencode = profile(
+            "o",
+            Harness::OpenCode,
+            "/home/me/.local/share/opencode",
+            true,
+            true,
+        );
+        let card = item(&[claude.clone(), opencode.clone()], home).unwrap();
+        assert!(card.quiet);
+        assert_eq!(
+            card.text,
+            "Installed for every Claude Code, Codex and OpenCode profile here: ask for /token-audit in Claude Code, $token-audit in Codex or a token audit in OpenCode."
+        );
+        // Missing for Antigravity with no ~/.agents to write: create it, then a bare install.
+        let agy = profile(
+            "g",
+            Harness::Antigravity,
+            "/home/me/.gemini/antigravity-cli",
+            false,
+            false,
+        );
+        let card = item(&[claude, opencode, agy], home).unwrap();
+        assert!(
+            card.text.starts_with(
+                "Missing or out of date for Antigravity in ~/.gemini/antigravity-cli. "
+            ), // slash ok: roots pass through unchanged
+            "{}",
+            card.text
+        );
+        match card.how {
+            Some(How::Manual { step, .. }) => assert!(
+                step.starts_with("create ")
+                    && step.contains(", where Antigravity reads skills, then run `token-max skill install`, or `npx "),
+                "{step}"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

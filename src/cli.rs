@@ -44,7 +44,7 @@ Commands:
   vibes     Advice the transcripts can't price, with no verdict
   sessions  Each session's priced usage as JSON lines
   audit     A repository's priced transcript hotspots as JSON, for the token-audit skill
-  skill     The token-audit skill: its instructions, its transcript filter, or installing it
+  skill     The token-audit skill: its instructions, or installing it
 
   -v, --version  Show the package version
   -h, --help     Show this help
@@ -212,6 +212,7 @@ Exit 0: printed. Exit 2: scan, pricing, argument or cancellation failure.
 const AUDIT_HELP: &str = "token-max audit: a repository's priced transcript hotspots as JSON
 
 Usage: token-max audit [options]
+       token-max audit slice FILE --lines RANGES [options]
 
   --all                   Audit every session, not only the current repository's
   --repo DIR              Audit the repository of the Git checkout at DIR instead
@@ -246,14 +247,44 @@ This host is always audited, and directory flags select its profiles only. Each 
 destination audits its own sessions with this host's prices, matching the repository by
 remote URL, and only its ranked findings cross SSH. Any failed host fails the whole run.
 
+audit slice reads the lines a finding points at; see token-max audit slice --help.
+
 Never prints or keeps prompt, reply, tool input or tool output text. Errors go to stderr as
 JSON. Exit 0: printed. Exit 2: scan, pricing, argument or cancellation failure.
+";
+
+const SLICE_HELP: &str = "token-max audit slice: transcript lines without their text, as JSON lines
+
+Usage: token-max audit slice FILE --lines RANGES [options]
+
+  --lines RANGES     Read these lines, such as 120-140,300-310 (at most 1000 in all)
+  --ssh HOST         Read FILE on this SSH destination, putting this build there first if needed
+  --claude-dir DIR   Select a Claude profile (repeatable)
+  --codex-dir DIR    Select a Codex home, including archived sessions (repeatable)
+  --t3-dir DIR       Select a T3 state directory (repeatable)
+  -v, --version      Show the package version
+  -h, --help         Show this help
+
+Prints each selected line of FILE, a transcript a token-max audit pointer names, as one JSON
+object, {\"line\": N, \"record\": ...}, in file order. The record keeps a line's structure:
+types, times, models, effort, tool names, statuses, exit codes and numbers, and from a tool
+call's input its file paths and each command's program, a known tool's subcommand and its
+flags without values, read only up to the command's first quote, escape, substitution or
+comment. Every other string becomes its length, every key that could be data its length and
+position, and a line that is not JSON {\"unparsed\": N}.
+
+FILE must be a Claude Code or Codex transcript that discovery finds in a selected profile's
+history, with its links resolved first, so no other file is read. With --ssh, the destination
+checks FILE against its own transcripts and sends the raw lines, which this host redacts;
+directory flags select this host's profiles, so they conflict with --ssh.
+
+Never prints or keeps prompt, reply, tool input or tool output text. Errors go to stderr as
+JSON. Exit 0: printed. Exit 2: argument, read or SSH failure.
 ";
 
 const SKILL_HELP: &str = "token-max skill: the token-audit agent skill
 
 Usage: token-max skill audit
-       token-max skill filter
        token-max skill install [options]
 
   --claude-dir DIR  Install into this Claude Code home only (repeatable)
@@ -263,16 +294,13 @@ Usage: token-max skill audit
   -h, --help        Show this help
 
 The token-audit skill has an agent such as Claude Code or Codex run token-max audit, read
-the transcript lines it points at through a jq filter that drops their text, and report what
-wasted tokens, ranked by dollars, offering each fix as an edit to approve. Its SKILL.md
+the transcript lines it points at with token-max audit slice, which drops their text, and
+report what wasted tokens, ranked by dollars, offering each fix as an edit to approve. Its SKILL.md
 only runs token-max skill audit, which prints the instructions from this build, so an
 installed skill never goes stale. npx skills add kixel-ai/token-max --skill token-audit
 installs it too.
 
-skill audit prints those instructions. skill filter prints the jq program the agent reads
-transcript lines through, which keeps record types, times, models, tool names, file paths,
-statuses, sizes and each command's program, a known tool's subcommand, and flags without
-their values, and replaces every other string with its length.
+skill audit prints those instructions.
 
 skill install writes token-audit/SKILL.md into the skills directory of this host's Claude
 Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex
@@ -1078,6 +1106,9 @@ struct Values {
     /// Run as an SSH audit destination; the coordinator passes this, not people.
     ssh_scan: bool,
     prices_file: Option<String>,
+    /// `audit slice`'s transcript, its one positional argument.
+    file: Option<String>,
+    lines: Option<String>,
 }
 
 impl Values {
@@ -1097,6 +1128,7 @@ impl Values {
             "t3-dir" => Repeat(&mut self.t3_dirs),
             "ssh" => Repeat(&mut self.ssh),
             "prices-file" => One(&mut self.prices_file),
+            "lines" => One(&mut self.lines),
             "all" => Flag(&mut self.all),
             "plain" => Flag(&mut self.plain),
             "details" => Flag(&mut self.details),
@@ -1119,6 +1151,7 @@ enum Options {
     Vibes,
     Sessions,
     Audit,
+    Slice,
     Skill,
     Install,
 }
@@ -1131,6 +1164,7 @@ impl Options {
             Self::Vibes => "token-max vibes --help",
             Self::Sessions => "token-max sessions --help",
             Self::Audit => "token-max audit --help",
+            Self::Slice => "token-max audit slice --help",
             Self::Skill | Self::Install => "token-max skill --help",
         }
     }
@@ -1141,16 +1175,20 @@ impl Options {
 
     /// The commands that accept a known option, shown if it is used in the wrong place.
     fn placement(self, name: &str) -> Result<(), ScanError> {
-        use Options::{Audit, Doctor, Install, Sessions, Vibes};
+        use Options::{Audit, Doctor, Install, Sessions, Slice, Vibes};
 
         let (allowed, commands) = match name {
             "help" | "version" => return Ok(()),
-            "since" | "ssh" | "prices-file" | "codex-dir" | "t3-dir" => (
+            "ssh" | "codex-dir" | "t3-dir" => (
+                matches!(self, Doctor | Vibes | Sessions | Audit | Slice),
+                "doctor, vibes, sessions or audit",
+            ),
+            "since" | "prices-file" => (
                 matches!(self, Doctor | Vibes | Sessions | Audit),
                 "doctor, vibes, sessions or audit",
             ),
             "claude-dir" => (
-                matches!(self, Doctor | Vibes | Sessions | Audit | Install),
+                matches!(self, Doctor | Vibes | Sessions | Audit | Slice | Install),
                 "doctor, vibes, sessions, audit or skill install",
             ),
             "opencode-dir" | "antigravity-dir" => (
@@ -1163,8 +1201,9 @@ impl Options {
             "harness" => (matches!(self, Sessions), "sessions"),
             "details" | "defaults" | "max-cost-per-use" => (matches!(self, Doctor), "doctor"),
             "project" | "force" => (matches!(self, Install), "skill install"),
+            "lines" => (matches!(self, Slice), "audit slice"),
             "ssh-scan" => {
-                return if matches!(self, Doctor | Sessions | Audit) {
+                return if matches!(self, Doctor | Sessions | Audit | Slice) {
                     Ok(())
                 } else {
                     Err(self.error("--ssh-scan is reserved for SSH destinations"))
@@ -1174,6 +1213,8 @@ impl Options {
         };
         if allowed {
             Ok(())
+        } else if matches!(self, Slice) {
+            Err(self.error(format_args!("audit slice does not take --{name}")))
         } else {
             Err(self.error(format_args!("--{name} goes after token-max {commands}")))
         }
@@ -1186,8 +1227,8 @@ enum OptionValue<'a> {
     Repeat(&'a mut Vec<String>),
 }
 
-/// Parse strictly: no positionals, no unknown options, no inline values for
-/// booleans, and a dash-led separate value is rejected as ambiguous.
+/// Parse strictly: no positionals but `audit slice`'s file, no unknown options, no inline
+/// values for booleans, and a dash-led separate value is rejected as ambiguous.
 fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
     let positional = |index: usize| {
         let message = match options {
@@ -1200,11 +1241,20 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
     let mut values = Values::default();
     let mut rest = args.iter().enumerate();
     let mut ssh_conflict = None;
+    // `audit slice` takes one positional, its file.
+    let file = |values: &mut Values, index: usize, arg: &String| {
+        if matches!(options, Options::Slice) && values.file.is_none() {
+            values.file = Some(arg.clone());
+            Ok(())
+        } else {
+            Err(positional(index))
+        }
+    };
     while let Some((index, arg)) = rest.next() {
         if arg == "--" {
             // Everything after the terminator is positional.
-            if let Some((index, _)) = rest.next() {
-                return Err(positional(index));
+            for (index, arg) in rest.by_ref() {
+                file(&mut values, index, arg)?;
             }
             break;
         }
@@ -1263,12 +1313,15 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
                 }
             }
         } else {
-            return Err(positional(index));
+            file(&mut values, index, arg)?;
         }
     }
     if values.ssh_scan {
         if let Some(name) = ssh_conflict {
             return Err(options.error(format_args!("--ssh-scan conflicts with --{name}")));
+        }
+        if values.file.is_some() {
+            return Err(options.error("--ssh-scan conflicts with a file"));
         }
         if matches!(options, Options::Audit) && values.since.as_deref().is_none_or(str::is_empty) {
             return Err(options.error("--ssh-scan requires --since"));
@@ -1843,7 +1896,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
 /// `token-max skill`: print the token-audit skill's instructions, or install its stub.
 fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
     let (command, rest) = match args.first().map(String::as_str) {
-        Some(command @ ("audit" | "filter" | "install")) => (Some(command), &args[1..]),
+        Some(command @ ("audit" | "install")) => (Some(command), &args[1..]),
         _ => (None, args),
     };
     let options = if command == Some("install") {
@@ -1857,7 +1910,6 @@ fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
     }
     match command {
         Some("audit") => Ok((Output::Text(crate::skill::PROMPT.into()), 0)),
-        Some("filter") => Ok((Output::Text(crate::skill::FILTER.into()), 0)),
         Some("install") => {
             let project = values.project.then(std::env::current_dir).transpose();
             let options = crate::skill::Install {
@@ -1871,12 +1923,67 @@ fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
             };
             Ok((Output::Text(crate::skill::install(&options)?), 0))
         }
-        _ => Err(Options::Skill.error("expected skill audit, filter or install")),
+        _ => Err(Options::Skill.error("expected skill audit or install")),
     }
+}
+
+/// `token-max audit slice`: a transcript's selected lines, redacted, as JSON lines.
+fn slice(args: &[String]) -> Result<(Output, u8), ScanError> {
+    let mut values = parse(args, Options::Slice)?;
+    if let Some(output) = information(&values, SLICE_HELP) {
+        return Ok(output);
+    }
+    if values.ssh_scan {
+        return Ok((Output::Written, ssh::serve_slice()));
+    }
+    let file = values
+        .file
+        .take()
+        .ok_or_else(|| Options::Slice.error("audit slice requires a transcript file"))?;
+    let lines = values
+        .lines
+        .as_deref()
+        .ok_or_else(|| Options::Slice.error("audit slice requires --lines"))?;
+    let request = crate::slice::Request {
+        file,
+        lines: crate::slice::ranges(lines)?,
+    };
+    let read = match values.ssh.as_slice() {
+        [] => {
+            let (mut discovery, _) = hosts(&mut values)?;
+            discovery.unreplayed = false;
+            crate::slice::read(&discover(&discovery)?, &request)?
+        }
+        [destination] => {
+            ssh::destination(destination)?;
+            if !(values.claude_dirs.is_empty()
+                && values.codex_dirs.is_empty()
+                && values.t3_dirs.is_empty())
+            {
+                return Err(Options::Slice.error(
+                    "directory flags select this host's profiles, so they conflict with --ssh",
+                ));
+            }
+            ssh::slice(destination, &request)?
+        }
+        _ => return Err(Options::Slice.error("audit slice reads one host, so pass --ssh once")),
+    };
+    let mut text = vec![];
+    for line in &read {
+        write_json(&mut text, &crate::slice::print(line))
+            .map_err(|_| ScanError::new("cannot print the lines"))?;
+    }
+    Ok((
+        Output::Text(String::from_utf8(text).expect("JSON is UTF-8")),
+        0,
+    ))
 }
 
 /// `token-max audit`: rank the selected sessions' hotspots on every host.
 fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
+    if args.first().is_some_and(|a| a == "slice") {
+        return slice(&args[1..]);
+    }
     let mut values = parse(args, Options::Audit)?;
     if let Some(output) = information(&values, AUDIT_HELP) {
         return Ok(output);

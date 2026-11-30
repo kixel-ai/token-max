@@ -44,6 +44,7 @@ mod scenarios;
 mod sessions;
 mod skill;
 mod skills;
+mod slice;
 mod ssh;
 mod subagents;
 mod t3;

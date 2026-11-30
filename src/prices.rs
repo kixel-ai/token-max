@@ -262,6 +262,13 @@ impl Catalog {
             .flat_map(|m| m.tiers.iter().map(|t| t.size))
     }
 
+    /// Whether an exact provider/model has known pricing with no context tiers.
+    pub(crate) fn untiered(&self, provider: &str, model: &str) -> bool {
+        self.model(provider, model).is_some_and(|m| {
+            !m.invalid && m.base.input.is_some() && m.tiers.is_empty() && m.legacy.is_none()
+        })
+    }
+
     /// The provider's cheapest current model that can run an agent: of the newest
     /// non-deprecated, tool-calling text model in each family, the one with the lowest
     /// output then input rate.
@@ -2730,6 +2737,7 @@ mod tests {
         let Ok(catalog) = parse_catalog(catalog.to_string().as_bytes()) else {
             panic!("the catalog parses");
         };
+        assert!(!catalog.untiered("openai", "gpt-5.5"));
         let r = codex_request();
         let at = |model: &str, input: i64| {
             let p = BillingPart {

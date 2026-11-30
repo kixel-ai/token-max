@@ -146,8 +146,9 @@ pub(crate) fn assumed_tier(r: &Request, p: &BillingPart) -> bool {
     p.tier.is_none() && service_tier(r, p).is_ok()
 }
 
-/// Carry onto the tierless parts a replay keeps any other tier that a part it drops from
-/// `original` records, such as an idle summary's Priority, so they don't fall back to standard.
+/// Carry onto the tierless executor parts a replay keeps any other tier that a part it drops
+/// from `original` records, such as an idle summary's Priority, so they don't fall back to
+/// standard. An advisor call keeps resolving from its executors, as it did on `original`.
 pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
     let other = original
         .parts
@@ -155,7 +156,10 @@ pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
         .filter_map(|p| p.tier.as_ref())
         .find(|t| tier_name(t) != "default");
     if let Some(tier) = other {
-        for p in kept.iter_mut().filter(|p| p.tier.is_none()) {
+        for p in kept
+            .iter_mut()
+            .filter(|p| p.tier.is_none() && p.kind != PartKind::Advisor)
+        {
             p.tier = Some(tier.clone());
         }
     }
@@ -1938,6 +1942,25 @@ mod tests {
         );
         keep_tier_evidence(&r, &mut kept.parts);
         assert_eq!(price_part(&catalog, &kept, &kept.parts[0]).total_usd, None);
+        // An advisor beside a standard message keeps that executor's standard tier.
+        let advisor = BillingPart {
+            kind: PartKind::Advisor,
+            tier: None,
+            speed: None,
+            ..r.parts[0].clone()
+        };
+        let mut with_advisor = r.clone();
+        with_advisor.parts[0].tier = Some("standard".into());
+        with_advisor.parts.push(advisor);
+        let mut kept = with_advisor.clone();
+        kept.parts.retain(|p| p.kind != PartKind::Compaction);
+        keep_tier_evidence(&with_advisor, &mut kept.parts);
+        let original = price_part(&catalog, &with_advisor, &with_advisor.parts[2]);
+        assert!(original.total_usd.is_some());
+        assert_eq!(
+            price_part(&catalog, &kept, &kept.parts[1]).total_usd,
+            original.total_usd
+        );
         // A dropped standard summary leaves the fallback in place.
         r.parts[1].tier = Some("standard".into());
         let mut kept = r.clone();

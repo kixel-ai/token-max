@@ -1025,8 +1025,13 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
                 if let Some(usd) = c.total_usd {
                     sample.add(usd);
                     priced_requests += 1;
-                    conditional_requests += u64::from(r.parts.iter().any(|p| assumed_tier(r, p)));
                 }
+                // A charge priced at an assumed tier counts though another leaves the
+                // request's total unknown, since it still reaches the spend floor.
+                conditional_requests +=
+                    u64::from(r.parts.iter().any(|p| {
+                        assumed_tier(r, p) && price_part(catalog, r, p).total_usd.is_some()
+                    }));
                 cost.add(&c);
             }
             HistoricalCost {

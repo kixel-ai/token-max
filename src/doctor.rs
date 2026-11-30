@@ -2132,7 +2132,7 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match read_settings(&resolved) {
+        let before = match crate::safe::read_config(&resolved) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes)
                     .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
@@ -2157,7 +2157,7 @@ impl Target {
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before = match read_settings(&self.resolved) {
+        self.before = match crate::safe::read_config(&self.resolved) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8 text"))?,
             ),
@@ -2169,7 +2169,7 @@ impl Target {
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match read_settings(&self.resolved) {
+        let now = match crate::safe::read_config(&self.resolved) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -2335,12 +2335,6 @@ fn fill(
     }
     file.write_all(bytes)?;
     file.sync_all()
-}
-
-/// A settings file's bytes, read as discovery reads it, since a person may swap the file
-/// for a named pipe or a huge one while the walk waits on them.
-fn read_settings(path: &Path) -> io::Result<Vec<u8>> {
-    crate::safe::read_regular_capped(path, crate::safe::MAX_CONFIG_BYTES)
 }
 
 /// Whether this process may write `path`.
@@ -4505,8 +4499,8 @@ fn mask_json(text: &str, mask: &str, secret: impl Fn(&[Option<&str>]) -> bool) -
 /// `text` with each URL in it losing its userinfo, each query parameter's value and its
 /// fragment to `mask`, since any of them can carry a token, such as a remote MCP server's
 /// `?api_key=`; None when it holds no URL with any of them. A URL runs to the next
-/// whitespace, so one that can't be split safely (see [`crate::safe::url_parts`]) is
-/// masked whole after its scheme.
+/// whitespace, and one that can't be split safely (see [`crate::safe::url_parts`]) or runs
+/// into another is masked whole after its scheme.
 fn mask_urls(text: &str, mask: &str) -> Option<String> {
     let scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
     let mut out = String::with_capacity(text.len());
@@ -4524,7 +4518,9 @@ fn mask_urls(text: &str, mask: &str) -> Option<String> {
             out.push_str(url);
             continue;
         }
-        let Some(parts) = crate::safe::url_parts(url) else {
+        // Another URL run on without a space, as in a compact JSON list, leaves no telling
+        // where either ends.
+        let Some(parts) = crate::safe::url_parts(url).filter(|_| !url.contains("://")) else {
             out.push_str(mask);
             changed = true;
             continue;
@@ -7668,6 +7664,11 @@ mod tests {
         assert_eq!(
             mask_urls("at https://h?x=a@b/p 'q'", "*").as_deref(),
             Some("at https://* 'q'")
+        );
+        // A URL run into another hides the second's credentials, so both are masked whole.
+        assert_eq!(
+            mask_urls(r#"["https://a/b","https://u:p@h/c"]"#, "*").as_deref(),
+            Some(r#"["https://*"#)
         );
     }
 

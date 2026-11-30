@@ -3778,6 +3778,7 @@ mod tests {
         assert_eq!((snapshot.lines, snapshot.skipped_lines), (5, 2));
         assert_eq!(snapshot.deferred_bytes, long.len() as u64);
         // A line too long to search could have named anything.
+        assert!(snapshot.unreadable.unsearched_line());
         assert!(snapshot.unreadable.names_every("absent"));
 
         // `read_line` holds at most the cap, consuming the rest of the line.

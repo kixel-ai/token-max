@@ -361,7 +361,8 @@ fn skill_rules(rules: Option<&Value>) -> Vec<(&str, &str)> {
         .filter(|rule| {
             rule.get("action")
                 .and_then(Value::as_str)
-                .is_some_and(|action| glob(action, "skill"))
+                // One too long to match could be a skill rule.
+                .is_some_and(|action| glob(action, "skill") != Some(false))
         })
         .filter_map(|rule| {
             let field = |key: &str| rule.get(key).and_then(Value::as_str);
@@ -371,19 +372,31 @@ fn skill_rules(rules: Option<&Value>) -> Vec<(&str, &str)> {
 }
 
 /// The effect of the last rule whose pattern matches `id`; OpenCode's last match wins.
+/// None when no rule matches, or a later one is too long to tell.
 fn effect<'a>(rules: &[(&str, &'a str)], id: &str) -> Option<&'a str> {
-    rules
-        .iter()
-        .rev()
-        .find(|(pattern, _)| glob(pattern, id))
-        .map(|(_, effect)| *effect)
+    last_match(rules.iter().rev(), |(pattern, _)| glob(pattern, id)).map(|(_, effect)| *effect)
+}
+
+/// The first of `items` that `matches`, or None at the first it can't tell.
+fn last_match<T>(
+    mut items: impl Iterator<Item = T>,
+    matches: impl Fn(&T) -> Option<bool>,
+) -> Option<T> {
+    items.find_map(|item| match matches(&item) {
+        Some(true) => Some(Some(item)),
+        Some(false) => None,
+        None => Some(None),
+    })?
 }
 
 /// Whether `text` matches `pattern` as OpenCode's permission wildcards do: `*` matches any
-/// run of characters and `?` any one. A project's config is anyone's to write, so the match
-/// backtracks only to the last `*`, taking time in proportion to the two lengths' product
-/// at worst; the text, a skill's name, is short.
-fn glob(pattern: &str, text: &str) -> bool {
+/// run of characters and `?` any one; None when either is past [`MAX_GLOB`], since the
+/// match takes time in proportion to the product of their lengths and a project's config
+/// is anyone's to write. It backtracks only to the last `*`, never exponentially.
+fn glob(pattern: &str, text: &str) -> Option<bool> {
+    if pattern.len() > MAX_GLOB || text.len() > MAX_GLOB {
+        return None;
+    }
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
@@ -406,12 +419,15 @@ fn glob(pattern: &str, text: &str) -> bool {
                     p = s + 1;
                     t = run + 1;
                 }
-                None => return false,
+                None => return Some(false),
             },
         }
     }
-    pattern[p..].iter().all(|c| *c == '*')
+    Some(pattern[p..].iter().all(|c| *c == '*'))
 }
+
+/// The longest permission pattern or name matched, in bytes; any real one is far shorter.
+const MAX_GLOB: usize = 4096;
 
 /// Whether a rule after the one a change appends to `file`'s `permissions` could allow a
 /// skill again: an agent's own rules, which OpenCode appends after the global ones, or a
@@ -499,19 +515,20 @@ pub(crate) fn edit(text: &str, edits: &[Edit], removals: &[&[String]]) -> Result
                 fn text<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
                     v.get(key).and_then(Value::as_str)
                 }
-                let held = match (text(&edit.value, "action"), text(&edit.value, "resource")) {
-                    // A permission rule is in force when the last rule matching its action
-                    // and resource, a wildcard's included, has its effect.
-                    (Some(action), Some(resource)) => elements
-                        .iter()
-                        .rev()
-                        .find(|v| {
-                            text(v, "action").is_some_and(|p| glob(p, action))
-                                && text(v, "resource").is_some_and(|p| glob(p, resource))
+                let held =
+                    match (text(&edit.value, "action"), text(&edit.value, "resource")) {
+                        // A permission rule is in force when the last rule matching its action
+                        // and resource, a wildcard's included, has its effect; one too long to
+                        // tell leaves it to be appended again.
+                        (Some(action), Some(resource)) => last_match(elements.iter().rev(), |v| {
+                            match (text(v, "action"), text(v, "resource")) {
+                                (Some(a), Some(r)) => Some(glob(a, action)? && glob(r, resource)?),
+                                _ => Some(false),
+                            }
                         })
                         .is_some_and(|v| text(v, "effect") == text(&edit.value, "effect")),
-                    _ => elements.contains(&edit.value),
-                };
+                        _ => elements.contains(&edit.value),
+                    };
                 if !held {
                     list.append(input(&edit.value));
                 }
@@ -1649,14 +1666,24 @@ mod tests {
                     str::from_utf8(&pattern).unwrap(),
                     str::from_utf8(&text).unwrap(),
                 );
-                assert_eq!(glob(p, t), reference(&pattern, &text), "{p:?} {t:?}");
+                assert_eq!(glob(p, t), Some(reference(&pattern, &text)), "{p:?} {t:?}");
             }
         }
-        assert!(glob("é?", "éa") && !glob("?", "éa"));
+        assert_eq!(
+            (glob("é?", "éa"), glob("?", "éa")),
+            (Some(true), Some(false))
+        );
         // Repeated stars against a long miss finish at once rather than backtracking forever.
         let stars = "a*".repeat(200) + "b";
-        assert!(!glob(&stars, &"a".repeat(4000)));
-        assert!(glob(&stars, &("a".repeat(4000) + "b")));
+        assert_eq!(glob(&stars, &"a".repeat(4000)), Some(false));
+        assert_eq!(glob(&stars, &("a".repeat(4000) + "b")), Some(true));
+        // Past the cap the match is unknown, and a later rule too long to tell leaves the
+        // effect unknown rather than letting an earlier rule's stand.
+        let long = "*".repeat(MAX_GLOB + 1);
+        assert_eq!(glob(&long, "a"), None);
+        let rules = [("s", "allow"), (long.as_str(), "deny")];
+        assert_eq!(effect(&rules, "s"), None);
+        assert_eq!(effect(&rules[..1], "s"), Some("allow"));
     }
 
     #[test]
@@ -2008,7 +2035,10 @@ mod tests {
         let any_action = "{ \"permissions\": [{ \"action\": \"skill\", \"resource\": \"c\", \"effect\": \"deny\" }, { \"action\": \"*\", \"resource\": \"?\", \"effect\": \"allow\" }] }";
         let rules = parse_config(&edit(any_action, &edits, &[]).unwrap()).unwrap();
         assert_eq!(rules["permissions"].as_array().unwrap().len(), 3);
-        assert!(glob("do?s", "docs") && glob("*", "") && !glob("do?s", "dos"));
+        assert_eq!(
+            (glob("do?s", "docs"), glob("*", ""), glob("do?s", "dos")),
+            (Some(true), Some(true), Some(false))
+        );
         // A later wildcard allow outranks the denial, so it is appended again.
         let wildcard = "{ \"permissions\": [{ \"action\": \"skill\", \"resource\": \"c\", \"effect\": \"deny\" }, { \"action\": \"skill\", \"resource\": \"c*\", \"effect\": \"allow\" }] }";
         let rules = parse_config(&edit(wildcard, &edits, &[]).unwrap()).unwrap();

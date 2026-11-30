@@ -9,10 +9,28 @@ use sha2::{Digest, Sha256};
 use crate::model::{Id, Location, Millis};
 
 /// The largest settings or config file read whole; one past it is refused rather than
-/// read into memory, since a project's files are anyone's to write. It is about the longest
-/// string Node holds, so no file Claude Code itself can read, such as a `~/.claude.json`
-/// grown with project history, is refused.
-pub const MAX_CONFIG_BYTES: u64 = 512 << 20;
+/// read into memory, since a project's files are anyone's to write.
+pub const MAX_CONFIG_BYTES: u64 = 64 << 20;
+
+/// The largest Claude Code state file, `.claude.json`, read whole: about the longest string
+/// Node holds, so no state file Claude Code itself can read, grown with project history, is
+/// refused.
+pub const MAX_STATE_BYTES: u64 = 512 << 20;
+
+/// Read a settings file as [`read_regular_capped`] does, at [`MAX_STATE_BYTES`] for Claude
+/// Code's `.claude.json`, which no project holds, and [`MAX_CONFIG_BYTES`] for any other.
+pub fn read_config(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    let state = path.file_name() == Some(std::ffi::OsStr::new(".claude.json"));
+    read_regular_capped(
+        path,
+        if state {
+            MAX_STATE_BYTES
+        } else {
+            MAX_CONFIG_BYTES
+        },
+    )
+}
 
 /// Open `path` for reading only when it is a regular file. On Unix it opens without
 /// blocking, so a named pipe or a device someone put in its place can't hang the scan;

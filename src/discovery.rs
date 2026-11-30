@@ -593,7 +593,7 @@ fn toml_json(value: toml::Value) -> Option<Value> {
 
 /// Read a settings file; a missing file is empty, anything unreadable or malformed fails.
 pub(crate) fn settings(file: &str, harness: Harness) -> Result<Map<String, Value>, ScanError> {
-    let bytes = match crate::safe::read_regular_capped(file, crate::safe::MAX_CONFIG_BYTES) {
+    let bytes = match crate::safe::read_config(file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Map::new()),
         Err(_) => return Err(error("cannot read settings", file, 1)),

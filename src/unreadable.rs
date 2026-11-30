@@ -59,6 +59,11 @@ impl Unreadable {
         self.unsearched = true;
     }
 
+    /// Whether a line was too long to search.
+    pub fn unsearched_line(&self) -> bool {
+        self.unsearched
+    }
+
     /// Whether the lines hold the name or marker hashed as `key`.
     fn holds(&self, key: u64) -> bool {
         self.unsearched || self.names.contains(&key)

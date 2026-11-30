@@ -128,6 +128,8 @@ pub enum Hidden {
     /// An unreadable line may be a record a crash cut off, since a tool result in its
     /// transcript matches no parsed call; the cut could hide the call's name.
     Cut,
+    /// A line too long to read or search could hold a call.
+    Unsearched,
     /// An unreadable line mentions the feature by name.
     Named,
 }
@@ -173,7 +175,9 @@ pub fn hidden_use(
             } else {
                 synced.iter().any(|n| s.unreadable.mentions(c.kind, n))
             };
-            if s.skipped_lines > 0 && named {
+            if s.unreadable.unsearched_line() {
+                Some(Hidden::Unsearched)
+            } else if s.skipped_lines > 0 && named {
                 Some(Hidden::Named)
             } else if s.skipped_lines > 0 && s.unreadable.unmatched_results > 0 {
                 Some(Hidden::Cut)

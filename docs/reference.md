@@ -1947,8 +1947,15 @@ seconds, or that stops answering keepalives for a minute.
 Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
 when that is an absolute path; a relative one is ignored, as the XDG
 specification says), named by their digest and readable by their user only.
-Later runs reuse them. Nothing there is removed, since another audit may be
-running a cached copy.
+Later runs refresh their last-used time. Each new upload attempts to prune
+digest-named copies, partial uploads, and abandoned launch links older than
+30 whole days. Older coordinators do not refresh timestamps, so they may
+need to upload their copies again after pruning. If `find` is unavailable or
+pruning fails, the audit continues with a warning on stderr. The `sessions`
+and `audit` commands write each warning as a JSON line with a `warning` string.
+The cache directory must be writable and support hard links. A temporary
+hard link keeps a copy available through launch, and an audit already
+underway can finish even if its cache entry is pruned.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

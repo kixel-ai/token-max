@@ -5,8 +5,8 @@
 //! the ACP server T3 Code runs in `antigravity-acp/`. Each conversation keeps a transcript of
 //! its steps, `brain/<id>/.system_generated/logs/transcript.jsonl`, and every step that called
 //! a model records its model and token counts there. Only each step's type, index, time, model,
-//! counts and tool names, with the path of a `SKILL.md` it read, are read; its prompt, thinking,
-//! reply and tool text are skipped unread. `conversation_summaries.db` names each
+//! counts and tool names, with the path of a Markdown file it read, are read; its prompt,
+//! thinking, reply and tool text are skipped unread. `conversation_summaries.db` names each
 //! conversation's workspace and, for a subagent, the conversation that started it and its agent.
 
 use std::io::{BufRead, Read};
@@ -183,12 +183,13 @@ pub(crate) struct History {
     pub calls: Vec<Call>,
 }
 
-/// One tool call a transcript records: its tool, and the `SKILL.md` it read, if any.
+/// One tool call a transcript records: its tool, and the Markdown file it read, if any, such
+/// as a skill's `SKILL.md` or a rule file.
 #[derive(Debug)]
 pub(crate) struct Call {
     pub time: Millis,
     pub tool: String,
-    pub skill: Option<String>,
+    pub read: Option<String>,
 }
 
 /// What `conversation_summaries.db` says about one conversation.
@@ -334,7 +335,8 @@ struct CallArgs {
     path: Option<Value>,
 }
 
-/// The tool that reads a file, which is how Antigravity loads a skill's `SKILL.md`.
+/// The tool that reads a file, which is how Antigravity loads a skill's `SKILL.md` and a rule
+/// file the model chooses to.
 const READ_FILE: &str = "read_file";
 
 /// A recorded model slug as its model and effort: `gemini-4-neon-high` is `gemini-4-neon` at
@@ -520,18 +522,19 @@ fn read_transcript(
             let Some(tool) = call.name.as_ref().and_then(label) else {
                 continue;
             };
-            let skill = call
+            let read = call
                 .args
                 .as_ref()
                 .filter(|_| tool == READ_FILE)
                 .and_then(|a| a.path.as_ref()?.as_str())
                 // Antigravity records each argument as JSON text, such as `"\"/a/SKILL.md\""`.
                 .map(|p| serde_json::from_str::<String>(p).unwrap_or_else(|_| p.into()))
-                .filter(|p| crate::skills::skill_file(p));
+                // Only a Markdown file can be a skill or rule file.
+                .filter(|p| p.ends_with(".md"));
             history.calls.push(Call {
                 time: time.or(created).unwrap_or(0),
                 tool,
-                skill,
+                read,
             });
         }
         let input = count(step.input_tokens.as_ref()).map_err(invalid)?;
@@ -607,6 +610,33 @@ fn read_transcript(
     Ok((created, snapshot))
 }
 
+/// When Antigravity loads a rule file, by the `trigger` in its frontmatter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    /// `always_on`, as every `GEMINI.md` and `AGENTS.md` is: in every turn of each
+    /// conversation it applies to.
+    AlwaysOn,
+    /// `model_decision`: the model reads it when it judges it relevant.
+    ModelDecision,
+    /// `glob`: when the conversation touches a file its globs match.
+    Glob,
+    /// `manual`: when the user mentions it.
+    Manual,
+}
+
+impl Trigger {
+    /// The trigger a frontmatter value names; none for any other, which Antigravity never loads.
+    fn named(value: &str) -> Option<Self> {
+        match value {
+            "always_on" => Some(Self::AlwaysOn),
+            "model_decision" => Some(Self::ModelDecision),
+            "glob" => Some(Self::Glob),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
 /// One MCP server, skill or rule file an Antigravity profile offers, with the uses its
 /// transcripts record over the window. What it cost is unmeasured: no transcript records the
 /// prompt that carried it.
@@ -617,14 +647,20 @@ pub struct Feature {
     /// The server's or skill's name, or the rule file's path.
     pub name: String,
     pub profiles: Vec<String>,
-    /// Where Antigravity finds it: the settings that declare a server, or a skill's
-    /// `SKILL.md` files. Empty for a server only the client that started Antigravity supplies,
-    /// such as T3 Code's, and for a rule file, which is its own source.
+    /// What adds it: the settings that declare a server; a skill's `SKILL.md` files, or the
+    /// manifest that lists one; and the plugin manifest or the manifest that adds a rule file.
+    /// Empty for a server only the client that started Antigravity supplies, such as T3
+    /// Code's, and for a rule file found where Antigravity looks for one.
     pub sources: Vec<String>,
-    /// Calls to a server's tools, reads of a skill's `SKILL.md`, or the conversations whose
-    /// workspace the rule file applies to now.
+    /// Calls to a server's tools, reads of a skill's `SKILL.md` or of a `model_decision` rule
+    /// file, or the window's conversations an `always_on` rule file applies to now. Zero for a
+    /// `glob` or `manual` rule file, whose loads no transcript records.
     pub uses: u64,
     pub last_used: Option<Millis>,
+    /// A rule file's trigger; none for a server or skill.
+    pub trigger: Option<Trigger>,
+    /// A server's tools that Antigravity sends in every prompt rather than loading on use.
+    pub eager: Vec<String>,
 }
 
 /// Where an Antigravity root's features are read from, and for whom.
@@ -635,6 +671,9 @@ pub(crate) struct Inventory<'a> {
     /// Each `GEMINI_HOME` the root was selected under: the parent of each path that names it,
     /// before any symlink is resolved.
     pub homes: &'a [String],
+    /// The user's home directory, which holds `~/.agents/skills` and which a manifest's `~/`
+    /// names.
+    pub user_home: &'a str,
     pub profiles: &'a [String],
     /// Count only uses from here on.
     pub since: Option<Millis>,
@@ -642,22 +681,43 @@ pub(crate) struct Inventory<'a> {
     pub defaults: bool,
 }
 
-/// The names Antigravity gives the rule files it loads.
+/// The rule files Antigravity loads from a directory, always on and without frontmatter.
 const RULES: [&str; 2] = ["GEMINI.md", "AGENTS.md"];
 
+/// The customization directories Antigravity reads in each directory from a workspace up to
+/// its repository's root.
+const DOT_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+
+/// Where a plugin's manifest may sit in its directory, in the order Antigravity looks.
+const PLUGIN_MANIFESTS: [&str; 3] = [
+    "plugin.json",
+    ".antigravity-plugin/plugin.json",
+    ".gemini-plugin/plugin.json",
+];
+
+/// How an Agent Plugins manifest's `$schema` starts. Such a plugin declares its servers in
+/// `mcp.json`, and the fields Agent Plugins can't express in its Antigravity namespace's
+/// `mcp_config.json`.
+const AGENT_PLUGINS: &str = "https://agent-plugins.org/schemas/";
+
+/// Antigravity's namespace in an Agent Plugins plugin.
+const NAMESPACE: &str = "com.google.antigravity";
+
+/// The most of a Markdown file read for its frontmatter; Antigravity caps a rule file at 24 KB.
+const FRONTMATTER_BYTES: u64 = 64 * 1024;
+
 /// The object a JSON config file holds; empty when the file is missing or blank, as
-/// Antigravity leaves `mcp_config.json` until a server is added.
+/// Antigravity leaves `mcp_config.json` until a server is added. Comments, trailing commas
+/// and a byte order mark are accepted, as Antigravity accepts them.
 fn config(file: &str) -> Result<Map<String, Value>, ScanError> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) if absent(e.kind()) => return Ok(Map::new()),
         Err(_) => return Err(error("cannot read Antigravity config", file, 0)),
     };
-    if text.trim().is_empty() {
-        return Ok(Map::new());
-    }
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Object(map)) => Ok(map),
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    match crate::opencode::parse_config(text) {
+        Some(Value::Object(map)) => Ok(map),
         _ => Err(error("invalid Antigravity config", file, 0)),
     }
 }
@@ -701,80 +761,625 @@ fn is_file(path: &str) -> Result<bool, ScanError> {
     }
 }
 
-/// The enabled plugins' directories: those in the config's `plugins` and the root's built-in
-/// ones, each on unless `config.json` turns it off, or, with no entry there, its own
-/// `plugin.json` does. `--defaults` reads no `config.json`.
-fn plugins(home: &str, root: &str, defaults: bool) -> Result<IndexSet<String>, ScanError> {
-    // `config.json` holds credentials too; only `plugins` is kept.
-    let choices = match defaults {
-        true => Map::new(),
-        false => match config(&join(&[home, "config", "config.json"]))?.remove("plugins") {
-            Some(Value::Object(choices)) => choices,
-            _ => Map::new(),
-        },
+/// A path's last component.
+fn base(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// The value `key` has in a Markdown file's leading `---` frontmatter, unquoted. Reading
+/// stops at the frontmatter's end, so no body is read.
+fn frontmatter(file: &str, key: &str) -> Result<Option<String>, ScanError> {
+    let handle = match std::fs::File::open(file) {
+        Ok(handle) => handle,
+        Err(e) if absent(e.kind()) => return Ok(None),
+        Err(_) => return Err(error("cannot read Antigravity file", file, 0)),
     };
-    let mut enabled = IndexSet::default();
-    for parent in [
-        join(&[home, "config", "plugins"]),
-        join(&[root, "builtin", "plugins"]),
-    ] {
-        for name in entries(&parent, true)? {
-            let dir = join(&[&parent, &name]);
-            let manifest = join(&[&dir, "plugin.json"]);
-            if !is_file(&manifest)? {
+    let mut reader = std::io::BufReader::new(handle.take(FRONTMATTER_BYTES));
+    let mut line = Vec::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| error("cannot read Antigravity file", file, 0))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_start_matches('\u{feff}').trim_end();
+        if std::mem::take(&mut first) {
+            if text != "---" {
+                return Ok(None);
+            }
+            continue;
+        }
+        if text == "---" {
+            return Ok(None);
+        }
+        if let Some((name, value)) = text.split_once(':')
+            && name.trim() == key
+        {
+            let value = value.trim();
+            let unquoted = ['"', '\'']
+                .into_iter()
+                .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
+                .unwrap_or(value);
+            return Ok(Some(unquoted.to_string()));
+        }
+    }
+}
+
+/// A kind of customization Antigravity finds in a folder of its name or lists in a manifest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Skill,
+    Rule,
+    Agent,
+    Plugin,
+}
+
+impl Kind {
+    /// The folder that holds this kind in a customization root.
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Skill => "skills",
+            Self::Rule => "rules",
+            Self::Agent => "agents",
+            Self::Plugin => "plugins",
+        }
+    }
+
+    /// The manifest that lists this kind beside that folder.
+    fn manifest(self) -> &'static str {
+        match self {
+            Self::Skill => "skills.json",
+            Self::Rule => "rules.json",
+            Self::Agent => "agents.json",
+            Self::Plugin => "plugins.json",
+        }
+    }
+}
+
+/// One customization found, by the file or directory that is it.
+#[derive(Debug, PartialEq)]
+enum Item {
+    /// A skill, by its directory's name, and its `SKILL.md`.
+    Skill { name: String, file: String },
+    /// A rule file Antigravity loads, and when.
+    Rule { file: String, trigger: Trigger },
+    /// A custom agent, by its frontmatter's name, and its file.
+    Agent { name: String, file: String },
+    /// A plugin's directory.
+    Plugin { dir: String },
+}
+
+impl Item {
+    /// The directory or file the item is, which a manifest's `include_only` and `exclude` name.
+    fn path(&self) -> &str {
+        match self {
+            Self::Skill { file, .. } => crate::discovery::dirname(file),
+            Self::Rule { file, .. } | Self::Agent { file, .. } => file,
+            Self::Plugin { dir } => dir,
+        }
+    }
+}
+
+/// The plugin manifest in `dir`, if it is a plugin.
+fn plugin_manifest(dir: &str) -> Result<Option<String>, ScanError> {
+    for name in PLUGIN_MANIFESTS {
+        let file = join(&[dir, name]);
+        if is_file(&file)? {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+/// The item of `kind` that `path` is, if any: a skill's directory, a rule file with a valid
+/// trigger, an agent's file, or a plugin's directory.
+fn item(kind: Kind, path: &str) -> Result<Option<Item>, ScanError> {
+    Ok(match kind {
+        Kind::Skill => {
+            let file = join(&[path, "SKILL.md"]);
+            is_file(&file)?.then(|| Item::Skill {
+                name: base(path).into(),
+                file,
+            })
+        }
+        Kind::Rule if path.ends_with(".md") && is_file(path)? => {
+            let trigger = match RULES.contains(&base(path)) {
+                true => Some(Trigger::AlwaysOn),
+                false => frontmatter(path, "trigger")?
+                    .as_deref()
+                    .and_then(Trigger::named),
+            };
+            trigger.map(|trigger| Item::Rule {
+                file: path.into(),
+                trigger,
+            })
+        }
+        Kind::Rule => None,
+        Kind::Agent => {
+            // An agent is a Markdown file, or a directory holding its `AGENT.md`.
+            let mut file = None;
+            if path.ends_with(".md") && is_file(path)? {
+                file = Some(path.to_string());
+            } else {
+                for name in ["AGENT.md", "agent.md"] {
+                    let inner = join(&[path, name]);
+                    if is_file(&inner)? {
+                        file = Some(inner);
+                        break;
+                    }
+                }
+            }
+            match file {
+                // Antigravity skips an agent whose frontmatter names none.
+                Some(file) => frontmatter(&file, "name")?
+                    .and_then(|n| label(&Value::from(n)))
+                    .map(|name| Item::Agent { name, file }),
+                None => None,
+            }
+        }
+        Kind::Plugin => plugin_manifest(path)?.map(|_| Item::Plugin { dir: path.into() }),
+    })
+}
+
+/// One `entries` or `inherits` element of a `skills.json`, `rules.json`, `agents.json` or
+/// `plugins.json`.
+#[derive(Default, Deserialize)]
+struct Entry {
+    path: String,
+    /// The only items to load, by their paths under `path`, which may name nested ones.
+    #[serde(default)]
+    include_only: Option<Vec<String>>,
+    /// Items to skip, by name.
+    #[serde(default)]
+    exclude: Vec<String>,
+}
+
+impl Entry {
+    /// Whether this entry's filters keep the item at `path`.
+    fn keeps(&self, path: &str) -> bool {
+        let name = base(path);
+        !self.exclude.iter().any(|x| x == name)
+            && self
+                .include_only
+                .as_ref()
+                .filter(|only| !only.is_empty())
+                .is_none_or(|only| only.iter().any(|o| base(o) == name))
+    }
+}
+
+/// A customization manifest: directories to scan, and other manifests to take entries from.
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    entries: Vec<Entry>,
+    #[serde(default)]
+    inherits: Vec<Entry>,
+}
+
+/// Where a manifest's paths resolve, and where a workspace's may lead.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    /// The directory a relative path resolves against.
+    base: &'a str,
+    /// Where a relative path resolves when nothing exists under `base`: a workspace's root.
+    fallback: Option<&'a str>,
+    /// The resolved directory a workspace's items must stay inside, through any symlink.
+    bound: Option<&'a str>,
+    user_home: &'a str,
+}
+
+impl Place<'_> {
+    /// The path an entry's `path` names.
+    fn resolve(&self, raw: &str) -> String {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return join(&[self.user_home, rest]);
+        }
+        if crate::safe::is_absolute(raw) {
+            return raw.into();
+        }
+        let here = join(&[self.base, raw]);
+        match self.fallback {
+            Some(root) if std::fs::symlink_metadata(&here).is_err() => join(&[root, raw]),
+            _ => here,
+        }
+    }
+
+    /// Whether Antigravity loads `path` from here: anywhere, or for a workspace, only inside
+    /// its bound once every symlink resolves.
+    fn allows(&self, path: &str) -> bool {
+        self.bound.is_none_or(|bound| {
+            crate::discovery::realpath(path)
+                .is_ok_and(|real| std::path::Path::new(&real).starts_with(bound))
+        })
+    }
+}
+
+/// The items of `kind` in `dir`: the one it is, else those directly inside it, or only the
+/// nested ones `entry` names, that `entry` keeps and `place` allows.
+fn items(kind: Kind, dir: &str, entry: &Entry, place: &Place<'_>) -> Result<Vec<Item>, ScanError> {
+    if !place.allows(dir) {
+        return Ok(vec![]);
+    }
+    if let Some(one) = item(kind, dir)? {
+        return Ok(vec![one]);
+    }
+    let names = match entry.include_only.as_ref().filter(|o| !o.is_empty()) {
+        Some(only) => only.clone(),
+        None => {
+            let mut names = entries(dir, true)?;
+            names.extend(entries(dir, false)?);
+            names
+        }
+    };
+    let mut found = vec![];
+    for name in names {
+        let path = join(&[dir, &name]);
+        if entry.keeps(&path)
+            && place.allows(&path)
+            && let Some(item) = item(kind, &path)?
+        {
+            found.push(item);
+        }
+    }
+    Ok(found)
+}
+
+/// The items of `kind` the manifest `file` lists, and those of the manifests it inherits,
+/// each read once.
+fn listed(
+    kind: Kind,
+    file: &str,
+    place: &Place<'_>,
+    seen: &mut HashSet<String>,
+) -> Result<Vec<Item>, ScanError> {
+    let real = crate::discovery::realpath(file).unwrap_or_else(|_| file.into());
+    if !seen.insert(real) {
+        return Ok(vec![]);
+    }
+    let map = config(file)?;
+    if map.is_empty() {
+        return Ok(vec![]);
+    }
+    let manifest: Manifest = serde_json::from_value(Value::Object(map))
+        .map_err(|_| error("invalid Antigravity config", file, 0))?;
+    let mut found = vec![];
+    for parent in &manifest.inherits {
+        let path = place.resolve(&parent.path);
+        if !place.allows(&path) {
+            continue;
+        }
+        for item in listed(kind, &path, place, seen)? {
+            if parent.keeps(item.path()) {
+                found.push(item);
+            }
+        }
+    }
+    for entry in &manifest.entries {
+        found.extend(items(kind, &place.resolve(&entry.path), entry, place)?);
+    }
+    Ok(found)
+}
+
+/// An MCP server found, by the settings that declare it and its eager tools.
+#[derive(Default)]
+struct Server {
+    sources: IndexSet<String>,
+    eager: IndexSet<String>,
+}
+
+/// A skill found, by its `SKILL.md` files and what adds each.
+#[derive(Default)]
+struct Skill {
+    files: IndexSet<String>,
+    sources: IndexSet<String>,
+}
+
+/// A rule file found, by when it loads and what adds it.
+struct Rule {
+    trigger: Trigger,
+    sources: IndexSet<String>,
+}
+
+/// Every server, skill, rule file and custom agent an Antigravity root offers.
+#[derive(Default)]
+struct Found {
+    servers: IndexMap<String, Server>,
+    skills: IndexMap<String, Skill>,
+    /// Each rule file by the path it was first found at.
+    rules: IndexMap<String, Rule>,
+    /// Each custom agent's files, by name, for the model settings to name each one's model.
+    agents: IndexMap<String, IndexSet<String>>,
+    /// The rule files every conversation loads.
+    global: Vec<String>,
+    /// The rule files each workspace loads, by its directory.
+    workspaces: HashMap<String, Vec<String>>,
+}
+
+/// What finds an Antigravity root's features.
+struct Finder<'a> {
+    user_home: &'a str,
+    /// Each plugin's choice in `config.json`, by its directory's name.
+    choices: Map<String, Value>,
+    found: Found,
+    /// Each rule file's key by its resolved path, so one reached twice is one rule.
+    real: HashMap<String, String>,
+    /// The rule files each plugin bundles, by its resolved directory, once it was read.
+    plugins: HashMap<String, Vec<String>>,
+}
+
+impl Finder<'_> {
+    /// Record `item`, added by `source` when not its own file, and the rule file it is into
+    /// `scope`. A plugin's own components are recorded with it.
+    fn add(
+        &mut self,
+        item: Item,
+        source: Option<&str>,
+        scope: &mut Vec<String>,
+    ) -> Result<(), ScanError> {
+        match item {
+            Item::Skill { name, file } => {
+                let skill = self.found.skills.entry(name).or_default();
+                skill
+                    .sources
+                    .insert(source.map_or_else(|| file.clone(), String::from));
+                skill.files.insert(file);
+            }
+            Item::Rule { file, trigger } => {
+                let real = crate::discovery::realpath(&file).unwrap_or_else(|_| file.clone());
+                let key = self.real.entry(real).or_insert(file).clone();
+                let rule = self.found.rules.entry(key.clone()).or_insert(Rule {
+                    trigger,
+                    sources: IndexSet::default(),
+                });
+                rule.sources.extend(source.map(String::from));
+                scope.push(key);
+            }
+            Item::Agent { name, file } => {
+                self.found.agents.entry(name).or_default().insert(file);
+            }
+            Item::Plugin { dir } => self.plugin(&dir, scope)?,
+        }
+        Ok(())
+    }
+
+    /// Record the items of `kind` in a customization root `dir`'s folder for it and in its
+    /// manifest, the latter resolved at `place`. A folder's rule files are added by `owner`
+    /// when a plugin bundles them.
+    fn root(
+        &mut self,
+        dir: &str,
+        place: &Place<'_>,
+        owner: Option<&str>,
+        scope: &mut Vec<String>,
+    ) -> Result<(), ScanError> {
+        let anywhere = Place {
+            bound: None,
+            ..*place
+        };
+        for kind in [Kind::Skill, Kind::Rule, Kind::Agent, Kind::Plugin] {
+            // A plugin's plugins are not read.
+            if kind == Kind::Plugin && owner.is_some() {
                 continue;
             }
-            let chosen = choices
-                .get(&name)
-                .and_then(|c| c.get("enabled"))
-                .and_then(Value::as_bool);
-            let on = match chosen {
-                Some(on) => on,
-                None => config(&manifest)?.get("disabled").and_then(Value::as_bool) != Some(true),
-            };
-            if on {
-                enabled.insert(dir);
+            let folder = join(&[dir, kind.folder()]);
+            for item in items(kind, &folder, &Entry::default(), &anywhere)? {
+                let source = (kind == Kind::Rule).then_some(owner).flatten();
+                self.add(item, source, scope)?;
+            }
+            let manifest = join(&[dir, kind.manifest()]);
+            for item in listed(kind, &manifest, place, &mut HashSet::default())? {
+                self.add(item, Some(&manifest), scope)?;
             }
         }
+        Ok(())
     }
-    Ok(enabled)
+
+    /// Record the servers an `mcp_config.json` or `mcp.json` declares, each with the setting
+    /// that declares it, unless it is `disabled`, and the tools it loads eagerly. `extra`
+    /// adds fields to the servers `file` declares, as an Agent Plugins plugin's namespace
+    /// does.
+    fn servers(&mut self, file: &str, extra: Option<&str>) -> Result<(), ScanError> {
+        let Some(Value::Object(servers)) = config(file)?.remove("mcpServers") else {
+            return Ok(());
+        };
+        let mut more = match extra {
+            Some(extra) => match config(extra)?.remove("mcpServers") {
+                Some(Value::Object(more)) => more,
+                _ => Map::new(),
+            },
+            None => Map::new(),
+        };
+        for (name, server) in servers {
+            let mut server = match server {
+                Value::Object(server) => server,
+                _ => Map::new(),
+            };
+            if let Some(Value::Object(fields)) = more.remove(&name) {
+                server.extend(fields);
+            }
+            if server.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let found = self.found.servers.entry(name.clone()).or_default();
+            found.sources.insert(format!("{file}:mcpServers.{name}"));
+            found.eager.extend(eager(&server));
+        }
+        Ok(())
+    }
+
+    /// Record an enabled plugin's servers, skills, rule files and agents; its rule files go
+    /// into `scope`. A plugin is on unless `config.json` turns it off or, with no entry there,
+    /// its manifest ships it `disabled`.
+    fn plugin(&mut self, dir: &str, scope: &mut Vec<String>) -> Result<(), ScanError> {
+        let real = crate::discovery::realpath(dir).unwrap_or_else(|_| dir.into());
+        if let Some(rules) = self.plugins.get(&real) {
+            scope.extend(rules.iter().cloned());
+            return Ok(());
+        }
+        let Some(file) = plugin_manifest(dir)? else {
+            return Ok(());
+        };
+        let manifest = config(&file)?;
+        let chosen = self
+            .choices
+            .get(base(dir))
+            .and_then(|c| c.get("enabled"))
+            .and_then(Value::as_bool);
+        let on = match chosen {
+            Some(on) => on,
+            None => manifest.get("disabled").and_then(Value::as_bool) != Some(true),
+        };
+        let mut rules = vec![];
+        if on {
+            let spec = manifest
+                .get("$schema")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.starts_with(AGENT_PLUGINS));
+            match spec {
+                true => self.servers(
+                    &join(&[dir, "mcp.json"]),
+                    Some(&join(&[dir, NAMESPACE, "mcp_config.json"])),
+                )?,
+                false => self.servers(&join(&[dir, "mcp_config.json"]), None)?,
+            }
+            let place = Place {
+                base: dir,
+                fallback: None,
+                bound: None,
+                user_home: self.user_home,
+            };
+            self.root(dir, &place, Some(&file), &mut rules)?;
+        }
+        self.plugins.insert(real, rules.clone());
+        scope.extend(rules);
+        Ok(())
+    }
+
+    /// Record what `GEMINI_HOME` offers every conversation, and the root's built-in skills and
+    /// plugins.
+    fn global(&mut self, home: &str, root: &str) -> Result<(), ScanError> {
+        let config_dir = join(&[home, "config"]);
+        self.servers(&join(&[&config_dir, "mcp_config.json"]), None)?;
+        let mut scope = vec![];
+        for dir in [home, &config_dir] {
+            for name in RULES {
+                let file = join(&[dir, name]);
+                if is_file(&file)? {
+                    let item = Item::Rule {
+                        file,
+                        trigger: Trigger::AlwaysOn,
+                    };
+                    self.add(item, None, &mut scope)?;
+                }
+            }
+        }
+        let place = Place {
+            base: &config_dir,
+            fallback: None,
+            bound: None,
+            user_home: self.user_home,
+        };
+        self.root(&config_dir, &place, None, &mut scope)?;
+        let builtin = join(&[root, "builtin"]);
+        for kind in [Kind::Skill, Kind::Plugin] {
+            for item in items(
+                kind,
+                &join(&[&builtin, kind.folder()]),
+                &Entry::default(),
+                &place,
+            )? {
+                self.add(item, None, &mut scope)?;
+            }
+        }
+        for item in items(
+            Kind::Skill,
+            &join(&[home, CLI, "skills"]),
+            &Entry::default(),
+            &place,
+        )? {
+            self.add(item, None, &mut scope)?;
+        }
+        self.found.global.extend(scope);
+        Ok(())
+    }
+
+    /// Record what a workspace offers its conversations: the rule files and customization
+    /// roots in each directory from it up to its repository's root. A manifest there loads
+    /// nothing from outside that root.
+    fn workspace(&mut self, cwd: &str) -> Result<(), ScanError> {
+        let dirs = crate::discovery::project_directories(cwd, &[".git".into()])?;
+        let top = dirs.last().map_or(cwd, String::as_str);
+        let bound = crate::discovery::realpath(top).ok();
+        let mut scope = vec![];
+        for dir in &dirs {
+            for name in RULES {
+                let file = join(&[dir, name]);
+                if is_file(&file)? {
+                    let item = Item::Rule {
+                        file,
+                        trigger: Trigger::AlwaysOn,
+                    };
+                    self.add(item, None, &mut scope)?;
+                }
+            }
+            // With no bound to check against, a workspace's manifests load nothing.
+            let Some(bound) = bound.as_deref() else {
+                continue;
+            };
+            let place = Place {
+                base: dir,
+                fallback: Some(top),
+                bound: Some(bound),
+                user_home: self.user_home,
+            };
+            for dot in DOT_DIRS {
+                let custom = join(&[dir, dot]);
+                if crate::discovery::existing_directory(&custom)? {
+                    self.root(&custom, &place, None, &mut scope)?;
+                }
+            }
+        }
+        self.found.workspaces.insert(cwd.into(), scope);
+        Ok(())
+    }
 }
 
-/// Add the servers an `mcp_config.json` declares, each with the setting that declares it.
-fn servers_in(file: &str, into: &mut IndexMap<String, IndexSet<String>>) -> Result<(), ScanError> {
-    if let Some(Value::Object(servers)) = config(file)?.remove("mcpServers") {
-        for name in servers.keys() {
-            into.entry(name.clone())
-                .or_default()
-                .insert(format!("{file}:mcpServers.{name}"));
-        }
-    }
-    Ok(())
-}
-
-/// Add the skills a skills directory holds: each subdirectory with a `SKILL.md`, by name.
-fn skills_in(dir: &str, into: &mut IndexMap<String, IndexSet<String>>) -> Result<(), ScanError> {
-    for name in entries(dir, true)? {
-        let file = join(&[dir, &name, "SKILL.md"]);
-        if is_file(&file)? {
-            into.entry(name).or_default().insert(file);
-        }
-    }
-    Ok(())
+/// A server's tools that its `tools.<tool>.eager` sends in every prompt, among its
+/// `enabledTools` when it lists them.
+fn eager(server: &Map<String, Value>) -> Vec<String> {
+    let enabled: Option<Vec<&str>> = server
+        .get("enabledTools")
+        .and_then(Value::as_array)
+        .map(|tools| tools.iter().filter_map(Value::as_str).collect());
+    let Some(Value::Object(tools)) = server.get("tools") else {
+        return vec![];
+    };
+    tools
+        .iter()
+        .filter(|(_, config)| config.get("eager").and_then(Value::as_bool) == Some(true))
+        .map(|(tool, _)| tool)
+        .filter(|tool| enabled.as_ref().is_none_or(|e| e.contains(&tool.as_str())))
+        .cloned()
+        .collect()
 }
 
 /// The skill a `SKILL.md` in a project's `.agents/skills` is, by its directory's name.
 fn project_skill(path: &str) -> Option<&str> {
     let mut parts = path.rsplit(['/', '\\']);
-    let (_, name, skills, agents) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    (skills == "skills" && agents == ".agents" && !name.is_empty()).then_some(name)
+    let (file, name, skills, agents) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (file == "SKILL.md" && skills == "skills" && DOT_DIRS.contains(&agents) && !name.is_empty())
+        .then_some(name)
 }
 
 /// The server whose tool `tool` is: Antigravity names one `mcp_<server>_<tool>`. A name two
 /// servers could own goes to the one that cached such a tool, else to neither.
 fn server_of<'a>(
     tool: &str,
-    servers: &'a IndexMap<String, IndexSet<String>>,
+    servers: &'a IndexMap<String, Server>,
     cached: &HashMap<String, HashSet<String>>,
 ) -> Option<&'a str> {
     let rest = tool.strip_prefix("mcp_")?;
@@ -799,55 +1404,46 @@ fn server_of<'a>(
     }
 }
 
-/// Each MCP server, skill and rule file `at` names offers, with the uses `history` records
-/// from its `since` on.
-///
-/// Servers are those the config's `mcp_config.json` and each enabled plugin's declare, and
-/// those whose tools Antigravity cached under the root's `mcp/`, as the server T3 Code supplies
-/// is. Skills are those in the config's `skills`, the CLI's `skills`, the root's built-in ones,
-/// each enabled plugin's, and each conversation's workspace's `.agents/skills`. Rule files are
-/// `GEMINI.md` and `AGENTS.md` in `GEMINI_HOME`, each enabled plugin's `rules`, and each
-/// directory from a conversation's workspace up to its repository's root.
-pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feature>, ScanError> {
-    let Inventory {
-        root,
-        homes,
-        profiles,
-        since,
-        defaults,
-    } = *at;
-    let windowed = |time: Millis| since.is_none_or(|since| time >= since);
-    let mut plugins: IndexSet<String> = IndexSet::default();
-    for home in homes {
-        plugins.extend(self::plugins(home, root, defaults)?);
+/// Everything `at` offers: what each `GEMINI_HOME` and the root offer every conversation, and
+/// what each conversation's workspace offers its own.
+fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
+    let mut choices = Map::new();
+    if !at.defaults {
+        for home in at.homes {
+            // `config.json` holds credentials too; only `plugins` is kept.
+            if let Some(Value::Object(chosen)) =
+                config(&join(&[home, "config", "config.json"]))?.remove("plugins")
+            {
+                for (name, choice) in chosen {
+                    choices.entry(name).or_insert(choice);
+                }
+            }
+        }
     }
-
-    let mut servers: IndexMap<String, IndexSet<String>> = IndexMap::default();
-    for home in homes {
-        servers_in(&join(&[home, "config", "mcp_config.json"]), &mut servers)?;
+    let mut finder = Finder {
+        user_home: at.user_home,
+        choices,
+        found: Found::default(),
+        real: HashMap::default(),
+        plugins: HashMap::default(),
+    };
+    for home in at.homes {
+        finder.global(home, at.root)?;
     }
-    for plugin in &plugins {
-        servers_in(&join(&[plugin, "mcp_config.json"]), &mut servers)?;
-    }
-    let cache = join(&[root, "mcp"]);
-    let mut cached: HashMap<String, HashSet<String>> = HashMap::default();
-    for server in entries(&cache, true)? {
-        let tools = entries(&join(&[&cache, &server]), false)?
-            .into_iter()
-            .filter_map(|file| file.strip_suffix(".json").map(String::from))
-            .collect();
-        cached.insert(server.clone(), tools);
-        servers.entry(server).or_default();
-    }
-
-    let mut skills: IndexMap<String, IndexSet<String>> = IndexMap::default();
-    for home in homes {
-        skills_in(&join(&[home, "config", "skills"]), &mut skills)?;
-        skills_in(&join(&[home, CLI, "skills"]), &mut skills)?;
-    }
-    skills_in(&join(&[root, "builtin", "skills"]), &mut skills)?;
-    for plugin in &plugins {
-        skills_in(&join(&[plugin, "skills"]), &mut skills)?;
+    // The user's cross-tool skills, unless one in `GEMINI_HOME` has the name.
+    let shared = join(&[at.user_home, ".agents", "skills"]);
+    let place = Place {
+        base: at.user_home,
+        fallback: None,
+        bound: None,
+        user_home: at.user_home,
+    };
+    for item in items(Kind::Skill, &shared, &Entry::default(), &place)? {
+        if let Item::Skill { name, .. } = &item
+            && !finder.found.skills.contains_key(name)
+        {
+            finder.add(item, None, &mut vec![])?;
+        }
     }
     let mut workspaces: IndexSet<&str> = IndexSet::default();
     for (session, _) in &history.sessions {
@@ -855,8 +1451,34 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
             && workspaces.insert(cwd)
             && crate::discovery::existing_directory(cwd)?
         {
-            skills_in(&join(&[cwd, ".agents", "skills"]), &mut skills)?;
+            finder.workspace(cwd)?;
         }
+    }
+    Ok(finder.found)
+}
+
+/// Each MCP server, skill and rule file `at` names offers, with the uses `history` records
+/// from its `since` on.
+///
+/// Servers are those the config's `mcp_config.json` and each enabled plugin's declare, and
+/// those whose tools Antigravity cached under the root's `mcp/`, as the server T3 Code
+/// supplies is. Skills, rule files and plugins are those in `GEMINI_HOME` and its `config`,
+/// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
+/// root and manifest in each directory from a conversation's workspace up to its repository's
+/// root, with the rule files `GEMINI.md` and `AGENTS.md` there.
+pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feature>, ScanError> {
+    let windowed = |time: Millis| at.since.is_none_or(|since| time >= since);
+    let mut found = find(at, history)?;
+    // Servers whose tools Antigravity cached, as the one T3 Code supplies is known.
+    let cache = join(&[at.root, "mcp"]);
+    let mut cached: HashMap<String, HashSet<String>> = HashMap::default();
+    for server in entries(&cache, true)? {
+        let tools = entries(&join(&[&cache, &server]), false)?
+            .into_iter()
+            .filter_map(|file| file.strip_suffix(".json").map(String::from))
+            .collect();
+        found.servers.entry(server.clone()).or_default();
+        cached.insert(server, tools);
     }
 
     // Each feature's uses and when it was last used, by kind and name.
@@ -866,94 +1488,79 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         entry.0 += 1;
         entry.1 = entry.1.max(time);
     };
-    // Each skill's file by its path as found and as resolved, since a transcript may name it
-    // through a symlink or its target.
-    let mut files: HashMap<String, &str> = HashMap::default();
-    for (name, found) in &skills {
-        for file in found {
-            files.insert(file.clone(), name);
-            if let Ok(real) = crate::discovery::realpath(file) {
-                files.insert(real, name);
-            }
+    // Each skill's and rule file's key by its path as found and as resolved, since a
+    // transcript may name it through a symlink or its target.
+    let mut files: HashMap<String, (ContextKind, String)> = HashMap::default();
+    let mut index = |file: &str, kind, name: &str| {
+        files.insert(file.into(), (kind, name.into()));
+        if let Ok(real) = crate::discovery::realpath(file) {
+            files.insert(real, (kind, name.into()));
+        }
+    };
+    for (name, skill) in &found.skills {
+        for file in &skill.files {
+            index(file, ContextKind::Skill, name);
+        }
+    }
+    for (file, rule) in &found.rules {
+        // Only a rule the model reads on its own judgment counts its reads as uses.
+        if rule.trigger == Trigger::ModelDecision {
+            index(file, ContextKind::Instructions, file);
         }
     }
     // A project skill read from a workspace that no longer exists is still its skill.
     let mut read: Vec<(String, String)> = vec![];
     for call in history.calls.iter().filter(|c| windowed(c.time)) {
-        if let Some(server) = server_of(&call.tool, &servers, &cached) {
+        if let Some(server) = server_of(&call.tool, &found.servers, &cached) {
             credit(ContextKind::McpServer, server, call.time);
         }
-        let Some(path) = call.skill.as_deref() else {
+        let Some(path) = call.read.as_deref() else {
             continue;
         };
-        let known = files.get(path).copied().or_else(|| {
+        let known = files.get(path).cloned().or_else(|| {
             let real = crate::discovery::realpath(path).ok()?;
-            files.get(&real).copied()
+            files.get(&real).cloned()
         });
-        let name = match known {
-            Some(name) => name,
-            None => match project_skill(path) {
-                Some(name) => {
+        match known {
+            Some((kind, name)) => credit(kind, &name, call.time),
+            None => {
+                if let Some(name) = project_skill(path) {
                     read.push((name.into(), path.into()));
-                    name
+                    credit(ContextKind::Skill, name, call.time);
                 }
-                None => continue,
-            },
-        };
-        credit(ContextKind::Skill, name, call.time);
+            }
+        }
     }
     for (name, path) in read {
-        skills.entry(name).or_default().insert(path);
+        let skill = found.skills.entry(name).or_default();
+        skill.sources.insert(path.clone());
+        skill.files.insert(path);
     }
 
-    // The window's conversations, and the rule files each loads.
+    // The window's conversations, and those each always-on rule file applies to.
     let active: IndexSet<&str> = history
         .requests
         .iter()
         .filter(|r| windowed(r.time))
         .map(|r| &*r.session)
         .collect();
-    let mut rules: IndexMap<String, IndexSet<&str>> = IndexMap::default();
-    let mut global = vec![];
-    for dir in homes
-        .iter()
-        .cloned()
-        .chain(plugins.iter().map(|p| join(&[p, "rules"])))
-    {
-        for name in RULES {
-            let file = join(&[&dir, name]);
-            if is_file(&file)? {
-                global.push(file);
-            }
-        }
-    }
-    for file in global {
-        rules
+    let mut applies: HashMap<&str, IndexSet<&str>> = HashMap::default();
+    for file in &found.global {
+        applies
             .entry(file)
             .or_default()
             .extend(active.iter().copied());
     }
-    let mut loaded: HashMap<&str, Vec<String>> = HashMap::default();
     for (session, _) in &history.sessions {
-        let Some(cwd) = session.cwd.as_deref() else {
+        let Some(rules) = session
+            .cwd
+            .as_deref()
+            .and_then(|cwd| found.workspaces.get(cwd))
+        else {
             continue;
         };
-        if !loaded.contains_key(cwd) {
-            let mut found = vec![];
-            if crate::discovery::existing_directory(cwd)? {
-                for dir in crate::discovery::project_directories(cwd, &[".git".into()])? {
-                    for name in RULES {
-                        let file = join(&[&dir, name]);
-                        if is_file(&file)? {
-                            found.push(file);
-                        }
-                    }
-                }
-            }
-            loaded.insert(cwd, found);
-        }
-        for file in &loaded[cwd] {
-            let sessions = rules.entry(file.clone()).or_default();
+        for file in rules {
+            let sessions = applies.entry(file).or_default();
             if active.contains(&*session.key) {
                 sessions.insert(&*session.key);
             }
@@ -965,31 +1572,37 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         Feature {
             kind,
             name,
-            profiles: profiles.to_vec(),
+            profiles: at.profiles.to_vec(),
             sources: sources.into_iter().collect(),
             uses,
             last_used: (uses > 0).then_some(last),
+            trigger: None,
+            eager: vec![],
         }
     };
-    let mut found: Vec<Feature> = servers
-        .into_iter()
-        .map(|(name, sources)| feature(ContextKind::McpServer, name, sources))
-        .collect();
-    found.extend(
-        skills
-            .into_iter()
-            .map(|(name, sources)| feature(ContextKind::Skill, name, sources)),
-    );
-    found.extend(rules.into_iter().map(|(file, sessions)| Feature {
-        kind: ContextKind::Instructions,
-        name: file,
-        profiles: profiles.to_vec(),
-        sources: vec![],
-        uses: sessions.len() as u64,
-        // Only the file as it is now is known, not when it was added.
-        last_used: None,
-    }));
-    Ok(found)
+    let mut features: Vec<Feature> = vec![];
+    for (name, server) in found.servers {
+        features.push(Feature {
+            eager: server.eager.into_iter().collect(),
+            ..feature(ContextKind::McpServer, name, server.sources)
+        });
+    }
+    for (name, skill) in found.skills {
+        features.push(feature(ContextKind::Skill, name, skill.sources));
+    }
+    for (file, rule) in found.rules {
+        let mut line = feature(ContextKind::Instructions, file, rule.sources);
+        line.trigger = Some(rule.trigger);
+        // Only the file as it is now is known, not when it was added. A `glob` or `manual`
+        // rule's loads are recorded nowhere, so it has no uses to count.
+        if rule.trigger == Trigger::AlwaysOn {
+            line.uses = applies
+                .get(line.name.as_str())
+                .map_or(0, |s| s.len() as u64);
+        }
+        features.push(line);
+    }
+    Ok(features)
 }
 
 #[cfg(test)]
@@ -1311,6 +1924,7 @@ mod tests {
     fn features_count_their_recorded_uses_in_the_window() {
         let w = crate::test_support::Workspace::new();
         let (root, home, sub) = customized(&w);
+        let user_home = w.home.to_string_lossy().into_owned();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
         let history = read(&root, &files, &ids).unwrap();
@@ -1319,6 +1933,7 @@ mod tests {
             let at = Inventory {
                 root: &root,
                 homes: std::slice::from_ref(&home),
+                user_home: &user_home,
                 profiles: &ids,
                 since,
                 defaults,
@@ -1391,6 +2006,229 @@ mod tests {
         assert_eq!(scan.exposure.antigravity.len(), all.len());
     }
 
+    /// Every rule, skill, plugin, server and agent source Antigravity loads is found, each
+    /// naming what adds it; a workspace manifest loads nothing from outside its repository, and
+    /// a rule counts uses only as its trigger lets a transcript record them.
+    #[test]
+    fn every_source_antigravity_loads_is_found_with_what_adds_it() {
+        use serde_json::json;
+        let w = crate::test_support::Workspace::new();
+        let (root, home, sub) = customized(&w);
+        let user_home = w.home.to_string_lossy().into_owned();
+        let repo = crate::discovery::dirname(&sub).to_string();
+        let config = join(&[&home, "config"]);
+        let write = |parts: &[&str], text: &str| {
+            let file = join(parts);
+            std::fs::create_dir_all(crate::discovery::dirname(&file)).unwrap();
+            std::fs::write(&file, text).unwrap();
+        };
+        let skill = |dir: &[&str]| write(&[&join(dir), "SKILL.md"], "SYNTHETIC_PRIVATE");
+        // `off` is turned off; of `docs`'s eager tools, only `search` is enabled.
+        let servers = json!({"mcpServers": {
+            "docs": {"command": "x", "enabledTools": ["search", "list"], "tools": {
+                "search": {"eager": true}, "fetch": {"eager": true}, "list": {"eager": false}}},
+            "off": {"command": "x", "disabled": true},
+        }});
+        // Comments and trailing commas parse, as Antigravity's own parser takes them.
+        write(
+            &[&config, "mcp_config.json"],
+            &format!(
+                "// servers\n{},}}",
+                servers.to_string().strip_suffix('}').unwrap()
+            ),
+        );
+        let front = |trigger: &str| format!("---\ntrigger: {trigger}\n---\nSYNTHETIC_PRIVATE\n");
+        write(&[&config, "rules", "always.md"], &front("always_on"));
+        write(&[&config, "rules", "chosen.md"], &front("model_decision"));
+        write(&[&config, "rules", "rust.md"], &front("\"glob\""));
+        // A rule file with no valid trigger never loads.
+        write(&[&config, "rules", "never.md"], "SYNTHETIC_PRIVATE\n");
+        write(&[&config, "rules", "bogus.md"], &front("sometimes"));
+        write(&[&user_home, "team", "rules", "team.md"], &front("manual"));
+        write(
+            &[&config, "rules.json"],
+            &json!({"entries": [{"path": "~/team/rules"}]}).to_string(),
+        );
+        // A skills manifest inherits another's entries, less what it excludes.
+        skill(&[&user_home, "team", "skills", "keep"]);
+        skill(&[&user_home, "team", "skills", "skip"]);
+        write(
+            &[&user_home, "team", "skills.json"],
+            &json!({"entries": [{"path": "~/team/skills"}]}).to_string(),
+        );
+        write(
+            &[&config, "skills.json"],
+            &json!({"inherits": [{"path": "~/team/skills.json", "exclude": ["skip"]}]}).to_string(),
+        );
+        // `notes` is in the config's skills, so the cross-tool one is not loaded.
+        skill(&[&user_home, ".agents", "skills", "notes"]);
+        skill(&[&user_home, ".agents", "skills", "shared"]);
+        write(
+            &[&config, "agents", "reviewer.md"],
+            "---\nname: reviewer\ndescription: d\n---\nSYNTHETIC_PRIVATE\n",
+        );
+        write(
+            &[&config, "agents", "nameless.md"],
+            "---\ndescription: d\n---\n",
+        );
+        write(&[&sub, ".agents", "rules", "local.md"], &front("always_on"));
+        // A workspace manifest's entry is scanned one level deep, `include_only` reaches a
+        // nested skill, and an entry outside the repository is skipped.
+        skill(&[&repo, "tools", "skills", "top"]);
+        skill(&[&repo, "tools", "skills", "lib", "deep"]);
+        skill(&[&user_home, "outside", "evil"]);
+        let entries = json!({"entries": [
+            {"path": "tools/skills", "exclude": ["top"]},
+            {"path": "tools/skills", "include_only": ["lib/deep"]},
+            {"path": "../outside"},
+            {"path": join(&[&user_home, "outside"])},
+        ]});
+        write(&[&repo, ".agents", "skills.json"], &entries.to_string());
+        // A workspace plugin in the Agent Plugins format keeps its servers in `mcp.json`, with
+        // Antigravity's own fields in its namespace.
+        let plugin = join(&[&repo, "plugins", "kit2"]);
+        let schema = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+        write(
+            &[&plugin, "plugin.json"],
+            &json!({"$schema": schema, "name": "kit2"}).to_string(),
+        );
+        write(
+            &[&plugin, "mcp.json"],
+            &json!({"mcpServers": {"spec-server": {"type": "stdio", "command": "x"}}}).to_string(),
+        );
+        write(
+            &[&plugin, "mcp_config.json"],
+            &json!({"mcpServers": {"unread": {"command": "x"}}}).to_string(),
+        );
+        write(
+            &[&plugin, NAMESPACE, "mcp_config.json"],
+            &json!({"mcpServers": {"spec-server": {"tools": {"go": {"eager": true}}}}}).to_string(),
+        );
+        write(&[&plugin, "rules", "AGENTS.md"], "SYNTHETIC_PRIVATE");
+        skill(&[&plugin, "more", "extra"]);
+        write(
+            &[&plugin, "skills.json"],
+            &json!({"entries": [{"path": "more"}]}).to_string(),
+        );
+        write(
+            &[&repo, ".agents", "plugins.json"],
+            &json!({"entries": [{"path": "plugins/kit2"}]}).to_string(),
+        );
+        let chosen = join(&[&config, "rules", "chosen.md"]);
+        let step = json!({"type": "PLANNER_RESPONSE", "created_at": "2026-01-04T00:00:00Z",
+            "model": "gemini-4-neon-high", "input_tokens": 10, "cache_read_tokens": 0,
+            "output_tokens": 1, "tool_calls": [
+                {"name": "read_file", "args": {"Path": json!(chosen).to_string()}}]});
+        let transcript = join(&[
+            &root,
+            "brain",
+            "tools-id",
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        ]);
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        std::fs::write(&transcript, format!("{text}{step}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            // The config's `AGENTS.md` is the home's `GEMINI.md`, so it is one rule.
+            std::os::unix::fs::symlink(join(&[&home, "GEMINI.md"]), join(&[&config, "AGENTS.md"]))
+                .unwrap();
+            // A symlink inside the repository that leads out of it is skipped too.
+            std::os::unix::fs::symlink(
+                join(&[&user_home, "outside"]),
+                join(&[&repo, "tools", "linked"]),
+            )
+            .unwrap();
+            let linked = json!({"entries": [{"path": "tools/linked"}]});
+            write(&[&repo, ".agent", "skills.json"], &linked.to_string());
+        }
+
+        let ids = vec!["p".to_string()];
+        let history = read(&root, &transcripts(&root).unwrap(), &ids).unwrap();
+        assert!(!format!("{history:?}").contains("SYNTHETIC"));
+        let at = Inventory {
+            root: &root,
+            homes: std::slice::from_ref(&home),
+            user_home: &user_home,
+            profiles: &ids,
+            since: None,
+            defaults: false,
+        };
+        let all: IndexMap<(ContextKind, String), Feature> = features(&at, &history)
+            .unwrap()
+            .into_iter()
+            .map(|f| ((f.kind, f.name.clone()), f))
+            .collect();
+        assert!(!format!("{all:?}").contains("SYNTHETIC"));
+        let get = |kind, name: &str| all.get(&(kind, name.to_string()));
+        let server = |name| get(ContextKind::McpServer, name);
+        let docs = server("docs").unwrap();
+        assert_eq!(docs.eager, ["search"]);
+        assert!(server("off").is_none());
+        let spec = server("spec-server").unwrap();
+        assert_eq!(
+            spec.sources,
+            [format!(
+                "{}:mcpServers.spec-server",
+                join(&[&plugin, "mcp.json"])
+            )]
+        );
+        assert_eq!(spec.eager, ["go"]);
+        assert!(server("unread").is_none());
+
+        let skill = |name| get(ContextKind::Skill, name).map(|f| f.sources.clone());
+        assert_eq!(
+            skill("notes").unwrap(),
+            [join(&[&config, "skills", "notes", "SKILL.md"])]
+        );
+        assert_eq!(
+            skill("shared").unwrap(),
+            [join(&[
+                &user_home, ".agents", "skills", "shared", "SKILL.md"
+            ])]
+        );
+        assert_eq!(skill("keep").unwrap(), [join(&[&config, "skills.json"])]);
+        assert_eq!(
+            skill("deep").unwrap(),
+            [join(&[&repo, ".agents", "skills.json"])]
+        );
+        assert_eq!(skill("extra").unwrap(), [join(&[&plugin, "skills.json"])]);
+        for absent in ["skip", "top", "evil"] {
+            assert!(skill(absent).is_none(), "{absent}");
+        }
+
+        let rule = |file: &str| get(ContextKind::Instructions, file);
+        let rules = |dir: &str, name: &str| rule(&join(&[&config, dir, name]));
+        // The window holds three conversations, one in the workspace.
+        let always = rules("rules", "always.md").unwrap();
+        assert_eq!((always.trigger, always.uses), (Some(Trigger::AlwaysOn), 3));
+        let read = rules("rules", "chosen.md").unwrap();
+        assert_eq!((read.trigger, read.uses), (Some(Trigger::ModelDecision), 1));
+        assert_eq!(read.last_used, parse_instant("2026-01-04T00:00:00Z"));
+        let glob = rules("rules", "rust.md").unwrap();
+        assert_eq!((glob.trigger, glob.uses), (Some(Trigger::Glob), 0));
+        assert!(rules("rules", "never.md").is_none());
+        assert!(rules("rules", "bogus.md").is_none());
+        let team = rule(&join(&[&user_home, "team", "rules", "team.md"])).unwrap();
+        assert_eq!(team.trigger, Some(Trigger::Manual));
+        assert_eq!(team.sources, [join(&[&config, "rules.json"])]);
+        let local = rule(&join(&[&sub, ".agents", "rules", "local.md"])).unwrap();
+        assert_eq!((local.uses, local.sources.len()), (1, 0));
+        let bundled = rule(&join(&[&plugin, "rules", "AGENTS.md"])).unwrap();
+        assert_eq!(bundled.uses, 1);
+        assert_eq!(bundled.sources, [join(&[&plugin, "plugin.json"])]);
+        if cfg!(unix) {
+            assert!(rules("", "AGENTS.md").is_none());
+            assert_eq!(rule(&join(&[&home, "GEMINI.md"])).unwrap().uses, 3);
+        }
+
+        // Custom agents are found for the model settings to name; one with no name never loads.
+        let found = find(&at, &history).unwrap();
+        let agents: Vec<&str> = found.agents.keys().map(String::as_str).collect();
+        assert_eq!(agents, ["reviewer"]);
+    }
+
     /// A root selected through a symlink reads the settings of the home it was selected in,
     /// and a skill read by its resolved path is still the skill its home lists.
     #[cfg(unix)]
@@ -1448,9 +2286,11 @@ mod tests {
         let file = join(&[&home, "config", "mcp_config.json"]);
         std::fs::write(&file, "\n").unwrap();
         let history = History::default();
+        let user_home = w.home.to_string_lossy().into_owned();
         let at = Inventory {
             root: &root,
             homes: std::slice::from_ref(&home),
+            user_home: &user_home,
             profiles: &[],
             since: None,
             defaults: false,

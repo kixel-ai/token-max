@@ -5780,18 +5780,31 @@ const UNMEASURED: &str = "unmeasured";
 /// An Antigravity MCP server, skill or rule file's line: its recorded uses beside a cost no
 /// transcript measures, so it has no verdict and offers no change.
 fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
-    let (name, what) = match f.kind {
-        ContextKind::McpServer => (
+    use crate::antigravity::Trigger;
+    let (name, what) = match (f.kind, f.trigger) {
+        (ContextKind::McpServer, _) => (
             format!("MCP server {}", f.name),
-            "An MCP server whose tools Antigravity lists for the model in each request.",
+            "An MCP server whose tools Antigravity loads for the model when it uses them, or in every prompt for an eager tool.",
         ),
-        ContextKind::Skill => (
+        (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
             "A skill Antigravity lists for the model, which reads its SKILL.md to use it.",
         ),
+        (_, Some(Trigger::ModelDecision)) => (
+            out.home(&f.name),
+            "Rules the model reads from this file when it judges them relevant (trigger: model_decision).",
+        ),
+        (_, Some(Trigger::Glob)) => (
+            out.home(&f.name),
+            "Rules Antigravity loads from this file when a conversation touches a file its globs match (trigger: glob).",
+        ),
+        (_, Some(Trigger::Manual)) => (
+            out.home(&f.name),
+            "Rules Antigravity loads from this file when the user mentions it (trigger: manual).",
+        ),
         _ => (
             out.home(&f.name),
-            "Rules Antigravity loads from this file into each conversation under its directory.",
+            "Rules Antigravity loads from this file into every turn of each conversation it applies to.",
         ),
     };
     let mut row = Row::new(Mark::Info, name, what.into());
@@ -5802,21 +5815,35 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         1 => "once".to_string(),
         n => plural(n, "time"),
     };
+    let listed = |sources: &[String]| {
+        sources
+            .iter()
+            .map(|s| out.home(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let (used, setting) = match f.kind {
-        ContextKind::McpServer => (
-            match f.uses {
-                0 => "Its tools were never called".into(),
+        ContextKind::McpServer => {
+            let called = match f.uses {
+                0 => "Its tools were never called".to_string(),
                 _ => format!("Its tools were called {times}{last}"),
-            },
-            match f.sources.as_slice() {
+            };
+            let used = match f.eager.as_slice() {
+                [] => called,
+                [one] => {
+                    format!("{called}. Its tool {one} loads in every prompt rather than on use")
+                }
+                eager => format!(
+                    "{called}. Its tools {} load in every prompt rather than on use",
+                    eager.join(", ")
+                ),
+            };
+            let setting = match f.sources.as_slice() {
                 [] => "the client that started Antigravity, such as T3 Code".into(),
-                sources => sources
-                    .iter()
-                    .map(|s| out.home(s))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            },
-        ),
+                sources => listed(sources),
+            };
+            (used, setting)
+        }
         ContextKind::Skill => (
             match f.uses {
                 0 => "Its SKILL.md was never read".into(),
@@ -5830,13 +5857,24 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
                 }
             },
         ),
-        _ => (
-            format!(
-                "It applies to the workspaces of {} in the window",
-                plural(f.uses, "conversation")
-            ),
-            "the file itself".into(),
-        ),
+        _ => {
+            let used = match (f.trigger, f.uses) {
+                (Some(Trigger::ModelDecision), 0) => "It was never read".into(),
+                (Some(Trigger::ModelDecision), _) => format!("It was read {times}{last}"),
+                (Some(Trigger::Glob | Trigger::Manual), _) => {
+                    "No transcript records when it loads, so its uses are unrecorded".into()
+                }
+                _ => format!(
+                    "It applies to the workspaces of {} in the window",
+                    plural(f.uses, "conversation")
+                ),
+            };
+            let setting = match f.sources.as_slice() {
+                [] => "the file itself".into(),
+                sources => listed(sources),
+            };
+            (used, setting)
+        }
     };
     row.value = match f.kind {
         ContextKind::Instructions => String::new(),
@@ -10216,26 +10254,35 @@ pub(crate) mod tests {
     /// its cost is unmeasured and offering nothing, and so does the line its kind shares.
     #[test]
     fn antigravity_features_show_their_uses_beside_an_unmeasured_cost() {
+        use crate::antigravity::{Feature, Trigger};
         let mut report = synthetic();
         report.context.clear();
-        let feature =
-            |kind, name: &str, sources: &[&str], uses, last_used| crate::antigravity::Feature {
-                kind,
-                name: name.into(),
-                profiles: vec!["profile".into()],
-                sources: sources.iter().map(|s| s.to_string()).collect(),
-                uses,
-                last_used,
-            };
+        let feature = |kind, name: &str, sources: &[&str], uses, last_used| Feature {
+            kind,
+            name: name.into(),
+            profiles: vec!["profile".into()],
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            uses,
+            last_used,
+            trigger: None,
+            eager: vec![],
+        };
+        let rule = |name: &str, sources: &[&str], uses, trigger| Feature {
+            trigger: Some(trigger),
+            ..feature(ContextKind::Instructions, name, sources, uses, None)
+        };
         report.scan.exposure.antigravity = vec![
             feature(ContextKind::McpServer, "t3-code", &[], 3, Some(NOV1)),
-            feature(
-                ContextKind::McpServer,
-                "docs",
-                &["/g/config/mcp_config.json:mcpServers.docs"],
-                0,
-                None,
-            ),
+            Feature {
+                eager: vec!["search".into()],
+                ..feature(
+                    ContextKind::McpServer,
+                    "docs",
+                    &["/g/config/mcp_config.json:mcpServers.docs"],
+                    0,
+                    None,
+                )
+            },
             feature(
                 ContextKind::Skill,
                 "review",
@@ -10243,12 +10290,21 @@ pub(crate) mod tests {
                 1,
                 Some(NOV1),
             ),
-            feature(
-                ContextKind::Instructions,
-                "/work/repo/AGENTS.md",
-                &[],
-                2,
-                None,
+            rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn),
+            Feature {
+                last_used: Some(NOV1),
+                ..rule(
+                    "/work/repo/.agents/rules/style.md",
+                    &[],
+                    1,
+                    Trigger::ModelDecision,
+                )
+            },
+            rule(
+                "/work/shared/rust.md",
+                &["/work/repo/.agents/rules.json"],
+                0,
+                Trigger::Glob,
             ),
         ];
         let summary = text(&report, None, false);
@@ -10273,7 +10329,9 @@ pub(crate) mod tests {
         assert_eq!(docs.setting, "/g/config/mcp_config.json:mcpServers.docs");
         assert_eq!(
             docs.evidence,
-            format!("Its tools were never called. {unmeasured}")
+            format!(
+                "Its tools were never called. Its tool search loads in every prompt rather than on use. {unmeasured}"
+            )
         );
         let skill = report_line(&details, "Skill review");
         assert_eq!(
@@ -10281,9 +10339,24 @@ pub(crate) mod tests {
             format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")
         );
         let rules = report_line(&details, "/work/repo/AGENTS.md");
+        assert_eq!(rules.setting, "the file itself");
         assert_eq!(
             rules.evidence,
             format!("It applies to the workspaces of 2 conversations in the window. {unmeasured}")
+        );
+        let chosen = report_line(&details, "/work/repo/.agents/rules/style.md");
+        assert_eq!(
+            chosen.evidence,
+            format!("It was read once, last on 2026-11-01. {unmeasured}")
+        );
+        // A glob rule's loads are recorded nowhere, and a manifest adds this one.
+        let glob = report_line(&details, "/work/shared/rust.md");
+        assert_eq!(glob.setting, "/work/repo/.agents/rules.json");
+        assert_eq!(
+            glob.evidence,
+            format!(
+                "No transcript records when it loads, so its uses are unrecorded. {unmeasured}"
+            )
         );
     }
 

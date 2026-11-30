@@ -522,7 +522,7 @@ not read.
 Every transcript step that records token counts is one request: each
 `PLANNER_RESPONSE`, and each `CHECKPOINT`, which compacts the conversation and
 counts as compaction. Only each step's type, index, time, model and counts,
-its tool calls' names, and the `SKILL.md` a `read_file` call names are read.
+its tool calls' names, and the Markdown file a `read_file` call names are read.
 Its model, such as `gemini-4-neon-high`, is split into the model,
 `gemini-4-neon`, and the effort, `high`, and priced at Google's catalog entry
 (see [Prices](#prices)). A main conversation and each subagent it started are
@@ -532,21 +532,60 @@ token-max reads none that chooses one.
 Each MCP server, skill and rule file Antigravity offers gets a line with the
 uses its transcripts record and says its cost is unmeasured, since no
 transcript records the prompt that carried it; none gets a verdict or a switch.
-Servers are those `config/mcp_config.json` under `GEMINI_HOME` and each enabled
-plugin's `mcp_config.json` declare, and those whose tools Antigravity cached in
-the profile's `mcp/`, as T3 Code's `t3-code` is; a server's uses are its
-`mcp_<server>_<tool>` calls. Skills are those in `config/skills` and
-`antigravity-cli/skills` under `GEMINI_HOME`, the profile's `builtin/skills`,
-each enabled plugin's `skills` and each conversation's workspace's
-`.agents/skills`; a skill's uses are `read_file` calls on its `SKILL.md`. Rule
-files are `GEMINI.md` and `AGENTS.md` in `GEMINI_HOME`, in each enabled
-plugin's `rules`, and in each directory from a conversation's workspace up to
-its repository's root; a rule file's uses are the window's conversations whose
-workspace it applies to now, with no date, since the file's history is not kept. A plugin is enabled unless `plugins.<dir>.enabled` in
-`config/config.json` turns it off or, with no entry there, its `plugin.json`
-ships it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is
-the parent of each path the directory was selected by, before any symlink to it
-is resolved, and a skill read through either spelling of its path counts. The
+Each line names what adds it: the setting that declares a server, a skill's
+`SKILL.md`, or the manifest or plugin that adds a skill or rule file found
+elsewhere.
+
+What `agy` loads as of 1.5.20 is read from these places, where a customization
+root holds `skills/`, `rules/`, `agents/` and `plugins/` folders and the
+`skills.json`, `rules.json`, `agents.json` and `plugins.json` manifests beside
+them:
+
+- `GEMINI_HOME`: `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
+  is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
+  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
+  the user's cross-tool skills, unless `GEMINI_HOME` has a skill of that name.
+- Each directory from a conversation's workspace up to its repository's root:
+  `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
+  `_agents/` and `_agent/`.
+- Each enabled plugin: its servers, and its own `skills/`, `rules/` and `agents/`
+  folders and their manifests. A plugin whose `plugin.json` (or
+  `.antigravity-plugin/plugin.json` or `.gemini-plugin/plugin.json`) declares
+  an Agent Plugins `$schema` declares its servers in `mcp.json`, and Antigravity's
+  own fields for them in `com.google.antigravity/mcp_config.json`; any other
+  declares them in `mcp_config.json`.
+
+A manifest's `entries` each name a directory whose items directly inside it
+load, or one item, or only the nested items its `include_only` names, less
+those its `exclude` names; `inherits` takes another manifest's entries, each
+read once. A path starting `~/` is in the user's home, and a relative one is
+under the manifest's directory, or in a workspace, the directory holding its
+customization root, else the repository's root. A workspace's manifest loads
+nothing that resolves, through `../`, an absolute path or a symlink, outside
+its repository's root, or its workspace outside a repository. Rule files are
+`GEMINI.md`, `AGENTS.md` and each other Markdown file whose frontmatter
+`trigger` is `always_on`, `model_decision`, `glob` or `manual`; a file reached
+through two paths, such as a symlink, is one rule. Custom agents, Markdown
+files whose frontmatter has a `name`, are found for the model settings but get
+no line. An `mcp_config.json` server that is `disabled` gets no line, and a
+server's line names the tools its `tools.<tool>.eager` sends in every prompt
+rather than loading on use, among its `enabledTools` when it lists them.
+
+A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
+Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
+Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
+`always_on` rule file's uses are the window's conversations it applies to now,
+every one for `GEMINI_HOME`'s and a `GEMINI_HOME` plugin's and those in the
+workspace for a workspace's, with no date, since the file's history is not
+kept; a `model_decision` rule file's are `read_file` calls on it; and a `glob`
+or `manual` rule file's are unrecorded, since no transcript records when one
+loads. A plugin is enabled unless `plugins.<dir>.enabled` in
+`config/config.json` turns it off or, with no entry there, its manifest ships
+it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is the
+parent of each path the directory was selected by, before any symlink to it is
+resolved, and a skill or rule file read through either spelling of its path
+counts. Only names, paths, manifest entries and frontmatter `trigger` and
+`name` values are read, never a rule's, skill's or agent's body. The
 `sessions` export reads none of these files. Its cache lifetime and compaction are not
 replayed, so its spend counts in the report's totals but gets no cache TTL,
 compaction, keepalive or effort line. See

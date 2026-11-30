@@ -49,6 +49,5 @@ deploy keeps the zero-network stub hidden in an HTML comment in
 
 ## Required
 
-- [Release 0.1.0](/quest/m1/release-0.1.md) - publishes the binary the page's demo shows and deploys the page
 - [crabx tabs](/quest/m1/crabx.md) - the page's `node` and `crabx` tabs, retiring `run.sh`/`run.ps1`, and the zero-network HTML comment stub
-- [Release 0.1.1](/quest/m1/release-0.1.1.md) - ships the zero-network binary, `crabx`-only flow, and security fixes before promotion
+- [Release 0.1.1](/quest/m1/release-0.1.1.md) - ships the zero-network binary, `crabx`-only flow, and security fixes, and deploys the page whose demo shows that binary

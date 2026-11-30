@@ -24,11 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{Audit, Filter};
 use crate::collections::IndexMap;
-use crate::doctor::{Event, Offers, Style, Written};
+use crate::doctor::{Event, Failed, Offers, Style, Written};
 use crate::model::{Billing, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
-use crate::safe::ScanError;
 use crate::sessions::Session;
 use crate::totals::Totals;
 use crate::vibes::Item;
@@ -177,9 +176,7 @@ pub enum Outcome {
     /// its files.
     Reviewed(Reviewed),
     /// The destination's answer to [`Answer::Write`]: the files it wrote.
-    Wrote {
-        written: Vec<Written>,
-    },
+    Wrote { written: Vec<Written> },
     #[serde(rename_all = "camelCase")]
     Sessions {
         /// The window the destination scanned, which must be the one requested.
@@ -194,7 +191,8 @@ pub enum Outcome {
         /// Its findings, each list ranked and cut to the job's limit, each pointer without a host.
         audit: Box<Audit>,
     },
-    Error(ScanError),
+    /// The job or answer failed; a failed [`Answer::Write`] names what it wrote first.
+    Error(Failed),
 }
 
 /// A destination's review of the walk's answers: each file's text as the accepted changes
@@ -400,6 +398,7 @@ impl<R: Read> Stream<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safe::ScanError;
     use crate::test_support::prices;
 
     fn request() -> Request {
@@ -449,11 +448,30 @@ mod tests {
                 line: 7,
             },
         );
-        write(&mut bytes, &Outcome::Error(error.clone())).unwrap();
+        // A failed write names the file it wrote first and its target.
+        let failed = Failed {
+            error: error.clone(),
+            written: vec![Written {
+                file: "settings.json".into(),
+                resolved: None,
+                backup: None,
+                edits: 2,
+            }],
+            targets: Some(vec![1]),
+        };
+        write(&mut bytes, &Outcome::Error(failed)).unwrap();
         let outcome: Outcome = Stream::new(&bytes[..], Limit::NONE)
             .value(Limit::NONE)
             .unwrap();
-        assert!(matches!(outcome, Outcome::Error(sent) if sent == error));
+        let Outcome::Error(sent) = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(sent.error, error);
+        assert_eq!(sent.targets, Some(vec![1]));
+        assert_eq!(
+            (sent.written[0].file.as_str(), sent.written[0].edits),
+            ("settings.json", 2)
+        );
 
         let Job::Report { format, .. } = request().job else {
             unreachable!()

@@ -888,15 +888,17 @@ unrecorded version" or "a version token-max cannot read".
 
 Every check reads one rule for which version a settings file's next session
 runs. Each install that reads the file is judged by its own latest request,
-from all of the profile's history, not only the `--since` window, and from
-every project, since a project's own setting doesn't change which binary
+from all of the profile's history, not only the `--since` window (Codex's
+earlier records are not attributed to a T3 instance, so Codex reads the window
+alone), and from every project, since a project's own setting doesn't change which binary
 runs. Claude Code's interactive clients (`cli`, `claude-vscode` and
 `ssh-remote`, main agent or subagent) and `claude -p` (`sdk-cli`) are one install, the one an upgrade
 reaches. An Agent SDK app, remote session or MCP client on the same file pins
 its own Claude Code, which `claude update` doesn't reach, so each such client
-counts as an install of its own. A request that recorded no client, as before
-Claude Code recorded one, counts toward the interactive install until a later
-one names its client, but advises no upgrade while it is the latest. OpenCode
+counts as an install of its own. A request that recorded no client takes
+the one client the rest of its session recorded. Otherwise it counts toward the
+interactive install, below any request that names its client, and advises no
+upgrade while it is the latest. OpenCode
 records the version that created a session, so its latest is the session
 created last, not the latest request. The setting applies only when every
 install meets the version it needs. A pinned client that is too old holds the line

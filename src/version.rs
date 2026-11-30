@@ -50,20 +50,41 @@ pub(crate) fn installs<'a>(
         Harness::OpenCode => (sessions.created(&r.session), r.time),
         _ => (None, r.time),
     };
+    let requests: Vec<&Request> = requests
+        .into_iter()
+        .filter(|r| members.iter().any(|p| r.profiles.contains(&p.id)))
+        .collect();
+    // A request that recorded no client, such as one before Claude Code recorded it, takes
+    // the one client the rest of its session recorded; None marks a session with several.
+    let mut labels: std::collections::HashMap<&str, Option<&str>> = Default::default();
+    for r in &requests {
+        if let Some(client) = r.client.as_deref() {
+            labels
+                .entry(&r.session)
+                .and_modify(|l| *l = l.filter(|l| *l == client))
+                .or_insert(Some(client));
+        }
+    }
+    let client = |r: &'a Request| {
+        r.client
+            .as_deref()
+            .or_else(|| labels.get(&*r.session).copied().flatten())
+    };
     // Each member's own install is keyed None, and each pinned client by its name. A request
-    // that recorded no client, as before Claude Code recorded one, may be the install's, so a
-    // later request of the install's own supersedes it; while it is the latest, it is not
-    // taken as one an upgrade reaches.
+    // whose client stays unknown may be the install's, so it joins it, but any request that
+    // names its client outranks it there, and while it is the latest it is not taken as one
+    // an upgrade reaches.
     type Key<'k> = (usize, Option<&'k str>);
+    let rank = |r: &'a Request| (client(r).is_some(), when(r));
     let mut last: Vec<(Key<'a>, &'a Request)> = Vec::new();
-    for r in requests {
+    for &r in &requests {
         for (i, p) in members.iter().enumerate() {
             if !r.profiles.contains(&p.id) {
                 continue;
             }
-            let pinned = r.client.as_deref().filter(|_| !interactive(p, r));
+            let pinned = client(r).filter(|_| !interactive(p, client(r)));
             match last.iter_mut().find(|(k, _)| *k == (i, pinned)) {
-                Some((_, l)) if when(r) >= when(l) => *l = r,
+                Some((_, l)) if rank(r) >= rank(l) => *l = r,
                 Some(_) => {}
                 None => last.push(((i, pinned), r)),
             }
@@ -74,7 +95,7 @@ pub(crate) fn installs<'a>(
     last.into_iter()
         .map(|((i, pinned), r)| Install {
             profile: members[i],
-            interactive: interactive(members[i], r),
+            interactive: interactive(members[i], client(r)),
             own: pinned.is_none(),
             version: r.version.as_deref(),
         })
@@ -82,23 +103,20 @@ pub(crate) fn installs<'a>(
 }
 
 /// Every recorded request, from before the selected window too: the install a profile's
-/// next session runs may last have run before `--since`.
+/// next session runs may last have run before `--since`. Codex's earlier records are left
+/// out, since they are not attributed to the T3 instance that ran them.
 pub(crate) fn history(scan: &Scan) -> impl Iterator<Item = &Request> + Clone {
-    scan.cache_context
-        .requests
-        .iter()
-        .chain(&scan.cache_context.codex)
-        .chain(&scan.requests)
+    scan.cache_context.requests.iter().chain(&scan.requests)
 }
 
-/// Whether an upgrade of `profile`'s own install reaches the client that sent `request`.
-fn interactive(profile: &Profile, request: &Request) -> bool {
+/// Whether an upgrade of `profile`'s own install reaches `client`.
+fn interactive(profile: &Profile, client: Option<&str>) -> bool {
     // T3 runs its own binary under each instance's profile, and Codex profiles count every request.
     // `claude -p` (`sdk-cli`) runs the installed binary too.
     profile.harness != Harness::Claude
         || profile.t3.is_some()
         || matches!(
-            request.client.as_deref(),
+            client,
             Some("cli" | "claude-vscode" | "ssh-remote" | "sdk-cli")
         )
 }
@@ -394,6 +412,46 @@ mod tests {
         assert_eq!(
             held.held.unwrap().why("this"),
             "this needs Claude Code 2.1.242 or later, but its latest session ran 2.1.20"
+        );
+    }
+
+    #[test]
+    fn a_request_with_no_client_takes_its_sessions_or_yields_to_one_that_names_it() {
+        use crate::test_support::{make_profile, make_request};
+        let native = make_profile("native", "/n");
+        let request = |session: &str, time, client: Option<&str>, version: &str| {
+            let mut r = make_request();
+            r.time = time;
+            r.session = session.into();
+            r.profiles = vec!["native".into()].into();
+            r.client = client.map(Into::into);
+            r.version = Some(version.into());
+            r
+        };
+        let listed = |requests: &[crate::model::Request]| {
+            listed(&super::installs(&[&native], requests, &Default::default()))
+                .into_iter()
+                .map(|(_, own, interactive, v)| (own, interactive, v.map(String::from)))
+                .collect::<Vec<_>>()
+        };
+        let v = |version: &str| Some(version.to_string());
+        // An SDK session's older unlabeled request is the SDK app's, not the install's.
+        assert_eq!(
+            listed(&[
+                request("app", 10, None, "2.1.308"),
+                request("app", 20, Some("sdk-ts"), "2.1.316"),
+            ]),
+            [(false, false, v("2.1.316"))]
+        );
+        // A later unlabeled request, such as a subagent transcript's in a session of several
+        // clients, does not displace the install's own.
+        assert_eq!(
+            listed(&[
+                request("repl", 10, Some("cli"), "2.1.316"),
+                request("repl", 15, Some("sdk-ts"), "2.1.316"),
+                request("repl", 20, None, "2.1.300"),
+            ]),
+            [(true, true, v("2.1.316")), (false, false, v("2.1.316"))]
         );
     }
 

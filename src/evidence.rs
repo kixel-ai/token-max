@@ -1,11 +1,11 @@
 //! The scan cache: what reading each transcript derived, kept so a later scan applies it
 //! again instead of reading a transcript that has not changed.
 //!
-//! An entry holds one transcript's effects (see `reader.rs`), never a record's text, under a
-//! key naming everything reading it depended on: the transcript's identity, length and
-//! modification time, the subagent metadata beside it, its profiles and their roots, the
-//! window and this build's analyzer. Removing the directory is always safe; the next scan
-//! reads every transcript again.
+//! An entry holds one transcript's effects (see `reader.rs`), compressed, never a record's
+//! text, under a key naming everything reading it depended on: the transcript's identity,
+//! length and modification time, the subagent metadata beside it, its profiles and their
+//! roots, the window and this build's analyzer. Removing the directory is always safe; the
+//! next scan reads every transcript again.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -258,7 +258,11 @@ where
 }
 
 /// The first bytes of every entry, naming its format.
-const MAGIC: &[u8] = b"token-max scan cache 1\n";
+const MAGIC: &[u8] = b"token-max scan cache 2\n";
+
+/// The zstd level entries are compressed at: an entry repeats many identifiers, so even the
+/// fastest level keeps a fifth of its bytes, and populating the cache stays cheap.
+const LEVEL: i32 = 1;
 
 /// How long before the scan a transcript must have last changed to be kept, so a write later
 /// in the same tick of a coarse clock can't leave an entry looking current.
@@ -408,7 +412,7 @@ pub(crate) struct Entry {
 impl Entry {
     /// Its effects, in record order; None when any fails to read.
     pub(crate) fn effects<T: DeserializeOwned>(&self) -> Option<Vec<T>> {
-        let mut decoder = Decoder::new(&self.bytes[self.effects..self.bytes.len() - 8]);
+        let mut decoder = Decoder::new(&self.bytes[self.effects..]);
         let mut effects = vec![];
         while !decoder.is_empty() {
             effects.push(decoder.next().ok()?);
@@ -442,14 +446,14 @@ impl Cache {
         if checksum(body) != u64::from_le_bytes(*sum) {
             return None;
         }
-        let body = body.strip_prefix(MAGIC)?;
-        let (stored, rest) = postcard::take_from_bytes::<Key>(body).ok()?;
+        let bytes = zstd::decode_all(body.strip_prefix(MAGIC)?).ok()?;
+        let (stored, rest) = postcard::take_from_bytes::<Key>(&bytes).ok()?;
         if stored != *key {
             return None;
         }
         let (counts, rest) = postcard::take_from_bytes::<Counts>(rest).ok()?;
         let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
-        let effects = bytes.len() - 8 - rest.len();
+        let effects = bytes.len() - rest.len();
         Some(Entry {
             counts,
             lookups,
@@ -469,15 +473,18 @@ impl Cache {
     ) {
         let name = key.name();
         self.used.insert(name.clone());
-        let mut bytes = MAGIC.to_vec();
-        let header = postcard::to_extend(key, bytes)
+        let body = postcard::to_stdvec(key)
             .and_then(|bytes| postcard::to_extend(counts, bytes))
             .and_then(|bytes| postcard::to_extend(lookups, bytes));
-        let Ok(mut header) = header else { return };
-        header.extend_from_slice(&effects.finish());
-        let sum = checksum(&header);
-        header.extend_from_slice(&sum.to_le_bytes());
-        bytes = header;
+        let Ok(mut body) = body else { return };
+        body.extend_from_slice(&effects.finish());
+        let Ok(compressed) = zstd::bulk::compress(&body, LEVEL) else {
+            return;
+        };
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend_from_slice(&compressed);
+        let sum = checksum(&bytes);
+        bytes.extend_from_slice(&sum.to_le_bytes());
         static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let temporary = self
@@ -504,6 +511,13 @@ impl Cache {
             }
         }
     }
+}
+
+/// An entry's contents, uncompressed, for tests that look inside one.
+#[cfg(test)]
+pub(crate) fn contents(entry: &[u8]) -> Vec<u8> {
+    let body = entry[..entry.len() - 8].strip_prefix(MAGIC).unwrap();
+    zstd::decode_all(body).unwrap()
 }
 
 #[cfg(test)]

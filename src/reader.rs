@@ -4781,7 +4781,7 @@ pub(crate) mod cache_tests {
                 .collect()
         };
         for entry in entries() {
-            let bytes = std::fs::read(&entry).unwrap();
+            let bytes = crate::evidence::contents(&std::fs::read(&entry).unwrap());
             assert!(
                 !bytes.windows(17).any(|w| w == b"SYNTHETIC_PRIVATE"),
                 "an entry holds no prompt or reply text"

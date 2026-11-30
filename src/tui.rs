@@ -51,7 +51,7 @@ pub(crate) struct Hero {
     pub requests: u64,
     pub sessions: u64,
     pub spend_text: String,
-    pub monthly_spend: f64,
+    pub monthly_spend: crate::totals::Rate,
     pub credit: Option<String>,
     pub caveats: Vec<String>,
     pub host_count: usize,
@@ -932,9 +932,12 @@ impl App {
                     .filter(|m| !is_unset_main_ttl(&m.fix) || self.billing != BillingMode::Auto)
                     .filter_map(|m| effective_saving(&m.fix, self.billing))
                     .sum();
-                let pct = (self.hero.monthly_spend > 0.0 && measured > 0.0)
-                    .then(|| share_text(measured / self.hero.monthly_spend))
-                    .flatten()
+                let pct = self
+                    .hero
+                    .monthly_spend
+                    .share(measured)
+                    .filter(|_| measured > 0.0)
+                    .and_then(share_text)
                     .map_or_else(String::new, |s| format!(" ({s} of spend)"));
                 let mut pills = vec![];
                 if self.has_unset_main_ttl {
@@ -3194,7 +3197,7 @@ mod tests {
             saving: Some(usd),
             margin: None,
             verb: "saves",
-            share: Some(usd / 1000.0),
+            share: Some((usd / 1000.0).into()),
             what: format!("{name} description."),
             evidence: format!("Measured on 100 requests saving ${usd:.0}/mo."),
             how: How::Edit(Patch {
@@ -3301,7 +3304,7 @@ mod tests {
             ),
         ];
 
-        let owner = Owner::new(fixes, vec![], None, 1000.0);
+        let owner = Owner::new(fixes, vec![], None, 1000.0.into());
         let style = Style {
             width: Some(80),
             color: true,
@@ -3318,7 +3321,7 @@ mod tests {
             requests: 10_000,
             sessions: 120,
             spend_text: "$1,000".into(),
-            monthly_spend: 1000.0,
+            monthly_spend: 1000.0.into(),
             credit: Some("Already saving ~$3,546/mo (9%) vs defaults".into()),
             caveats: vec!["Sample caveat".into()],
             host_count: 1,
@@ -3711,8 +3714,8 @@ mod tests {
             )
         };
         let owners = [
-            Owner::new(vec![fix()], vec![], None, 100.0),
-            Owner::new(vec![fix()], vec![], None, 100.0),
+            Owner::new(vec![fix()], vec![], None, 100.0.into()),
+            Owner::new(vec![fix()], vec![], None, 100.0.into()),
         ];
         let style = Style {
             width: Some(80),
@@ -3764,7 +3767,8 @@ mod tests {
         };
         // The row of a TTL section changing `here` on this host and `there` on devbox.
         let rows = |here: &str, there: &str, width: usize| {
-            let owners = [here, there].map(|v| Owner::new(vec![ttl(v)], vec![], None, 100.0));
+            let owners =
+                [here, there].map(|v| Owner::new(vec![ttl(v)], vec![], None, 100.0.into()));
             let hosts: Vec<Walking> = owners
                 .iter()
                 .zip([None, Some("devbox")])
@@ -3870,7 +3874,7 @@ mod tests {
                 )
             },
         ];
-        let owner = Owner::new(fixes, vec![], None, 3000.0);
+        let owner = Owner::new(fixes, vec![], None, 3000.0.into());
         let style = Style {
             width: Some(48),
             color: false,
@@ -3884,7 +3888,7 @@ mod tests {
             style: &style,
         }];
         let hero = Hero {
-            monthly_spend: 3000.0,
+            monthly_spend: 3000.0.into(),
             sessions: 1234,
             requests: 123_456,
             spend_text: "$3,000".into(),

@@ -375,7 +375,7 @@ pub fn fixes(items: &[Item]) -> Vec<Fix> {
 
 /// The host that owns `items`' changes, each checked against its file as it is now. `home`
 /// and `monthly` are that host's.
-pub fn owner(items: &[Item], home: Option<String>, monthly: f64) -> Owner {
+pub fn owner(items: &[Item], home: Option<String>, monthly: crate::totals::Rate) -> Owner {
     Owner::new(fixes(items), vec![], home, monthly)
 }
 
@@ -684,7 +684,7 @@ mod tests {
         joined(&mut [&mut here]);
         assert_eq!(here[0].name, "here");
         // The walk's offers come from the cards before the join, as the coordinator builds them.
-        let owner = Owner::new(fixes(&here), vec![], style(&w).home.clone(), 100.0);
+        let owner = Owner::new(fixes(&here), vec![], style(&w).home.clone(), 100.0.into());
         // Together they save $1.10, which the walk asks once across both hosts.
         joined(&mut [&mut here, &mut there]);
         assert_eq!(
@@ -715,7 +715,7 @@ mod tests {
     /// answer recorded.
     fn walk(w: &Workspace, items: &[Item], answers: &str) -> (String, Vec<Event>, Owner) {
         let style = style(w);
-        let owner = Owner::new(fixes(items), vec![], style.home.clone(), 100.0);
+        let owner = Owner::new(fixes(items), vec![], style.home.clone(), 100.0.into());
         let hosts = [Host {
             label: None,
             items,

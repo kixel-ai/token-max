@@ -26,6 +26,7 @@ use crate::report::{
 };
 use crate::safe::{ScanError, terminal_text};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, RED, WrapOptions, YELLOW, paint, wrap_escaped};
+use crate::totals::{Portion, Rate};
 use crate::version::Needs;
 
 /// Whose spend a share is of, for a host's own changes.
@@ -69,7 +70,7 @@ pub struct Fix {
     #[serde(deserialize_with = "known")]
     pub verb: Known,
     /// The saving's share of this host's spend every 30 days.
-    pub share: Option<f64>,
+    pub share: Option<Portion>,
     /// What the setting or feature does, from the report line.
     pub what: String,
     /// What was measured and why the change makes sense, from the report line's evidence.
@@ -2052,7 +2053,7 @@ fn saving(
     verb: &str,
     usd: Option<f64>,
     margin: Option<Margin>,
-    share: Option<f64>,
+    share: Option<Portion>,
 ) -> Option<(String, String)> {
     usd.map(|usd| {
         (
@@ -2088,7 +2089,7 @@ pub(crate) fn home_in(text: &str, home: Option<&str>) -> String {
 
 /// ", 3% of this host's spend", or nothing when the spend is unknown; `whose` names the
 /// host or hosts, such as "this host's".
-fn share_of(share: Option<f64>, whose: &str) -> String {
+fn share_of(share: Option<Portion>, whose: &str) -> String {
     share
         .and_then(share_text)
         .map_or_else(String::new, |s| format!(", {s} of {whose} spend"))
@@ -2486,18 +2487,18 @@ struct Sum {
     usd: f64,
     /// How far `usd` may be off, from the changes extrapolated over unpriced requests.
     margin: Option<Margin>,
-    share: f64,
+    share: Portion,
     /// Whether some change's share of the host's spend is unknown.
     unknown_share: bool,
 }
 
 impl Sum {
-    fn add(&mut self, usd: f64, margin: Option<Margin>, share: Option<f64>) {
+    fn add(&mut self, usd: f64, margin: Option<Margin>, share: Option<Portion>) {
         self.changes += 1;
         self.usd += usd;
         self.margin = Margin::plus(self.margin, margin);
         match share {
-            Some(share) => self.share += share,
+            Some(share) => self.share = self.share + share,
             None => self.unknown_share = true,
         }
     }
@@ -2553,14 +2554,11 @@ impl Total {
 
     /// Set each saving's share to its part of `monthly`, the spend every 30 days of the hosts
     /// merged; unknown when it is none.
-    pub(crate) fn set_share(&mut self, monthly: f64) {
+    pub(crate) fn set_share(&mut self, monthly: Rate) {
         for sum in [&mut self.measured, &mut self.up_to] {
-            sum.unknown_share = monthly <= 0.0;
-            sum.share = if monthly > 0.0 {
-                sum.usd / monthly
-            } else {
-                0.0
-            };
+            let share = monthly.share(sum.usd);
+            sum.unknown_share = share.is_none();
+            sum.share = share.unwrap_or_default();
         }
     }
 
@@ -2590,7 +2588,7 @@ impl Total {
         self.put(found, None);
     }
 
-    fn put(&mut self, found: &Saved, share: Option<f64>) {
+    fn put(&mut self, found: &Saved, share: Option<Portion>) {
         let Some(usd) = found.saving else {
             self.unmeasured += 1;
             return;
@@ -3351,7 +3349,7 @@ pub struct Offers {
     /// The host's home directory, which its paths are shown from as `~`.
     pub home: Option<String>,
     /// The host's spend every 30 days, which a share of several hosts' spend adds up.
-    pub(crate) monthly: f64,
+    pub(crate) monthly: Rate,
 }
 
 /// What a host's walk does about one line: offers its edit, or names the step by hand.
@@ -3417,7 +3415,7 @@ impl Owner {
         fixes: Vec<Fix>,
         turned_off: Vec<Definition>,
         home: Option<String>,
-        monthly: f64,
+        monthly: Rate,
     ) -> Owner {
         let mut targets = Targets::default();
         let mut offers = vec![];
@@ -3609,7 +3607,7 @@ struct Question<'a> {
     members: Vec<Member<'a>>,
     /// Every host's spend every 30 days together, which a walk of several hosts' percents
     /// are of; None for one host's, whose changes carry their own.
-    monthly: Option<f64>,
+    monthly: Option<Rate>,
 }
 
 impl Question<'_> {
@@ -3646,10 +3644,7 @@ impl Question<'_> {
     fn fix(&self, member: &Member<'_>) -> Fix {
         let mut fix = member.offer.fix.clone();
         if let Some(monthly) = self.monthly {
-            fix.share = fix
-                .saving
-                .filter(|_| monthly > 0.0)
-                .map(|usd| usd / monthly);
+            fix.share = fix.saving.and_then(|usd| monthly.share(usd));
         }
         fix
     }
@@ -4080,10 +4075,10 @@ pub fn accepted(hosts: &[(&Selection, &Offers)], label: &str) -> String {
         return selection.total.text(label, THIS_HOST);
     }
     let mut total = Total::default();
-    let mut monthly = 0.0;
+    let mut monthly = Rate::default();
     for (selection, offers) in hosts {
         total.merge(&selection.total);
-        monthly += offers.monthly;
+        monthly = monthly + offers.monthly;
     }
     total.set_share(monthly);
     total.text(label, "these hosts'")
@@ -5399,7 +5394,7 @@ mod tests {
             saving: Some(10.0),
             margin: None,
             verb: "saves",
-            share: Some(0.1),
+            share: Some(0.1.into()),
             what: String::new(),
             evidence: String::new(),
             origins: vec![Origin::Check(usize::from(name.as_bytes()[0]))],
@@ -5591,7 +5586,7 @@ mod tests {
                 ..change("C", &settings, Harness::Claude, vec![])
             },
         ];
-        let owner = Owner::new(fixes, vec![], None, 0.0);
+        let owner = Owner::new(fixes, vec![], None, 0.0.into());
         let mut selection = Selection::default();
         // A is accepted, B declined.
         for (offer, yes) in [(0, true), (1, false)] {
@@ -5656,7 +5651,7 @@ mod tests {
             fixes,
             vec![Definition::Entry(off), plugin("off")],
             None,
-            0.0,
+            0.0.into(),
         );
         let mut selection = Selection::default();
         // A and the removal of its entry are accepted, not its block; B is declined, and so
@@ -5781,7 +5776,7 @@ mod tests {
         std::os::unix::fs::symlink(&config, &link).unwrap();
         let turned_off = [&config, &link]
             .map(|f| Definition::Entry(entry(f, Harness::Codex, &["mcp_servers", "off"])));
-        let owner = Owner::new(vec![], turned_off.to_vec(), None, 0.0);
+        let owner = Owner::new(vec![], turned_off.to_vec(), None, 0.0.into());
         let mut selection = Selection::default();
         selection
             .apply(owner.offers(), Event::Cleanup { entry: 0 })
@@ -5819,7 +5814,7 @@ mod tests {
                 vec![edit("mcp_servers.x.enabled", false, false)],
             )
         };
-        let owner = Owner::new(vec![fix], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix], vec![], None, 0.0.into());
         let events = [
             Event::Choose {
                 offer: 0,
@@ -5880,7 +5875,7 @@ mod tests {
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> io::Result<Asked> {
-        let owner = Owner::new(fixes, turned_off, style.home.clone(), 100.0);
+        let owner = Owner::new(fixes, turned_off, style.home.clone(), 100.0.into());
         let hosts = [Walking {
             label: None,
             offers: owner.offers(),
@@ -6197,7 +6192,7 @@ mod tests {
             Harness::Claude,
             vec![edit("a", true, false)],
         );
-        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0.into());
         // As another host's walk reads them.
         let json = serde_json::to_string(owner.offers()).unwrap();
         let offers: Offers = serde_json::from_str(&json).unwrap();
@@ -6384,7 +6379,7 @@ mod tests {
         let settings = w.claude.join("settings.json");
         let fix = |name: &str, saving: Option<f64>| Fix {
             saving,
-            share: saving.map(|usd| usd / 100.0),
+            share: saving.map(|usd| (usd / 100.0).into()),
             ..change(name, &settings, Harness::Claude, vec![edit(name, 1, false)])
         };
         let member = |name: &str, saving, reason, label: &str| Fix {
@@ -6545,7 +6540,7 @@ mod tests {
         let there = Workspace::new();
         let skill = |w: &Workspace, name: &str, usd: f64| Fix {
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             section: Section {
                 kind: Kind::Feature(ContextKind::Skill, Reason::Unused),
                 label: "Never-used skills".into(),
@@ -6564,13 +6559,13 @@ mod tests {
                 vec![skill(&here, "dataviz", 0.6), skill(&here, "run", 0.2)],
                 vec![],
                 style(&here).home,
-                100.0,
+                100.0.into(),
             ),
             Owner::new(
                 vec![skill(&there, "dataviz", 0.5)],
                 vec![],
                 style(&there).home,
-                100.0,
+                100.0.into(),
             ),
         ];
         let styles = [
@@ -6672,7 +6667,7 @@ mod tests {
             )
         };
         let owners = [(&here, "5m (default) -> 1h"), (&there, "unset -> 1h")]
-            .map(|(w, value)| Owner::new(vec![ttl(w, value)], vec![], style(w).home, 100.0));
+            .map(|(w, value)| Owner::new(vec![ttl(w, value)], vec![], style(w).home, 100.0.into()));
         let styles = [
             style(&here),
             Style {
@@ -6926,9 +6921,9 @@ mod tests {
             ..change("A", file, Harness::Claude, vec![])
         };
         // Each host's own changes add their margins, since they may share requests.
-        let host = |fixes: &[Fix], monthly| {
+        let host = |fixes: &[Fix], monthly: f64| {
             let mut total = Total::of(fixes);
-            total.set_share(monthly);
+            total.set_share(monthly.into());
             total
         };
         let mut total = host(
@@ -6942,7 +6937,7 @@ mod tests {
             &[fix(Some(60.0), Some(Margin::Usd(3.0))), fix(None, None)],
             600.0,
         ));
-        total.set_share(1000.0);
+        total.set_share(1000.0.into());
         // 4 and 3 combine in quadrature; the share is of both hosts' spend together.
         assert_eq!(
             total.text("Changes offered", "these hosts'"),
@@ -6957,7 +6952,7 @@ mod tests {
         let fix = |verb: &'static str, usd: f64| Fix {
             verb,
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             ..change("A", file, Harness::Claude, vec![])
         };
         let total = |fixes: &[Fix]| {
@@ -7012,7 +7007,7 @@ mod tests {
         let small = |name: &str, verb, usd| Fix {
             verb,
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             section: Section {
                 kind: Kind::Feature(ContextKind::Tool, Reason::Unused),
                 label: "Never-used tools".into(),
@@ -7253,7 +7248,7 @@ mod tests {
     fn server(name: &str, usd: f64, settings: &Path, removal: Vec<Definition>) -> Fix {
         Fix {
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             section: Section {
                 kind: Kind::Feature(ContextKind::McpServer, Reason::Unused),
                 label: "Never-used MCP servers".into(),
@@ -7630,12 +7625,12 @@ mod tests {
             &settings,
             vec![blocked("old"), blocked("new"), blocked("new")],
         );
-        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0.into());
         let offer = &owner.offers().offers[0];
         assert_eq!(offer.denials, ["new"]);
         assert!(offer.manual.is_empty());
         std::fs::write(&settings, r#"{"deniedMcpServers": {}}"#).unwrap();
-        let owner = Owner::new(vec![fix], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix], vec![], None, 0.0.into());
         let offer = &owner.offers().offers[0];
         assert!(offer.denials.is_empty());
         assert_eq!(offer.manual.len(), 2);
@@ -8000,7 +7995,7 @@ mod tests {
             after: vec![],
             defers: None,
         };
-        let owner = crate::vibes::owner(&[item], None, 100.0);
+        let owner = crate::vibes::owner(&[item], None, 100.0.into());
         let plan = owner
             .plan(&[Event::Choose {
                 offer: 0,

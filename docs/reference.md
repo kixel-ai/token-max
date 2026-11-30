@@ -822,7 +822,12 @@ separate samples, and the title shows it as `~$9,392 ± $4.72`. An unpriced
 request is never extrapolated below what it is known to cost, such as its tokens
 beside an unknown server fee. A profile that priced none of its requests adds
 only its known part, a lower bound, shown as `~$9,392 ± $4.72 plus at least
-$120`, so a share can read high; `--details`' line explaining the percents says so.
+$120`, so a share can read high, and every percent of such a spend says so where
+it is printed: it reads `~3%`, and a note under the headline says what the mark
+means. The mark claims no bound in either direction. Even when the rest of the
+spend is priced in full, the replay prices some requests at an assumed service
+tier and models some figures, such as session recaps, so the true share can
+still exceed one taken from a lower bound.
 A percent that would pass 100%, which only such a lower bound, an
 extrapolated figure, or a sum of overlapping savings can give, is left out;
 the line still ranks by it.

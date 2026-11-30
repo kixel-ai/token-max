@@ -1482,8 +1482,33 @@ impl App {
         let full_title = format!("{host_tag}{name}");
         let name_fit = self.fit_text(&full_title, left_budget);
         let val_budget = left_budget.saturating_sub(cells(&name_fit) + 2);
+        // Where the value starts, after " {rail} {box} {dot} {name}  ".
+        let val_col = 9 + cells(&name_fit) + 2;
+        // Changes on several hosts that overflow the row continue under it, each whole, so
+        // every host's change shows without splitting the group.
+        let lines = if spans && cells(&value) > val_budget {
+            let mut lines: Vec<String> = vec![];
+            for part in value.split(", ") {
+                let budget = match lines.len() {
+                    0 | 1 => val_budget,
+                    _ => w.saturating_sub(val_col + 1),
+                };
+                match lines.last_mut() {
+                    Some(line) if cells(line) + 2 + cells(part) <= budget => {
+                        *line += &format!(", {part}");
+                    }
+                    _ => lines.push(part.to_string()),
+                }
+            }
+            lines
+        } else {
+            vec![value.clone()]
+        };
         let val_str = if val_budget >= 6 && !value.is_empty() {
-            format!("  {}", self.style(DIM, &self.fit_text(&value, val_budget)))
+            format!(
+                "  {}",
+                self.style(DIM, &self.fit_text(&lines[0], val_budget))
+            )
         } else {
             String::new()
         };
@@ -1509,6 +1534,13 @@ impl App {
             &format!("{left_part}{}{right_part}", " ".repeat(gap)),
             w,
         )];
+        if !val_str.is_empty() {
+            let budget = w.saturating_sub(val_col + 1);
+            for line in &lines[1..] {
+                let fit = self.fit_text(line, budget);
+                rows.push(format!("{}{}", " ".repeat(val_col), self.style(DIM, &fit)));
+            }
+        }
         if !g.split
             && let Some(line) = self.extras_line(g.members.iter(), "          ", w)
         {
@@ -3700,6 +3732,64 @@ mod tests {
         assert!(!app.groups[0].minor);
         assert_eq!(app.groups[0].host_label, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ttl_section_spanning_hosts_names_each_host_and_continues_under_its_row() {
+        let dir = std::env::temp_dir().join(format!("token-max-tui-ttl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        std::fs::write(&settings, "{}\n").unwrap();
+        let file = settings.to_string_lossy().into_owned();
+        let ttl = |value: &str| {
+            let section = Section {
+                kind: Kind::CacheTtl,
+                label: "Prompt cache TTL".into(),
+                member: "main".into(),
+                location: None,
+            };
+            sample_fix("Main TTL", value, 5.0, false, section, &file)
+        };
+        let owners = [
+            Owner::new(vec![ttl("1h -> 5m")], vec![], None, 100.0),
+            Owner::new(vec![ttl("5m -> 1h")], vec![], None, 100.0),
+        ];
+        let style = Style {
+            width: Some(80),
+            color: false,
+            unicode: false,
+            home: None,
+            host: None,
+        };
+        let hosts: Vec<Walking> = owners
+            .iter()
+            .zip([None, Some("devbox")])
+            .map(|(owner, label)| Walking {
+                label,
+                offers: owner.offers(),
+                style: &style,
+            })
+            .collect();
+        let app = App::new(&hosts, Hero::default(), Tab::Measured, false, false);
+        let rows = app.render_group_row(0, false, false, 10.0, 80);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Each host's change shows whole, the second under the first's.
+        assert!(
+            rows[0].contains("  main (this host) 1h -> 5m "),
+            "{rows:#?}"
+        );
+        assert_eq!(rows[1].trim(), "main (devbox) 5m -> 1h", "{rows:#?}");
+        assert_eq!(
+            rows[1].find("main"),
+            rows[0].find("main (this host)"),
+            "{rows:#?}"
+        );
+        // Wide enough, they share the row.
+        let rows = app.render_group_row(0, false, false, 10.0, 160);
+        assert!(
+            rows[0].contains("main (this host) 1h -> 5m, main (devbox) 5m -> 1h"),
+            "{rows:#?}"
+        );
     }
 
     #[test]

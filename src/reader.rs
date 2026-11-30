@@ -1499,11 +1499,12 @@ impl Reader {
     }
 
     /// Read every Antigravity root's transcripts once, as the profiles that read it, and for a
-    /// report, given `--defaults`, the MCP servers, skills and rule files each root offers. A
-    /// T3 instance's root is its own, so its sessions need no join to T3's threads.
+    /// report, given `--defaults`, the MCP servers, skills, rule files and custom agents each
+    /// root offers, the agents into its profiles' controls. A T3 instance's root is its own,
+    /// so its sessions need no join to T3's threads.
     fn antigravity(
         &mut self,
-        profiles: &[Profile],
+        profiles: &mut [Profile],
         home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
@@ -1526,6 +1527,7 @@ impl Reader {
             entry.1.extend(homes);
             entry.2.push(p.id.clone());
         }
+        let mut agents: Vec<(Vec<String>, Vec<crate::model::AgentDefinition>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
             let history = crate::antigravity::read(root, files, &ids)?;
@@ -1539,8 +1541,9 @@ impl Reader {
                     since: self.since,
                     defaults,
                 };
-                self.antigravity
-                    .extend(crate::antigravity::features(&at, &history)?);
+                let (features, definitions) = crate::antigravity::features(&at, &history)?;
+                self.antigravity.extend(features);
+                agents.push((ids, definitions));
             }
             for (session, file) in &history.sessions {
                 self.sessions.recorded(session, file);
@@ -1552,6 +1555,11 @@ impl Reader {
                 self.add(r);
             }
             snapshots.extend(history.snapshots);
+        }
+        for (ids, definitions) in agents {
+            for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
+                p.agents.definitions.clone_from(&definitions);
+            }
         }
         Ok(())
     }
@@ -2733,7 +2741,12 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         }
         // A report reads every transcript; its features read `--defaults`.
         let report = (options.reach == Reach::History).then_some(options.discovery.defaults);
-        reader.antigravity(&profiles, &options.discovery.home, &mut snapshots, report)?;
+        reader.antigravity(
+            &mut profiles,
+            &options.discovery.home,
+            &mut snapshots,
+            report,
+        )?;
     }
     if let Some(reading) = &options.reading {
         reading.step(None);

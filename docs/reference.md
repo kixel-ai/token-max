@@ -507,8 +507,11 @@ its tool calls' names, and the Markdown file a `read_file` call names are read.
 Its model, such as `gemini-4-neon-high`, is split into the model,
 `gemini-4-neon`, and the effort, `high`, and priced at Google's catalog entry
 (see [Prices](#prices)). A main conversation and each subagent it started are
-split as Claude Code's are, and a subagent model line names no setting, since
-token-max reads none that chooses one.
+split as Claude Code's are. The [`Main-session effort`](#main-session-effort)
+line names `model` in the profile's `settings.json`, which `/model` and
+`/effort` save, and for an Orchestrator model `orchestrator` beside it; a
+[subagent model](#subagent-models) line names the custom agent file whose
+`model:` tier chose it.
 
 Each MCP server, skill and rule file Antigravity offers gets a line with the
 uses its transcripts record and says its cost is unmeasured, since no
@@ -2407,24 +2410,31 @@ is repriced, no saving is claimed, and the line gives no verdict; `doctor`
 never offers to change it. A default token-max cannot resolve, such as a T3
 thread's selection, is unknown.
 
-Each resolved default gets a [`Main-session default`](#main-session-default)
-card in `vibes`, which suggests Kixel's pick and quotes the
-provider's guidance past `high`. See
+Each resolved Claude Code and Codex default gets a
+[`Main-session default`](#main-session-default) card in `vibes`, which
+suggests Kixel's pick and quotes the provider's guidance past `high`; Kixel
+picks no Antigravity default, so its line has no card. An Antigravity
+profile's line names `model` in its `settings.json`, whose label, such as
+`Gemini 4 Neon (High)`, carries the effort, and is unknown when no model is
+saved, since the plan's default is in no local file. See
 [default effort](semantics.md#main-session-effort) for how the default
 resolves.
 
 ## Subagent models
 
 The report gives every Claude Code subagent
-type (Explore, Plan, general-purpose, forks and each custom agent) and every
-Codex agent role its own line: what it cost over how many runs, the models and
-reasoning efforts it ran on, where its model came from, and what the same
-recorded tokens would cost on the provider's cheapest current model (the
-newest Haiku, or the cheapest current GPT). Like feature costs, these are
-totals over the whole window. Each line names the settings that change the
+type (Explore, Plan, general-purpose, forks and each custom agent), every
+Codex agent role and every Antigravity agent its own line: what it cost over
+how many runs, the models and reasoning efforts it ran on, where its model came
+from, and what the same recorded tokens would cost on the provider's cheapest
+current model (the newest Haiku, the cheapest current GPT, or the cheapest
+Gemini model Antigravity offers, Gemini 3.8 Flash). Like feature costs, these
+are totals over the whole window. Each line names the settings that change the
 model and the effort, such as `model:` and `effort:` in
-`~/.claude/agents/Explore.md`, or a Codex role file's `model` and `[agents]
-default_subagent_model`. A file that replaces a built-in such as Explore must
+`~/.claude/agents/Explore.md`, a Codex role file's `model` and `[agents]
+default_subagent_model`, or an Antigravity agent file's `model:` tier; an
+Antigravity built-in such as `pro` has no setting, and no Antigravity agent
+file sets an effort. A file that replaces a built-in such as Explore must
 restate its tool restriction and system prompt.
 
 The lines are evidence, never recommendations: their dot is dim, with no

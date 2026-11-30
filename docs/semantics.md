@@ -1320,9 +1320,10 @@ lifetime Antigravity asks for is not recorded, so this is an upper bound only
 for the 5-minute cache, since some input may never be written; a 1-hour write
 would cost 2 times input instead of 1.25. The request names that assumption.
 Antigravity's subagent cheapest-model comparison uses the `google` catalog's
-cheapest model, since `google-vertex` lists models Antigravity can't run, and
-prices a Claude or GPT-OSS request's recorded tokens there as Gemini's, its
-uncached input as ordinary input.
+cheapest model Antigravity offers (see [Subagent models](#subagent-models)),
+since both catalogs list models Antigravity can't run, and prices a Claude or
+GPT-OSS request's recorded tokens there as Gemini's, its uncached input as
+ordinary input.
 
 A step that records no model is priced at the conversation's model only when
 that model is a Gemini one, it read the conversation's cache, and every
@@ -1690,9 +1691,29 @@ any `.codex/config.toml` above the directory that does, makes the line
 unknown, since history does not record which applied. T3 picks the model and effort for each thread, so its lines are
 unknown.
 
+Antigravity saves one default for both, `model` in the CLI's `settings.json`,
+which `/model` and `/effort` write as the model's label, such as
+`Gemini 4 Neon (High)`; a session's `--model` and `--effort` are not saved
+([CLI reference](https://antigravity.google/docs/cli/reference) and
+[`/effort`](https://antigravity.google/docs/cli/commands/effort), checked
+2026-11-30). The label's parenthesized effort is split off, and a slug such as
+`gemini-4-neon-high`, which `--model` also takes, is split as a recorded one
+is. A label with no effort, such as `Gemini 3.8 Flash`, runs at the server's
+default for that model, and with no saved `model` Antigravity runs the default
+model and effort the account's plan gives; neither is in any local file, so
+those lines are unknown. An Orchestrator model, such as `Orchestrator (Neon)`,
+plans and executes on two models whose efforts `orchestrator` in the same file
+sets; both default to `high` since agy 1.5.15, so the line names
+`orchestrator` and runs at `high` until it is set, and is unknown once it is,
+since Antigravity doesn't document its keys. A `settings.json` saved
+with a byte order mark is read, as agy reads it. Kixel picks no Antigravity
+default, so these lines get no `Main-session default` card.
+
 The recorded pairs come from main-session requests in the window: Claude's
-per-record `effort` or its request's `output_config.effort`, and Codex's turn
-context, priced like any request.
+per-record `effort` or its request's `output_config.effort`, Codex's turn
+context, and the effort Antigravity's recorded model ends in, priced like any
+request. An Orchestrator conversation's pairs show both its planner's and its
+executor's requests.
 
 ## Subagent models
 
@@ -1769,11 +1790,31 @@ a setting changed or a Codex `spawn_agent` call asked for another model.
 Agent files are read for their frontmatter `name`, `model` and `effort` only,
 as YAML scalars without trailing comments.
 
+An Antigravity subagent is named by its conversation's `agent_name` in
+`conversation_summaries.db`. A custom agent's file, wherever the scan finds
+Antigravity's customization roots (see
+[Antigravity](reference.md#antigravity)), names its model with a frontmatter
+`model:` tier, `flash` or `pro`, or `inherit`, the default, which runs on the
+parent's model ([subagent docs](https://antigravity.google/docs/subagents),
+checked 2026-11-30). A tier's model follows Antigravity's catalog, so a run is
+credited to its file's tier without checking the recorded model; an inherited
+one must match the parent's. The built-in `pro` and `flash` run their own tier
+and `self` clones the agent that started it; Antigravity documents no setting
+that changes a built-in's model, nor the models of `research`, `browser` and
+`image-generator`, whose runs are unknown. A run is unknown, too, when agent
+files of its name disagree, since the scan doesn't keep which workspace's file
+applies, or when one changed after it started. Agent files take no effort, and
+Antigravity has no default subagent effort setting, so no `Subagent default`
+card is shown.
+
 The cheapest current model is, among the provider's catalog models that are not
 deprecated, call tools and reply in text, the newest of each family with the
 lowest output then input rate: the newest Haiku for Anthropic, the cheapest
 current GPT for OpenAI (`Catalog::cheapest` in `src/prices.rs`, which also needs
-known input, output and cache-read rates). The reprice swaps only the model on each recorded part,
+known input, output and cache-read rates). For Antigravity only the Gemini
+models its [model docs](https://antigravity.google/docs/models) list, checked
+2026-11-30 (`OFFERED` in `src/antigravity.rs`), compete, which makes it
+Gemini 3.8 Flash. The reprice swaps only the model on each recorded part,
 keeping its tokens, cache categories, speed and geography, so it assumes the
 same turns. A type already on that model is not repriced. A lower effort changes
 the output tokens, so its cost is not measured.

@@ -20,9 +20,9 @@ use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::Env;
 use crate::discovery::{absent, error, join, resolve};
 use crate::model::{
-    Agent, AgentControls, Api, BillingPart, CompactionControls, ContextKind, Few, Harness,
-    Location, Millis, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta,
-    Snapshot, Subagent, Text, TtlControl, Usage, WindowControl,
+    Agent, AgentControls, AgentDefinition, Api, BillingPart, CompactionControls, ContextKind,
+    EffortControl, Few, Harness, Location, Millis, PartKind, PerBucket, Profile, Request,
+    RequestEvidence, RequestMeta, Snapshot, Subagent, Text, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, count, identity, label, parse_instant};
 use crate::sessions::Native;
@@ -43,8 +43,32 @@ pub(crate) const PROVIDER: &str = "google";
 /// models Antigravity also offers, which `google` lacks.
 const PARTNER: &str = "google-vertex";
 
-/// The reasoning efforts a recorded model slug can end in, such as `gemini-4-neon-high`.
-const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+/// The reasoning efforts a recorded model slug can end in, such as `gemini-4-neon-high`;
+/// `--effort` takes `max` too.
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The Gemini models Antigravity's [model docs](https://antigravity.google/docs/models)
+/// list, checked 2026-11-30, by their `google` catalog IDs; a subagent line compares with the
+/// cheapest of them.
+pub(crate) const OFFERED: [&str; 7] = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+];
+
+/// Antigravity's documentation of what chooses the main session's model and effort.
+pub(crate) const EFFORT_SOURCES: [&str; 3] = [
+    "https://antigravity.google/docs/cli/reference (2026-11-30)",
+    "https://antigravity.google/docs/cli/commands/effort (2026-11-30)",
+    "https://antigravity.google/docs/models#orchestrator (2026-11-30)",
+];
+
+/// Why the main-session default is unknown when `settings.json` names no model.
+const NO_MODEL: &str = "no setting names the model, so Antigravity runs the default model and effort the account's plan gives, which no local file records";
 
 /// The database that names each conversation's workspace and parent, in the root.
 const SUMMARIES: &str = "conversation_summaries.db";
@@ -355,6 +379,105 @@ fn split_model(slug: &str) -> (String, Option<String>) {
         }
         _ => (slug.into(), None),
     }
+}
+
+/// A saved `model` as its model and effort. `/model` and `/effort` save a model's label,
+/// such as `Gemini 4 Neon (High)`, whose parenthesized effort is split off, and `--model`
+/// takes a slug, such as `gemini-4-neon-high`, which is split as a recorded one is. A label
+/// with no effort, such as `Gemini 3.8 Flash`, keeps none.
+fn split_saved(value: &str) -> (String, Option<String>) {
+    if !value.contains(char::is_whitespace) {
+        return split_model(value);
+    }
+    let effort = value
+        .strip_suffix(')')
+        .and_then(|v| v.rsplit_once(" ("))
+        .map(|(model, effort)| (model, effort.to_ascii_lowercase()))
+        .filter(|(model, effort)| !model.is_empty() && EFFORTS.contains(&effort.as_str()));
+    match effort {
+        Some((model, effort)) => (model.trim().into(), Some(effort)),
+        None => (value.into(), None),
+    }
+}
+
+/// Whether a saved model is an Orchestrator one, which plans and executes on two models
+/// whose efforts `orchestrator` sets: `Orchestrator (Neon)` by label, or
+/// `gemini-pro-orchestrator` and its planner variants by slug.
+fn orchestrator(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    value.starts_with("orchestrator") || value.starts_with("gemini-pro-orchestrator")
+}
+
+/// A native profile's main-session default from its `settings.json`, `file`: `model`, which
+/// `/model` and `/effort` save and whose label carries the effort, and for an Orchestrator
+/// model, `orchestrator`, which sets its planner's and executor's models and efforts. A
+/// session's `--model` and `--effort` aren't saved.
+pub(crate) fn effort(
+    settings: &Map<String, Value>,
+    file: &str,
+) -> Result<EffortControl, ScanError> {
+    let model_owner = format!("{file}:model");
+    let control =
+        |model: Option<String>, level: Option<String>, owner: String, why: Option<String>| {
+            EffortControl {
+                model,
+                model_owner: model_owner.clone(),
+                effective: level.clone(),
+                level,
+                owner,
+                lowered: None,
+                caps: vec![],
+                default: None,
+                unresolved: why,
+                picked: None,
+                provider: None,
+            }
+        };
+    let value = match settings.get("model") {
+        // Antigravity saves no key for its default, the empty string.
+        None => "",
+        Some(Value::String(value)) => value.trim(),
+        Some(_) => return Err(crate::controls::invalid("invalid model", file)),
+    };
+    if value.is_empty() {
+        return Ok(control(
+            None,
+            None,
+            model_owner.clone(),
+            Some(NO_MODEL.into()),
+        ));
+    }
+    if orchestrator(value) {
+        let key = "orchestrator";
+        // Antigravity 1.5.15 and later default both roles to `high`.
+        return Ok(match settings.get(key) {
+            None => control(
+                Some(value.into()),
+                Some("high".into()),
+                format!("{file}:{key}{}", crate::effort::MODEL_DEFAULT),
+                None,
+            ),
+            Some(_) => control(
+                Some(value.into()),
+                None,
+                format!("{file}:{key}"),
+                Some(format!(
+                    "{key} in {file} sets the planner's and executor's models and efforts, in keys Antigravity doesn't document"
+                )),
+            ),
+        });
+    }
+    Ok(match split_saved(value) {
+        (model, Some(level)) => control(Some(model), Some(level), model_owner.clone(), None),
+        (model, None) => control(
+            Some(model),
+            None,
+            format!("{model_owner}{}", crate::effort::MODEL_DEFAULT),
+            Some(format!(
+                "{value} names no effort, so it runs at the server's default for that model, which no local file records"
+            )),
+        ),
+    })
 }
 
 /// Whether a model is Claude, whose cache bills writes Antigravity doesn't record.
@@ -1595,10 +1718,29 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
 /// supplies is. Skills, rule files and plugins are those in `GEMINI_HOME` and its `config`,
 /// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
 /// root and manifest in each directory from a conversation's workspace up to its repository's
-/// root, with the rule files `GEMINI.md` and `AGENTS.md` there.
-pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feature>, ScanError> {
+/// root, with the rule files `GEMINI.md` and `AGENTS.md` there. Beside them, each custom
+/// agent file found the same way, with the model tier its frontmatter names.
+pub(crate) fn features(
+    at: &Inventory<'_>,
+    history: &History,
+) -> Result<(Vec<Feature>, Vec<AgentDefinition>), ScanError> {
     let windowed = |time: Millis| at.since.is_none_or(|since| time >= since);
     let mut found = find(at, history)?;
+    let mut agents = vec![];
+    for (name, files) in &found.agents {
+        for file in files {
+            agents.push(AgentDefinition {
+                name: name.clone(),
+                file: file.clone(),
+                project: None,
+                model: frontmatter(file, "model")?.filter(|m| !m.is_empty()),
+                effort: None,
+                modified: crate::subagents::modified(file),
+                key: None,
+                provider: None,
+            });
+        }
+    }
     // Servers whose tools Antigravity cached, as the one T3 Code supplies is known.
     let cache = join(&[at.root, "mcp"]);
     let mut cached: HashMap<String, HashSet<String>> = HashMap::default();
@@ -1749,12 +1891,65 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         }
         features.push(line);
     }
-    Ok(features)
+    Ok((features, agents))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_model_names_the_default_and_its_effort() {
+        use serde_json::json;
+        const FILE: &str = "/agy/settings.json";
+        let resolve = |settings: Value| {
+            let c = effort(settings.as_object().unwrap(), FILE).unwrap();
+            (c.model, c.level, c.owner, c.unresolved.is_some())
+        };
+        let model = format!("{FILE}:model");
+        // `/model` and `/effort` save a label; `--model`'s slug form is read too.
+        for value in ["Gemini 4 Neon (High)", "gemini-4-neon-high"] {
+            let want = if value.contains(' ') {
+                "Gemini 4 Neon"
+            } else {
+                "gemini-4-neon"
+            };
+            assert_eq!(
+                resolve(json!({"model": value})),
+                (Some(want.into()), Some("high".into()), model.clone(), false)
+            );
+        }
+        assert_eq!(
+            resolve(json!({"model": "Gemini 4 Neon (XHigh)"}))
+                .1
+                .as_deref(),
+            Some("xhigh")
+        );
+        // A label with no effort runs at the server's default, which no file records.
+        let (name, level, owner, unknown) = resolve(json!({"model": "Claude Opus 5.5 (thinking)"}));
+        assert_eq!(
+            (name.as_deref(), level, unknown),
+            (Some("Claude Opus 5.5 (thinking)"), None, true)
+        );
+        assert_eq!(owner, format!("{model}{}", crate::effort::MODEL_DEFAULT));
+        // No saved model, or the empty default, leaves the plan's default unknown.
+        for settings in [json!({}), json!({"model": ""})] {
+            assert_eq!(resolve(settings), (None, None, model.clone(), true));
+        }
+        // Orchestrator's roles default to high until `orchestrator` sets them.
+        let orchestrated = resolve(json!({"model": "Orchestrator (Neon)"}));
+        assert_eq!(orchestrated.1.as_deref(), Some("high"));
+        assert_eq!(
+            orchestrated.2,
+            format!("{FILE}:orchestrator{}", crate::effort::MODEL_DEFAULT)
+        );
+        let set = resolve(json!({"model": "gemini-pro-orchestrator", "orchestrator": {}}));
+        assert_eq!(
+            (set.1, set.2, set.3),
+            (None, format!("{FILE}:orchestrator"), true)
+        );
+        assert!(effort(json!({"model": 1}).as_object().unwrap(), FILE).is_err());
+    }
 
     #[test]
     fn a_slug_splits_off_only_a_known_effort() {
@@ -2176,6 +2371,7 @@ mod tests {
             };
             features(&at, &history)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|f| ((f.kind, f.name), (f.uses, f.sources)))
                 .collect::<IndexMap<_, _>>()
@@ -2320,7 +2516,7 @@ mod tests {
         skill(&[&user_home, ".agents", "skills", "shared"]);
         write(
             &[&config, "agents", "reviewer.md"],
-            "---\nname: reviewer\ndescription: d\n---\nSYNTHETIC_PRIVATE\n",
+            "---\nname: reviewer\ndescription: d\nmodel: flash # fast\n---\nSYNTHETIC_PRIVATE\n",
         );
         write(
             &[&config, "agents", "nameless.md"],
@@ -2473,8 +2669,8 @@ mod tests {
             since: None,
             defaults: false,
         };
-        let all: IndexMap<(ContextKind, String), Feature> = features(&at, &history)
-            .unwrap()
+        let (all, agents) = features(&at, &history).unwrap();
+        let all: IndexMap<(ContextKind, String), Feature> = all
             .into_iter()
             .map(|f| ((f.kind, f.name.clone()), f))
             .collect();
@@ -2562,10 +2758,14 @@ mod tests {
             assert_eq!(rule(&join(&[&home, "GEMINI.md"])).unwrap().uses, 3);
         }
 
-        // Custom agents are found for the model settings to name; one with no name never loads.
-        let found = find(&at, &history).unwrap();
-        let agents: Vec<&str> = found.agents.keys().map(String::as_str).collect();
-        assert_eq!(agents, ["reviewer"]);
+        // Custom agents are found for the model settings to name, each with the tier its
+        // frontmatter names; one with no name never loads.
+        let agents: Vec<(&str, &str, Option<&str>)> = agents
+            .iter()
+            .map(|a| (a.name.as_str(), a.file.as_str(), a.model.as_deref()))
+            .collect();
+        let reviewer = join(&[&config, "agents", "reviewer.md"]);
+        assert_eq!(agents, [("reviewer", reviewer.as_str(), Some("flash"))]);
 
         // `--defaults` reads a server the user turned off as on, and turns `kit` back on.
         write(&[&config, "plugins", "kit", "plugin.json"], "{}");
@@ -2575,6 +2775,7 @@ mod tests {
         };
         let names: Vec<String> = features(&defaults, &history)
             .unwrap()
+            .0
             .into_iter()
             .filter(|f| f.kind == ContextKind::McpServer)
             .map(|f| f.name)
@@ -2706,6 +2907,7 @@ mod tests {
         };
         let servers: Vec<String> = features(&at, &history)
             .unwrap()
+            .0
             .into_iter()
             .filter(|f| f.kind == ContextKind::McpServer)
             .map(|f| f.name)

@@ -986,23 +986,7 @@ pub(crate) fn discover(
             if !options.defaults {
                 speed.resolved = false;
             }
-            let owner = format!("T3 instance {id}: thread model selection");
-            profile.effort = Some(crate::model::EffortControl {
-                model: None,
-                model_owner: owner.clone(),
-                level: None,
-                owner,
-                effective: None,
-                lowered: None,
-                caps: vec![],
-                default: None,
-                unresolved: Some(
-                    "T3 picks the model and effort for each thread, and its current selection is unavailable"
-                        .into(),
-                ),
-                picked: None,
-                provider: None,
-            });
+            profile.effort = Some(thread_effort(&id));
             // These terminal-client features do not run in T3's SDK/app-server client.
             profile.background.clear();
             profile.idle = None;
@@ -1169,6 +1153,27 @@ fn opencode_instance(
     Ok(Ok(profile))
 }
 
+/// A T3 instance's main-session default, which T3 picks per thread.
+fn thread_effort(id: &str) -> crate::model::EffortControl {
+    let owner = format!("T3 instance {id}: thread model selection");
+    crate::model::EffortControl {
+        model: None,
+        model_owner: owner.clone(),
+        level: None,
+        owner,
+        effective: None,
+        lowered: None,
+        caps: vec![],
+        default: None,
+        unresolved: Some(
+            "T3 picks the model and effort for each thread, and its current selection is unavailable"
+                .into(),
+        ),
+        picked: None,
+        provider: None,
+    }
+}
+
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
 /// `GEMINI_HOME` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
@@ -1207,6 +1212,7 @@ fn antigravity_instance(
         profile.aliases.push(native);
     }
     let policy_unresolved = managed_policy_unresolved();
+    profile.effort = Some(thread_effort(id));
     profile.t3 = Some(T3Instance {
         state: state.path.clone(),
         instance: id.into(),

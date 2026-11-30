@@ -253,14 +253,15 @@ impl Catalog {
             .flat_map(|m| m.tiers.iter().map(|t| t.size))
     }
 
-    /// The provider's cheapest current model that can run an agent: of the newest
-    /// non-deprecated, tool-calling text model in each family, the one with the lowest
-    /// output then input rate.
-    pub fn cheapest(&self, provider: &str) -> Option<&str> {
+    /// The provider's cheapest current model that can run an agent, of those `among` names
+    /// when given: of the newest non-deprecated, tool-calling text model in each family, the
+    /// one with the lowest output then input rate.
+    pub fn cheapest(&self, provider: &str, among: Option<&[&str]>) -> Option<&str> {
         let mut newest: HashMap<&str, (&String, &ModelPrice)> = HashMap::default();
         for (name, price) in self.models.get(provider)? {
             let rates = price.base;
-            if !price.agentic
+            if among.is_some_and(|ids| !ids.contains(&name.as_str()))
+                || !price.agentic
                 || price.invalid
                 || rates.input.is_none()
                 || rates.output.is_none()
@@ -2048,7 +2049,7 @@ mod tests {
             "google-vertex",
             "google-vertex-anthropic",
         ] {
-            assert!(catalog.cheapest(provider).is_some(), "{provider}");
+            assert!(catalog.cheapest(provider, None).is_some(), "{provider}");
         }
         let file = crate::test_support::fixture_path("prices.json");
         let local = load_prices(Some(&file)).unwrap();
@@ -2929,10 +2930,19 @@ mod tests {
         .ok()
         .unwrap();
         // The older, cheaper model of a family is no longer current.
-        assert_eq!(catalog.cheapest("p"), Some("small-new"));
-        assert_eq!(catalog.cheapest("other"), None);
+        assert_eq!(catalog.cheapest("p", None), Some("small-new"));
+        assert_eq!(catalog.cheapest("other", None), None);
+        // Only the models named compete, each family's newest of them.
+        assert_eq!(
+            catalog.cheapest("p", Some(&["small-old", "big"])),
+            Some("small-old")
+        );
+        assert_eq!(catalog.cheapest("p", Some(&["missing"])), None);
         let fixture = crate::test_support::prices();
-        assert_eq!(fixture.cheapest("anthropic"), Some("claude-haiku-5-5"));
-        assert_eq!(fixture.cheapest("openai"), Some("gpt-6.1-sol"));
+        assert_eq!(
+            fixture.cheapest("anthropic", None),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(fixture.cheapest("openai", None), Some("gpt-6.1-sol"));
     }
 }

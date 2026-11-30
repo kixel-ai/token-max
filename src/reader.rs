@@ -2716,7 +2716,6 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 .filter(|entry| reader.exposure.holds(&entry.lookups))
                 .and_then(|entry| Some((entry.effects::<Effect>()?, entry.counts)));
             if let Some((effects, counts)) = effects {
-                cache.hits += 1;
                 #[cfg(test)]
                 crate::evidence::HITS.with(|h| h.set(h.get() + 1));
                 let file = Text::from(snapshot.file.as_str());
@@ -2736,7 +2735,6 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 }
                 continue;
             }
-            cache.misses += 1;
         }
         // Each transcript's effects are kept as they are applied, for its entry.
         let mut kept = key

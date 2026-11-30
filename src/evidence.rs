@@ -417,17 +417,11 @@ impl Entry {
     }
 }
 
-/// The scan cache's directory, and what one scan read from and wrote to it.
+/// The scan cache's directory, and the entries one scan used.
 pub(crate) struct Cache {
     dir: std::path::PathBuf,
     /// Entries this scan used or wrote, which collecting keeps.
     used: crate::collections::HashSet<String>,
-    /// Transcripts read from entries, and read from their files.
-    pub hits: u64,
-    pub misses: u64,
-    /// Bytes of entries read and written.
-    pub read: u64,
-    pub written: u64,
 }
 
 impl Cache {
@@ -435,10 +429,6 @@ impl Cache {
         Self {
             dir,
             used: Default::default(),
-            hits: 0,
-            misses: 0,
-            read: 0,
-            written: 0,
         }
     }
 
@@ -460,7 +450,6 @@ impl Cache {
         let (counts, rest) = postcard::take_from_bytes::<Counts>(rest).ok()?;
         let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
         let effects = bytes.len() - 8 - rest.len();
-        self.read += bytes.len() as u64;
         Some(Entry {
             counts,
             lookups,
@@ -497,11 +486,8 @@ impl Cache {
         let written = std::fs::create_dir_all(&self.dir)
             .and_then(|()| std::fs::write(&temporary, &bytes))
             .and_then(|()| std::fs::rename(&temporary, self.dir.join(&name)));
-        match written {
-            Ok(()) => self.written += bytes.len() as u64,
-            Err(_) => {
-                let _ = std::fs::remove_file(&temporary);
-            }
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
         }
     }
 

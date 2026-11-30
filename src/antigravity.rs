@@ -1120,6 +1120,9 @@ pub struct Feature {
     pub trigger: Option<Trigger>,
     /// A server's tools that Antigravity sends in every prompt rather than loading on use.
     pub eager: Vec<String>,
+    /// A rule file's size on disk, before any `@[label](path)` include is expanded; none for
+    /// a server or skill.
+    pub bytes: Option<u64>,
 }
 
 /// Where an Antigravity root's features are read from, and for whom.
@@ -1210,6 +1213,16 @@ fn entries(dir: &str, directories: bool) -> Result<Vec<String>, ScanError> {
     }
     names.sort();
     Ok(names)
+}
+
+/// The size of the file at `path`, following a symlink as Antigravity does; none once it is
+/// gone.
+fn size(path: &str) -> Result<Option<u64>, ScanError> {
+    match std::fs::metadata(path) {
+        Ok(info) => Ok(Some(info.len())),
+        Err(e) if absent(e.kind()) => Ok(None),
+        Err(_) => Err(error("cannot inspect Antigravity file", path, 0)),
+    }
 }
 
 /// Whether `path` is a file.
@@ -2139,6 +2152,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
             last_used: (uses > 0).then_some(last),
             trigger: None,
             eager: vec![],
+            bytes: None,
         }
     };
     let mut features: Vec<Feature> = vec![];
@@ -2154,6 +2168,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
     for (file, rule) in found.rules {
         let mut line = feature(ContextKind::Instructions, file, rule.sources);
         line.trigger = Some(rule.trigger);
+        line.bytes = size(&line.name)?;
         // Only the file as it is now is known, not when it was added. A `glob` or `manual`
         // rule's loads are recorded nowhere, so it has no uses to count.
         if rule.trigger == Trigger::AlwaysOn {
@@ -3129,6 +3144,9 @@ mod tests {
         let bundled = rule(&join(&[&plugin, "rules", "AGENTS.md"])).unwrap();
         assert_eq!(bundled.uses, 1);
         assert_eq!(bundled.sources, [join(&[&plugin, "plugin.json"])]);
+        // A rule file's size is its bytes on disk, which only `vibes`' size card reads.
+        assert_eq!(bundled.bytes, Some("SYNTHETIC_PRIVATE".len() as u64));
+        assert_eq!(server("docs").unwrap().bytes, None);
         assert!(
             rule(&join(&[
                 &repo, ".agents", "plugins", "broken", "rules", "b.md"

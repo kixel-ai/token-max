@@ -75,8 +75,8 @@ Gemini settings token-max misses), after a survey of `agy changelog` through
 - Release tracking: ✅ the release check reads OpenCode's and agy's releases
   from 2026-11-29, without waiting for this epic, whose last OpenCode quest is
   parked with no resume date (rejected: agy only).
-- The `vibes` boundary above is lifted for the cards that
-  [Antigravity vibes cards](/quest/m2/antigravity-vibes.md) plans.
+- The `vibes` boundary above is lifted for Antigravity's window cap and rule
+  file size cards.
 
 ## Related
 

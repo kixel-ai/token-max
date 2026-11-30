@@ -7657,6 +7657,54 @@ mod tests {
             );
         }
 
+        /// `vibes` caps Antigravity at 400k on Kixel's pick alone, by hand as the line's own
+        /// change goes, and advises nothing where the server's default is unknown.
+        #[test]
+        fn an_antigravity_window_gets_kixels_cap_by_hand() {
+            let card = |threshold: Option<&str>| {
+                let w = Workspace::new();
+                let analyzed = report(&agy_scan(&w, threshold, "1.5.17", "1.5.17"));
+                crate::report::advice(&analyzed, ReportOptions::default())
+                    .into_iter()
+                    .find(|i| i.name.starts_with("Auto-compact window"))
+                    .unwrap()
+            };
+            let item = card(Some("500K"));
+            assert_eq!(item.value, "500k -> 400k");
+            assert_eq!(
+                item.sources,
+                ["Kixel's pick, for output quality rather than cost."]
+            );
+            assert!(
+                item.text.contains(
+                    "No Google page says how output changes with the window, so this rests on Kixel's pick alone."
+                ),
+                "{}",
+                item.text
+            );
+            let Some(crate::doctor::How::Manual { step, .. }) = &item.how else {
+                panic!("{:?}", item.how);
+            };
+            assert_eq!(
+                step,
+                "export AGY_CLI_AUTO_COMPACT_OVERRIDE=400000 in the shell that starts agy"
+            );
+            assert!(!item.quiet);
+            // At or under the cap there is nothing to change.
+            let item = card(Some("300K"));
+            assert!(item.quiet && item.how.is_none(), "{item:?}");
+            // Unset, agy compacts at a default no record shows, which the cap could raise.
+            let item = card(None);
+            assert!(item.quiet && item.how.is_none(), "{item:?}");
+            assert_eq!(
+                item.text,
+                format!(
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE is unset, {}, so token-max cannot tell whether it is above the 400k window Kixel caps it at.",
+                    crate::antigravity::SERVER_DEFAULT
+                )
+            );
+        }
+
         #[test]
         fn an_unset_or_unproven_antigravity_threshold_stays_advisory() {
             let w = Workspace::new();

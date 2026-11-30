@@ -291,7 +291,8 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
     // Every install that reads the file must honor it, since one file sets it for all.
     let gate = TURN_END.gate(&crate::version::installs(
         &group.members,
-        requests.iter().copied(),
+        crate::version::history(scan),
+        &scan.sessions,
     ));
     let applicable = control.unresolved.is_none() && gate.held.is_none();
     let upgrade = gate.advice.filter(|_| control.unresolved.is_none());

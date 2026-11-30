@@ -722,6 +722,7 @@ fn ttl_check(
     let gate = controls.gate(&crate::version::installs(
         &group.members,
         crate::version::history(scan),
+        &scan.sessions,
     ));
     let supported = gate.held.is_none();
     // An unset main TTL varies with billing, so pinning the replay's winner is a change either way.

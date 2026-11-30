@@ -135,11 +135,8 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
     if profile.harness != Harness::OpenCode || profile.t3.as_ref().is_some_and(|t| !t.enabled) {
         return None;
     }
-    let mine = || {
-        scan.requests
-            .iter()
-            .filter(|r| r.profiles.contains(&profile.id))
-    };
+    // The latest session may have run before `--since`.
+    let mine = || crate::version::history(scan).filter(|r| r.profiles.contains(&profile.id));
     // A session records the version that created it, so a resumed older session is not the
     // latest: the latest is the one OpenCode created last.
     let latest = mine()
@@ -149,7 +146,7 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
     let install = crate::version::Install {
         profile,
         interactive: true,
-        client: latest.client.as_deref(),
+        own: true,
         version: latest.version.as_deref(),
     };
     let upgrade = OPENCODE_PROMPT_CACHE.gate(&[install]).advice?;

@@ -557,6 +557,7 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
                     d,
                     &members,
                     crate::version::history(&report.scan),
+                    &report.scan.sessions,
                     &patch.file,
                 ),
             })
@@ -610,13 +611,15 @@ fn gate<'a>(
     definition: Definition,
     members: &[&'a Profile],
     requests: impl IntoIterator<Item = &'a crate::model::Request>,
+    sessions: &crate::sessions::Sessions,
     file: &str,
 ) -> Definition {
     let Definition::Deny(deny) = definition else {
         return definition;
     };
     let (minor, patch) = deny.since;
-    let gate = Needs::claude(minor, patch).gate(&crate::version::installs(members, requests));
+    let gate =
+        Needs::claude(minor, patch).gate(&crate::version::installs(members, requests, sessions));
     let Some(upgrade) = gate.held else {
         return Definition::Deny(deny);
     };
@@ -7122,16 +7125,21 @@ mod tests {
                 .collect()
         };
         let both = [&native, &other];
+        let none = crate::sessions::Sessions::default();
         // Every profile's latest Claude Code must match it by name.
         let new = ran(&[
             ("native", "cli", Some("2.1.182")),
             ("other", "cli", Some("2.1.331")),
         ]);
-        assert_eq!(gate(blocked("p"), &both, &new, "s.json"), blocked("p"));
+        assert_eq!(
+            gate(blocked("p"), &both, &new, &none, "s.json"),
+            blocked("p")
+        );
         let Definition::Manual { step, reason } = gate(
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.90")), ("other", "cli", None)]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7150,6 +7158,7 @@ mod tests {
                 ("other", "cli", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7164,6 +7173,7 @@ mod tests {
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.331")), ("other", "cli", None)]),
+            &none,
             "s.json",
         ) else {
             panic!("an unrecorded Claude Code is a step by hand")
@@ -7174,7 +7184,7 @@ mod tests {
             "{reason}"
         );
         assert!(matches!(
-            gate(blocked("p"), &both, &[], "s.json"),
+            gate(blocked("p"), &both, &[], &none, "s.json"),
             Definition::Manual { .. }
         ));
         // An Agent SDK app pinned to an old Claude Code on the same file holds the entry back,
@@ -7192,7 +7202,7 @@ mod tests {
             let sdk = ("native", "sdk-ts", Some("2.1.90"));
             for order in [[cli, sdk], [sdk, cli]] {
                 let Definition::Manual { step, reason } =
-                    gate(blocked("p"), &[&native], &ran(&order), "s.json")
+                    gate(blocked("p"), &[&native], &ran(&order), &none, "s.json")
                 else {
                     panic!("an older SDK's Claude Code is a step by hand")
                 };
@@ -7208,6 +7218,7 @@ mod tests {
                 ("native", "sdk-ts", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")

@@ -40,6 +40,14 @@ const SOURCES: [&str; 8] = [
 /// What a version gate's reason calls the window setting.
 const WINDOW_CONTROL: &str = "this window control";
 
+/// The uncertainty a window line held back by `held` names.
+fn unsupported(held: &crate::version::Upgrade) -> String {
+    format!(
+        "current client support for {WINDOW_CONTROL} is not established (requires {})",
+        held.needs
+    )
+}
+
 /// What the version a window `control` needs says of `installs`: Claude Code's first version
 /// that reads it, while every Codex that records a window reads its own.
 fn window_gate(
@@ -1965,7 +1973,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         let history = History::new(scan, &group);
         let History { requests, events } = &history;
         // What each profile's next session runs, whichever model it last used.
-        let installs = crate::version::installs(&group.members, requests.iter().copied());
+        let installs =
+            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
         let selected: Vec<&Request> = requests
             .iter()
             .copied()
@@ -2341,10 +2350,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             }
             uncertainty.extend(unpinned);
             if let Some(held) = &gate.held {
-                uncertainty.insert(format!(
-                    "current client support for {WINDOW_CONTROL} is not established (requires {})",
-                    held.needs
-                ));
+                uncertainty.insert(unsupported(held));
             }
             if historical_conflict {
                 uncertainty.insert(
@@ -2515,8 +2521,16 @@ fn unmeasured(
                 base.uncertainty.push(control.reason.clone());
             }
             // With nothing in the window to replay, the whole history still shows which
-            // installs read the window, as the measured line's gate reads it.
-            let gate = window_gate(profile, control, installs);
+            // installs read the window, as the measured line's gate reads it. A profile with
+            // no recorded session has no version to say it waits on.
+            let gate = if installs.is_empty() {
+                crate::version::Gate::default()
+            } else {
+                window_gate(profile, control, installs)
+            };
+            if let Some(held) = &gate.held {
+                base.uncertainty.push(unsupported(held));
+            }
             let unsettable = if !control.applicable {
                 Some(control.reason.clone())
             } else {

@@ -27,44 +27,55 @@ pub(crate) struct Install<'a> {
     /// Whether an upgrade of the profile's own install reaches it. An Agent SDK app, remote
     /// session or MCP client on the same settings file pins its own Claude Code.
     pub interactive: bool,
-    /// The client its latest request recorded, such as `cli` or `sdk-ts`.
-    pub client: Option<&'a str>,
+    /// Whether it is the profile's own install, rather than a client that pins its own
+    /// Claude Code.
+    pub own: bool,
     pub version: Option<&'a str>,
 }
 
 /// The installs that read `members`' settings, each as its own latest request in `requests`
-/// shows it: a member's interactive install, and each client that pins its own Claude Code,
-/// by client name. Every version gate reads this one rule, whichever project or session a
+/// shows it: a member's own install, and each client that pins its own Claude Code, by
+/// client name. Every version gate reads this one rule, whichever project or session a
 /// setting's owner covers, since an override there does not change which binary runs. A
 /// member with no request shows none, so `requests` should reach back past `--since`, as
 /// [`history`] does.
 pub(crate) fn installs<'a>(
     members: &[&'a Profile],
     requests: impl IntoIterator<Item = &'a Request>,
+    sessions: &crate::sessions::Sessions,
 ) -> Vec<Install<'a>> {
-    // Each member's interactive install is keyed None, and each pinned client by its name.
-    type Key<'k> = (usize, Option<Option<&'k str>>);
+    // OpenCode records the version that created a session on each of its requests, so a
+    // resumed older session is not the latest.
+    let when = |r: &Request| match r.harness {
+        Harness::OpenCode => (sessions.created(&r.session), r.time),
+        _ => (None, r.time),
+    };
+    // Each member's own install is keyed None, and each pinned client by its name. A request
+    // that recorded no client, as before Claude Code recorded one, may be the install's, so a
+    // later request of the install's own supersedes it; while it is the latest, it is not
+    // taken as one an upgrade reaches.
+    type Key<'k> = (usize, Option<&'k str>);
     let mut last: Vec<(Key<'a>, &'a Request)> = Vec::new();
     for r in requests {
         for (i, p) in members.iter().enumerate() {
             if !r.profiles.contains(&p.id) {
                 continue;
             }
-            let key = (i, (!interactive(p, r)).then_some(r.client.as_deref()));
-            match last.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, l)) if r.time >= l.time => *l = r,
+            let pinned = r.client.as_deref().filter(|_| !interactive(p, r));
+            match last.iter_mut().find(|(k, _)| *k == (i, pinned)) {
+                Some((_, l)) if when(r) >= when(l) => *l = r,
                 Some(_) => {}
-                None => last.push((key, r)),
+                None => last.push(((i, pinned), r)),
             }
         }
     }
-    // By member, its interactive install first, as Upgrade::ran names the first one too old.
+    // By member, its own install first, as Upgrade::ran names the first one too old.
     last.sort_by_key(|&((i, pinned), _)| (i, pinned.is_some()));
     last.into_iter()
         .map(|((i, pinned), r)| Install {
             profile: members[i],
-            interactive: pinned.is_none(),
-            client: r.client.as_deref(),
+            interactive: interactive(members[i], r),
+            own: pinned.is_none(),
             version: r.version.as_deref(),
         })
         .collect()
@@ -73,17 +84,22 @@ pub(crate) fn installs<'a>(
 /// Every recorded request, from before the selected window too: the install a profile's
 /// next session runs may last have run before `--since`.
 pub(crate) fn history(scan: &Scan) -> impl Iterator<Item = &Request> + Clone {
-    scan.cache_context.requests.iter().chain(&scan.requests)
+    scan.cache_context
+        .requests
+        .iter()
+        .chain(&scan.cache_context.codex)
+        .chain(&scan.requests)
 }
 
 /// Whether an upgrade of `profile`'s own install reaches the client that sent `request`.
 fn interactive(profile: &Profile, request: &Request) -> bool {
     // T3 runs its own binary under each instance's profile, and Codex profiles count every request.
+    // `claude -p` (`sdk-cli`) runs the installed binary too.
     profile.harness != Harness::Claude
         || profile.t3.is_some()
         || matches!(
             request.client.as_deref(),
-            Some("cli" | "claude-vscode" | "ssh-remote")
+            Some("cli" | "claude-vscode" | "ssh-remote" | "sdk-cli")
         )
 }
 
@@ -150,8 +166,8 @@ impl Needs {
         // An unrecorded or unreadable version counts as too old, since nothing shows the
         // setting applies, and so does a line no install has run yet.
         let mut old: Vec<&Install> = installs.iter().filter(|i| !self.met(i.version)).collect();
-        // The install an upgrade reaches is named first.
-        old.sort_by_key(|i| !i.interactive);
+        // The profile's own install is named first.
+        old.sort_by_key(|i| !i.own);
         let Some(first) = old.first() else {
             return Gate {
                 held: installs.is_empty().then_some(Upgrade {
@@ -190,8 +206,7 @@ impl Needs {
             ran: first.version.map(str::to_string),
             command,
             several: several.len() > 1,
-            // A request with no recorded client is held back, but not named as an app.
-            pinned: !first.interactive && first.client.is_some(),
+            pinned: !first.own,
         };
         // An upgrade reaches only the interactive installs, and an unrecorded or unreadable
         // version may already meet it, so either leaves no advice.
@@ -306,11 +321,12 @@ mod tests {
         assert!(!Needs::claude(0, 0).met(None));
     }
 
-    /// Each install as a profile ID, whether an upgrade reaches it, and its version.
-    fn listed<'a>(installs: &[Install<'a>]) -> Vec<(&'a str, bool, Option<&'a str>)> {
+    /// Each install as a profile ID, whether it is the profile's own and an upgrade reaches
+    /// it, and its version.
+    fn listed<'a>(installs: &[Install<'a>]) -> Vec<(&'a str, bool, bool, Option<&'a str>)> {
         installs
             .iter()
-            .map(|i| (i.profile.id.as_str(), i.interactive, i.version))
+            .map(|i| (i.profile.id.as_str(), i.own, i.interactive, i.version))
             .collect()
     }
 
@@ -319,7 +335,7 @@ mod tests {
         Install {
             profile,
             interactive: true,
-            client: None,
+            own: true,
             version,
         }
     }
@@ -333,16 +349,20 @@ mod tests {
         let mut codex = make_profile("codex", "/c");
         codex.harness = Harness::Codex;
         let quiet = make_profile("quiet", "/q");
+        let legacy = make_profile("legacy", "/l");
         let request = |profile: &str, time, client: &str, version: &str| {
             let mut r = make_request();
             r.time = time;
             r.profiles = vec![profile.into()].into();
-            r.client = Some(client.into());
+            r.client = (!client.is_empty()).then(|| client.into());
             r.version = Some(version.into());
             r
         };
-        // Out of order, as a subagent's older request may follow a newer main one.
+        // Out of order, as a subagent's older request may follow a newer main one. A request
+        // from before Claude Code recorded a client is the install's, until it records one.
         let requests = [
+            request("native", 15, "", "2.1.20"),
+            request("legacy", 15, "", "2.1.20"),
             request("native", 30, "sdk-ts", "2.1.100"),
             request("native", 20, "cli", "2.1.300"),
             request("native", 10, "claude-vscode", "2.1.200"),
@@ -352,19 +372,28 @@ mod tests {
             request("codex", 20, "codex_exec", "0.150.0"),
             request("codex", 10, "codex_cli_rs", "0.140.0"),
         ];
-        let members = [&quiet, &codex, &t3, &native];
-        let installs = super::installs(&members, &requests);
-        // By member, the install an upgrade reaches first, then each pinned client; a member
-        // with no request shows none. T3 runs its own binary and Codex has no pinned client.
+        let members = [&quiet, &codex, &t3, &legacy, &native];
+        let installs = super::installs(&members, &requests, &Default::default());
+        // By member, its own install first, then each pinned client; a member with no
+        // request shows none. T3 runs its own binary and Codex has no pinned client. An
+        // upgrade is not taken to reach a request that recorded no client.
         assert_eq!(
             listed(&installs),
             [
-                ("codex", true, Some("0.150.0")),
-                ("t3", true, Some("2.1.200")),
-                ("native", true, Some("2.1.300")),
-                ("native", false, Some("2.1.100")),
-                ("native", false, Some("2.1.50")),
+                ("codex", true, true, Some("0.150.0")),
+                ("t3", true, true, Some("2.1.200")),
+                ("legacy", true, false, Some("2.1.20")),
+                ("native", true, true, Some("2.1.300")),
+                ("native", false, false, Some("2.1.100")),
+                ("native", false, false, Some("2.1.50")),
             ]
+        );
+        // Its own install too old, a request with no client names no pinned app.
+        let held = Needs::claude(1, 242).gate(&installs[2..3]);
+        assert_eq!(held.advice, None);
+        assert_eq!(
+            held.held.unwrap().why("this"),
+            "this needs Claude Code 2.1.242 or later, but its latest session ran 2.1.20"
         );
     }
 
@@ -382,8 +411,9 @@ mod tests {
             r.version = Some(version.into());
             r
         };
-        let gate =
-            |requests: &[crate::model::Request]| needs.gate(&super::installs(&[&native], requests));
+        let gate = |requests: &[crate::model::Request]| {
+            needs.gate(&super::installs(&[&native], requests, &Default::default()))
+        };
         // Whether the old SDK app ran before or after the install, the gate and its advice
         // agree: the setting waits on it, and upgrading the install alone would not help.
         for cli in ["2.1.300", "2.1.100"] {
@@ -422,6 +452,12 @@ mod tests {
                 "upgrade Claude Code with `claude update`"
             );
         }
+        // `claude -p` runs the installed binary, so a later upgrade reaches it.
+        let g = gate(&[
+            request(10, "cli", "2.1.300"),
+            request(5, "sdk-cli", "2.1.100"),
+        ]);
+        assert_eq!(g, Gate::default());
         // Every install new enough meets it.
         let g = gate(&[
             request(10, "cli", "2.1.300"),

@@ -2166,10 +2166,11 @@ fn profile_checks<'a>(
         // Only an interactive client compacts when idle. Its install is the same binary in
         // every project, so the owner's scope picks which toggle applies but not which
         // request shows the version.
-        let installs: Vec<_> = crate::version::installs(&group.members, requests.iter().copied())
-            .into_iter()
-            .filter(|i| i.interactive)
-            .collect();
+        let installs: Vec<_> =
+            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions)
+                .into_iter()
+                .filter(|i| i.interactive)
+                .collect();
         let gate = needs.gate(&installs);
         let unlocked = c.resolved
             && c.value.is_some()

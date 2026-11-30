@@ -2239,6 +2239,22 @@ mod tests {
         let (_, check) = anthropic_check(&w);
         let upgrade = check.base.upgrade.expect("an upgrade");
         assert_eq!(upgrade.ran.as_deref(), Some("1.14.0"));
+        // A session records the version that created it, so resuming one created before the
+        // upgrade does not make the older version the latest.
+        db.execute_batch(
+            "UPDATE session_v2 SET version = '2.4.1' WHERE id = 'ses_anthropic';
+             UPDATE session_v2 SET time_created = 0 WHERE id = 'ses_other';",
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        assert_eq!(check.base.upgrade, None);
+        assert!(
+            !check
+                .base
+                .uncertainty
+                .iter()
+                .any(|u| u.contains("predates TTL controls"))
+        );
     }
 
     #[test]

@@ -664,8 +664,9 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
     // A profile whose latest Claude Code predates the variable runs subagents at the main
     // session's effort, whatever it says.
     let gate = match p.harness {
-        Harness::Claude => SUBAGENT_EFFORT_SINCE.gate(&line.installs),
-        Harness::Codex | Harness::OpenCode | Harness::Antigravity => Default::default(),
+        // A profile with no recorded session has no version to say it waits on.
+        Harness::Claude if !line.installs.is_empty() => SUBAGENT_EFFORT_SINCE.gate(&line.installs),
+        _ => Default::default(),
     };
     if let Some(ignored) = &gate.held {
         // An unrecorded or unreadable version may already read the variable.
@@ -8405,8 +8406,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             } else {
                 tag(&ids, &subagent_owner, out)
             };
-            let installs =
-                crate::version::installs(&members, crate::version::history(&report.scan));
+            let installs = crate::version::installs(
+                &members,
+                crate::version::history(&report.scan),
+                &report.scan.sessions,
+            );
             let line = SubagentLine {
                 lead: members[0],
                 profile,

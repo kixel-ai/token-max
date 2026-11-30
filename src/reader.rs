@@ -1528,9 +1528,12 @@ impl Reader {
             entry.2.push(p.id.clone());
         }
         let mut agents: Vec<(Vec<String>, Vec<crate::model::AgentDefinition>)> = vec![];
+        // Each root's newest run version, for its profiles once the roots are read.
+        let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
-            let history = crate::antigravity::read(root, files, &ids)?;
+            let history = crate::antigravity::read(root, files, &ids, report.is_some())?;
+            newest.push((root.to_string(), history.newest.clone()));
             // Only a report lists the features; a session export reads no settings.
             if let Some(defaults) = report {
                 let at = crate::antigravity::Inventory {
@@ -1554,11 +1557,21 @@ impl Reader {
             for r in history.requests {
                 self.add(r);
             }
+            for e in history.events {
+                self.add_event(e);
+            }
             snapshots.extend(history.snapshots);
         }
         for (ids, definitions) in agents {
             for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
                 p.agents.definitions.clone_from(&definitions);
+            }
+        }
+        for p in profiles.iter_mut() {
+            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root)
+                && let Some(agy) = p.compaction.antigravity.as_mut()
+            {
+                agy.newest = version.clone();
             }
         }
         Ok(())
@@ -2992,7 +3005,10 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
     }
-    if events.iter().any(|e| e.kind == EventKind::Compaction) {
+    if events
+        .iter()
+        .any(|e| e.kind == EventKind::Compaction && e.harness != Harness::Antigravity)
+    {
         issues.insert(
             "only native informational idle notices attribute applied idle compaction; precomputed alone and final missing boundaries do not establish summary generation or absence"
                 .into(),

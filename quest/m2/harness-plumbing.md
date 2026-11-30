@@ -58,4 +58,3 @@ The m2 code audit found these copies, each landed with its harness's support
 ## Required
 
 - [OpenCode replays](/quest/m1/harnesses/opencode-replays.md) - edits the OpenCode profile and pricing this refactor shares
-- [Antigravity compaction](/quest/m1/harnesses/antigravity-compaction.md) - edits the Antigravity profile's compaction controls this refactor shares

@@ -227,6 +227,10 @@ struct ModelPrice {
     release: Option<String>,
     /// Not deprecated, replies in text and calls tools, so it could run an agent.
     agentic: bool,
+    /// The context window in tokens, which an Antigravity percentage threshold resolves
+    /// against.
+    #[serde(default)]
+    context: Option<u64>,
 }
 
 /// Catalog stores only numeric pricing metadata, keyed by exact provider and model.
@@ -244,6 +248,11 @@ pub struct Catalog {
 impl Catalog {
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
         self.models.get(provider)?.get(model)
+    }
+
+    /// An exact provider/model's context window in tokens, when the catalog gives one.
+    pub fn context(&self, provider: &str, model: &str) -> Option<u64> {
+        self.model(provider, model)?.context
     }
 
     /// The ascending input-token sizes above which an exact provider/model uses a higher context tier.
@@ -383,6 +392,10 @@ fn model_price(value: &Value) -> Result<ModelPrice, ScanError> {
         agentic: text_output
             && model.get("tool_call") == Some(&Value::Bool(true))
             && model.get("status").and_then(Value::as_str) != Some("deprecated"),
+        context: object(model.get("limit").unwrap_or(&Value::Null))
+            .get("context")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0),
     })
 }
 

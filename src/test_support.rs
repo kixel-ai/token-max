@@ -327,6 +327,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
             contexts: IndexMap::default(),
             percent: None,
             layers: None,
+            antigravity: None,
         },
         idle: None,
         speed: None,

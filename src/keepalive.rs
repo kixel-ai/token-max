@@ -430,6 +430,7 @@ impl Replayer<'_> {
                 samples: self.samples,
                 since: self.since,
                 ttls: session.ttls.clone(),
+                fresh: Default::default(),
             },
         );
         if !simulation.errors.is_empty() {

@@ -1378,8 +1378,55 @@ ignored. A server's `tools` maps each tool's name to its settings, so
 folder or a directory holding its `AGENT.md`, and one whose frontmatter names
 none is skipped. Gemini's implicit cache lifetime is
 undocumented and has no setting, so no cache check replays an Antigravity
-profile. Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is not
-replayed either.
+profile.
+
+Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is replayed as
+[compaction windows](#compaction-windows) are. Each `CHECKPOINT` step is a
+compaction event on its own request, sized by that request's input, and with
+the request after it is a calibration sample: summary output and resumed
+prefix. Transcripts record whole seconds, so the checkpoint's step orders it
+among requests of its second, both for the sample and where the replay resets. Antigravity's normalized input
+already counts cache reads, so the prefix is the resumed request's input, as
+for Codex. A Gemini request records no cache writes, so a shorter prefix writes
+nothing; a Claude request records
+none either, so its unknown writes leave its session unpriced under the
+candidate. Before 1.5.15 the variable applied to only some models, so each
+request needs its agy version. Transcripts record none, but each run's log in
+the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
+`acp-server-<start>-<pid>.log`, records the language server's version and
+each conversation the run opens, with a time of day; the start in its name
+supplies the date, rolling to the next year past December. A request takes the
+version of the run that most recently opened its conversation at or before it,
+an open's time floored to the second, since transcripts record whole seconds. A
+subagent with no logged open of its own takes its nearest ancestor's runs,
+since it runs in its parent's process, whose log may name only the parent.
+A request no logged open precedes has no version. The newest run, the one whose
+log's start is latest, is the agy that will read the variable. Only a report
+reads the logs; the `sessions` export reads none. A percentage
+resolves against the catalog's context window for the model across every
+provider that priced its requests; providers that disagree, or none, leave it
+unresolved. A line whose history's models, before the window too, resolve it to
+different windows, or only some of them, shows no current window and is
+unpriced, since replacing it would move each one's threshold.
+
+Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
+cache is priced from the checkpoints the profile recorded. Every recorded
+first request after a checkpoint read its prefix uncached, so the first
+request after a modeled compaction does too. For each model, the longest gap
+after which a conversation's very next request, on the same model, provider and
+agent with no checkpoint between them in step order, read that fresh
+prefix back from the cache bounds how long a recorded hit on that model carries
+over to the shorter prefix: a later request on it within that gap of its
+conversation's previous one keeps its recorded hit, never reading more than
+the request recorded, since an implicit cache may match only part of a prefix.
+Any other recorded hit, such as one after a longer idle gap, on a model with
+no such evidence, or on a prefix another conversation warmed, is uncertain.
+Each window is priced twice: once with the current window keeping every
+uncertain hit and the candidate losing it, which saves least, and once the
+reverse, which saves most. A window gets a price only where both runs are
+priced and agree on whether it saves, taking the smaller saving; otherwise the
+comparison is unpriced and says why. A request that reaches either window, even
+one whose pass goes unmodeled, counts toward the version check.
 
 ## SSH hosts
 

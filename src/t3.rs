@@ -265,11 +265,22 @@ impl<'de> Deserialize<'de> for Instance {
             .unwrap_or_default();
         let (config_enabled, custom_models) = common_config(raw.config.as_deref());
         if !matches!(driver.as_str(), "claudeAgent" | "codex" | "opencode") {
+            // An Antigravity instance's environment matters only for its compaction
+            // threshold, so a malformed field leaves that alone unread.
+            let environment = if driver == "antigravity" {
+                raw.environment
+                    .as_deref()
+                    .map(agy_environment)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
             return Ok(Self {
                 enabled: raw.enabled.and_then(|v| serde_json::from_str(v.get()).ok()),
                 driver,
                 config_enabled,
                 custom_models,
+                environment,
                 ..Self::default()
             });
         }
@@ -391,6 +402,45 @@ fn launch_flags(args: &str) -> HashSet<String> {
         }
     }
     flags
+}
+
+/// An Antigravity instance's `AGY_CLI_AUTO_COMPACT_OVERRIDE` entries, read leniently: a
+/// secret, sensitive or non-string value keeps its entry with no value, so the threshold it
+/// sets is unresolved rather than failing the scan. Each entry stays raw until its name
+/// matches, so another entry that doesn't decode, such as one holding a lone surrogate,
+/// can't discard it.
+fn agy_environment(raw: &RawValue) -> Vec<Environment> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: Option<Value>,
+    }
+    let entries: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
+    entries
+        .into_iter()
+        // Only an object names an entry: serde would also read an array as `Named`.
+        .filter(|e| e.get().starts_with('{'))
+        .filter(|e| {
+            serde_json::from_str::<Named>(e.get())
+                .ok()
+                .and_then(|n| n.name)
+                .is_some_and(|n| n.as_str() == Some(crate::antigravity::OVERRIDE))
+        })
+        .map(|e| {
+            // A matching entry that doesn't decode has no value, so its threshold is unresolved.
+            let e: Map<String, Value> = serde_json::from_str(e.get()).unwrap_or_default();
+            // Only an omitted or false `sensitive`, with no `secret` at all, is readable.
+            let readable = matches!(e.get("sensitive"), None | Some(Value::Bool(false)))
+                && !e.contains_key("secret");
+            Environment {
+                name: crate::antigravity::OVERRIDE.into(),
+                value: e
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .filter(|_| readable)
+                    .map(String::from),
+            }
+        })
+        .collect()
 }
 
 /// Unknown environment values and secret references are skipped, not deserialized as strings.
@@ -743,7 +793,8 @@ pub(crate) fn discover(
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    match antigravity_instance(&state, &id, enabled, &file)? {
+                    let threshold = antigravity_override(&id, &instance, &options.env, &file);
+                    match antigravity_instance(&state, &id, enabled, &file, threshold)? {
                         Ok(profile) => profiles.push(profile),
                         Err(exclusion) => {
                             if exclusion.missing && enabled && named.contains(&id) {
@@ -1174,6 +1225,27 @@ fn thread_effort(id: &str) -> crate::model::EffortControl {
     }
 }
 
+/// Where a T3 Antigravity instance's compaction threshold is set: its own environment's
+/// entry, else the environment T3 passes on, which token-max reads as its own.
+fn antigravity_override<'a>(
+    id: &str,
+    instance: &'a Instance,
+    env: &'a Env,
+    file: &Path,
+) -> crate::antigravity::Override<'a> {
+    let key = crate::antigravity::OVERRIDE;
+    match instance.environment.iter().rfind(|e| e.name == key) {
+        Some(entry) => crate::antigravity::Override {
+            owner: format!(
+                "{}:providerInstances.{id}.environment.{key}",
+                file.display()
+            ),
+            value: Some(entry.value.as_deref()),
+        },
+        None => crate::antigravity::Override::shell(env),
+    }
+}
+
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
 /// `GEMINI_HOME` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
@@ -1182,6 +1254,7 @@ fn antigravity_instance(
     id: &str,
     enabled: bool,
     file: &Path,
+    threshold: crate::antigravity::Override<'_>,
 ) -> Result<Result<Profile, Excluded>, ScanError> {
     // T3 names the directory by the ID's SHA-256, as `identity` spells it.
     let native_root = Path::new(&state.path)
@@ -1204,7 +1277,8 @@ fn antigravity_instance(
         Err(_) => return Err(fail("cannot inspect T3 provider home", &native_root)),
     };
     let key = profile_key(&state.path, id);
-    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key)?;
+    let own = threshold.owner != crate::antigravity::OVERRIDE;
+    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
     // T3's own path to the root names the GEMINI_HOME it gives the instance, which a
     // symlinked root's target would not.
     let native = native_root.to_string_lossy().into_owned();
@@ -1228,7 +1302,10 @@ fn antigravity_instance(
         },
         env: None,
         inherited_window: true,
-        environment: vec![],
+        environment: own
+            .then(|| crate::antigravity::OVERRIDE.to_string())
+            .into_iter()
+            .collect(),
         retained_since: None,
     });
     Ok(Ok(profile))
@@ -5309,6 +5386,64 @@ mod tests {
                 state.exclusions
             );
         }
+    }
+
+    #[test]
+    fn an_antigravity_instance_reads_only_its_threshold_and_never_fails_on_it() {
+        // From text, since a `Value` can't hold the lone surrogates tested below.
+        let raw = |environment: &str| -> Vec<(String, Option<String>)> {
+            let instance: Instance = serde_json::from_str(&format!(
+                r#"{{"driver": "antigravity", "enabled": "false", "environment": {environment}}}"#
+            ))
+            .unwrap();
+            instance
+                .environment
+                .into_iter()
+                .map(|e| (e.name, e.value))
+                .collect()
+        };
+        let parse = |environment: serde_json::Value| raw(&environment.to_string());
+        let key = crate::antigravity::OVERRIDE;
+        assert_eq!(
+            parse(json!([
+                {"name": "OTHER", "value": "x"},
+                {"name": key, "value": "300K"},
+            ])),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        // A value token-max can't read leaves the threshold unresolved, not the scan failed.
+        for entry in [
+            json!({"name": key, "value": 700000}),
+            json!({"name": key, "value": "300K", "sensitive": true}),
+            json!({"name": key, "value": "300K", "sensitive": "yes"}),
+            json!({"name": key, "value": "300K", "sensitive": null}),
+            json!({"name": key, "value": "300K", "secret": null}),
+            json!({"name": key, "secret": {"ref": "x"}}),
+        ] {
+            assert_eq!(parse(json!([entry])), [(key.to_string(), None)]);
+        }
+        assert!(parse(json!({"x": 1})).is_empty());
+        // Only an object names an entry, so an array holding the name shadows nothing.
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "{key}", "value": "300K"}}, [ "{key}" ]]"#
+            )),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        // Another entry that doesn't decode leaves this one readable, and this one not
+        // decoding leaves its threshold unresolved.
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "OTHER", "value": "\ud800"}}, {{"name": "{key}", "value": "300K"}}]"#
+            )),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "{key}", "value": "300K", "note": "\ud800"}}]"#
+            )),
+            [(key.to_string(), None)]
+        );
     }
 
     #[test]

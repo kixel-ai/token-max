@@ -1394,8 +1394,10 @@ nothing to run, after a `skipped <build> <what it ran>` line for each stand-in
 that did not match and a `rejected` line when a marker left by a copy that did
 not run made it skip asking for one. A separate `ssh` call streams a copy of this
 binary, which checks that the binary runs before an atomic rename into the cache;
-a copy that does not run leaves only a marker named for that machine and
-kernel, so another system sharing the cache still gets one. The cache names a
+a copy that does not run leaves only a marker named for that machine, kernel
+and glibc version, so another system sharing the cache, or the same one after
+a glibc upgrade, still gets one. A `token-max` that is the same file as the
+`crabx` beside it is crabx's launcher and is not run directly. The cache names a
 copy by the first 16 hex digits of its SHA-256. On the coordinator's platform
 the exact copy takes precedence. Where no copy runs, or on another platform,
 the script looks for an installed `token-max` that is this build, then runs

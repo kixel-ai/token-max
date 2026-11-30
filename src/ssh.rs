@@ -70,10 +70,11 @@ fn install() -> String {
 /// `sh` reads them, and they hold no single quotes or backslashes. Each starts by naming the
 /// destination's platform as Rust's `std::env::consts` does, exiting 3 on any other, and its
 /// cache directory, which holds only binaries these scripts put there, and a stamp naming the
-/// machine and its kernel, since systems can share a cache. A relative
+/// machine, its kernel and its glibc, since systems can share a cache and an upgrade can make a
+/// rejected copy run. A relative
 /// `XDG_CACHE_HOME` is ignored, as the XDG specification says, since it would name a directory
 /// under whatever the login shell started in.
-const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; stamp=$(uname -n)-$(uname -r); "#;
+const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; lib=$(getconf GNU_LIBC_VERSION 2>/dev/null); stamp=$(uname -n)-$(uname -r)-${lib#* }; "#;
 
 /// Finds this build on the destination and runs it, or says how to get it. Takes the
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, whether its copy
@@ -96,6 +97,8 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=ma
 /// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
 /// bin directories. Only `PATH` is a colon-separated list, and only its absolute entries
 /// count, since an empty or relative one names the directory the login shell started in; a
+/// `token-max` that is the same file as `crabx` beside it is crabx's launcher, which runs the
+/// release it saved without requiring an attestation, so it is left to the pinned run; a
 /// directory set in `$CRABX_INSTALL_DIR` is the person's own choice. A candidate
 /// reads no stdin, which the one that runs inherits.
 const RUN: &str = r#"
@@ -114,7 +117,9 @@ probe() {
     return 1;
 };
 look() {
-    if [ -x "$1/token-max" ] && probe "$1/token-max" "$1/token-max"; then
+    if [ -x "$1/token-max" ] && [ "$1/token-max" -ef "$1/crabx" ]; then
+        :;
+    elif [ -x "$1/token-max" ] && probe "$1/token-max" "$1/token-max"; then
         bin=$1/token-max;
         return 0;
     fi;
@@ -1587,13 +1592,17 @@ mod tests {
             let sums = ["sha256sum", "shasum"];
             for tool in ["sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm"]
                 .into_iter()
+                .chain(["getconf"])
                 .chain(sums)
             {
                 let Some(found) = std::env::split_paths(&path)
                     .map(|dir| dir.join(tool))
                     .find(|file| file.is_file())
                 else {
-                    assert!(sums.contains(&tool), "{tool} is not on PATH");
+                    assert!(
+                        sums.contains(&tool) || tool == "getconf",
+                        "{tool} is not on PATH"
+                    );
                     continue;
                 };
                 let found = std::env::current_dir().unwrap().join(found);
@@ -1632,7 +1641,10 @@ mod tests {
     /// The machine and kernel a rejected copy's marker names, as the scripts do.
     fn stamp() -> String {
         let output = Command::new("sh")
-            .args(["-c", "echo $(uname -n)-$(uname -r)"])
+            .args([
+                "-c",
+                "lib=$(getconf GNU_LIBC_VERSION 2>/dev/null); echo $(uname -n)-$(uname -r)-${lib#* }",
+            ])
             .output()
             .unwrap();
         String::from_utf8(output.stdout).unwrap().trim().to_string()
@@ -1885,6 +1897,82 @@ mod tests {
             "run mine/crabx --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1\n"
         );
         assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
+    }
+
+    #[test]
+    fn a_glibc_upgrade_makes_a_rejected_copy_worth_sending_again() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"];
+        let getconf = |version: &str| {
+            tools(home);
+            let path = home.join("tools/getconf");
+            let _ = std::fs::remove_file(&path);
+            script(&path, &format!("echo glibc {version}"));
+        };
+        // A copy that failed to start under glibc 2.17, as `COPY` records it.
+        getconf("2.17");
+        let broken = home.join("broken");
+        script(&broken, "exit 127");
+        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
+        let status = command(home, &format!("{SUM}{COPY}"), &["token-max-copy", &hash])
+            .stdin(std::fs::File::open(&broken).unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(4));
+        assert!(
+            cached(home)
+                .iter()
+                .any(|name| name.starts_with("token-max-copy.rejected-") && name.ends_with("-2.17"))
+        );
+        // Still rejected there, until the system's glibc changes.
+        assert_eq!(
+            sh(home, RUN, &args),
+            (Some(0), "rejected\nnocrabx\n".into())
+        );
+        getconf("2.39");
+        assert_eq!(sh(home, RUN, &args), (Some(0), "copy\n".into()));
+    }
+
+    #[test]
+    fn crabxs_own_launcher_is_not_probed_but_left_to_the_pinned_run() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let bin = home.join(".local/bin");
+        crabx(&bin.join("crabx"), BUILD);
+        // `crabx install token-max` links the launcher to crabx, which would run what it
+        // saved, whether or not that release has a verified attestation.
+        std::os::unix::fs::symlink(bin.join("crabx"), bin.join("token-max")).unwrap();
+        let args = [
+            "plan9",
+            std::env::consts::ARCH,
+            "token-max-copy",
+            "0.0.1",
+            BUILD,
+            "0",
+            "doctor",
+        ];
+        assert_eq!(
+            sh(home, RUN, &args),
+            (
+                Some(0),
+                format!(
+                    "run {} --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1 doctor\n",
+                    bin.join("crabx").display()
+                )
+            )
+        );
+        // A `token-max` that is only beside it is another file, and is probed as before.
+        std::fs::remove_file(bin.join("token-max")).unwrap();
+        release(&bin.join("token-max"), "0.0.1", BUILD);
+        assert_eq!(
+            sh(home, RUN, &args),
+            (
+                Some(0),
+                format!("run {}\nran doctor\n", bin.join("token-max").display())
+            )
+        );
     }
 
     #[test]

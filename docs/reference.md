@@ -1838,9 +1838,10 @@ connection that then runs the audit:
   one cached there, token-max sends itself over SSH and the destination checks
   its SHA-256 and that it runs before caching it, so this needs no internet
   there. A copy that does not run, for example because the destination has an
-  older glibc, is not cached; the destination remembers that for that machine
-  and kernel (a cache shared with another system does not skip sending it
-  there) and later runs skip sending it, and the next step applies.
+  older glibc, is not cached; the destination remembers that for that machine,
+  kernel and glibc version (a cache shared with another system, or a glibc
+  upgrade, sends it again) and later runs skip sending it, and the next step
+  applies.
 - **Where no copy runs, or on another platform**, a binary there runs only when
   it is this build, which `token-max --ssh-build` tells by a fingerprint of the
   analyzer: every source file, the manifest and `Cargo.lock`, the same for a
@@ -1850,7 +1851,10 @@ connection that then runs the audit:
   the directory the login shell started in), in `$CRABX_INSTALL_DIR` if set in
   that shell (taken as set, even relative), in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`
   (where crabx's installers and 0.0.1's put it), and in `$CARGO_HOME/bin`
-  (default `~/.cargo/bin`), and runs the first that matches. One that answers
+  (default `~/.cargo/bin`), and runs the first that matches. A `token-max` that
+  is the same file as the `crabx` beside it is crabx's launcher, which runs the
+  release it saved without requiring an attestation, so it is not run; the
+  `crabx` step below covers it. One that answers
   another fingerprint or none, such as a release before `--ssh-build`, is
   skipped. With no match, the destination runs `crabx token-max@<version>`
   from the same directories, or else `npx -y @kixel/crabx token-max@<version>`,

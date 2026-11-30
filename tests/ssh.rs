@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use token_max::DiscoveryOptions;
 use token_max::Env;
+use token_max::load_prices;
 use token_max::{
     Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Report,
 };
 use token_max::{AnalyzeOptions, analyze};
-use token_max::{PriceOptions, load_prices};
 use token_max::{Reach, ScanOptions, scan};
 
 const BIN: &str = env!("CARGO_BIN_EXE_token-max");
@@ -176,7 +176,6 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
             )
             .env("TEST_ROOT", &self.root)
             .env("TEST_PATH", self.root.join("tools"))
-            .env("TOKEN_MAX_RELEASES", support::current())
             .stdin(Stdio::null());
         command
     }
@@ -242,12 +241,7 @@ fn run(command: &mut Command) -> (i32, String, String) {
 /// The analysis a destination runs on its own home, through the library.
 fn analysis(home: &Path, since: Option<i64>, max_cost_per_use_usd: f64) -> Report {
     let home = home.to_str().unwrap();
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     let discovery = DiscoveryOptions {
         home: home.into(),
         env: Env::default(),

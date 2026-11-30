@@ -8,7 +8,7 @@ use crate::collections::IndexMap;
 use crate::controls::Env;
 use crate::discovery::DiscoveryOptions;
 use crate::model::*;
-use crate::prices::{Catalog, PriceOptions, load_prices};
+use crate::prices::{Catalog, load_prices};
 use crate::reader::ScanOptions;
 
 mod paths;
@@ -110,14 +110,9 @@ pub fn make_request() -> Request {
     }
 }
 
-/// Deterministic synthetic public prices, read without using the network.
+/// Deterministic synthetic public prices, which no bundled snapshot refresh changes.
 pub fn prices() -> Catalog {
-    load_prices(&PriceOptions {
-        file: Some(fixture_path("prices.json")),
-        cache: std::env::temp_dir().join("token-max-unused-cache.json"),
-        offline: false,
-    })
-    .unwrap()
+    load_prices(Some(&fixture_path("prices.json"))).unwrap()
 }
 
 /// A checked-in synthetic fixture under `test/fixtures`.

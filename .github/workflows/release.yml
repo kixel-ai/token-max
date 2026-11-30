@@ -49,7 +49,7 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           if [ "$DRY_RUN" = true ]; then exit 0; fi
           test "$version" != 0.0.0
-          # `binaries` marks the release latest, which the run scripts and upgrade offer fetch.
+          # `binaries` marks the release latest, which the run scripts fetch.
           case "${version%%+*}" in
             *-*) echo "::error::prerelease $version would become the latest release"; exit 1 ;;
           esac
@@ -137,8 +137,8 @@ jobs:
         run: cargo publish --locked
 
   # The pipeline (binaries.yml) builds and attests every target's archive and
-  # uploads it to the release on `v<version>`, which the run scripts,
-  # `doctor --ssh` and the upgrade offer fetch from.
+  # uploads it to the release on `v<version>`, which the run scripts and
+  # `doctor --ssh` fetch from.
   binaries:
     needs: [preflight, publish]
     if: github.ref == 'refs/heads/main'

@@ -25,6 +25,7 @@ use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use sha2::{Digest, Sha256};
 
 use crate::audit::{Audit, Options, audit};
+use crate::build_info::VERSION;
 use crate::cli::{Printed, Render, Rendered, render};
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
@@ -34,7 +35,6 @@ use crate::model::Millis;
 use crate::reader::{Reach, ScanOptions, scan};
 use crate::safe::{ScanError, iso, terminal_text};
 use crate::sessions::{self, export};
-use crate::upgrade::VERSION;
 use crate::vibes::Item;
 use crate::wire::{self, Answer, Header, Job, Limit, Outcome, Paid, Request, Reviewed, Stream};
 

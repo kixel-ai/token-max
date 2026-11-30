@@ -53,7 +53,6 @@ mod totals;
 mod tui;
 mod turn_end;
 mod unreadable;
-mod upgrade;
 mod version;
 mod vibes;
 mod window;
@@ -71,7 +70,7 @@ pub use model::{
     Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Report, Usd,
     Verdict,
 };
-pub use prices::{PriceOptions, load_prices};
+pub use prices::load_prices;
 pub use reader::{Reach, ScanOptions, scan};
 pub use replay::{AnalyzeOptions, analyze};
 pub use report::{ReportOptions, format_report};

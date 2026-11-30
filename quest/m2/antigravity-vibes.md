@@ -40,5 +40,3 @@ contents.
 
 - [Compaction](/quest/m1/harnesses/antigravity-compaction.md) - the line the
   cap card goes beside
-- [Sources](/quest/m1/harnesses/antigravity-sources.md) - finds every rule
-  file and skill whose size the cards check

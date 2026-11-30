@@ -1398,6 +1398,7 @@ impl Reader {
     fn antigravity(
         &mut self,
         profiles: &[Profile],
+        home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
     ) -> Result<(), ScanError> {
@@ -1427,6 +1428,7 @@ impl Reader {
                 let at = crate::antigravity::Inventory {
                     root,
                     homes: &homes,
+                    user_home: home,
                     profiles: &ids,
                     since: self.since,
                     defaults,
@@ -2618,7 +2620,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         }
         // A report reads every transcript; its features read `--defaults`.
         let report = (options.reach == Reach::History).then_some(options.discovery.defaults);
-        reader.antigravity(&profiles, &mut snapshots, report)?;
+        reader.antigravity(&profiles, &options.discovery.home, &mut snapshots, report)?;
     }
     if let Some(reading) = &options.reading {
         reading.step(None);

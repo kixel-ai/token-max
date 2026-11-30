@@ -41,9 +41,9 @@ Steps:
    zero-network binary. Wait 24 hours after 0.1.1's crates.io `pubtime` for
    unpinned `crabx` to select 0.1.1 (record the exact `pubtime` + 24h
    timestamp under `## Waiting` and `## Scheduled` once published).
-4. Once [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) has merged (the
-   deployed `run.sh`/`run.ps1` stubs would otherwise break Quest's `SETUP.md`, which still runs
-   them), deploy `site/` from `main` with
+4. Once Quest's `SETUP.md` no longer runs `run.sh`/`run.ps1`, through
+   [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) or a merged replacement
+   (the deployed stubs would otherwise break its command), deploy `site/` from `main` with
    `nix shell nixpkgs#wrangler -c wrangler deploy`, verify `https://max.kixel.me`
    opens on `node` with no visible placeholder copy and that `/run.sh` and
    `/run.ps1` serve the retirement stubs, and run clean-home checks for

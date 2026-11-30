@@ -74,4 +74,4 @@ main.
 
 ## Waiting
 
-- kixel-ai/quest: [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) switches `SETUP.md`'s token-max step from the retiring `run.sh`/`run.ps1` to `npx @kixel/crabx token-max doctor`. Check with `gh pr view 1115 -R kixel-ai/quest --json state`; once it is `MERGED`, delete this quest. If it closes unmerged, reopen or replace it first, since [Release 0.1.1](/quest/m1/release-0.1.1.md)'s deploy of the run-script stubs would break `SETUP.md`'s current command.
+- kixel-ai/quest: [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) switches `SETUP.md`'s token-max step from the retiring `run.sh`/`run.ps1` to `npx @kixel/crabx token-max doctor`. Check with `gh pr view 1115 -R kixel-ai/quest --json state`; once it or a replacement that drops the run scripts from Quest's `SETUP.md` is `MERGED`, delete this quest. If it closes unmerged, reopen or replace it first, since [Release 0.1.1](/quest/m1/release-0.1.1.md)'s deploy of the run-script stubs would break `SETUP.md`'s current command.

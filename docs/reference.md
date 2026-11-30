@@ -492,11 +492,13 @@ See [Replay semantics](semantics.md#opencode) for what each piece assumes.
 
 ### Antigravity
 
-An Antigravity profile is the CLI's directory, `antigravity-cli` under
-`$GEMINI_HOME` or `~/.gemini`, or the `antigravity-acp` directory of a T3
-`antigravity` instance (see [T3](t3.md)); `--antigravity-dir` takes such a
-directory. A `GEMINI_HOME` without an `antigravity-cli` directory is skipped,
-since Gemini's other tools read it too. Its history is each conversation's
+An Antigravity profile is the CLI's directory, `~/.gemini/antigravity-cli`, or
+the `antigravity-acp` directory of a T3 `antigravity` instance (see
+[T3](t3.md)); `--antigravity-dir` takes such a directory. `agy` ignores the
+`GEMINI_HOME` variable: 1.5.17 and 1.5.20, checked 2026-11-30, keep the CLI's
+state in `~/.gemini` with it set, 1.5.20's `agy changelog` never names it, and
+only `agy acp`'s `--gemini-dir` flag moves the directory, so token-max reads
+`~/.gemini` whatever `GEMINI_HOME` says. Its history is each conversation's
 transcript, `brain/<id>/.system_generated/logs/transcript.jsonl`, and
 `conversation_summaries.db` beside them names each conversation's workspace,
 which is its `cwd`, and for a subagent the conversation that started it and its
@@ -531,10 +533,11 @@ root holds `skills/`, `rules/`, `agents/` and `plugins/` folders and the
 `skills.json`, `rules.json`, `agents.json` and `plugins.json` manifests beside
 them:
 
-- `GEMINI_HOME`: `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
+- The Gemini directory, `~/.gemini` or a T3 instance's `--gemini-dir`:
+  `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
   is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
   the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
-  the user's cross-tool skills, unless `GEMINI_HOME` or the profile offers a
+  the user's cross-tool skills, unless the Gemini directory or the profile offers a
   skill of that name, wherever its manifest lists it from.
 - Each directory from a conversation's workspace up to its repository's root:
   `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
@@ -555,7 +558,7 @@ holding its customization root, else the repository's root. A workspace's
 manifests and plugins load nothing that resolves, through `../`, an absolute
 path or a symlink, outside its repository's root, or its workspace outside a
 repository, and one that doesn't parse loads nothing, as Antigravity ignores
-it, while a malformed file in `GEMINI_HOME` fails the scan. Rule files are
+it, while a malformed file in the Gemini directory fails the scan. Rule files are
 `GEMINI.md`, `AGENTS.md` and each other Markdown file whose frontmatter
 `trigger` is `always_on`, `model_decision`, `glob` or `manual`; a file reached
 through two paths, such as a symlink, is one rule. Custom agents, Markdown
@@ -570,13 +573,13 @@ A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
 Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
 Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
 `always_on` rule file's uses are the window's conversations it applies to now,
-every one for `GEMINI_HOME`'s and a `GEMINI_HOME` plugin's and those in the
+every one for the Gemini directory's and its plugins' and those in the
 workspace for a workspace's, with no date, since the file's history is not
 kept; a `model_decision` rule file's are `read_file` calls on it; and a `glob`
 or `manual` rule file's are unrecorded, since no transcript records when one
 loads. A plugin is enabled unless `plugins.<dir>.enabled` in
 `config/config.json` turns it off or, with no entry there, its manifest ships
-it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is the
+it `disabled`; `--defaults` reads no `config.json`. The Gemini directory here is the
 parent of each path the directory was selected by, before any symlink to it is
 resolved, and a skill or rule file read through either spelling of its path
 counts. Only names, paths, manifest entries and frontmatter `trigger`, `name` and
@@ -1655,8 +1658,8 @@ assumed service tier decide only as
 [Tier-sensitive verdicts](#tier-sensitive-verdicts) describes.
 
 An [Antigravity](#antigravity) profile's window is `AGY_CLI_AUTO_COMPACT_OVERRIDE`,
-read from the shell that runs token-max for the CLI root that shell's
-`GEMINI_HOME` selects, and unset for any other root, or, for a T3 instance, from
+read from the shell that runs token-max for `~/.gemini/antigravity-cli`, and
+unset for any other root, or, for a T3 instance, from
 the instance's `environment` entry, else the shell. `agy changelog`
 (1.5.15, checked
 2026-11-29) documents a token count, `K` and `M` suffixes, and a percentage of

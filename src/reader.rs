@@ -1541,7 +1541,7 @@ impl Reader {
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
     ) -> Result<(), ScanError> {
-        // Each root's transcripts, every GEMINI_HOME a path its profiles were selected by sits
+        // Each root's transcripts, every Gemini directory a path its profiles were selected by sits
         // in, and the profiles that read it.
         type Root<'a> = (&'a [String], IndexSet<String>, Vec<String>);
         let mut roots: IndexMap<&str, Root<'_>> = IndexMap::default();

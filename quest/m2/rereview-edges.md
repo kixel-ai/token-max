@@ -97,16 +97,17 @@ OpenCode and Antigravity:
 
 Audit skill and privacy:
 
-- [#275](https://github.com/kixel-ai/token-max/pull/275): `slice.jq`'s
-  `mask` can leak command text, through smart quotes and PowerShell's
-  `"C:\dir\"`. Replace it with a cut at the first quote or
-  metacharacter. `audit.rs` takes a fork's location before the session's
-  own. `audit.md` has no PowerShell recipe over SSH, and reads
-  `previous`..`at` as one range across files.
+- [#275](https://github.com/kixel-ai/token-max/pull/275): `audit.rs` takes a
+  fork's location before the session's own, and `audit.md` reads
+  `previous`..`at` as one range across files. (The `slice.jq` quoting leaks
+  and missing PowerShell-over-SSH recipe are superseded by
+  [native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md).)
 - [#273](https://github.com/kixel-ai/token-max/pull/273):
   `repository::canonical` cuts at the last `@` across the path. An `ext::`
   remote keeps its helper text, which is printed in `scope.remotes` and sent
-  to `--ssh` destinations.
+  to `--ssh` destinations. (`repository::url` stripping `?query` and
+  `#fragment` is handled in
+  [security hardening](/quest/m1/security-hardening.md).)
 
 Other:
 

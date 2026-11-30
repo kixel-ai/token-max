@@ -19,7 +19,11 @@ The m2 code audit found these copies, each landed with its harness's support
   `query_only` and `trusted_schema` pragmas, then a transaction it rolls back.
   Only the busy timeout and the value bound differ on purpose. Write one
   `snapshot(path, busy, bound, read)` helper and one locked-or-unreadable
-  error mapper that takes the product's name.
+  error mapper that takes the product's name (also mapping `t3.rs`'s raw
+  `rusqlite::Error` string to a static message). Enforce `SQLITE_LIMIT_LENGTH`
+  on Antigravity too, set `SQLITE_DBCONFIG_DEFENSIVE` on all three, and check
+  `type = 'table'` in `sqlite_schema` for Antigravity's `conversation_summaries`
+  (matching T3 and OpenCode).
 - `opencode.rs` and `antigravity.rs` each write out the same ~65-line
   `Profile` literal: the `unset` TTL closure, the "compaction is not
   replayed" controls, and about 35 identical empty fields. Write one

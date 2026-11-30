@@ -182,7 +182,7 @@ if [ "$os $arch" = "$1 $2" ]; then
         echo;
         TOKEN_MAX_SSH_PIN=1 exec "$pin" "$@";
     fi;
-    clean || exit 1;
+    clean || pin_failed;
     trap - EXIT;
     broken=1;
     echo rejected;
@@ -227,7 +227,7 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 /// cache is shared. Concurrent uploads publish the same verified bytes with atomic renames.
 /// Probe the staged file before publishing it, so an interrupted upload cannot publish an
 /// inode that is still being validated.
-/// Check the age of digest names and abandoned launch links separately so a name disappearing
+/// Check the age of digest names, abandoned uploads, and launch links so a name disappearing
 /// during a scan is harmless. A missing find or a failed prune adds 10 or 11 respectively
 /// to the copy's exit status, preserving whether the copy runs.
 const COPY: &str = r#"
@@ -250,7 +250,7 @@ expire() {
     shift;
     find "$path" -maxdepth 0 -mtime +30 "$@" || [ ! -e "$path" ];
 };
-for candidate in "$cache"/token-max-$hex$hex$hex$hex "$cache"/.run.$3; do
+for candidate in "$cache"/token-max-$hex$hex$hex$hex "$cache"/.copy.$3 "$cache"/.run.$3; do
     [ -e "$candidate" ] || continue;
     case ${candidate##*/} in
         .run.*) expire "$candidate" -type d -exec sh -c "$4" sh {} + ;;
@@ -2368,15 +2368,20 @@ mod tests {
         let abandoned = ".run.000000";
         script(&cache(home).join(abandoned).join("token-max"), "exit 2");
         age(abandoned);
+        let partial = ".copy.000000";
+        std::fs::write(cache(home).join(partial), b"partial upload").unwrap();
+        age(partial);
+        let uploading = ".copy.111111";
+        std::fs::write(cache(home).join(uploading), b"current upload").unwrap();
 
         let binary = home.join("binary");
         release(&binary, "0.0.1", BUILD);
         let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&binary).unwrap()));
-        // Force a prune after RUN has opened the copy for its probe and before the audit exec.
+        // Finish the deletion selected below while RUN is probing, after it refreshed the mtime.
         script(
             &home.join("prune"),
             &format!(
-                r#"touch -m -t 200001010000 "$HOME/.cache/token-max/ssh/{active}" || exit 1; {} <"$HOME/binary""#,
+                r#"rm -f "$HOME/.cache/token-max/ssh/{active}" || exit 1; {} <"$HOME/binary""#,
                 copy_command(installed, &hash)
             ),
         );
@@ -2387,6 +2392,13 @@ mod tests {
                 r#"if [ "$1" = --version ]; then exec "$HOME/prune"; fi; {retire}; echo audited"#
             ),
         );
+        age(active.file_name().unwrap().to_str().unwrap());
+        let selected = sh(
+            home,
+            r#"find "$1" -maxdepth 0 -type f -mtime +30 -print"#,
+            &[active.to_str().unwrap()],
+        );
+        assert_eq!(selected, (Some(0), format!("{}\n", active.display())));
         let output = run(active.file_name().unwrap().to_str().unwrap())
             .output()
             .unwrap();
@@ -2395,7 +2407,7 @@ mod tests {
             String::from_utf8(output.stdout).unwrap(),
             format!("run {}\naudited\n", active.display())
         );
-        assert_eq!(cached(home), [recent, installed]);
+        assert_eq!(cached(home), [uploading, recent, installed]);
     }
 
     #[test]

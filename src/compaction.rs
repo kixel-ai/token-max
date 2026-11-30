@@ -752,11 +752,19 @@ const FRESH_DISAGREE: &str = "Gemini's implicit cache lifetime is undocumented, 
 /// each first request resumed after a recorded checkpoint, how long until its
 /// conversation's next request read all of its input back from the cache.
 fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Option<Millis> {
-    let position: HashMap<&str, usize> = requests
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (&*r.id, i))
-        .collect();
+    // Each conversation's requests, by position, and its checkpoints, both in time order, so
+    // a sample finds its next request and any checkpoint between them without scanning the
+    // profile.
+    let mut position: HashMap<&str, usize> = HashMap::default();
+    let mut sessions: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut checkpoints: HashMap<&str, Vec<&Request>> = HashMap::default();
+    for (i, r) in requests.iter().enumerate() {
+        position.insert(&r.id, i);
+        sessions.entry(&r.session).or_default().push(i);
+        if r.parts.iter().any(|p| p.kind == PartKind::Compaction) {
+            checkpoints.entry(&r.session).or_default().push(r);
+        }
+    }
     calibration
         .samples
         .iter()
@@ -764,9 +772,9 @@ fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Opt
             let start = *position.get(&*s.request.id)?;
             // The conversation's very next request, which must read the same model's cache:
             // past another checkpoint or a model switch, its read is no evidence.
-            let next = requests[start + 1..]
-                .iter()
-                .find(|r| r.session == s.request.session)?;
+            let session = sessions.get(&*s.request.session)?;
+            let at = session.binary_search(&start).ok()?;
+            let next = requests[*session.get(at + 1)?];
             let [p] = next.parts.as_slice() else {
                 return None;
             };
@@ -776,11 +784,12 @@ fn fresh_survival(requests: &[&Request], calibration: &CompactionSamples) -> Opt
                 && next.agent == s.request.agent;
             // A checkpoint sharing either request's time may have run between them, since
             // requests in one instant are ordered only by ID.
-            let checkpoint = requests.iter().any(|r| {
-                r.session == s.request.session
-                    && r.id != s.summary_request.id
-                    && (s.request.time..=next.time).contains(&r.time)
-                    && r.parts.iter().any(|p| p.kind == PartKind::Compaction)
+            let checkpoint = checkpoints.get(&*s.request.session).is_some_and(|c| {
+                let from = c.partition_point(|r| r.time < s.request.time);
+                c[from..]
+                    .iter()
+                    .take_while(|r| r.time <= next.time)
+                    .any(|r| r.id != s.summary_request.id)
             });
             (same && !checkpoint && p.usage.read? >= s.prefix).then(|| next.time - s.request.time)
         })

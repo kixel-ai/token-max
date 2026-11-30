@@ -406,14 +406,26 @@ fn launch_flags(args: &str) -> HashSet<String> {
 
 /// An Antigravity instance's `AGY_CLI_AUTO_COMPACT_OVERRIDE` entries, read leniently: a
 /// secret, sensitive or non-string value keeps its entry with no value, so the threshold it
-/// sets is unresolved rather than failing the scan.
+/// sets is unresolved rather than failing the scan. Each entry stays raw until its name
+/// matches, so another entry that doesn't decode, such as one holding a lone surrogate,
+/// can't discard it.
 fn agy_environment(raw: &RawValue) -> Vec<Environment> {
-    let entries: Vec<Value> = serde_json::from_str(raw.get()).unwrap_or_default();
+    #[derive(Deserialize)]
+    struct Named {
+        name: Option<Value>,
+    }
+    let entries: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
     entries
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|e| e.get("name").and_then(Value::as_str) == Some(crate::antigravity::OVERRIDE))
+        .into_iter()
+        .filter(|e| {
+            serde_json::from_str::<Named>(e.get())
+                .ok()
+                .and_then(|n| n.name)
+                .is_some_and(|n| n.as_str() == Some(crate::antigravity::OVERRIDE))
+        })
         .map(|e| {
+            // A matching entry that doesn't decode has no value, so its threshold is unresolved.
+            let e: Map<String, Value> = serde_json::from_str(e.get()).unwrap_or_default();
             // Only an omitted or false `sensitive`, with no `secret` at all, is readable.
             let readable = matches!(e.get("sensitive"), None | Some(Value::Bool(false)))
                 && !e.contains_key("secret");
@@ -5369,20 +5381,25 @@ mod tests {
 
     #[test]
     fn an_antigravity_instance_reads_only_its_threshold_and_never_fails_on_it() {
-        let parse = |instance: serde_json::Value| -> Vec<(String, Option<String>)> {
-            let instance: Instance = serde_json::from_value(instance).unwrap();
+        // From text, since a `Value` can't hold the lone surrogates tested below.
+        let raw = |environment: &str| -> Vec<(String, Option<String>)> {
+            let instance: Instance = serde_json::from_str(&format!(
+                r#"{{"driver": "antigravity", "enabled": "false", "environment": {environment}}}"#
+            ))
+            .unwrap();
             instance
                 .environment
                 .into_iter()
                 .map(|e| (e.name, e.value))
                 .collect()
         };
+        let parse = |environment: serde_json::Value| raw(&environment.to_string());
         let key = crate::antigravity::OVERRIDE;
         assert_eq!(
-            parse(json!({"driver": "antigravity", "environment": [
+            parse(json!([
                 {"name": "OTHER", "value": "x"},
                 {"name": key, "value": "300K"},
-            ]})),
+            ])),
             [(key.to_string(), Some("300K".to_string()))]
         );
         // A value token-max can't read leaves the threshold unresolved, not the scan failed.
@@ -5394,11 +5411,23 @@ mod tests {
             json!({"name": key, "value": "300K", "secret": null}),
             json!({"name": key, "secret": {"ref": "x"}}),
         ] {
-            let instance =
-                json!({"driver": "antigravity", "enabled": "false", "environment": [entry]});
-            assert_eq!(parse(instance), [(key.to_string(), None)]);
+            assert_eq!(parse(json!([entry])), [(key.to_string(), None)]);
         }
-        assert!(parse(json!({"driver": "antigravity", "environment": {"x": 1}})).is_empty());
+        assert!(parse(json!({"x": 1})).is_empty());
+        // Another entry that doesn't decode leaves this one readable, and this one not
+        // decoding leaves its threshold unresolved.
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "OTHER", "value": "\ud800"}}, {{"name": "{key}", "value": "300K"}}]"#
+            )),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "{key}", "value": "300K", "note": "\ud800"}}]"#
+            )),
+            [(key.to_string(), None)]
+        );
     }
 
     #[test]

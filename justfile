@@ -22,6 +22,9 @@ lockfile:
 zero-network:
     #!/usr/bin/env bash
     set -euo pipefail
+    for tool in unshare setpriv strace python3; do
+        command -v "$tool" > /dev/null || { echo "zero-network: needs $tool on Linux, where nix develop adds strace and python3" >&2; exit 1; }
+    done
     cargo build --locked
     bin="$PWD/target/debug/token-max"
     dir="$PWD/.tmp/zero-network"

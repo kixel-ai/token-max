@@ -753,8 +753,8 @@ fn orchestrator(value: &str) -> bool {
 
 /// A native profile's main-session default from its `settings.json`, `file`: `model`, which
 /// `/model` and `/effort` save and whose label carries the effort, and for an Orchestrator
-/// model, `orchestrator`, which sets its planner's and executor's models and efforts. A
-/// session's `--model` and `--effort` aren't saved.
+/// model, `orchestrator`'s `planner` and `executor`, which set its roles' models and
+/// efforts. A session's `--model` and `--effort` aren't saved.
 pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str) -> EffortControl {
     let model_owner = format!("{file}:model");
     let control =
@@ -805,14 +805,13 @@ pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str
                 format!("{file}:{key}{}", crate::effort::MODEL_DEFAULT),
                 None,
             ),
-            Some(_) => control(
-                Some(value.into()),
-                None,
-                format!("{file}:{key}"),
-                Some(format!(
-                    "{key} in {file} sets the planner's and executor's models and efforts, in keys Antigravity doesn't document"
-                )),
-            ),
+            Some(roles) => match orchestrated(roles, file) {
+                Ok((model, level)) => EffortControl {
+                    model_owner: roles_owner(file),
+                    ..control(Some(model), Some(level), roles_owner(file), None)
+                },
+                Err(why) => control(Some(value.into()), None, roles_owner(file), Some(why)),
+            },
         };
     }
     match split_saved(value) {
@@ -826,6 +825,53 @@ pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str
             )),
         ),
     }
+}
+
+/// The keys `/model` saves an Orchestrator's roles in, each a label such as
+/// `Gemini 4 Carbon (Medium)`, as `model` is (agy 1.5.20, checked 2026-11-30).
+const ROLES: [&str; 2] = ["planner", "executor"];
+
+/// The setting that names an Orchestrator's roles: both keys, under `orchestrator` in `file`.
+fn roles_owner(file: &str) -> String {
+    format!("{file}:orchestrator.planner and orchestrator.executor")
+}
+
+/// The models and efforts an Orchestrator's saved `orchestrator`, `roles`, sets, such as
+/// `gemini-4-carbon plans, gemini-4-neon executes` at `medium planning, low executing`, or
+/// one level when both roles share it; else why they can't be named. `model` keeps a label
+/// such as `Orchestrator (Neon)` whatever planner is picked, so the roles name the models.
+fn orchestrated(roles: &Value, file: &str) -> Result<(String, String), String> {
+    let Some(roles) = roles.as_object() else {
+        return Err(format!("orchestrator in {file} is not an object"));
+    };
+    let mut pairs = vec![];
+    for role in ROLES {
+        let value = match roles.get(role) {
+            Some(Value::String(value)) if !value.trim().is_empty() => value.trim(),
+            Some(_) => {
+                return Err(format!(
+                    "orchestrator.{role} in {file} is not a model label"
+                ));
+            }
+            None => return Err(format!("orchestrator in {file} names no {role}")),
+        };
+        match split_saved(value) {
+            (model, Some(level)) => pairs.push((model, level)),
+            (_, None) => {
+                return Err(format!(
+                    "orchestrator.{role} in {file}, {value}, names no effort, so it runs at the server's default for that model, which no local file records"
+                ));
+            }
+        }
+    }
+    let [(planner, plans), (executor, executes)] = <[_; 2]>::try_from(pairs).expect("two roles");
+    let model = format!("Orchestrator ({planner} plans, {executor} executes)");
+    let level = if plans == executes {
+        plans
+    } else {
+        format!("{plans} planning, {executes} executing")
+    };
+    Ok((model, level))
 }
 
 /// The release from which both Orchestrator roles default to `high`; before it, each
@@ -2515,11 +2561,54 @@ mod tests {
             orchestrated.2,
             format!("{FILE}:orchestrator{}", crate::effort::MODEL_DEFAULT)
         );
-        let set = resolve(json!({"model": "gemini-pro-orchestrator", "orchestrator": {}}));
+        // `/model` saves each role as a label, in the shape agy 1.5.20 wrote; `model` keeps
+        // naming Neon whatever planner is picked.
+        let roles = format!("{FILE}:orchestrator.planner and orchestrator.executor");
+        let set = |planner: &str, executor: &str| {
+            let settings = json!({
+                "model": "Orchestrator (Neon)",
+                "orchestrator": {"planner": planner, "executor": executor},
+            });
+            let c = effort(Ok(settings.as_object().unwrap().clone()), FILE);
+            // Named roles name the models too; else `model` does.
+            assert_eq!(c.model_owner == c.owner, c.unresolved.is_none());
+            (c.model, c.level, c.owner, c.unresolved.is_some())
+        };
         assert_eq!(
-            (set.1, set.2, set.3),
-            (None, format!("{FILE}:orchestrator"), true)
+            set("Gemini 4 Carbon (Medium)", "Gemini 4 Neon (Low)"),
+            (
+                Some("Orchestrator (gemini-4-carbon plans, gemini-4-neon executes)".into()),
+                Some("medium planning, low executing".into()),
+                roles.clone(),
+                false
+            )
         );
+        assert_eq!(
+            set("Gemini 4 Neon (High)", "Gemini 4 Hydrogen (High)")
+                .1
+                .as_deref(),
+            Some("high")
+        );
+        // A role with no effort, or a shape agy didn't write, leaves the line unknown.
+        let unknown = set("Gemini 3.8 Flash", "Gemini 4 Neon (Low)");
+        assert_eq!(
+            (unknown.1, unknown.2, unknown.3),
+            (None, roles.clone(), true)
+        );
+        for orchestrator in [
+            json!({}),
+            json!({"planner": "Gemini 4 Neon (High)"}),
+            json!([]),
+        ] {
+            let settings =
+                json!({"model": "gemini-pro-orchestrator", "orchestrator": orchestrator});
+            let c = effort(Ok(settings.as_object().unwrap().clone()), FILE);
+            assert_eq!(
+                (c.level, c.unresolved.is_some()),
+                (None, true),
+                "{orchestrator}"
+            );
+        }
         // A model of another type, or a file that doesn't parse, leaves only this line unknown.
         assert_eq!(
             resolve(json!({"model": 1})),

@@ -13,7 +13,8 @@ Run local checks and the independent review before requesting landing. GitHub
 keeps auto-merge armed across a push by anyone with write access, so disable
 it before such a push to a PR that has it, or the queue lands the new head
 unreviewed.
-Then use `quest merge <pr> --squash --land <full-head-sha>`, which enqueues
+Then use `quest merge <pr> --land <full-head-sha>` (the queue applies its own
+squash, so `quest merge` refuses `--squash`), which enqueues
 the reviewed head, or arms auto-merge bound to it while checks are pending.
 Never bypass the required checks or use `--direct`.
 

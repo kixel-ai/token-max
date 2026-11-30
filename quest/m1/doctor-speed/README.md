@@ -7,10 +7,11 @@ the first time someone runs `doctor` and when they come back after more work.
 
 ## Plan
 
-The November 28, 2026 release-build baseline for `token-max doctor --offline
---plain` was 272.23 s elapsed and 6.0 GiB peak RSS for 1,352,444 requests
+The November 28, 2026 release-build baseline for `token-max doctor --plain`,
+on cached prices, was 272.23 s elapsed and 6.0 GiB peak RSS for 1,352,444 requests
 across 16,849 sessions. This was a noninteractive full report. Use it for
-scale. Compare releases on the same inputs, price catalog, options and host,
+scale. Compare releases on the same inputs, price catalog (`--prices-file`
+pins one across builds that bundle different prices), options and host,
 and report wall time, peak memory and the speedup actually achieved. Record
 only aggregate measurements from real histories.
 

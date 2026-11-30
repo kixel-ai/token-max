@@ -239,10 +239,10 @@ checkout, and --all every session.
 
 cacheMisses lists requests that lost cache reuse against the one before them, by cause:
 tool_wait_ttl, a tool call outlasting the cache; idle_ttl, a gap outlasting it; control_change,
-a model, effort, speed, compaction or truncation change; or prefix_bust, a changed prefix
-within the cache's lifetime. toolOutputs lists tool results by tool and the ones later
-requests carried the most, with what carrying them cost. sessions lists the sessions that
-stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
+a model, effort, speed, compaction or truncation change; or prefix_bust, reuse lost within
+the cache's lifetime with none of those, from a changed prefix or an early eviction.
+toolOutputs lists tool results by tool and the ones later requests carried the most, with
+what carrying them cost. sessions lists the sessions that stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
 tool errors and repeated calls to one tool, each once with the lines of its first
 requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume.
 Each ranking keeps --limit entries.
@@ -282,8 +282,9 @@ skill install writes token-audit/SKILL.md into the skills directory of this host
 Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex
 and other harnesses look, when it or a Codex home (CODEX_HOME or ~/.codex) exists; a
 directory two of them share through a symlink is written once. --claude-dir installs into
-the named Claude Code homes only. A SKILL.md that already matches is left as it is; one
-that differs is replaced only with --force, and without it nothing is written.
+the named Claude Code homes only. A SKILL.md that already matches is left as it is, and an
+earlier release's is replaced; one that differs otherwise is replaced only with --force,
+and without it nothing is written.
 
 Exit 0: printed or installed. Exit 2: argument, read or write failure.
 ";

@@ -102,6 +102,12 @@ Audit skill and privacy:
   `previous`..`at` as one range across files. (The `slice.jq` quoting leaks
   and missing PowerShell-over-SSH recipe are superseded by
   [native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md).)
+- [#329](https://github.com/kixel-ai/token-max/pull/329)'s review: when
+  Codex is missing the token-audit skill and the Claude Code copy is
+  user-edited, the card's bare `token-max skill install` also writes that
+  Claude Code home, so it refuses the whole run instead of installing
+  Codex's copy (`skill.rs` `item`). Decided 2026-11-29 (maintainer,
+  /quest-run): ✅ track it here (rejected: its own S quest in m1; drop).
 - [#273](https://github.com/kixel-ai/token-max/pull/273):
   `repository::canonical` cuts at the last `@` across the path. An `ext::`
   remote keeps its helper text, which is printed in `scope.remotes` and sent

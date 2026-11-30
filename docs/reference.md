@@ -1322,9 +1322,10 @@ The object holds:
   request's usage, so they can sit before the `previous` pointer. The causes are
   `tool_wait_ttl`, a tool call outlasting the cache; `idle_ttl`, a gap
   outlasting it with no tool call that did; `control_change`, a model, effort,
-  speed, compaction or truncation `change`; and `prefix_bust`, a prefix that
-  changed within the cache's lifetime with nothing else changed, such as an
-  edited `CLAUDE.md` or a tool list that moved.
+  speed, compaction or truncation `change`; and `prefix_bust`, reuse lost
+  within the cache's lifetime with nothing else changed, which the transcript
+  cannot explain: a changed prefix, such as an edited `CLAUDE.md` or a tool
+  list that moved, or the provider evicting the cache early.
 - `toolOutputs`: each tool's results (`byTool`), with their estimated tokens and
   what the requests that carried them paid for them, and the results carried
   the most (`hotspots`), each pointing at its call and its result.
@@ -1376,9 +1377,16 @@ transcript audit in any harness that reads Agent Skills.
 The installed `SKILL.md` only runs `token-max skill audit`, which prints the
 instructions from the installed `token-max`, so updating `token-max` updates
 the skill. When `token-max` is not on `PATH`, or is a release without
-`token-max skill`, the skill runs it through `npx @kixel/crabx`, and when that
-fails too, says it needs token-max 0.1.0 or newer, the first release with
-`token-max skill` and the first crabx runs. The agent needs `jq`.
+`token-max skill`, the skill runs it through `npx @kixel/crabx` from the home
+directory, giving `token-max audit` the checkout with `--repo` unless it
+audits the whole host, since npx in a checkout resolves packages through that
+checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
+command: the skill pre-approves only an installed `token-max skill audit` and
+`token-max audit`, with or without arguments. When that fails too, it says it
+needs token-max 0.1.0 or newer, the first release with `token-max skill` and
+the first crabx runs. An earlier release's `SKILL.md` pre-approved the npx
+fallback, so `vibes` counts it as missing and `token-max skill install`
+replaces it. The agent needs `jq`.
 
 The agent reads every transcript line through the `jq` program
 `token-max skill filter` prints, locally or piped from `ssh` for a remote
@@ -1409,22 +1417,28 @@ nowhere else. `--project` writes the current directory's `.agents`, and
 its `.claude` when that exists. A directory two of them reach through a
 symlink is written once. A `SKILL.md` that already matches is left alone; one
 that differs, such as an edited copy, stops the install before anything is
-written, unless `--force` replaces it. A `SKILL.md` that is a link and
+written, unless `--force` replaces it; an earlier release's copy holds no
+edits and is replaced without it. A `SKILL.md` that is a link and
 differs stops it even with `--force`, which never writes through a link, and
 under `--project` so does one that links outside the current directory. Exit 0: printed or installed. Exit 2:
 argument, read or write failure.
 
 `token-max vibes` has a `Token audit skill` card for each host,
 Kixel's pick, since what the audit saves is not measured. It looks for
-`skills/token-audit/SKILL.md`, through any link and without reading it, in
-each Claude Code home, and for Codex in `~/.agents` or its home. A copy in a
+`skills/token-audit/SKILL.md`, through any link, in each Claude Code
+home, and for Codex in `~/.agents` or its home. An earlier release's copy,
+which pre-approves the `npx` fallback a checkout can redirect, counts as
+missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
-profiles missing it and, as a step by hand, `token-max skill install`, with
-`--claude-dir` for each Claude Code home the shell doesn't select, a T3
-instance's included, quoted when its path needs it, or `npx skills add` when
-none needs it. When Codex is missing it and neither `~/.agents` nor the shell's
+profiles missing it and, as a step by hand, `token-max skill install` with
+`--claude-dir` for each Claude Code home missing it, quoted when its path needs
+it. A bare `token-max skill install` joins it only when Codex is missing the
+skill, since a bare install also writes `~/.agents` and refuses the whole run
+when the copy there differs; the shell's own Claude Code home then rides along
+with it rather than being named, but a T3 instance's never does. When no home
+needs naming, `npx skills add` is offered beside it. When Codex is missing it and neither `~/.agents` nor the shell's
 Codex home (`CODEX_HOME` or `~/.codex`) exists, the step first creates
 `~/.agents`, which a bare install then writes.
 With `--ssh`, each host looks in its own homes and the step runs there. Every

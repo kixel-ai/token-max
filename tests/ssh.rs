@@ -64,6 +64,8 @@ impl Hosts {
             let found = std::env::current_dir().unwrap().join(found);
             symlink(found, tools.join(tool)).unwrap();
         }
+        // Linux's glibc version, which a rejected copy's marker is named by.
+        script(&tools.join("getconf"), "echo glibc 2.35");
         script(
             &root.join("bin/ssh"),
             r#"echo "$*" >> "$TEST_ROOT/ssh.args"

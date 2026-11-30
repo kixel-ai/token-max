@@ -1867,9 +1867,11 @@ connection that then runs the audit:
   its SHA-256 and that it runs before caching it, so this needs no internet
   there. A copy that does not run, for example because the destination has an
   older glibc, is not cached; the destination remembers that for that machine,
-  kernel and glibc version (a cache shared with another system, or a glibc
-  upgrade, sends it again) and later runs skip sending it, and the next step
-  applies.
+  kernel and, on Linux, glibc version (a cache shared with another system, or
+  a glibc upgrade, sends it again) and later runs skip sending it, and the next
+  step applies. A Linux destination with no `getconf` on an absolute `PATH`
+  entry has no glibc version to name, so it remembers nothing and is sent the
+  copy on every run.
 - **Where no copy runs, or on another platform**, a binary there runs only when
   it is this build, which `token-max --ssh-build` tells by a fingerprint of the
   analyzer: every source file, the manifest and `Cargo.lock`, the same for a

@@ -70,11 +70,13 @@ fn install() -> String {
 /// `sh` reads them, and they hold no single quotes or backslashes. Each starts by naming the
 /// destination's platform as Rust's `std::env::consts` does, exiting 3 on any other, and its
 /// cache directory, which holds only binaries these scripts put there, and a stamp naming the
-/// machine, its kernel and its glibc, since systems can share a cache and an upgrade can make a
-/// rejected copy run. A relative
+/// machine, its kernel and, on Linux, its glibc, since systems can share a cache and an upgrade
+/// can make a rejected copy run. The glibc comes from a `getconf` on an absolute `PATH` entry,
+/// such as `/usr/bin`, and with none the stamp is empty, so nothing is remembered about a
+/// rejected copy there and each run sends it again. A relative
 /// `XDG_CACHE_HOME` is ignored, as the XDG specification says, since it would name a directory
 /// under whatever the login shell started in.
-const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; lib=$(getconf GNU_LIBC_VERSION 2>/dev/null); stamp=$(uname -n)-$(uname -r)-${lib#* }; "#;
+const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; stamp=; if [ "$os" = macos ]; then stamp=$(uname -n)-$(uname -r); else lib=; set -f; IFS=:; for dir in $PATH; do case $dir in /*) if [ -x "$dir/getconf" ]; then lib=$("$dir/getconf" GNU_LIBC_VERSION 2>/dev/null </dev/null); break; fi ;; esac; done; unset IFS; set +f; [ -n "$lib" ] && stamp=$(uname -n)-$(uname -r)-${lib#* }; fi; "#;
 
 /// Finds this build on the destination and runs it, or says how to get it. Takes the
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, whether its copy
@@ -133,7 +135,7 @@ crab=;
 npx=;
 if [ "$os $arch" = "$1 $2" ]; then
     own=$cache/$3;
-    if [ -e "$own.rejected-$stamp" ]; then copied=1; echo rejected; fi;
+    if [ -n "$stamp" ] && [ -e "$own.rejected-$stamp" ]; then copied=1; echo rejected; fi;
     if [ -x "$own" ] && { [ "$os" != linux ] || "$own" --version >/dev/null 2>&1 </dev/null; }; then
         bin=$own;
     elif [ -x "$own" ] || [ "$copied" = 1 ]; then
@@ -180,10 +182,10 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 
 /// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2` and it runs there.
 /// Each step writes beside the cache so the final move is an atomic rename. A binary that does
-/// not run leaves a `.rejected-<machine and kernel>` marker, so later runs of that system skip
-/// sending it while another system sharing the cache still gets it. Nothing else there is
+/// not run leaves a `.rejected-<stamp>` marker unless the stamp is empty, so later runs of that
+/// system skip sending it while another system sharing the cache still gets it. Nothing else there is
 /// removed, since another audit may be running one of them.
-const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 700 "$tmp" || exit 1; "$tmp" --version >/dev/null 2>&1 || { : >"$cache/$1.rejected-$stamp"; exit 4; }; mv -f "$tmp" "$cache/$1" || exit 1"#;
+const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 700 "$tmp" || exit 1; "$tmp" --version >/dev/null 2>&1 || { [ -z "$stamp" ] || : >"$cache/$1.rejected-$stamp"; exit 4; }; mv -f "$tmp" "$cache/$1" || exit 1"#;
 
 /// Installs `crabx` for the destination's user with its own installer. The installer is
 /// fetched whole before it runs, so a failed download runs nothing, and it installs only
@@ -1638,16 +1640,39 @@ mod tests {
         home.join(".cache/token-max/ssh")
     }
 
-    /// The machine and kernel a rejected copy's marker names, as the scripts do.
-    fn stamp() -> String {
+    /// The machine, kernel and, on Linux, glibc `version` a rejected copy's marker names, as
+    /// the scripts do.
+    fn stamp(version: &str) -> String {
         let output = Command::new("sh")
-            .args([
-                "-c",
-                "lib=$(getconf GNU_LIBC_VERSION 2>/dev/null); echo $(uname -n)-$(uname -r)-${lib#* }",
-            ])
+            .args(["-c", "echo $(uname -n)-$(uname -r)"])
             .output()
             .unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
+        let stamp = String::from_utf8(output.stdout).unwrap().trim().to_string();
+        match cfg!(target_os = "linux") {
+            true => format!("{stamp}-{version}"),
+            false => stamp,
+        }
+    }
+
+    /// Run the copy script on a binary that does not run, returning its exit status.
+    #[cfg(target_os = "linux")]
+    fn reject(home: &Path) -> Option<i32> {
+        let broken = home.join("broken");
+        script(&broken, "exit 127");
+        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
+        command(home, &format!("{SUM}{COPY}"), &["token-max-copy", &hash])
+            .stdin(std::fs::File::open(&broken).unwrap())
+            .status()
+            .unwrap()
+            .code()
+    }
+
+    /// A `getconf` on `home`'s `PATH` that reports glibc `version`, as Linux does.
+    fn glibc(home: &Path, version: &str) {
+        tools(home);
+        let path = home.join("tools/getconf");
+        let _ = std::fs::remove_file(&path);
+        script(&path, &format!("echo glibc {version}"));
     }
 
     fn cached(home: &Path) -> Vec<String> {
@@ -1824,7 +1849,8 @@ mod tests {
         };
         // This platform's copy was rejected, or sending it would be the answer, and the marker a
         // rejection leaves says the same.
-        let marker = cache(home).join(format!("token-max-copy.rejected-{}", stamp()));
+        glibc(home, "2.35");
+        let marker = cache(home).join(format!("token-max-copy.rejected-{}", stamp("2.35")));
         let other = cache(home).join("token-max-copy.rejected-elsewhere-1.0");
         assert_eq!(run(os, BUILD, "0"), (Some(0), "copy\n".into()));
         assert_eq!(run(os, BUILD, "1"), (Some(0), "nocrabx\n".into()));
@@ -1899,28 +1925,16 @@ mod tests {
         assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_glibc_upgrade_makes_a_rejected_copy_worth_sending_again() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
         let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"];
-        let getconf = |version: &str| {
-            tools(home);
-            let path = home.join("tools/getconf");
-            let _ = std::fs::remove_file(&path);
-            script(&path, &format!("echo glibc {version}"));
-        };
         // A copy that failed to start under glibc 2.17, as `COPY` records it.
-        getconf("2.17");
-        let broken = home.join("broken");
-        script(&broken, "exit 127");
-        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
-        let status = command(home, &format!("{SUM}{COPY}"), &["token-max-copy", &hash])
-            .stdin(std::fs::File::open(&broken).unwrap())
-            .status()
-            .unwrap();
-        assert_eq!(status.code(), Some(4));
+        glibc(home, "2.17");
+        assert_eq!(reject(home), Some(4));
         assert!(
             cached(home)
                 .iter()
@@ -1931,8 +1945,32 @@ mod tests {
             sh(home, RUN, &args),
             (Some(0), "rejected\nnocrabx\n".into())
         );
-        getconf("2.39");
+        glibc(home, "2.39");
         assert_eq!(sh(home, RUN, &args), (Some(0), "copy\n".into()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rejection_is_not_remembered_where_the_glibc_version_is_unknown() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"];
+        // No `getconf` on an absolute `PATH` entry; one in a relative entry, or the empty
+        // one, is the directory the shell started in, and is never run.
+        tools(home);
+        let _ = std::fs::remove_file(home.join("tools/getconf"));
+        let planted = "echo planted >\"$HOME/getconf.ran\"; echo glibc 2.17";
+        script(&home.join("getconf"), planted);
+        script(&home.join("bin/getconf"), planted);
+        assert_eq!(reject(home), Some(4));
+        // The copy was rejected, and nothing says so next time, which sends it again.
+        assert!(cached(home).is_empty(), "{:?}", cached(home));
+        assert_eq!(sh(home, RUN, &args), (Some(0), "copy\n".into()));
+        assert!(!home.join("getconf.ran").exists());
+        // Within one run the coordinator's own flag still skips the copy.
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "1", "doctor"];
+        assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
     }
 
     #[test]
@@ -2065,6 +2103,7 @@ mod tests {
             0o700
         );
         // A binary that does not run leaves nothing but a marker saying so, for this system.
+        glibc(home, "2.35");
         let broken = home.join("broken");
         script(&broken, "exit 127");
         let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
@@ -2073,7 +2112,7 @@ mod tests {
             cached(home),
             [
                 "token-max-0000000000000000",
-                format!("token-max-broken.rejected-{}", stamp()).as_str(),
+                format!("token-max-broken.rejected-{}", stamp("2.35")).as_str(),
                 "token-max-copy"
             ]
         );

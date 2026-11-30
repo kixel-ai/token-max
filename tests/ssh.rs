@@ -1766,8 +1766,11 @@ fn destinations_and_directory_flags_are_unambiguous() {
         ),
         (&["--ssh", "two words"], "--ssh requires a destination"),
         (&["--ssh", "a", "--ssh", "a"], "--ssh a is selected twice"),
-        (&["--ssh-scan", "--plain"], "invalid arguments"),
-        (&["--ssh", "-x"], "invalid arguments"),
+        (
+            &["--ssh-scan", "--plain"],
+            "--ssh-scan conflicts with --prices-file",
+        ),
+        (&["--ssh", "-x"], "--ssh requires a value"),
     ] {
         let (status, stdout, stderr) = hosts.run(args);
         assert_eq!(status, 2, "{args:?}");
@@ -1833,6 +1836,23 @@ fn sessions_from_every_host_interleave_by_first_request() {
     assert_eq!(found[0]["repositories"], json!(["https://host/o/r.git"]));
     assert_eq!(found[0]["repositoriesSource"], "checkout");
 
+    let local = hosts.root.join("checkout");
+    std::fs::create_dir_all(local.join(".git")).unwrap();
+    std::fs::write(
+        local.join(".git/config"),
+        "[remote \"origin\"]\nurl = git@HOST:o/r.git\n",
+    )
+    .unwrap();
+    for filters in [
+        &["--limit", "1"][..],
+        &["--repo", local.to_str().unwrap(), "--harness", "claude"],
+    ] {
+        let args = [&["--ssh", "devbox"][..], filters].concat();
+        let (status, stdout, stderr) = run_sessions(&args);
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        assert_eq!(lines(&stdout), &found[..1]);
+    }
+
     // The destination's lines are what it prints itself, under its name.
     let (status, there, stderr) = run(hosts.invoke("sessions", &[]).env("HOME", &home));
     assert_eq!(status, 0, "{stderr}");
@@ -1881,7 +1901,10 @@ fn a_failed_host_fails_the_whole_session_export() {
             "unreachable: SSH connection failed",
         ),
         (&["--ssh", "devbox", "--ssh", "broken"], "broken: "),
-        (&["--ssh", "devbox", "--ssh-scan"], "invalid arguments"),
+        (
+            &["--ssh", "devbox", "--ssh-scan"],
+            "--ssh-scan conflicts with --prices-file",
+        ),
     ] {
         let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", args));
         assert_eq!((status, &*stdout), (2, ""), "{args:?}: {stderr}");

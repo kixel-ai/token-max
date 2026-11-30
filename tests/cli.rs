@@ -509,14 +509,13 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
         &["--defaults"],
         &["--max-cost-per-use", "2"],
         &["--ssh-scan"],
-        &["-v"],
         &["--bogus"],
     ] {
         let (status, stdout, stderr) = invoke("vibes", extra);
         assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
-        assert_eq!(
-            stderr, "token-max: invalid arguments; use token-max vibes --help\n",
-            "{extra:?}"
+        assert!(
+            stderr.contains(extra[0]) && stderr.contains("token-max vibes --help"),
+            "{extra:?}: {stderr}"
         );
     }
     let (status, help, _) = invoke("vibes", &["--help"]);
@@ -896,7 +895,7 @@ fn text_handles_all_clear_empty_windows_missing_histories_bundled_and_file_price
     for gone in [&["--offline"][..], &["--price-cache", &absent]] {
         let (status, _, stderr) = invoke(gone);
         assert_eq!(status, 2);
-        assert!(stderr.contains("invalid arguments"), "{stderr}");
+        assert!(stderr.contains("unknown option"), "{stderr}");
     }
     let (status, help, stderr) = invoke(&["--help"]);
     assert_eq!(status, 0, "{stderr}");
@@ -913,7 +912,7 @@ fn text_handles_all_clear_empty_windows_missing_histories_bundled_and_file_price
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        "token-max: invalid arguments; use token-max doctor --help\n"
+        "token-max: unknown option \"--bogus\"; use token-max doctor --help\n"
     );
     let (status, _, stderr) = invoke(&["--max-cost-per-use", "lots"]);
     assert_eq!(status, 2);
@@ -940,26 +939,33 @@ fn arguments_follow_strict_parse_args() {
     let w = Workspace::new();
     let base = prices_args(&w);
     let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
-    for extra in [
-        &["positional"][..],
-        &["--json"],
-        &["--plain=1"],
-        &["--since"],
-        &["--since", "-x"],
-        &["-x"],
-        &["-vx"],
-        &["--", "positional"],
-        &["--no-json"],
+    for (extra, message) in [
+        (&["positional"][..], "unexpected argument \"positional\""),
+        (
+            &["--json"],
+            "--json is unavailable. Use token-max sessions or token-max audit for JSON",
+        ),
+        (&["--plain=1"], "--plain does not take a value"),
+        (&["--since"], "--since requires a value"),
+        (&["--since", "-x"], "--since requires a value"),
+        (&["-x"], "unknown option \"-x\""),
+        (&["-vx"], "unknown option \"-x\""),
+        (&["--", "positional"], "unexpected argument \"positional\""),
+        (&["--no-json"], "unknown option \"--no-json\""),
+        (
+            &["--harness", "codex"],
+            "--harness goes after token-max sessions",
+        ),
+        (&["--ssh-scan"], "--ssh-scan conflicts with --claude-dir"),
     ] {
         let (status, stdout, stderr) = invoke(extra);
-        assert_eq!(status, 2, "{extra:?}");
-        assert_eq!(stdout, "");
+        assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
         assert_eq!(
-            stderr, "token-max: invalid arguments; use token-max doctor --help\n",
-            "{extra:?}"
+            stderr,
+            format!("token-max: {message}; use token-max doctor --help\n")
         );
     }
-    // The version and the command list belong to the bare command.
+    // Help wins over version at the top level, including in a short group.
     let top = |args: &[&str]| run(&mut command(&w, args));
     let (status, stdout, _) = top(&["-hv"]);
     assert_eq!(
@@ -971,10 +977,26 @@ fn arguments_follow_strict_parse_args() {
         (status, stdout),
         (0, format!("{}\n", env!("CARGO_PKG_VERSION")))
     );
-    assert_eq!(
-        invoke(&["-v"]),
-        (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new())
-    );
+    for prefix in [
+        &[][..],
+        &["doctor"],
+        &["vibes"],
+        &["sessions"],
+        &["audit"],
+        &["skill"],
+        &["skill", "audit"],
+        &["skill", "filter"],
+        &["skill", "install"],
+    ] {
+        for flag in ["-v", "--version"] {
+            let args = [prefix, &[flag]].concat();
+            assert_eq!(
+                top(&args),
+                (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
+                "{args:?}"
+            );
+        }
+    }
     let (status, stdout, stderr) = top(&[]);
     assert_eq!((status, &*stdout), (2, ""));
     assert!(stderr.starts_with("token-max: agent settings") && stderr.contains("\n  doctor "));
@@ -982,14 +1004,19 @@ fn arguments_follow_strict_parse_args() {
     assert_eq!(status, 2);
     assert_eq!(
         stderr,
-        "token-max: options follow a command, such as token-max doctor --since 2026-11-01; use --help\n"
+        "token-max: --since goes after token-max doctor, vibes, sessions or audit; use --help\n"
     );
-    for args in [&["report"][..], &["--bogus"], &["-x"]] {
-        let (status, _, stderr) = top(args);
-        assert_eq!(status, 2, "{args:?}");
+    for (arg, message) in [
+        ("report", "unknown command \"report\""),
+        ("--bogus", "unknown option \"--bogus\""),
+        ("-x", "unknown option \"-x\""),
+    ] {
+        let (status, _, stderr) = top(&[arg]);
+        assert_eq!(status, 2, "{arg}");
         assert_eq!(
-            stderr, "token-max: invalid arguments; use --help\n",
-            "{args:?}"
+            stderr,
+            format!("token-max: {message}; use --help\n"),
+            "{arg}"
         );
     }
     for (value, message) in [
@@ -1045,23 +1072,80 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
         invoke(&["--since", "2030-01-01"]),
         (0, String::new(), String::new())
     );
-    for extra in [
-        &["--json"][..],
-        &["--details"],
-        &["--max-cost-per-use", "1"],
-        &["-v"],
+    for (extra, message) in [
+        (
+            &["--json"][..],
+            "--json is unnecessary here because this command already writes JSON",
+        ),
+        (&["--details"], "--details goes after token-max doctor"),
+        (
+            &["--max-cost-per-use", "1"],
+            "--max-cost-per-use goes after token-max doctor",
+        ),
+        (
+            &["--harness", "t3"],
+            "--harness requires claude, codex, opencode or antigravity",
+        ),
+        (
+            &["--limit", "0"],
+            "--limit requires a whole number above zero",
+        ),
     ] {
         let (status, stdout, stderr) = invoke(extra);
         assert_eq!((status, &*stdout), (2, ""), "{extra:?}");
-        assert_eq!(
-            stderr,
-            "{\"error\":\"invalid arguments; use token-max sessions --help\"}\n"
+        let error: Value = serde_json::from_str(&stderr).unwrap();
+        assert!(
+            error["error"].as_str().unwrap().starts_with(message),
+            "{stderr}"
         );
     }
+    assert_eq!(invoke(&["--harness", "claude", "--limit", "1"]).1, stdout);
+    assert_eq!(
+        invoke(&["--harness", "codex"]),
+        (0, String::new(), String::new())
+    );
     let (status, help, _) = invoke(&["--help"]);
     assert!(status == 0 && help.starts_with("token-max sessions:"));
     let (_, help, _) = run(&mut command(&w, &["--help"]));
     assert!(help.contains("\n  sessions "), "{help}");
+}
+
+#[test]
+fn closing_stdout_exits_cleanly_for_reports_and_machine_output() {
+    let w = Workspace::new();
+    w.fixture();
+    let base = prices_args(&w);
+    for name in ["doctor", "sessions"] {
+        let mut args = vec![name];
+        args.extend(base.iter().map(String::as_str));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command(&w, &args)
+            .stdout(Stdio::from(writer))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert!(output.stderr.is_empty(), "{name}: {output:?}");
+    }
+}
+
+#[test]
+fn relative_since_reaches_all_scan_commands() {
+    let w = Workspace::new();
+    w.fixture();
+    let base = prices_args(&w);
+    for name in ["doctor", "vibes", "sessions", "audit"] {
+        let mut args = vec![name, "--since", "24h"];
+        args.extend(base.iter().map(String::as_str));
+        if name == "audit" {
+            args.push("--all");
+        }
+        let (status, _, stderr) = run(&mut command(&w, &args));
+        assert!(
+            status < 2 && stderr.is_empty(),
+            "{name}: {status}: {stderr}"
+        );
+    }
 }
 
 /// `--opencode-dir` selects an OpenCode data directory alone, whose database it reads
@@ -1534,7 +1618,7 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     let (status, stdout, stderr) = invoke(&["--bogus"]);
     assert_eq!(status, 2, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(stderr.contains("invalid arguments"), "{stderr}");
+    assert!(stderr.contains("unknown option"), "{stderr}");
 
     std::fs::write(
         &transcript,
@@ -2774,6 +2858,27 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
     }
     let (status, help, _) = invoke(&checkout, &["--help"]);
     assert!(status == 0 && help.starts_with("token-max audit:"));
+    let sessions = |repo: &Path| {
+        let repo = native_path(repo);
+        let mut args = vec!["sessions", "--repo", &repo];
+        args.extend(base.iter().map(String::as_str));
+        run(&mut command(&w, &args))
+    };
+    let selected = |(status, stdout, stderr): (i32, String, String)| {
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        let rows: Vec<_> = stdout.lines().collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(rows[0]).unwrap()["session"],
+            "in"
+        );
+    };
+    selected(sessions(&checkout.join("sub")));
+    std::fs::write(checkout.join(".git/config"), "").unwrap();
+    selected(sessions(&checkout));
+    let (status, stdout, stderr) = sessions(&elsewhere.join("missing"));
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert!(stderr.contains("is not in a Git checkout"), "{stderr}");
     let (_, help, _) = run(&mut command(&w, &["--help"]));
     assert!(help.contains("\n  audit "), "{help}");
 }

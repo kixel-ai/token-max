@@ -3,6 +3,11 @@
 Every flag, report section and check. [Replay semantics](semantics.md) covers
 the accounting underneath.
 
+- [Running it](#running-it) · [Applying changes](#applying-changes) · [Profiles](#profiles) · [Other hosts over SSH](#other-hosts-over-ssh)
+- [Prices](#prices) · [Plans and API prices](#plans-and-api-prices) · [Window](#window) · [Exit codes](#exit-codes-and-unreadable-lines)
+- [Reading the report](#reading-the-report) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
+- [Session export](#session-export) · [Transcript audit](#transcript-audit) · [Token audit skill](#token-audit-skill)
+
 ## Running it
 
 `token-max doctor` prints the report. When stdin and stdout are both a
@@ -14,7 +19,8 @@ which `doctor` leaves out.
 print JSON for other tools, and `token-max skill` installs and serves the
 [`token-audit` skill](#token-audit-skill). Bare
 `token-max` prints the commands and
-exits 2; options follow a command. Relative paths resolve from the working
+exits 2. Options follow a command. `--version` and `-v` also work on their
+own and print the package version. Relative paths resolve from the working
 directory. Reports go to stdout; diagnostics go to stderr; exit codes are as
 described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.
@@ -45,7 +51,7 @@ Alpine, use `run.sh` or `cargo install`.
 token-max never checks for a newer release, so upgrade it the way it was
 installed: an unpinned `crabx token-max` picks up each release on its own,
 `run.sh` and `run.ps1` always run the latest one, and Cargo and Nix upgrade
-it with their own commands. Claude Code and Codex change fast enough that an
+it with their own commands. Supported harnesses change fast enough that an
 older build's advice, and the [prices](#prices) it bundles, can be out of date;
 the report dates its prices.
 
@@ -692,14 +698,22 @@ them at 1h too, and the line and its `--details` uncertainty say so.
 
 ## Window
 
-`--since YYYY-MM-DD` means midnight UTC; ISO instants must include a timezone.
-Without it, each Claude bucket starts at its latest observed write-TTL transition,
+`--since YYYY-MM-DD` means midnight UTC. ISO instants must include a timezone.
+`doctor`, `vibes`, `sessions` and `audit` also accept positive whole hours or
+days ago, such as `24h`, `7d`, `14d` or `30d`. A day is 24 elapsed hours.
+For SSH runs, the coordinating host resolves the bound once and sends that
+instant to each destination.
+
+Without a bound, each Claude bucket starts at its latest observed write-TTL transition,
 or the available history when no transition is recorded. A transition can also be
 a billing or agent-policy change. Reports label today's settings applied to
 history and do not invent historical settings. Recommendations name the owning
 setting or environment override.
 
 ## Exit codes and unreadable lines
+
+When a downstream reader closes stdout while a report or export is being
+written, token-max exits 0 without a diagnostic.
 
 `vibes` exits `0`, or `2` for a failed scan, unreadable or invalid `--prices-file`, invalid argument or
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
@@ -957,7 +971,7 @@ own version and advises nothing.
 ## Savings against the defaults
 
 Under the headline and its total, one line sums what this host's current settings save
-against the Claude Code and Codex defaults, such as "Compared with defaults,
+against each harness's defaults, such as "Compared with defaults,
 your settings save about $945/mo, 2% of this host's spend". Every line whose
 setting differs from its default gets a note under it naming the default and
 what the current value saves against it, such as `default 5m, saves $410/mo`,
@@ -1227,7 +1241,7 @@ still show.
 While `doctor` checks settings, the line also counts the checks done, such as
 `7/11 checks`, one per kind of check however long each runs, and tallies two
 figures as each check lands: what the current
-settings save against the Claude Code and Codex defaults, as the report's
+settings save against their harness defaults, as the report's
 "Compared with defaults" line sums them, and what the changes found so far
 save, as the total under the report's headline sums them. Each figure keeps
 the report's kinds apart: a saving that depends on how usage is paid, such as
@@ -1275,7 +1289,16 @@ options, and `--ssh` as `doctor` does;
 ```sh
 token-max sessions --since 2026-11-01
 token-max sessions --ssh devbox
+token-max sessions --since 7d --repo . --harness codex --limit 20
 ```
+
+`--repo DIR` matches a Git checkout using its canonical remote URLs and the
+repositories each session exports. For a checkout with no remote, it matches by
+shared Git directory and is available on local-only runs.
+`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
+`--limit N` prints the first N matching sessions in chronological order,
+counting across all hosts. The filters apply to the export, so hosts still scan
+their selected history and send their session rows to the coordinator.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,

@@ -8,6 +8,10 @@ is running.
 
 ## Plan
 
+Kept 2026-11-30 (maintainer, /quest-run, at the pick of
+[kixel-ai/token-max#340](https://github.com/kixel-ai/token-max/pull/340)): ✅
+keep this follow-up in m2 (rejected: drop it).
+
 Provisioning through crabx stopped the copy script from deleting
 every other `token-max-*` file, which raced with concurrent audits of one
 destination, and left each build's copy there, including copies that do not run on that system.

@@ -32,7 +32,8 @@ explain most of the gap:
   no longer exists can only be credited by its folder.
 - `disable-model-invocation: true` (the built-in `swarm`) keeps a skill out of
   the model's list, so only `/name` loads it; token-max still describes it as
-  one `agy` lists for the model.
+  one `agy` lists for the model. Keep its line, as `AGENTS.md` gives every
+  feature one, and say it loads only when the user types `/name`.
 - `disable-slash-command: true` hides a skill from `/skills` and `/name` only,
   so the five built-ins with it rightly stay on token-max's list.
 - Four built-ins with neither flag (`generative_ui`, `mcp-app-development`,
@@ -66,14 +67,6 @@ first asks the user to accept its Terms of Service and data-use setting.
     do
   - Folder name - keeps one rule for found and vanished skills, but lines
     don't match what `agy` shows
-- Maintainer: a skill with `disable-model-invocation: true`, such as the
-  built-in `swarm`, is never offered to the model and loads only on `/name`.
-  How should its line read?
-  - Say it loads only when the user types `/name` (Recommended) - keeps every
-    skill on its own line, with an accurate description, and counts its
-    `SKILL.md` reads as uses
-  - Drop its line - it costs no prompt space, but the line would no longer
-    show it exists
 
 ## Related
 

@@ -1441,28 +1441,38 @@ the destination's `sh` to run `token-max doctor --ssh-scan`, or
 `token-max sessions --ssh-scan` for session lines or `token-max audit --ssh-scan`
 for an audit, with this build on Linux or
 macOS, x86_64 or arm64. The script first prints one short line:
-`run` before it execs the binary it found, or `copy`, `musl`, `download <target>`
-or `none` when it found none, after a `skipped <build> <path>` line for each
-stand-in that did not match. Separate `ssh` calls stream a copy of this
-binary or download this version's release archive, then run the audit.
-Provisioning checks that the binary runs before an atomic rename into the
-cache. The cache names a copy by the first 16 hex digits of its SHA-256 and
-a release by version and target. On the coordinator's platform the exact
-copy takes precedence. Linux can reuse a matching cached musl release or
-download it if a newly uploaded or cached copy fails to run. On another
-platform the script checks this version's cached release, then installed
-binaries, and requests a download when neither a matching binary nor a
-cached release is available. All stand-ins must print this
-build's analyzer fingerprint with `--ssh-build`. The fingerprint covers the
-sources, manifest and lockfile. When there is no match, the error names the
-skipped candidates and gives a way to use this build.
+`run` before it execs what it found, or `copy`, `nocrabx`, `oldlibc` or `none` when
+it found nothing to run, after a `skipped <build> <what it ran>` line for each
+stand-in that did not match and a `rejected` line when the coordinator's copy is
+cached there but does not run. A separate `ssh` call streams a copy of this
+binary, which is cached by an atomic rename once its SHA-256 matches, and then
+run with `--version`, exiting 4 if it does not run. A copy that does not run
+stays cached, so it is not sent again, and the script runs `--version` on a
+cached copy every time, so a cache shared between systems, or an upgrade there,
+decides by what runs where it is used. A `token-max` that is the same file as a
+`crabx` the search found is crabx's launcher and is not run directly. The cache
+names a copy by the first 16 hex digits of its SHA-256. On the coordinator's
+platform the exact copy takes precedence. Where no copy runs, or on another platform,
+the script looks for an installed `token-max` that is this build, then runs
+`crabx --require-attestation token-max@<version>`, then `npx -y @kixel/crabx
+--require-attestation token-max@<version>`, which fetch this version's release
+into their own cache, refusing one without a verified attestation. `nocrabx`
+means neither is there, and `none` that one was and neither fetched this build; a
+terminal run of `doctor` or `vibes` then asks whether to install crabx there, and
+every other run fails naming the commands. `oldlibc` is `nocrabx` where the copy
+did not run on Linux and `getconf GNU_LIBC_VERSION`, from an absolute `PATH`
+entry, reports no glibc or one older than 2.28, which crabx needs: it is not
+offered, and the run fails naming a static build and `cargo install`. All
+stand-ins must print this build's analyzer fingerprint with `--ssh-build`. The
+fingerprint covers the sources, manifest and lockfile. When there is no match,
+the error names the skipped candidates and gives a way to use this build.
 The stream's header still rejects one of another build. The destination's own discovery, frozen
 snapshots, readers, exposure extraction and checks produce the same report a
 local run there would, priced from the catalog the coordinator sends and dated
 by the destination's own clock once its scan ends. Its stderr is discarded, so
 login-script output cannot reach the report; failures come from the stream or
 from the exit status of `ssh` (255), the platform check or the copy and
-download steps.
+crabx install steps.
 
 The stream is private to one build. The destination writes a header naming the
 package version and a fingerprint of the stream's types. For `sessions` and

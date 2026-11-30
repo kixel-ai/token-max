@@ -1825,9 +1825,10 @@ and limits.
 
 `--ssh HOST` (repeatable) audits a machine you reach with OpenSSH, using your
 SSH configuration, keys and known hosts without prompting, along with this
-host, which every run audits. You install nothing
-there: each destination runs this build of token-max, which token-max puts
-there itself. Linux and macOS destinations on x86_64 or arm64 are supported.
+host, which every run audits. Each destination runs this build of token-max,
+which token-max puts there itself, or fetches there with
+[crabx](https://crabx.kixel.me) as below. Linux and macOS destinations on x86_64
+or arm64 are supported.
 `token-max sessions` takes the same flags, and each destination sends only its
 priced session lines; `token-max audit` too, and each destination sends only
 its ranked findings. `token-max vibes` takes them too, and each destination
@@ -1861,44 +1862,64 @@ earlier questions are asked stops the run before the next question.
 Each run first asks the destination its OS and architecture, over the
 connection that then runs the audit:
 
-- **On this host's platform**, it prefers a copy of this exact binary.
-  Linux can reuse this version's cached static musl release if the copy
-  is absent or fails to start and the release's analyzer fingerprint matches.
-  Without a usable cached binary, token-max copies itself there over SSH and
-  checks its SHA-256, or skips the upload if a cached copy already failed to
-  start. If the copy fails to run on Linux, for example because the
-  destination has an older glibc or uses musl, the destination downloads
-  this version's static musl release and checks its analyzer fingerprint
-  before using it. If the release is unavailable or incompatible, the error
-  names the static target to run on this host.
-- **On another platform**, a binary there runs only when it is this build,
-  which `token-max --ssh-build` tells by a fingerprint of the analyzer: every
-  source file, the manifest and `Cargo.lock`, the same for a crates.io build
-  and a checkout of one commit, and not the version, which every build after a
-  release shares. It asks this version's cached release, then each installed
-  `token-max` on the non-interactive `PATH`, in `$CRABX_INSTALL_DIR` if set
-  in that shell, in `$XDG_BIN_HOME`,
-  `$XDG_DATA_HOME/../bin` and `~/.local/bin` (where crabx's installers and
-  0.0.1's put it), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
-  the first that matches. One that answers another fingerprint or none, such
-  as a release before `--ssh-build`, is skipped. With no match and no release
-  cached there, the destination downloads this version's release from GitHub
-  and runs it if it is this build.
-  Otherwise the run fails naming each
-  binary it skipped and the build each reported, with the command that
-  installs this build there: `cargo install --locked --git ... --rev <commit>`,
-  pinned to the commit this build was made from. A build cannot know whether
-  that commit was pushed, so the error also says to copy a checkout of it there
-  and run `cargo install --locked --path .` from its root. A build from a
-  modified tree, or without git, has no commit to name and says so.
+- **On this host's platform**, it prefers a copy of this exact binary. Without
+  one cached there, token-max sends itself over SSH and the destination checks
+  its SHA-256, caches it, and then checks that it runs, so this needs no
+  internet there. A copy that does not run, for example because the destination
+  has an older glibc or mounts its cache `noexec`, stays cached and is not sent
+  again; each run checks that it runs there, so a cache shared with another system, or a glibc upgrade, uses it
+  where it runs, and otherwise the next step applies.
+- **Where no copy runs, or on another platform**, a binary there runs only when
+  it is this build, which `token-max --ssh-build` tells by a fingerprint of the
+  analyzer: every source file, the manifest and `Cargo.lock`, the same for a
+  crates.io build and a checkout of one commit, and not the version, which every
+  build after a release shares. It asks each installed `token-max` on the
+  non-interactive `PATH` (absolute entries only; an empty or relative one names
+  the directory the login shell started in), in `$CRABX_INSTALL_DIR` if set in
+  that shell (taken as set, even relative), in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`
+  (where crabx's installers and 0.0.1's put it), and in `$CARGO_HOME/bin`
+  (default `~/.cargo/bin`), and runs the first that matches. A `token-max` that
+  is the same file as a `crabx` the search finds is crabx's launcher, which runs the
+  release it saved without requiring an attestation, so it is not run; the
+  `crabx` step below covers it. One that answers
+  another fingerprint or none, such as a release before `--ssh-build`, is
+  skipped. With no match, the destination runs `crabx token-max@<version>`
+  from the same directories, or else `npx -y @kixel/crabx token-max@<version>`,
+  each with `--require-attestation`, and runs what it fetched if it is this
+  build. Pinning the version makes crabx skip its 24-hour wait on unpinned
+  releases, and requiring the attestation makes it refuse a release without a
+  verified GitHub Artifact Attestation, rather than only one whose attestation
+  fails. token-max never downloads anything on its own. crabx itself runs only on glibc
+  2.28 or later and does not retry with a build that fails to start, so for an
+  older or musl Linux destination, run a statically linked
+  (musl) build of token-max here, which copies there and runs, or install this
+  build there with `cargo install`. When a Linux copy did not run and the
+  destination reports no glibc, or one older than 2.28, through a `getconf` on
+  an absolute `PATH` entry, crabx is not offered and the run fails naming these
+  two.
+- **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
+  ask whether to install crabx on that destination, naming the command,
+  `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
+  which installs only crabx into that user's `~/.local/bin` (or
+  `$CRABX_INSTALL_DIR`), and carry on after a yes. After a no, at the end of
+  input (which also skips every later question), off a terminal, and for
+  `sessions` and `audit`, the run fails and
+  names the `curl` command, `cargo install crabx`, and the command that installs
+  this build there: `cargo install --locked --git ... --rev <commit>`, pinned to
+  the commit this build was made from. A build cannot know whether that commit
+  was pushed, so the error also says to copy a checkout of it there and run
+  `cargo install --locked --path .` from its root. A build from a modified tree,
+  or without git, has no commit to name and says so. The error also names each
+  binary it skipped and the build each reported.
 
-Release downloads require `curl` and `tar` with gzip support on the destination.
+Every SSH connection gives up on a destination that does not answer within 30
+seconds, or that stops answering keepalives for a minute.
 
-Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
-`$XDG_CACHE_HOME`): a copy named by its digest, a release by version and
-target. Later runs reuse them, and each new one replaces the binaries cached
-there before it. Either step checks that the binary runs there before caching
-it.
+Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
+when that is an absolute path; a relative one is ignored, as the XDG
+specification says), named by their digest and readable by their user only.
+Later runs reuse them. Nothing there is removed, since another audit may be
+running a cached copy.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

@@ -88,6 +88,9 @@ def run(command: list[str], answers: dict[str, str], columns: int) -> str:
         pending += data
         if PROMPT.search(pending):
             question = SGR.sub("", pending.decode().rsplit("\n", 1)[-1])
+            if install := re.search(r"Install crabx on (\S+)\?", question):
+                os.kill(pid, 9)
+                sys.exit(f"{install.group(1)} has no way to fetch token-max; install crabx there first, since this recorder never approves an install")
             match = re.search(r"How is (\S+) paid for\?", question)
             if not match or match.group(1) not in answers:
                 os.kill(pid, 9)

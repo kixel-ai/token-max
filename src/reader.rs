@@ -4861,9 +4861,13 @@ pub(crate) mod cache_tests {
         assert_eq!(same(&w, &cache), total + 1);
 
         // A removed transcript's entry goes, and an interrupted write and a damaged entry
-        // are read as no entry.
+        // are read as no entry. A file the cache didn't write stays.
         std::fs::remove_file(&agent).unwrap();
-        std::fs::write(cache.join("0.1.2.tmp"), "partial").unwrap();
+        std::fs::write(cache.join(format!("{}.1.2.tmp", "0".repeat(64))), "partial").unwrap();
+        let unrelated = w.home.join("unrelated");
+        std::fs::write(&unrelated, "kept").unwrap();
+        let kept = cache.join("unrelated.txt");
+        std::fs::rename(&unrelated, &kept).unwrap();
         let entries = || -> Vec<PathBuf> {
             std::fs::read_dir(&cache)
                 .unwrap()
@@ -4877,6 +4881,7 @@ pub(crate) mod cache_tests {
         let bytes = std::fs::read(&damaged).unwrap();
         std::fs::write(&damaged, &bytes[..bytes.len() / 2]).unwrap();
         assert_eq!(same(&w, &cache), total);
+        std::fs::remove_file(&kept).expect("a file the cache didn't write stays");
         assert_eq!(entries().len() as u64, total, "only live entries remain");
 
         // Scans sharing the cache at once each see a whole entry or none.

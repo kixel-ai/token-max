@@ -92,21 +92,26 @@ run the latest release, so they never see the offer.
 
 `doctor` and `vibes` keep what reading each Claude Code and Codex transcript
 derived in `token-max/scan` under `$XDG_CACHE_HOME` or `~/.cache`, apart from
-the price cache and the downloaded binaries. An entry holds the counts, times,
-IDs and digests the report is built from, compressed and readable only by
-you, never a prompt or a reply. On a large history it took about 6% of the transcripts' size.
+the price cache and the downloaded binaries. An entry holds what the report
+is built from: counts, times, IDs and digests, and metadata such as working
+directories, branch names, repository URLs, file, skill and tool names, and,
+with T3 Code, native session and message IDs. It never holds a prompt or a
+reply. Entries are compressed and, on Linux and macOS, readable only by you; on
+Windows they take the directory's permissions, as the price cache does. On a
+large history they took about 6% of the transcripts' size.
 
 A later run applies an unchanged transcript's entry instead of reading the
 transcript. It reads a transcript again when the file's identity, length or
 modification time changed, or the subagent metadata beside it, and when its
-profiles, their roots, `--since` or the token-max build differ. A transcript
-that depended on an earlier one, such as a request that names a shape another
+profiles, their roots, `--since` or the token-max build differ. Each
+transcript keeps one entry, so a run with another `--since` replaces it. A
+transcript that depended on an earlier one, such as a request that names a shape another
 transcript recorded, is read again when what it found there changed. One
 written in the 2 seconds before the scan began is read but not kept, since a
 later write in the same clock tick could leave it looking unchanged. An entry
 is replaced whole, so an interrupted or concurrent run leaves the old entry or
-the new one, and a damaged entry is read as none. Entries no run used, such as
-a deleted transcript's, are removed at the end of the next run.
+the new one, and a damaged entry is read as none. A deleted transcript's entry
+is removed at the end of the next run.
 
 Settings, prices, T3 Code's database, OpenCode and Antigravity are read on every
 run, and the analysis always runs again, so the cache changes only how long a
@@ -724,8 +729,8 @@ never-used feature that transcript's profile carries. One miss is accepted: a ca
 off inside its name whose client died before writing its result counts as
 unused, though it may have run; `--details` says so on its skipped-lines line
 and on each red row beside unreadable lines. A deferred line always holds back the
-recommendation. Only hashes of the names and ids are kept in memory, never the
-text.
+recommendation. Only hashes of the names and ids are kept, in memory and in the
+[scan cache](#repeat-runs), never the text.
 
 ## Reading the report
 

@@ -31,6 +31,8 @@ const SOURCES: &[&str] = &[
     "safe.rs",
     // Its items are what `vibes` carries.
     "vibes.rs",
+    // Its `shared` serde encodes fields of the model's types, such as a `ScanError`'s location.
+    "evidence.rs",
 ];
 
 fn main() {

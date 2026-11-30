@@ -18,9 +18,15 @@ entries runs on the scan's single thread, and peak RSS rose from 6.2 to
 
 Profile an unchanged run end to end before choosing what to change: entry
 decoding and applying, T3 attribution, OpenCode and Antigravity reads, and
-analysis. Candidates include decoding entries on worker threads ahead of
-applying them, keeping T3's attribution keyed on the database's state, and
-reusing analysis results whose inputs did not change. Measure on a quiet
+analysis. Candidates include the following:
+
+- Decode entries on worker threads ahead of applying them.
+- Apply a cache hit's effects as they decode, rather than collecting them
+  first, which raises peak RSS.
+- Emit a Session effect only when it differs from the file's last, and
+  SubagentKind once per file. Both are now emitted per record in every scan.
+- Key T3's attribution on the database's state.
+- Reuse analysis results whose inputs did not change. Measure on a quiet
 host. Desktop's gateways and agents moved wall times by up to 2× between
 identical runs, so report instruction counts beside wall time.
 

@@ -190,12 +190,13 @@ pub(crate) enum Field {
 }
 
 /// What a transcript read from what earlier transcripts left, by key, with what it found:
-/// its effects hold only while those lookups find the same again.
+/// its effects hold only while those lookups find the same again. Each key is kept once,
+/// since nothing earlier transcripts left changes while one transcript is read.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Lookups {
     /// Shape fingerprints by hash.
-    pub shapes: Vec<(String, Option<String>)>,
-    pub turn_aliases: Vec<(String, Option<String>)>,
+    pub shapes: IndexMap<String, Option<String>>,
+    pub turn_aliases: IndexMap<String, Option<String>>,
 }
 
 /// Reads one transcript's records at a time into [`Effect`]s, keeping only what its own
@@ -833,8 +834,10 @@ impl ExposureReader {
             return Some(shape.clone());
         }
         let found = shared.shapes.get(&hash).cloned();
-        let fingerprint = found.as_ref().map(|s| s.fingerprint());
-        self.lookups.shapes.push((hash, fingerprint));
+        self.lookups
+            .shapes
+            .entry(hash)
+            .or_insert_with(|| found.as_ref().map(|s| s.fingerprint()));
         found
     }
 
@@ -844,9 +847,11 @@ impl ExposureReader {
             return Some(recorded.clone());
         }
         let found = shared.turn_aliases.get(turn).cloned();
-        self.lookups
-            .turn_aliases
-            .push((turn.to_string(), found.clone()));
+        if !self.lookups.turn_aliases.contains_key(turn) {
+            self.lookups
+                .turn_aliases
+                .insert(turn.to_string(), found.clone());
+        }
         found
     }
 

@@ -258,7 +258,7 @@ where
 }
 
 /// The first bytes of every entry, naming its format.
-const MAGIC: &[u8] = b"token-max scan cache 2\n";
+const MAGIC: &[u8] = b"token-max scan cache 3\n";
 
 /// The zstd level entries are compressed at: an entry repeats many identifiers, so even the
 /// fastest level keeps about a quarter of its bytes, and populating the cache stays cheap.
@@ -305,23 +305,23 @@ impl Key {
     /// The key of `snapshot` as it is now; None when its file can't be inspected, or when it
     /// is no longer the file the snapshot froze.
     pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading<'_>) -> Option<Self> {
-        let info = std::fs::metadata(&snapshot.file).ok()?;
+        // Identity and times come from one handle, so a file swapped in between can't lend its
+        // times to the snapshot's identity.
+        let file = std::fs::File::open(&snapshot.file).ok()?;
+        let info = file.metadata().ok()?;
+        let (device, inode) = crate::reader::file_identity(&file).ok()?;
         let modified = info
             .modified()
             .ok()?
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?;
         #[cfg(unix)]
-        let (device, inode, changed) = {
+        let changed = {
             use std::os::unix::fs::MetadataExt;
-            (
-                info.dev(),
-                info.ino(),
-                Some((info.ctime(), info.ctime_nsec())),
-            )
+            Some((info.ctime(), info.ctime_nsec()))
         };
         #[cfg(not(unix))]
-        let (device, inode, changed) = (snapshot.device, snapshot.inode, None);
+        let changed = None;
         if (device, inode) != (snapshot.device, snapshot.inode) || info.len() < snapshot.bytes {
             return None;
         }
@@ -421,8 +421,8 @@ impl Entry {
     }
 }
 
-/// An entry's name and its uncompressed contents, for the writer thread.
-type Write = (String, Vec<u8>);
+/// An entry's name, key and uncompressed contents, for the writer thread.
+type Write = (String, Vec<u8>, Vec<u8>);
 
 /// The scan cache's directory, and the entries one scan used.
 pub(crate) struct Cache {
@@ -450,17 +450,13 @@ impl Cache {
         let name = key.name();
         self.used.insert(name.clone());
         let bytes = std::fs::read(self.dir.join(&name)).ok()?;
-        // A whole entry ends with its checksum; anything less is no entry.
-        let (body, sum) = bytes.split_last_chunk::<8>()?;
-        if checksum(body) != u64::from_le_bytes(*sum) {
-            return None;
-        }
-        let bytes = zstd::decode_all(body.strip_prefix(MAGIC)?).ok()?;
-        let (stored, rest) = postcard::take_from_bytes::<Key>(&bytes).ok()?;
+        let (stored, compressed) = parse(&bytes)?;
+        // A changed transcript's entry is rejected before the work of decompressing it.
         if stored != *key {
             return None;
         }
-        let (counts, rest) = postcard::take_from_bytes::<Counts>(rest).ok()?;
+        let bytes = zstd::decode_all(compressed).ok()?;
+        let (counts, rest) = postcard::take_from_bytes::<Counts>(&bytes).ok()?;
         let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
         let effects = bytes.len() - rest.len();
         Some(Entry {
@@ -481,26 +477,29 @@ impl Cache {
     ) {
         let name = key.name();
         self.used.insert(name.clone());
-        let body = postcard::to_stdvec(key)
-            .and_then(|bytes| postcard::to_extend(counts, bytes))
-            .and_then(|bytes| postcard::to_extend(lookups, bytes));
+        let Ok(header) = postcard::to_stdvec(key) else {
+            return;
+        };
+        let body =
+            postcard::to_stdvec(counts).and_then(|bytes| postcard::to_extend(lookups, bytes));
         let Ok(mut body) = body else { return };
         body.extend_from_slice(&effects.finish());
         let (sender, _) = self.writer.get_or_insert_with(|| {
             let (sender, receiver) = std::sync::mpsc::sync_channel::<Write>(16);
             let dir = self.dir.clone();
             let writing = std::thread::spawn(move || {
-                for (name, body) in receiver {
-                    write(&dir, &name, &body);
+                for (name, header, body) in receiver {
+                    write(&dir, &name, &header, &body);
                 }
             });
             (sender, writing)
         });
-        let _ = sender.send((name, body));
+        let _ = sender.send((name, header, body));
     }
 
-    /// Finish writing, then remove every entry this scan neither used nor wrote, such as a
-    /// deleted transcript's, and any write an interrupted scan left.
+    /// Finish writing, then remove the entries of transcripts that are gone, damaged entries,
+    /// and any write an interrupted scan left. An entry this scan didn't use, such as one a
+    /// scan of other roots wrote, stays while its transcript does; no other file is touched.
     pub(crate) fn collect(mut self) {
         if let Some((sender, writing)) = self.writer.take() {
             drop(sender);
@@ -510,19 +509,53 @@ impl Cache {
             return;
         };
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_str().is_some_and(|name| self.used.contains(name)) {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let gone = if is_name(&name) {
+                !self.used.contains(&name)
+                    && std::fs::read(entry.path()).is_ok_and(|bytes| {
+                        parse(&bytes)
+                            .is_none_or(|(key, _)| !std::fs::exists(&key.file).unwrap_or(true))
+                    })
+            } else {
+                // A temporary file is `<name>.<process>.<write>.tmp`.
+                let mut parts = name.split('.');
+                parts.next().is_some_and(is_name)
+                    && parts.next().is_some_and(|p| p.parse::<u32>().is_ok())
+                    && parts.next().is_some_and(|w| w.parse::<u64>().is_ok())
+                    && parts.next() == Some("tmp")
+                    && parts.next().is_none()
+            };
+            if gone {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
 }
 
-/// An entry's contents, uncompressed, for tests that look inside one.
+/// Whether `name` is an entry's name, as [`Key::name`] makes it.
+fn is_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// An entry's key and its compressed contents; None when the entry is cut short or damaged.
+fn parse(bytes: &[u8]) -> Option<(Key, &[u8])> {
+    // A whole entry ends with its checksum; anything less is no entry.
+    let (body, sum) = bytes.split_last_chunk::<8>()?;
+    if checksum(body) != u64::from_le_bytes(*sum) {
+        return None;
+    }
+    postcard::take_from_bytes::<Key>(body.strip_prefix(MAGIC)?).ok()
+}
+
+/// An entry's key and contents, uncompressed, for tests that look inside one.
 #[cfg(test)]
 pub(crate) fn contents(entry: &[u8]) -> Vec<u8> {
-    let body = entry[..entry.len() - 8].strip_prefix(MAGIC).unwrap();
-    zstd::decode_all(body).unwrap()
+    let (_, compressed) = parse(entry).unwrap();
+    let mut bytes = entry[..entry.len() - 8 - compressed.len()].to_vec();
+    bytes.extend(zstd::decode_all(compressed).unwrap());
+    bytes
 }
 
 #[cfg(test)]
@@ -531,13 +564,15 @@ thread_local! {
     pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Write the entry `name` holding `body`, replacing any entry of that name whole so no
-/// reader sees part of it. A failure leaves the transcript to be read next time.
-fn write(dir: &std::path::Path, name: &str, body: &[u8]) {
+/// Write the entry `name`: its key `header`, then `body` compressed, replacing any entry of
+/// that name whole so no reader sees part of it. A failure leaves the transcript to be read
+/// next time.
+fn write(dir: &std::path::Path, name: &str, header: &[u8], body: &[u8]) {
     let Ok(compressed) = zstd::bulk::compress(body, LEVEL) else {
         return;
     };
     let mut bytes = MAGIC.to_vec();
+    bytes.extend_from_slice(header);
     bytes.extend_from_slice(&compressed);
     let sum = checksum(&bytes);
     bytes.extend_from_slice(&sum.to_le_bytes());

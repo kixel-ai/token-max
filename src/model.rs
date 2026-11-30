@@ -1,5 +1,6 @@
-//! Shared data types. Only those `wire`, `sessions` and doctor carry derive serde, plus
-//! `Usage` for the reader's dedup key; the scan itself never leaves the process.
+//! Shared data types. Those `wire`, `sessions` and doctor carry derive serde, as do the
+//! scan's records the scan cache keeps (see `evidence.rs`) and `Usage` for the reader's
+//! dedup key; no scan leaves the host.
 
 use crate::collections::{HashSet, IndexMap};
 use serde::{Deserialize, Serialize};

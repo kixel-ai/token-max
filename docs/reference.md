@@ -1169,7 +1169,9 @@ figures, or the total across hosts. Under `vibes --ssh` the destinations send
 no usage, so the line counts this host alone and says so. On a narrow
 terminal the line keeps the most useful figures that fit: while reading, the
 spend, the requests, the time left to read, the sessions, the tokens, the
-bytes read, then the savings of SSH hosts whose reports have arrived.
+bytes read, then the savings of SSH hosts whose reports have arrived, which
+stay last until the scan's step after reading, such as reading T3 Code's
+database, ends.
 A figure too wide for the room left is skipped, and narrower ones after it
 still show.
 

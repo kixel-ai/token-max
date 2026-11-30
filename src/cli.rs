@@ -974,7 +974,7 @@ fn piggy_progress(
         String::new()
     };
 
-    // Rows 5 and 6: the plain progress line's counts, then its savings, each row dropping
+    // Rows 5 to 7: the plain progress line's counts, then its savings, each row dropping
     // the least useful figure first when they don't fit.
     let row = |pieces: Vec<Piece>, style: &str| {
         // Every piece follows two spaces, which the row's start doesn't need.
@@ -988,7 +988,7 @@ fn piggy_progress(
         .counts()
         .map(|c| row(figures(&c), DIM))
         .unwrap_or_default();
-    // Rows 7 and 8: the savings, those that depend on billing on a row of their own.
+    // Rows 6 and 7: the savings, those that depend on billing on a row of their own.
     let (found_line, billing_line) = if shared.tally
         && let Some((savings, credit)) = shared.tally()
     {
@@ -996,12 +996,13 @@ fn piggy_progress(
         for mut piece in tallies(&savings, credit.as_ref()) {
             match piece.text.strip_suffix(crate::totals::BILLING) {
                 Some(amount) => {
-                    // The panel's column is 42 cells at 80 columns, so the changes' figure
-                    // drops "found" and "more" and its qualifier is short, to fit even
-                    // `~$10,000/mo ± $12,000`; the defaults' figure keeps "vs defaults".
-                    let amount = amount
-                        .strip_prefix("found ")
-                        .map_or(amount, |a| a.strip_suffix(" more").unwrap_or(a));
+                    // The panel's column is 42 cells at 80 columns, so each figure here is
+                    // short: the changes' drops "found" and "more", to fit even
+                    // `~$10,000/mo ± $12,000`, and the defaults' keeps only its "saving" or
+                    // "costing", which tells the two apart.
+                    let amount = amount.strip_prefix("found ").unwrap_or(amount);
+                    let amount = amount.strip_suffix(" vs defaults").unwrap_or(amount);
+                    let amount = amount.strip_suffix(" more").unwrap_or(amount);
                     piece.text = format!("{amount} by billing");
                     billing.push(piece);
                 }
@@ -3979,9 +3980,11 @@ mod tests {
         assert_eq!(row(70).as_deref(), Some("1,234 requests  7 sessions"));
         // A saving that holds only under one billing default has a row of its own, short
         // enough at 80 columns, whose room is 79, for the widest extrapolated figure.
-        let panel = |found: &[(f64, Option<f64>, crate::doctor::Known)]| {
+        let panel = |found: &[(f64, Option<f64>, crate::doctor::Known)],
+                     credit: &[crate::defaults::Baseline]| {
             let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
             let mut checked = crate::totals::Checked::new(1, false);
+            checked.credit = Some(Credit::of(credit));
             checked.find(found.iter().map(|&(usd, margin, verb)| {
                 let saved = crate::doctor::Saved {
                     saving: Some(usd),
@@ -4008,19 +4011,38 @@ mod tests {
         };
         let up_to = crate::report::UP_TO;
         assert_eq!(
-            panel(&[(20.0, None, up_to)]),
+            panel(&[(20.0, None, up_to)], &[]),
             ["", "up to $20/mo by billing"]
         );
         assert_eq!(
-            panel(&[(343.0, Some(12.0), "saves"), (200.0, Some(7.52), up_to)]),
+            panel(
+                &[(343.0, Some(12.0), "saves"), (200.0, Some(7.52), up_to)],
+                &[]
+            ),
             [
                 "found ~$343/mo ± $12 more",
                 "up to ~$200/mo ± $7.52 by billing"
             ]
         );
         assert_eq!(
-            panel(&[(10_000.0, Some(12_000.0), up_to)]),
+            panel(&[(10_000.0, Some(12_000.0), up_to)], &[]),
             ["", "up to ~$10,000/mo ± $12,000 by billing"]
+        );
+        // The defaults' billing figures, a saving or a cost, keep the verb that tells them
+        // from the changes'.
+        use crate::defaults::{Baseline, Saving};
+        let baseline = |saving, margin: Option<f64>| Baseline {
+            default: "5m".into(),
+            saving,
+            margin: margin.map(crate::model::Margin::Usd),
+        };
+        assert_eq!(
+            panel(&[], &[baseline(Saving::UpTo(200.0), Some(7.52))]),
+            ["", "saving up to ~$200/mo ± $7.52 by billing"]
+        );
+        assert_eq!(
+            panel(&[], &[baseline(Saving::UpTo(-12.0), None)]),
+            ["", "costing up to $12/mo by billing"]
         );
     }
 

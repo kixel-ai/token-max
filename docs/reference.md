@@ -241,8 +241,8 @@ $1/mo fold into one line that `m` opens. `→` opens a row's proof: the words
 from the report line on what the setting does and what was measured, then what was replayed, such as both cache TTLs' cost over the
 window, cost per use against the budget, or every member's saving. A proof
 taller than the window scrolls with PgUp and PgDn. `s` splits a section into
-its members, each checked on its own. A section that turns off MCP servers
-shows a second box, unchecked, for removing their configuration entries and
+its members, each checked on its own. A section that turns off Claude Code or Codex MCP
+servers shows a second box, unchecked, for removing their configuration entries and
 blocking them by name, as the walk's follow-up question offers; `r` checks it.
 Every setting the report keeps follows under `ALREADY GOOD`, each with what it
 saves against its default when measured; kept features saving under $1/mo fold
@@ -294,7 +294,8 @@ to, not what the walk read at the start.
 
 ### Removing MCP servers
 
-Turning a never-used MCP server off leaves it configured. After a yes to
+Turning a never-used Claude Code or Codex MCP server off leaves it
+configured. After a yes to
 one, or to a group of them, the walk offers to remove each one's configuration
 too, in one question for the group and one for each server answered alone. It
 names the entry and file: a Claude Code user-scope `mcpServers.<name>` or a
@@ -484,7 +485,8 @@ agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
 sessions ran in, the skill's line offers no switch. An MCP server is turned off with `disabled: true` under
 `mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
 the shape its file declares it; a file may mix both, and `mcp.servers` wins a
-name both declare. A server a project the sessions ran in
+name both declare. That switch is the whole offer: the walk offers no removal or
+`deniedMcpServers` entry after it. A server a project the sessions ran in
 declares, which replaces the global declaration there, gets a line with no
 switch, and so do OpenCode's built-in Code Mode namespaces, `browser` and
 `opencode`. A project whose settings cannot be read leaves every OpenCode

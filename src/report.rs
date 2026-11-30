@@ -8852,6 +8852,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         };
         row.costs(total, at_least, &spend);
         row.profile = tag(key.0, &switch, out);
+        // Each request belongs to one settings owner, whose output is its own line.
+        row.apart = true;
         rows.push(row);
     }
     // One line for each subagent type: what it cost, with no verdict.
@@ -10979,6 +10981,26 @@ pub(crate) mod tests {
         report.context.push(copy);
         let plain = text(&report, None, false);
         report_line(&plain, "Instruction files 2 info costs $11");
+    }
+
+    #[test]
+    fn tool_output_of_two_settings_owners_adds_up() {
+        let mut report = synthetic();
+        let mut other = make_profile("other", ROOT);
+        other.settings_file = "/synthetic/other/settings.json".into();
+        report.scan.profiles.push(other);
+        // Each request belongs to one settings owner, so their output lines price
+        // different requests.
+        let output = |profile: &str, usd: f64| ContextCost {
+            profiles: vec![profile.into()],
+            ..context_piece(ContextKind::ToolOutput, "Read", None, Some(usd), Some(4))
+        };
+        report
+            .context
+            .extend([output("profile", 8.0), output("other", 6.0)]);
+        let plain = text(&report, None, false);
+        let line = report_line(&plain, "Other tool output");
+        assert!(line.head.ends_with(" costs $14 1%"), "{plain}");
     }
 
     #[test]

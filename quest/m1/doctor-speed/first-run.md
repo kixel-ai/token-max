@@ -49,8 +49,38 @@ no code. Start from its measurements (aggregates only):
   discarding pairs another scan overlaps; and recording wall time, user and
   system CPU, peak RSS, bytes read, major faults and host swap per run.
 
-Next, target the largest remaining cost the profile shows. Wall time well
-above one core's work and the desktop run's 6 GiB RSS point at
-single-threaded reading and holding the whole history in memory. Compare
-the full report, evidence, and exits on synthetic histories before and
-after.
+The second attempt profiled a release build on desktop with 30.23 GB
+across 34,402 Claude Code and Codex files pinned by identity and byte
+boundary. The full report counted 1,366,914 requests. A cycles-only
+profile placed JSON decoding and exposure collection early, followed
+by scan finalization and replay. In the first 120 s, JSON symbols
+accounted for 26% of sampled performance-core cycles and exposure
+collection and escaping for 12%. Context pricing was concentrated
+in the final 35 s. The largest individual symbols were generic data
+movement and hashing, which this profile could not assign to callers.
+
+The prototype overlapped context calibration and pricing with
+historical pricing and replay. One scoped worker borrowed the
+normalized scan and returned its results before the memory check
+used them. On a fixed clock, 12 synthetic cases matched byte for
+byte across full reports, detailed evidence and terminal walks.
+Exit codes matched too.
+
+Both approved hosts showed paging in the preflights, including the
+check after the diagnostics. One diagnostic pair per mode ran on
+desktop in baseline-then-prototype order. The full report took
+257 s versus 207 s and peaked at 4.62 GiB versus 4.72 GiB RSS.
+Time to the first terminal prompt after billing was 233 s versus
+200 s, with peak RSS of 4.72 GiB versus 4.71 GiB. The two full
+reports incurred 383,768 versus 156 major faults, while host
+swap-outs fell from 1,428,385 to 10,951 pages. The terminal runs
+used nearly the same total CPU time and read 16.88 versus 14.53 GiB.
+These diagnostics leave the size of any speedup unresolved.
+Compare at least five clean interleaved pairs per mode before
+choosing an implementation.
+
+Next, attribute the data movement and hashing to their callers
+before changing the reader. Separate transcript reading from scan
+finalization and replay in the profile, then target the largest
+remaining cost. Compare the full report, evidence, and exits on
+synthetic histories before and after.

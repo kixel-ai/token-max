@@ -1789,134 +1789,6 @@ fn lines(stdout: &str) -> Vec<Value> {
 }
 
 #[test]
-fn sessions_match_a_codex_forks_upstream_without_changing_recorded_evidence() {
-    let hosts = Hosts::new();
-    let home = hosts.host("devbox");
-    let checkout = home.join("checkout");
-    let query = hosts.root.join("upstream");
-    let upstream = "git@host:owner/project.git";
-    let fork = "https://host/fork/project.git";
-    for (dir, config) in [
-        (
-            &checkout,
-            format!("[remote \"origin\"]\nurl = {fork}\n[remote \"upstream\"]\nurl = {upstream}\n"),
-        ),
-        (&query, format!("[remote \"origin\"]\nurl = {upstream}\n")),
-    ] {
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(dir.join(".git/config"), config).unwrap();
-    }
-    let history: String = std::fs::read_to_string(fixture("codex.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let mut record: Value = serde_json::from_str(line).unwrap();
-            if record["type"] == "session_meta" {
-                record["payload"]["cwd"] = checkout.to_str().unwrap().into();
-                record["payload"]["git"] = json!({"repository_url": fork});
-            }
-            format!("{record}\n")
-        })
-        .collect();
-    let sessions = home.join(".codex/sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(sessions.join("rollout.jsonl"), history).unwrap();
-
-    let args = ["--repo", query.to_str().unwrap(), "--harness", "codex"];
-    let (status, stdout, stderr) = run(hosts.invoke("sessions", &args).env("HOME", &home));
-    assert_eq!((status, stderr.as_str()), (0, ""));
-    let mut local = lines(&stdout);
-    assert_eq!(local.len(), 1);
-    assert_eq!(local[0]["session"], "thread-a");
-    assert_eq!(local[0]["repositories"], json!([fork]));
-    assert_eq!(local[0]["repositoriesSource"], "recorded");
-
-    let args = [&args[..], &["--ssh", "devbox"]].concat();
-    let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &args));
-    assert_eq!((status, stderr.as_str()), (0, ""));
-    local[0]["host"] = "devbox".into();
-    assert_eq!(lines(&stdout), local);
-}
-
-#[test]
-fn repository_selection_sends_only_plain_remote_addresses_over_ssh() {
-    let hosts = Hosts::new();
-    let query = hosts.root.join("query");
-    let local = hosts.root.join("local-checkout");
-    let opaque = "ssh host -i SYNTHETIC_INCLUDED_TOKEN";
-    let explicit = "ext::ssh host -i SYNTHETIC_EXT_TOKEN";
-    for dir in [&query, &local] {
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(
-            dir.join(".git/config"),
-            format!("[include]\npath = helper.conf\n[remote \"forced\"]\nurl = {opaque}\n"),
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join(".git/helper.conf"),
-            "[remote \"forced\"]\nvcs = ext\n",
-        )
-        .unwrap();
-    }
-    let history: String = std::fs::read_to_string(fixture("claude.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let mut record: Value = serde_json::from_str(line).unwrap();
-            record["cwd"] = local.to_str().unwrap().into();
-            format!("{record}\n")
-        })
-        .collect();
-    std::fs::write(
-        hosts
-            .root
-            .join("homes/local/.claude/projects/my project/main.jsonl"),
-        history,
-    )
-    .unwrap();
-    hosts.fake(
-        "devbox",
-        &format!(
-            r#"printf '%s\n' '{header}'
-IFS= read -r request
-printf '%s\n' "$request" > "$TEST_ROOT/request"
-printf '%s\n' '{{"sessions":{{"since":null,"sessions":[]}}}}'"#,
-            header = hosts.header(),
-        ),
-    );
-    let config = query.join(".git/config");
-    let base = std::fs::read_to_string(&config).unwrap();
-    for (extra, expected) in [
-        (
-            format!(
-                "[remote \"explicit\"]\nurl = {explicit}\n\
-                 [remote \"marked\"]\nurl = vault:SYNTHETIC_MARKED_TOKEN\nvcs = ext\n\
-                 [remote \"origin\"]\nurl = git@HOST:owner/project.git\n"
-            ),
-            json!(["host/owner/project"]),
-        ),
-        (String::new(), json!([])),
-    ] {
-        std::fs::write(&config, format!("{base}{extra}")).unwrap();
-        let (status, stdout, stderr) = run(&mut hosts.invoke(
-            "sessions",
-            &["--repo", query.to_str().unwrap(), "--ssh", "devbox"],
-        ));
-        assert_eq!((status, stderr.as_str()), (0, ""));
-        let request = std::fs::read_to_string(hosts.root.join("request")).unwrap();
-        assert_eq!(
-            lines(&request)[0]["job"]["sessions"]["filter"]["remotes"],
-            expected
-        );
-        assert!(!request.contains("SYNTHETIC_"));
-        let local = lines(&stdout);
-        assert_eq!(local.len(), 1);
-        assert_eq!(local[0]["session"], "session-a");
-        assert_eq!(local[0]["host"], Value::Null);
-    }
-}
-
-#[test]
 fn sessions_from_every_host_interleave_by_first_request() {
     let hosts = Hosts::new();
     let home = hosts.host("devbox");
@@ -1964,23 +1836,12 @@ fn sessions_from_every_host_interleave_by_first_request() {
     assert_eq!(found[0]["repositories"], json!(["https://host/o/r.git"]));
     assert_eq!(found[0]["repositoriesSource"], "checkout");
 
-    let local = hosts.root.join("checkout");
-    std::fs::create_dir_all(local.join(".git")).unwrap();
-    std::fs::write(
-        local.join(".git/config"),
-        "[remote \"origin\"]\nurl = git@HOST:o/r.git\n[remote \"helper\"]\nurl = ext::ssh host -i SYNTHETIC_PRIVATE_TOKEN\n",
-    )
-    .unwrap();
     hosts.fake(
         "devbox",
         &format!(r#"'{BIN}' "$@" | tee "$TEST_ROOT/reply""#),
     );
     for (filters, expected) in [
         (&["--limit", "1"][..], &found[..1]),
-        (
-            &["--repo", local.to_str().unwrap(), "--harness", "claude"],
-            &found[..1],
-        ),
         (&["--harness", "codex", "--limit", "1"], &found[..0]),
     ] {
         let args = [&["--ssh", "devbox"][..], filters].concat();

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::ser::Formatter;
 
-use crate::audit::Audit;
+use crate::audit::{Audit, Filter};
 use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
@@ -25,7 +25,6 @@ use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
 use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
-use crate::repository::Filter;
 use crate::safe::{ScanError, display};
 use crate::sessions::{Options as SessionOptions, Session, export};
 use crate::ssh::{self, Reply, Scope};
@@ -171,7 +170,6 @@ const SESSIONS_HELP: &str =
 Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
-  --repo DIR              Select the repository of the Git checkout at DIR
   --harness NAME          Select claude, codex, opencode or antigravity
   --limit N               Print at most N matching sessions in output order
   --claude-dir DIR        Select a Claude profile (repeatable)
@@ -1156,9 +1154,9 @@ impl Options {
                 matches!(self, Doctor | Vibes | Sessions),
                 "doctor, vibes or sessions",
             ),
-            "repo" | "limit" => (matches!(self, Sessions | Audit), "sessions or audit"),
+            "limit" => (matches!(self, Sessions | Audit), "sessions or audit"),
             "plain" => (matches!(self, Doctor | Vibes), "doctor or vibes"),
-            "all" => (matches!(self, Audit), "audit"),
+            "all" | "repo" => (matches!(self, Audit), "audit"),
             "harness" => (matches!(self, Sessions), "sessions"),
             "details" | "defaults" | "max-cost-per-use" => (matches!(self, Doctor), "doctor"),
             "project" | "force" => (matches!(self, Install), "skill install"),
@@ -1797,7 +1795,6 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
             })
         })
         .transpose()?;
-    let filter = repo_filter(values.repo.take(), true, &values.ssh)?;
     let (discovery, destinations) = hosts(&mut values)?;
     let replies = gather(Gather {
         since,
@@ -1805,11 +1802,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
-        job: Job::Sessions(SessionOptions {
-            filter,
-            harness,
-            limit,
-        }),
+        job: Job::Sessions(SessionOptions { harness, limit }),
         home: None,
         progress: None,
         ask: None,
@@ -1876,43 +1869,6 @@ fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
     }
 }
 
-/// Resolve the repository shared by session export and audit. A common Git directory can
-/// identify worktrees on this host only, so cross-host matching requires a remote.
-fn repo_filter(repo: Option<String>, all: bool, ssh: &[String]) -> Result<Filter, ScanError> {
-    let (dir, named) = match repo {
-        Some(dir) => (PathBuf::from(dir), true),
-        None if all => return Ok(Filter::All),
-        None => (
-            std::env::current_dir()
-                .map_err(|_| ScanError::new("cannot read the current directory"))?,
-            false,
-        ),
-    };
-    let absolute =
-        std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
-    let filter = match Filter::of(&absolute.to_string_lossy())? {
-        Some(filter) => filter,
-        None if named => {
-            return Err(ScanError::new(format!(
-                "--repo {} is not in a Git checkout",
-                display(&dir.to_string_lossy())
-            )));
-        }
-        None => {
-            return Err(ScanError::new(
-                "the current directory is not in a Git checkout; use --all or --repo DIR",
-            ));
-        }
-    };
-    if matches!(filter, Filter::Common(_)) && !ssh.is_empty() {
-        let hint = if all { "omit --repo" } else { "use --all" };
-        return Err(ScanError::new(format!(
-            "the repository has no remote that SSH hosts can match; {hint}"
-        )));
-    }
-    Ok(filter)
-}
-
 /// `token-max audit`: rank the selected sessions' hotspots on every host.
 fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
     let mut values = parse(args, Options::Audit)?;
@@ -1924,7 +1880,39 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         return Ok((Output::Written, ssh::serve(window(&values)?, Scope::Audit)));
     }
     let since = window(&values)?.unwrap_or_else(|| crate::reader::now() - 14 * 24 * 60 * 60 * 1000);
-    let filter = repo_filter(values.repo.take(), values.all, &values.ssh)?;
+    let filter = if values.all {
+        Filter::All
+    } else {
+        let (dir, named) = match values.repo.take() {
+            Some(dir) => (PathBuf::from(dir), true),
+            None => (
+                std::env::current_dir()
+                    .map_err(|_| ScanError::new("cannot read the current directory"))?,
+                false,
+            ),
+        };
+        let absolute =
+            std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
+        match Filter::of(&absolute.to_string_lossy())? {
+            Some(filter) => filter,
+            None if named => {
+                return Err(ScanError::new(format!(
+                    "--repo {} is not in a Git checkout",
+                    display(&dir.to_string_lossy())
+                )));
+            }
+            None => {
+                return Err(ScanError::new(
+                    "the current directory is not in a Git checkout; use --all or --repo DIR",
+                ));
+            }
+        }
+    };
+    if matches!(filter, Filter::Common(_)) && !values.ssh.is_empty() {
+        return Err(ScanError::new(
+            "the repository has no remote, so SSH hosts cannot match it; use --all",
+        ));
+    }
     let (mut discovery, destinations) = hosts(&mut values)?;
     discovery.unreplayed = false;
     let hosts_named: Vec<Option<String>> = std::iter::once(None)
@@ -1972,7 +1960,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
     #[serde(rename_all = "camelCase")]
     struct Selected<'a> {
         all: bool,
-        /// Plain remotes sessions were matched by, without scheme or user.
+        /// The remotes sessions were matched by, without scheme or user.
         remotes: Option<&'a [String]>,
         /// The Git directory sessions were matched by, for a repository with no remote.
         git_dir: Option<&'a str>,
@@ -1983,7 +1971,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         scope: Selected {
             all: filter == Filter::All,
             remotes: match &filter {
-                Filter::Remotes(remotes) => Some(&remotes.plain),
+                Filter::Remotes(remotes) => Some(remotes),
                 _ => None,
             },
             git_dir: match &filter {
@@ -3553,11 +3541,16 @@ pub fn main() -> ExitCode {
         _ => Phase::Writing,
     });
     let written = match result {
-        Ok((Output::Text(text), code)) => io::stdout()
-            .lock()
-            .write_all(text.as_bytes())
-            .and_then(|()| io::stdout().lock().flush())
-            .map(|()| code),
+        Ok((Output::Text(text), code)) => {
+            let mut stdout = io::stdout().lock();
+            match stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(code),
+                written => written.map(|()| code),
+            }
+        }
         Ok((Output::Usage(text), code)) => {
             let _ = io::stderr().lock().write_all(text.as_bytes());
             Ok(code)
@@ -3587,7 +3580,6 @@ pub fn main() -> ExitCode {
     };
     match written {
         Ok(code) => ExitCode::from(code),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(_) => {
             diagnose(json, &ScanError::new("analysis failed; no report produced"));
             ExitCode::from(2)

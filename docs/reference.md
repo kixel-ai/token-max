@@ -713,7 +713,8 @@ setting or environment override.
 ## Exit codes and unreadable lines
 
 When a downstream reader closes stdout while a report or export is being
-written, token-max exits 0 without a diagnostic.
+written, token-max returns the exit code it already computed without a
+diagnostic. A `doctor` report that recommends a change still exits `1`.
 
 `vibes` exits `0`, or `2` for a failed scan, unreadable or invalid `--prices-file`, invalid argument or
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
@@ -1289,17 +1290,9 @@ options, and `--ssh` as `doctor` does;
 ```sh
 token-max sessions --since 2026-11-01
 token-max sessions --ssh devbox
-token-max sessions --since 7d --repo . --harness codex --limit 20
+token-max sessions --since 7d --harness codex --limit 20
 ```
 
-`--repo DIR` matches the checkout's remotes against the remote recorded in the
-session or any remote in its current checkout. Each host matches its own
-sessions before sending them. SSH hosts receive canonical keys for plain
-`https://`, `ssh://`, `git://`, and scp-style remote addresses without
-whitespace. Remotes marked as helpers in the checkout config stay local. The
-coordinator resolves relative paths from each checkout and matches other
-local-only remotes by their sanitized spelling. For a checkout with no remote,
-selection matches by shared Git directory and is available on local-only runs.
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
 `--limit N` prints the first N matching sessions in chronological order,
 counting across all hosts. Hosts still scan their selected history, then send
@@ -1384,18 +1377,17 @@ It covers the sessions of the Git repository containing the current directory,
 or the checkout `--repo` names, or every session with `--all`; outside a
 checkout, it fails and says to pick one. A session belongs to the repository
 when Codex recorded one of its remotes, or when the checkout now containing the
-session's directory has one. It applies the same local and SSH matching rules
-as `sessions --repo`. Plain addresses compare without scheme, user, port,
-`.git` or trailing slash, so `git@host:o/r.git` matches `https://host/o/r`.
-A repository with no remote matches sessions whose checkout shares its Git
-directory, including linked worktrees, and requires a local-only run. A session
-whose directory is gone or in no checkout, and that Codex recorded no remote
-for, is left out. Without `--since` the window is the last 14 days, and the
-object names the window it used.
+session's directory has one, compared without scheme, user, port, `.git` or
+trailing slash, so `git@host:o/r.git` matches `https://host/o/r`. A repository
+with no remote matches the sessions whose checkout shares its Git directory,
+any linked worktree included; that names a directory on this host alone, so it
+cannot be combined with `--ssh`. A session whose directory is gone or in no
+checkout, and that Codex recorded no remote for, is left out. Without `--since`
+the window is the last 14 days, and the object names the window it used.
 
 The object holds:
 
-- `since`, `scope` (`all`, the canonical `remotes` for plain addresses, or the `gitDir` matched),
+- `since`, `scope` (`all`, the `remotes` matched, or the `gitDir` matched),
   `hosts` (null for this host, then each `--ssh` destination) and `limit`.
 - `totals`: the sessions, requests and cost in scope, and the sessions whose
   cost is a lower bound (`incomplete`).

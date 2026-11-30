@@ -12,7 +12,7 @@ use crate::collections::{HashMap, IndexMap};
 use crate::model::{Harness, Millis, Request, Scan, Text, Usd};
 use crate::prices::{Catalog, add_costs, price_part, request_evidence, server_cost};
 use crate::reader::CodexThread;
-use crate::repository::{Address, Filter, Scope, Source};
+use crate::repository::{self, Source};
 use crate::safe::{ScanError, iso, label};
 
 /// What one transcript record says about its session.
@@ -63,7 +63,7 @@ struct Facts {
     parent: Option<String>,
     cwd: Option<Text>,
     /// The remote URL Codex recorded when the session started.
-    repository: Option<Address>,
+    repository: Option<String>,
     /// Branches the selected records name.
     branches: Vec<Branch>,
     /// The last branch named before the window, listed when no selected record names one,
@@ -125,8 +125,8 @@ impl Sessions {
     }
 
     /// The remote URL Codex recorded when the session started.
-    pub(crate) fn recorded_repository(&self, session: &str) -> Option<&Address> {
-        self.facts.get(session)?.repository.as_ref()
+    pub(crate) fn recorded_repository(&self, session: &str) -> Option<&str> {
+        self.facts.get(session)?.repository.as_deref()
     }
 
     /// Note a session its harness's own module read whole, such as an OpenCode database row,
@@ -216,7 +216,7 @@ impl Sessions {
                 let git = meta.get("git");
                 facts.repository = facts.repository.take().or_else(|| {
                     let url = git?.get("repository_url")?.as_str()?;
-                    Address::parse(url)
+                    repository::url(url)
                 });
                 branch(git.and_then(|git| git.get("branch")))
             }
@@ -392,8 +392,6 @@ impl<'s> Owners<'s> {
 /// Which sessions a host should export.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Options {
-    /// The repository selection to match on this host.
-    pub filter: Filter,
     /// Restrict the export to this harness when selected.
     pub harness: Option<Harness>,
     /// Return at most this many matching rows, in the same order as an unbounded export.
@@ -472,63 +470,69 @@ pub fn export(
         .iter()
         .map(|s| (s.file.as_str(), s))
         .collect();
-    let mut scope = Scope::new(&options.filter);
-    let mut result = Vec::new();
-    for (key, totals) in sessions {
-        let facts = facts.get(key);
-        let cwd = facts.and_then(|f| f.cwd.as_deref());
-        let recorded = facts.and_then(|f| f.repository.as_ref());
-        if !scope.covers(cwd, recorded)? {
-            continue;
-        }
-        let repositories = match (recorded, cwd) {
-            (Some(recorded), _) => Some((vec![recorded.printed.clone()], Source::Recorded)),
-            (None, Some(cwd)) => scope
-                .checkout(cwd)?
-                .filter(|found| !found.urls.is_empty())
-                .map(|found| (found.urls.clone(), Source::Checkout)),
-            (None, None) => None,
-        };
-        let files = facts.map_or(&[][..], |f| &f.files[..]);
-        let (skipped_lines, deferred) = files
-            .iter()
-            .filter_map(|file| snapshots.get(&**file))
-            .fold((0, 0), |(lines, bytes), s| {
-                (lines + s.skipped_lines, bytes + s.deferred_bytes)
-            });
-        let models: Vec<ModelUsage> = totals.rows.into_values().collect();
-        let session = Session {
-            host: None,
-            harness: totals.harness,
-            session: facts.and_then(|f| f.id.clone()),
-            parent: facts.and_then(|f| f.parent.clone()),
-            review: facts.is_some_and(|f| f.review),
-            cwd: cwd.map(str::to_string),
-            repositories_source: repositories.as_ref().map(|(_, source)| *source),
-            repositories: repositories.map(|(urls, _)| urls),
-            branches: facts
-                .map(|f| match &f.before_window {
-                    Some(before) if f.branches.is_empty() => std::slice::from_ref(before),
-                    _ => &f.branches[..],
-                })
-                .unwrap_or_default()
+    // Sessions in one directory share its checkout.
+    let mut checkouts: HashMap<&str, Option<Vec<String>>> = HashMap::default();
+    let mut result: Vec<(Millis, Session)> = sessions
+        .into_iter()
+        .map(|(key, totals)| {
+            let facts = facts.get(key);
+            let cwd = facts.and_then(|f| f.cwd.as_deref());
+            let repositories = match (facts.and_then(|f| f.repository.clone()), cwd) {
+                (Some(recorded), _) => Some((vec![recorded], Source::Recorded)),
+                (None, Some(cwd)) => {
+                    let found = match checkouts.get(cwd) {
+                        Some(found) => found.clone(),
+                        None => {
+                            let found = repository::checkout(cwd)?;
+                            checkouts.insert(cwd, found.clone());
+                            found
+                        }
+                    };
+                    found.map(|urls| (urls, Source::Checkout))
+                }
+                (None, None) => None,
+            };
+            let files = facts.map_or(&[][..], |f| &f.files[..]);
+            let (skipped_lines, deferred) = files
                 .iter()
-                .map(|b| BranchSpan {
-                    name: b.name.clone(),
-                    first: iso(b.first),
-                    last: iso(b.last),
-                })
-                .collect(),
-            start: iso(totals.start),
-            end: iso(totals.end),
-            cost_usd: models.iter().map(|m| m.cost_usd).sum(),
-            complete: models.iter().all(|m| m.complete) && skipped_lines == 0 && deferred == 0,
-            models,
-            skipped_lines,
-            files: files.iter().map(|f| f.to_string()).collect(),
-        };
-        result.push((totals.start, session));
-    }
+                .filter_map(|file| snapshots.get(&**file))
+                .fold((0, 0), |(lines, bytes), s| {
+                    (lines + s.skipped_lines, bytes + s.deferred_bytes)
+                });
+            let models: Vec<ModelUsage> = totals.rows.into_values().collect();
+            let session = Session {
+                host: None,
+                harness: totals.harness,
+                session: facts.and_then(|f| f.id.clone()),
+                parent: facts.and_then(|f| f.parent.clone()),
+                review: facts.is_some_and(|f| f.review),
+                cwd: cwd.map(str::to_string),
+                repositories_source: repositories.as_ref().map(|(_, source)| *source),
+                repositories: repositories.map(|(urls, _)| urls),
+                branches: facts
+                    .map(|f| match &f.before_window {
+                        Some(before) if f.branches.is_empty() => std::slice::from_ref(before),
+                        _ => &f.branches[..],
+                    })
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|b| BranchSpan {
+                        name: b.name.clone(),
+                        first: iso(b.first),
+                        last: iso(b.last),
+                    })
+                    .collect(),
+                start: iso(totals.start),
+                end: iso(totals.end),
+                cost_usd: models.iter().map(|m| m.cost_usd).sum(),
+                complete: models.iter().all(|m| m.complete) && skipped_lines == 0 && deferred == 0,
+                models,
+                skipped_lines,
+                files: files.iter().map(|f| f.to_string()).collect(),
+            };
+            Ok((totals.start, session))
+        })
+        .collect::<Result<_, ScanError>>()?;
     result.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.session.cmp(&b.1.session)));
     Ok(result
         .into_iter()

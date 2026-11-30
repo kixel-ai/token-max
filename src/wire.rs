@@ -22,13 +22,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::audit::Audit;
+use crate::audit::{Audit, Filter};
 use crate::collections::IndexMap;
 use crate::doctor::{Event, Failed, Offers, Style, Written};
 use crate::model::{Billing, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
-use crate::repository::Filter;
 use crate::sessions::{self, Session};
 use crate::totals::Totals;
 use crate::vibes::Item;

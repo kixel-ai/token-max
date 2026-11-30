@@ -732,6 +732,14 @@ fn a_tool_only_recommendation_sets_exit_one() {
     ));
     assert_eq!(status, 1, "{stderr}\n{stdout}");
     assert!(stdout.contains("mcp__docs__write"), "{stdout}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = command(&w, &args(&base, &["--max-cost-per-use", "0.001"]))
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(closed.status.code(), Some(1), "{closed:?}");
+    assert!(closed.stderr.is_empty(), "{closed:?}");
     let report = analysis(&w, |d| d.claude_dirs = vec![native_path(&w.claude)], 0.001);
     assert!(report.checks.iter().all(|c| c.action() != Action::Change));
     let server = report.context.iter().find(|c| c.name == "docs").unwrap();
@@ -2858,27 +2866,6 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
     }
     let (status, help, _) = invoke(&checkout, &["--help"]);
     assert!(status == 0 && help.starts_with("token-max audit:"));
-    let sessions = |repo: &Path| {
-        let repo = native_path(repo);
-        let mut args = vec!["sessions", "--repo", &repo];
-        args.extend(base.iter().map(String::as_str));
-        run(&mut command(&w, &args))
-    };
-    let selected = |(status, stdout, stderr): (i32, String, String)| {
-        assert_eq!((status, stderr.as_str()), (0, ""));
-        let rows: Vec<_> = stdout.lines().collect();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(rows[0]).unwrap()["session"],
-            "in"
-        );
-    };
-    selected(sessions(&checkout.join("sub")));
-    std::fs::write(checkout.join(".git/config"), "").unwrap();
-    selected(sessions(&checkout));
-    let (status, stdout, stderr) = sessions(&elsewhere.join("missing"));
-    assert_eq!((status, stdout.as_str()), (2, ""));
-    assert!(stderr.contains("is not in a Git checkout"), "{stderr}");
     let (_, help, _) = run(&mut command(&w, &["--help"]));
     assert!(help.contains("\n  audit "), "{help}");
 }

@@ -1960,34 +1960,8 @@ mod unix {
         w.recent_fixture(15);
         w.settings(SETTINGS);
         w.skill(&w.claude);
-        // Prices ten thousand times the fixture's, so the TTL saves enough to be asked: the
-        // walk leaves out a change saving under $1/mo.
-        let mut prices: Value =
-            serde_json::from_str(&std::fs::read_to_string(fixture("prices.json")).unwrap())
-                .unwrap();
-        fn scale(value: &mut Value) {
-            match value {
-                Value::Object(map) => {
-                    for (key, value) in map.iter_mut() {
-                        match value {
-                            Value::Number(n) if key != "size" => {
-                                *value = json!(n.as_f64().unwrap() * 1e4);
-                            }
-                            _ => scale(value),
-                        }
-                    }
-                }
-                Value::Array(items) => items.iter_mut().for_each(scale),
-                _ => {}
-            }
-        }
-        for provider in prices.as_object_mut().unwrap().values_mut() {
-            for model in provider["models"].as_object_mut().unwrap().values_mut() {
-                scale(&mut model["cost"]);
-            }
-        }
-        let costly = w.home.join("costly-prices.json");
-        std::fs::write(&costly, prices.to_string()).unwrap();
+        // Prices ten thousand times the fixture's, so the TTL saves enough to be asked.
+        let costly = support::costly_prices(&fixture("prices.json"), &w.home);
         let base = [
             "--claude-dir".to_string(),
             native_path(&w.claude),

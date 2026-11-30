@@ -1484,17 +1484,22 @@ impl App {
         let val_budget = left_budget.saturating_sub(cells(&name_fit) + 2);
         // Where the value starts, after " {rail} {box} {dot} {name}  ".
         let val_col = 9 + cells(&name_fit) + 2;
+        let rest_budget = w.saturating_sub(val_col + 1);
         // Changes on several hosts that overflow the row continue under it, each whole, so
-        // every host's change shows without splitting the group.
+        // every host's change shows without splitting the group; when even the first does not
+        // fit the row, they all start under it.
         let lines = if spans && cells(&value) > val_budget {
-            let mut lines: Vec<String> = vec![];
+            // The row's own value, then each line under it.
+            let mut lines = vec![String::new()];
             for part in value.split(", ") {
                 let budget = match lines.len() {
-                    0 | 1 => val_budget,
-                    _ => w.saturating_sub(val_col + 1),
+                    1 => val_budget,
+                    _ => rest_budget,
                 };
-                match lines.last_mut() {
-                    Some(line) if cells(line) + 2 + cells(part) <= budget => {
+                let line = lines.last_mut().expect("a line");
+                match line.is_empty() {
+                    true if cells(part) <= budget => *line = part.to_string(),
+                    false if cells(line) + 2 + cells(part) <= budget => {
                         *line += &format!(", {part}");
                     }
                     _ => lines.push(part.to_string()),
@@ -1504,7 +1509,7 @@ impl App {
         } else {
             vec![value.clone()]
         };
-        let val_str = if val_budget >= 6 && !value.is_empty() {
+        let val_str = if val_budget >= 6 && !lines[0].is_empty() {
             format!(
                 "  {}",
                 self.style(DIM, &self.fit_text(&lines[0], val_budget))
@@ -1534,10 +1539,9 @@ impl App {
             &format!("{left_part}{}{right_part}", " ".repeat(gap)),
             w,
         )];
-        if !val_str.is_empty() {
-            let budget = w.saturating_sub(val_col + 1);
+        if val_budget >= 6 {
             for line in &lines[1..] {
-                let fit = self.fit_text(line, budget);
+                let fit = self.fit_text(line, rest_budget);
                 rows.push(format!("{}{}", " ".repeat(val_col), self.style(DIM, &fit)));
             }
         }
@@ -3750,10 +3754,6 @@ mod tests {
             };
             sample_fix("Main TTL", value, 5.0, false, section, &file)
         };
-        let owners = [
-            Owner::new(vec![ttl("1h -> 5m")], vec![], None, 100.0),
-            Owner::new(vec![ttl("5m -> 1h")], vec![], None, 100.0),
-        ];
         let style = Style {
             width: Some(80),
             color: false,
@@ -3761,34 +3761,49 @@ mod tests {
             home: None,
             host: None,
         };
-        let hosts: Vec<Walking> = owners
-            .iter()
-            .zip([None, Some("devbox")])
-            .map(|(owner, label)| Walking {
-                label,
-                offers: owner.offers(),
-                style: &style,
-            })
-            .collect();
-        let app = App::new(&hosts, Hero::default(), Tab::Measured, false, false);
-        let rows = app.render_group_row(0, false, false, 10.0, 80);
+        // The row of a TTL section changing `here` on this host and `there` on devbox.
+        let rows = |here: &str, there: &str, width: usize| {
+            let owners = [here, there].map(|v| Owner::new(vec![ttl(v)], vec![], None, 100.0));
+            let hosts: Vec<Walking> = owners
+                .iter()
+                .zip([None, Some("devbox")])
+                .map(|(owner, label)| Walking {
+                    label,
+                    offers: owner.offers(),
+                    style: &style,
+                })
+                .collect();
+            let app = App::new(&hosts, Hero::default(), Tab::Measured, false, false);
+            app.render_group_row(0, false, false, 10.0, width)
+        };
+        let short = rows("1h -> 5m", "5m -> 1h", 80);
+        // The first change too long for the row starts the values under it.
+        let long = rows("5m (default) -> 1h", "unset -> 1h", 80);
+        let wide = rows("1h -> 5m", "5m -> 1h", 160);
         let _ = std::fs::remove_dir_all(&dir);
         // Each host's change shows whole, the second under the first's.
         assert!(
-            rows[0].contains("  main (this host) 1h -> 5m "),
-            "{rows:#?}"
+            short[0].contains("  main (this host) 1h -> 5m "),
+            "{short:#?}"
         );
-        assert_eq!(rows[1].trim(), "main (devbox) 5m -> 1h", "{rows:#?}");
+        assert_eq!(short[1].trim(), "main (devbox) 5m -> 1h", "{short:#?}");
         assert_eq!(
-            rows[1].find("main"),
-            rows[0].find("main (this host)"),
-            "{rows:#?}"
+            short[1].find("main"),
+            short[0].find("main (this host)"),
+            "{short:#?}"
         );
+        assert!(!long[0].contains("main ("), "{long:#?}");
+        assert_eq!(
+            long[1].trim(),
+            "main (this host) 5m (default) -> 1h",
+            "{long:#?}"
+        );
+        assert_eq!(long[1].find("main"), short[1].find("main"), "{long:#?}");
+        assert_eq!(long[2].trim(), "main (devbox) unset -> 1h", "{long:#?}");
         // Wide enough, they share the row.
-        let rows = app.render_group_row(0, false, false, 10.0, 160);
         assert!(
-            rows[0].contains("main (this host) 1h -> 5m, main (devbox) 5m -> 1h"),
-            "{rows:#?}"
+            wide[0].contains("main (this host) 1h -> 5m, main (devbox) 5m -> 1h"),
+            "{wide:#?}"
         );
     }
 

@@ -4710,29 +4710,43 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
             return Err(Failed {
                 error,
                 written,
-                targets,
+                targets: Some(targets),
             });
         }
     }
     Ok(written)
 }
 
-/// A write that failed, after the files it names were written.
-#[derive(Debug)]
+/// A write that failed, after the files it names were written: what a destination's failure
+/// replies with too.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Failed {
     pub error: ScanError,
     /// Each file written before the failure, which stays written.
     pub written: Vec<Written>,
-    /// Their targets' indices among the host's.
-    pub targets: Vec<usize>,
+    /// Their targets' indices among the host's, every other target left unwritten; None when
+    /// the write may have made any change it was asked to, such as one cut short.
+    pub targets: Option<Vec<usize>>,
 }
 
+impl Failed {
+    /// A write cut short, which may have made any change it was asked to.
+    pub fn unknown(error: ScanError) -> Self {
+        Failed {
+            error,
+            written: vec![],
+            targets: None,
+        }
+    }
+}
+
+/// A failure that wrote nothing.
 impl From<ScanError> for Failed {
     fn from(error: ScanError) -> Self {
         Failed {
             error,
             written: vec![],
-            targets: vec![],
+            targets: Some(vec![]),
         }
     }
 }
@@ -7611,7 +7625,7 @@ mod tests {
             .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
         std::fs::write(&blocker, "theirs").unwrap();
         let failed = write(&plan).unwrap_err();
-        assert!(failed.written.is_empty() && failed.targets.is_empty());
+        assert!(failed.written.is_empty() && failed.targets == Some(vec![]));
         let error = failed.error.message;
         assert!(
             error.contains("cannot back up") && error.contains("nothing was written"),
@@ -7640,7 +7654,7 @@ mod tests {
         // Both files are written, the second naming the copy kept in place of its backup.
         assert_eq!(
             failed.targets,
-            plan.files.iter().map(|p| p.index).collect::<Vec<_>>()
+            Some(plan.files.iter().map(|p| p.index).collect())
         );
         let backups: Vec<_> = failed.written.iter().map(|w| w.backup.clone()).collect();
         let error = failed.error.message;
@@ -7682,7 +7696,7 @@ mod tests {
         std::fs::write(&blocker, "theirs").unwrap();
         let failed = write(&plan).unwrap_err();
         // Only the first file stays written, and the failure names it.
-        assert_eq!(failed.targets, [plan.files[0].index]);
+        assert_eq!(failed.targets, Some(vec![plan.files[0].index]));
         assert_eq!(failed.written.len(), 1);
         assert_eq!(failed.written[0].file, settings.display().to_string());
         let error = failed.error.message;

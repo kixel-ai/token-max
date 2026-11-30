@@ -190,9 +190,10 @@ the cleanup of servers off already, then the steps by hand, so each can still be
 another tool rewrites, such as a dotfiles manager. Either answer exits 0. A
 write that fails still prints the files written before it and these sections,
 then the error: an edit reads as not written only when it is known to be
-unapplied. An edit a destination was asked to write when its write failed or its
-reply was lost may or may not be made, so it is listed under `UNKNOWN IF
-WRITTEN` instead.
+unapplied. A destination whose write fails names the files it wrote first, as
+this host does. An edit a destination was asked to write when its reply was lost
+or its write was cut short may or may not be made, so it is listed under
+`UNKNOWN IF WRITTEN` instead.
 
 Only a profile's own `settings.json` or Codex `config.toml` is edited,
 including Claude's `env` block. An edit sets the setting that decides the

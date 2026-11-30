@@ -17,9 +17,8 @@ use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Failed, Fix, Found, Landed, Offers, Owner, Selection, Style, Total,
-    Walking, ask, ask_upgrade, confirm, finish, opening, preview, stale, upgrade_line, write,
-    wrote,
+    BillingQuestions, Confirm, Fix, Found, Landed, Offers, Owner, Selection, Style, Total, Walking,
+    ask, ask_upgrade, confirm, finish, opening, preview, stale, upgrade_line, write, wrote,
 };
 use crate::model::{Billing, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, PriceOptions, cancel_downloads, load_prices};
@@ -3239,7 +3238,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     (Side::Here { written, .. }, Some(plan)) => write(&plan).inspect(|_| {
                         written.extend(plan.accepted());
                     }),
-                    (Side::There { remote, .. }, None) => remote.write().map_err(Failed::from),
+                    (Side::There { remote, .. }, None) => remote.write(),
                     _ => unreachable!("a plan for each local host"),
                 };
                 // A failed write's files written before it stand, so they print too.
@@ -3601,9 +3600,7 @@ fn settle(
             (Side::Here { written, .. }, Some(plan)) => write(&plan).inspect(|_| {
                 written.extend(plan.accepted());
             }),
-            // A destination that fails names what it wrote only in its message, and one whose
-            // reply was lost may have written anything it was asked to.
-            (Side::There { remote, .. }, None) => remote.write().map_err(Failed::from),
+            (Side::There { remote, .. }, None) => remote.write(),
             _ => unreachable!("a plan for each host here"),
         };
         match result {
@@ -3616,14 +3613,18 @@ fn settle(
                 });
             }
             Err(failed) => {
-                let unknown = match host.side {
-                    Side::There { .. } => selection.targets(),
-                    Side::Here { .. } => vec![],
-                };
                 written.push(failed.written);
-                landed.push(Landed {
-                    written: failed.targets,
-                    unknown,
+                // A write cut short, such as a destination's whose reply was lost, may have
+                // made any change it was asked to.
+                landed.push(match failed.targets {
+                    Some(targets) => Landed {
+                        written: targets,
+                        unknown: vec![],
+                    },
+                    None => Landed {
+                        written: vec![],
+                        unknown: selection.targets(),
+                    },
                 });
                 error = Some(failed.error);
             }

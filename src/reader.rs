@@ -144,7 +144,11 @@ const CHUNK: usize = 1 << 20;
 /// The longest transcript line held to parse; a longer one is unreadable. A request's body is
 /// capped far below it, so only a corrupt or hostile file holds one, and it must not exhaust
 /// memory.
+#[cfg(not(test))]
 pub(crate) const MAX_LINE: usize = 256 << 20;
+/// Small enough that a test can write a line past it through a whole scan.
+#[cfg(test)]
+pub(crate) const MAX_LINE: usize = 4 << 20;
 
 /// What [`read_line`] read.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -660,6 +664,8 @@ pub struct Records<'a, P = fn(&[u8]) -> Option<Map<String, Value>>> {
     /// The bytes so far of a line longer than `max_line`, which is never held whole.
     oversized: Option<u64>,
     max_line: usize,
+    /// Lines past the cap drained so far.
+    drained: u64,
     done: bool,
 }
 
@@ -708,6 +714,7 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
         pending: Vec::new(),
         oversized: None,
         max_line: MAX_LINE,
+        drained: 0,
         done: false,
     })
 }
@@ -752,6 +759,7 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
                             self.snapshot.lines += 1;
                             self.snapshot.skipped_lines += 1;
                             self.snapshot.unreadable.unsearched();
+                            self.drained += 1;
                         }
                         None => self.start = self.end,
                     }
@@ -897,6 +905,18 @@ struct Context {
     usable_window: Option<i64>,
     pricing: Option<Arc<Pricing>>,
     profiles: Profiles,
+}
+
+impl Context {
+    /// Forget what earlier records established that prices a later one.
+    fn forget_pricing(&mut self) {
+        self.model = None;
+        self.provider = None;
+        self.tier = None;
+        self.effort = None;
+        self.usable_window = None;
+        self.pricing = None;
+    }
 }
 
 /// Replace `slot` only when the value changes, so unchanged records keep sharing one copy.
@@ -2653,8 +2673,15 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         let mut file = FileState::new(&view, &mut reader.strings);
         let mut ids = ToolIds::default();
         let mut records = read_snapshot(snapshot)?;
+        let mut drained = 0;
         while let Some(record) = records.next() {
             let (raw, location) = record?;
+            // A line too long to read could have changed what prices the records after it,
+            // which then stay unpriced rather than inherit an earlier model.
+            if records.drained != drained {
+                drained = records.drained;
+                file.context.forget_pricing();
+            }
             reader
                 .consume(&view, &mut file, &raw, &location)
                 .map_err(|error| ScanError::at(error.message, location))?;
@@ -3686,6 +3713,45 @@ mod tests {
                 .iter()
                 .all(|r| r.agent == Agent::Subagent && r.effort.as_deref() == Some("low"))
         );
+    }
+
+    #[test]
+    fn a_line_past_the_cap_leaves_later_requests_unpriced_until_a_readable_model() {
+        let w = Workspace::new();
+        let line = |kind: &str, second: u32, payload: Value| json!({ "type": kind, "timestamp": format!("2026-11-01T00:00:0{second}Z"), "payload": payload });
+        let usage = |id: &str, second| {
+            line(
+                "token_usage_record",
+                second,
+                json!({ "response_id": id, "usage": { "input_tokens": 10, "output_tokens": 1 } }),
+            )
+        };
+        // A model change too long to read, which must not leave "a2" priced as the old model.
+        let unread = line(
+            "turn_context",
+            2,
+            json!({ "model": "gpt-6.1-sol", "pad": "x".repeat(MAX_LINE) }),
+        );
+        write(
+            w.codex.join("sessions/long.jsonl"),
+            jsonl(&[
+                line(
+                    "session_meta",
+                    0,
+                    json!({ "id": "thread-a", "source": "cli" }),
+                ),
+                line("turn_context", 0, json!({ "model": "gpt-6-luna" })),
+                usage("a1", 1),
+                unread,
+                usage("a2", 3),
+                line("turn_context", 4, json!({ "model": "gpt-6.1-sol" })),
+                usage("a3", 5),
+            ]),
+        );
+        let data = scan(&options(&w)).unwrap();
+        let models: Vec<Option<&str>> = data.requests.iter().map(|r| r.model.as_deref()).collect();
+        assert_eq!(models, [Some("gpt-6-luna"), None, Some("gpt-6.1-sol")]);
+        assert_eq!(data.coverage.skipped_lines, 1);
     }
 
     #[test]

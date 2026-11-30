@@ -326,9 +326,9 @@ fn threshold(text: &str) -> Option<Threshold> {
         .then_some(Threshold::Tokens(tokens as i64))
 }
 
-/// An Antigravity profile's compaction controls: the threshold `source` sets, and `newest`,
-/// the version its newest logged run logged, which [`OVERRIDE_SINCE`] gates.
-fn compaction(source: Override<'_>, newest: Option<Text>) -> CompactionControls {
+/// An Antigravity profile's compaction controls: the threshold `source` sets. The reader fills
+/// in the version its newest logged run logged, which [`OVERRIDE_SINCE`] gates, for a report.
+fn compaction(source: Override<'_>) -> CompactionControls {
     let Override { owner, value } = source;
     let unset = value.is_none();
     let (value, percent, reason) = match value {
@@ -376,7 +376,10 @@ fn compaction(source: Override<'_>, newest: Option<Text>) -> CompactionControls 
         contexts: IndexMap::default(),
         percent: None,
         layers: None,
-        antigravity: Some(AgyCompaction { percent, newest }),
+        antigravity: Some(AgyCompaction {
+            percent,
+            newest: None,
+        }),
     }
 }
 
@@ -428,7 +431,6 @@ pub(crate) fn profile(
     threshold: Override<'_>,
 ) -> Result<Profile, ScanError> {
     let histories = transcripts(&canonical)?;
-    let newest = newest_run(&canonical)?;
     let unset = |reason: &str| TtlControl {
         value: None,
         owner: String::new(),
@@ -450,7 +452,7 @@ pub(crate) fn profile(
         billing: None,
         settings: Default::default(),
         mcp_servers: vec![],
-        compaction: compaction(threshold, newest),
+        compaction: compaction(threshold),
         idle: None,
         speed: None,
         bash: None,
@@ -498,6 +500,8 @@ pub(crate) struct History {
     pub snapshots: Vec<Snapshot>,
     /// Every tool call the transcripts record.
     pub calls: Vec<Call>,
+    /// The version the root's newest logged run logged, read only with versions.
+    pub newest: Option<Text>,
 }
 
 /// One tool call a transcript records: its tool, and the Markdown file it read, if any, such
@@ -724,16 +728,26 @@ fn conversation(file: &str) -> Option<&str> {
 }
 
 /// Every request, conversation and subagent `root`'s transcripts record. `profiles` are the
-/// profiles that read the root.
+/// profiles that read the root; with `versions`, each request's agy version and the newest
+/// run's come from the run logs.
 pub(crate) fn read(
     root: &str,
     files: &[String],
     profiles: &[String],
+    versions: bool,
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
-    let opens = opens(root)?;
+    // Only a report weighs versions, so a session export reads no run log.
+    let (opens, newest) = if versions {
+        (opens(root)?, newest_run(root)?)
+    } else {
+        Default::default()
+    };
     let profiles: crate::model::Profiles = profiles.into();
-    let mut history = History::default();
+    let mut history = History {
+        newest,
+        ..History::default()
+    };
     for file in files {
         let Some(id) = conversation(file) else {
             return Err(error("unexpected Antigravity transcript path", file, 0));
@@ -2188,13 +2202,10 @@ mod tests {
             assert_eq!(threshold(bad), None, "{bad:?}");
         }
         let controls = |value| {
-            compaction(
-                Override {
-                    owner: OVERRIDE.into(),
-                    value,
-                },
-                None,
-            )
+            compaction(Override {
+                owner: OVERRIDE.into(),
+                value,
+            })
         };
         let tokens = controls(Some(Some("800K")));
         assert_eq!(
@@ -2278,15 +2289,13 @@ mod tests {
             value: None,
         };
         let profile = profile(root.clone(), root.clone(), "key", unset).unwrap();
-        let newest = profile
-            .compaction
-            .antigravity
-            .as_ref()
-            .unwrap()
-            .newest
-            .as_deref();
-        assert_eq!(newest, Some("1.5.20"));
-        let history = read(&root, &profile.histories, std::slice::from_ref(&profile.id)).unwrap();
+        let ids = std::slice::from_ref(&profile.id);
+        // A session export reads no run log.
+        let export = read(&root, &profile.histories, ids, false).unwrap();
+        assert_eq!(export.newest, None);
+        assert!(export.requests.iter().all(|r| r.version.is_none()));
+        let history = read(&root, &profile.histories, ids, true).unwrap();
+        assert_eq!(history.newest.as_deref(), Some("1.5.20"));
         let versions = |id: &str| -> Vec<Option<&str>> {
             let key = identity(id);
             history
@@ -2331,7 +2340,13 @@ mod tests {
         };
         let profile = profile(root.clone(), root.clone(), "key", unset).unwrap();
         assert_eq!(profile.histories.len(), 2);
-        let history = read(&root, &profile.histories, std::slice::from_ref(&profile.id)).unwrap();
+        let history = read(
+            &root,
+            &profile.histories,
+            std::slice::from_ref(&profile.id),
+            true,
+        )
+        .unwrap();
         (root, history)
     }
 
@@ -2421,7 +2436,7 @@ mod tests {
         std::fs::write(&file, lines.concat()).unwrap();
         let root = root.to_string_lossy().into_owned();
         let files = [file.to_string_lossy().into_owned()];
-        let history = read(&root, &files, &["key".into()]).unwrap();
+        let history = read(&root, &files, &["key".into()], true).unwrap();
         let catalog = crate::test_support::prices();
         let cost = |r: &Request| crate::prices::price_request(&catalog, r).total_usd;
         let [claude, checkpoint, oss, opus] = &history.requests[..] else {
@@ -2536,7 +2551,7 @@ mod tests {
             std::fs::write(file(id), text).unwrap();
         }
         let files: Vec<String> = ids.into_iter().map(file).collect();
-        let history = read(&root, &files, &["p".into()]).unwrap();
+        let history = read(&root, &files, &["p".into()], true).unwrap();
         let unknown: Vec<&Request> = history
             .requests
             .iter()
@@ -2686,7 +2701,7 @@ mod tests {
         let user_home = w.home.to_string_lossy().into_owned();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
-        let history = read(&root, &files, &ids).unwrap();
+        let history = read(&root, &files, &ids, true).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let found = |since, defaults| {
             let at = Inventory {
@@ -2986,7 +3001,7 @@ mod tests {
         write(&[&config, "plugins", "kit", "plugin.json"], "{");
 
         let ids = vec!["p".to_string()];
-        let history = read(&root, &transcripts(&root).unwrap(), &ids).unwrap();
+        let history = read(&root, &transcripts(&root).unwrap(), &ids, true).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let at = Inventory {
             root: &root,
@@ -3332,28 +3347,28 @@ mod tests {
         ]);
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{text}{{\"type\":\"PLANNER_RES")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
         assert_eq!(history.requests.len(), 3);
         // Left for a later read, it leaves the conversation's export incomplete.
         let deferred = "{\"type\":\"PLANNER_RES".len() as u64;
         assert_eq!(history.snapshots[0].deferred_bytes, deferred);
         // A copied transcript's complete last record may lack its newline.
         std::fs::write(&file, text.trim_end()).unwrap();
-        let copied = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+        let copied = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
         assert_eq!(copied.requests.len(), 3);
         let s = &copied.snapshots[0];
         assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 0));
         // A finished line that doesn't parse, last or not, is skipped and the rest kept.
         for text in [format!("{text}{{\"type\":\n"), format!("{{\"type\":{text}")] {
             std::fs::write(&file, text).unwrap();
-            let history = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+            let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
             assert_eq!(history.requests.len(), 3);
             let s = &history.snapshots[0];
             assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 1));
         }
         // A blank line is no record, and nothing is skipped.
         std::fs::write(&file, format!("\n{text}")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap();
+        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
         assert_eq!(history.requests.len(), 3);
         assert_eq!(history.snapshots[0].skipped_lines, 0);
         // A record that parses but counts tokens in no whole number fails the read at its line,
@@ -3366,7 +3381,7 @@ mod tests {
                 1,
             );
             std::fs::write(&file, bad).unwrap();
-            let error = read(&root, std::slice::from_ref(&file), &["p".into()]).unwrap_err();
+            let error = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap_err();
             assert_eq!(error.message, "invalid Antigravity token count", "{count}");
             assert_eq!(error.location.unwrap().line, 2, "{count}");
         }

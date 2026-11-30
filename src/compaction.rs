@@ -2239,6 +2239,33 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
         let observed_summary_cost = add_costs([&inputs.unmatched, &baseline_summaries.cost()]);
         let calibration = compaction_samples(requests, events, options.summaries);
+        // One Antigravity percentage over models of different context windows has no one window
+        // for the line to replay, show as current or replace, counting every model the line's
+        // history ran, before the window too, since a replacement moves each one's threshold.
+        let split = profile.harness == Harness::Antigravity && {
+            let mut providers: IndexMap<Option<Text>, IndexSet<&str>> = IndexMap::default();
+            for r in requests {
+                for p in r.parts.iter().filter(|p| is_conversation(p)) {
+                    let entry = providers.entry(p.model.clone()).or_default();
+                    if let (Some(provider), Some(_)) = (&r.provider, &p.model) {
+                        entry.insert(provider);
+                    }
+                }
+            }
+            let windows: HashSet<Option<i64>> = providers
+                .iter()
+                .map(|(model, providers)| {
+                    crate::antigravity::window_control(
+                        &profile.compaction,
+                        model.as_deref(),
+                        providers.iter().copied(),
+                        catalog,
+                    )
+                    .value
+                })
+                .collect();
+            windows.len() > 1
+        };
         // One effective key has one aggregate winner, including global/environment controls.
         let mut groups: IndexMap<String, (WindowControl, Vec<Option<Text>>)> = IndexMap::default();
         for (model, facts) in &observed {
@@ -2256,16 +2283,11 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let (owned, models) = groups
                 .entry(control.owner.clone())
                 .or_insert_with(|| (control.clone(), vec![]));
-            // One Antigravity percentage over models of different context windows has no
-            // one window for the line to replay or show as current.
-            if profile.harness == Harness::Antigravity
-                && owned.value != control.value
-                && owned.comparison_unknown.is_none()
-            {
+            if split && owned.comparison_unknown.is_none() {
                 *owned = WindowControl {
                     value: None,
                     comparison_unknown: Some(format!(
-                        "{} sets a different window on each of this line's models",
+                        "{} sets a different window on each model this line's history ran",
                         owned.owner
                     )),
                     ..profile.compaction.default.clone()
@@ -7396,10 +7418,31 @@ mod tests {
                 c.base
                     .uncertainty
                     .iter()
-                    .any(|u| u.contains("sets a different window on each of this line's models")),
+                    .any(|u| u
+                        .contains("sets a different window on each model this line's history ran")),
                 "{:?}",
                 c.base.uncertainty
             );
+        }
+
+        #[test]
+        fn a_percentage_counts_models_that_ran_before_the_window() {
+            let w = Workspace::new();
+            let mut scan = agy_scan_next(&w, Some("2%"), "1.5.17", "1.5.17", "gemini-4-other-high");
+            let other = scan
+                .requests
+                .iter()
+                .position(|r| {
+                    r.parts[0]
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.contains("other"))
+                })
+                .unwrap();
+            let before = scan.requests.remove(other);
+            scan.cache_context.requests.push(before);
+            let c = agy_check(&report(&scan)).clone();
+            assert_eq!((c.base.current, c.base.action), (None, Action::Advisory));
         }
 
         #[test]

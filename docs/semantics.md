@@ -1380,11 +1380,13 @@ an open's time floored to the second, since transcripts record whole seconds. A
 subagent with no logged open of its own takes its nearest ancestor's runs,
 since it runs in its parent's process, whose log may name only the parent.
 A request no logged open precedes has no version. The newest run, the one whose
-log's start is latest, is the agy that will read the variable. A percentage
+log's start is latest, is the agy that will read the variable. Only a report
+reads the logs; the `sessions` export reads none. A percentage
 resolves against the catalog's context window for the model across every
 provider that priced its requests; providers that disagree, or none, leave it
-unresolved. A line whose models resolve it to different windows, or only some
-of them, shows no current window and is unpriced.
+unresolved. A line whose history's models, before the window too, resolve it to
+different windows, or only some of them, shows no current window and is
+unpriced, since replacing it would move each one's threshold.
 
 Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
 cache is priced from the checkpoints the profile recorded. Every recorded

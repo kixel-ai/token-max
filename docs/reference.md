@@ -559,15 +559,18 @@ A manifest's `entries` each name a directory whose items directly inside it
 load, or one item, or only the nested items its `include_only` names, less
 those its `exclude` names; `inherits` takes another manifest's entries, each
 read once. A path starting `~/` is in the user's home, and a relative one is
-under the manifest's directory, or in a workspace, the directory holding its
-customization root, else the repository's root. A workspace's manifest loads
-nothing that resolves, through `../`, an absolute path or a symlink, outside
-its repository's root, or its workspace outside a repository. Rule files are
+under the manifest's directory, or in a workspace's own manifest, the directory
+holding its customization root, else the repository's root. A workspace's
+manifests and plugins load nothing that resolves, through `../`, an absolute
+path or a symlink, outside its repository's root, or its workspace outside a
+repository, and one that doesn't parse loads nothing, as Antigravity ignores
+it, while a malformed file in `GEMINI_HOME` fails the scan. Rule files are
 `GEMINI.md`, `AGENTS.md` and each other Markdown file whose frontmatter
 `trigger` is `always_on`, `model_decision`, `glob` or `manual`; a file reached
 through two paths, such as a symlink, is one rule. Custom agents, Markdown
 files whose frontmatter has a `name`, are found for the model settings but get
-no line. An `mcp_config.json` server that is `disabled` gets no line, and a
+no line. An `mcp_config.json` server that is `disabled` gets no line, even with
+tools cached, except under `--defaults`, and a
 server's line names the tools its `tools.<tool>.eager` sends in every prompt
 rather than loading on use, among its `enabledTools` when it lists them.
 

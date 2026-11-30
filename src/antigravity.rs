@@ -761,13 +761,15 @@ fn is_file(path: &str) -> Result<bool, ScanError> {
     }
 }
 
-/// A path's last component.
+/// A path's last component, ignoring any trailing separator.
 fn base(path: &str) -> &str {
+    let path = path.trim_end_matches(['/', '\\']);
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// The value `key` has in a Markdown file's leading `---` frontmatter, unquoted. Reading
-/// stops at the frontmatter's end, so no body is read.
+/// The value top-level `key` has in a Markdown file's leading `---` frontmatter, as a YAML
+/// scalar without its comment; none unless the frontmatter closes. Reading stops at the
+/// frontmatter's end, so no body is read.
 fn frontmatter(file: &str, key: &str) -> Result<Option<String>, ScanError> {
     let handle = match std::fs::File::open(file) {
         Ok(handle) => handle,
@@ -777,6 +779,7 @@ fn frontmatter(file: &str, key: &str) -> Result<Option<String>, ScanError> {
     let mut reader = std::io::BufReader::new(handle.take(FRONTMATTER_BYTES));
     let mut line = Vec::new();
     let mut first = true;
+    let mut found = None;
     loop {
         line.clear();
         let read = reader
@@ -794,17 +797,15 @@ fn frontmatter(file: &str, key: &str) -> Result<Option<String>, ScanError> {
             continue;
         }
         if text == "---" {
-            return Ok(None);
+            return Ok(found);
         }
-        if let Some((name, value)) = text.split_once(':')
-            && name.trim() == key
+        // An indented line belongs to another field's value.
+        if found.is_none()
+            && !text.starts_with(char::is_whitespace)
+            && let Some((name, value)) = text.split_once(':')
+            && name == key
         {
-            let value = value.trim();
-            let unquoted = ['"', '\'']
-                .into_iter()
-                .find_map(|q| value.strip_prefix(q)?.strip_suffix(q))
-                .unwrap_or(value);
-            return Ok(Some(unquoted.to_string()));
+            found = Some(crate::subagents::scalar(value).to_string());
         }
     }
 }
@@ -859,6 +860,15 @@ impl Item {
         match self {
             Self::Skill { file, .. } => crate::discovery::dirname(file),
             Self::Rule { file, .. } | Self::Agent { file, .. } => file,
+            Self::Plugin { dir } => dir,
+        }
+    }
+
+    /// The file Antigravity reads for the item: a skill's `SKILL.md`, a rule or agent file,
+    /// or a plugin's directory, whose manifest its plugin's reading checks.
+    fn file(&self) -> &str {
+        match self {
+            Self::Skill { file, .. } | Self::Rule { file, .. } | Self::Agent { file, .. } => file,
             Self::Plugin { dir } => dir,
         }
     }
@@ -1005,7 +1015,8 @@ fn items(kind: Kind, dir: &str, entry: &Entry, place: &Place<'_>) -> Result<Vec<
         return Ok(vec![]);
     }
     if let Some(one) = item(kind, dir)? {
-        return Ok(vec![one]);
+        let kept = entry.keeps(dir) && place.allows(one.file());
+        return Ok(if kept { vec![one] } else { vec![] });
     }
     let names = match entry.include_only.as_ref().filter(|o| !o.is_empty()) {
         Some(only) => only.clone(),
@@ -1021,6 +1032,7 @@ fn items(kind: Kind, dir: &str, entry: &Entry, place: &Place<'_>) -> Result<Vec<
         if entry.keeps(&path)
             && place.allows(&path)
             && let Some(item) = item(kind, &path)?
+            && place.allows(item.file())
         {
             found.push(item);
         }
@@ -1029,7 +1041,8 @@ fn items(kind: Kind, dir: &str, entry: &Entry, place: &Place<'_>) -> Result<Vec<
 }
 
 /// The items of `kind` the manifest `file` lists, and those of the manifests it inherits,
-/// each read once.
+/// each read once and resolving its own relative paths. A workspace's manifest that leaves
+/// its bound or does not parse lists nothing, as Antigravity ignores it.
 fn listed(
     kind: Kind,
     file: &str,
@@ -1037,22 +1050,31 @@ fn listed(
     seen: &mut HashSet<String>,
 ) -> Result<Vec<Item>, ScanError> {
     let real = crate::discovery::realpath(file).unwrap_or_else(|_| file.into());
-    if !seen.insert(real) {
+    if !seen.insert(real) || !place.allows(file) {
         return Ok(vec![]);
     }
-    let map = config(file)?;
+    let lenient = place.bound.is_some();
+    let map = match config(file) {
+        Ok(map) => map,
+        Err(_) if lenient => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
     if map.is_empty() {
         return Ok(vec![]);
     }
-    let manifest: Manifest = serde_json::from_value(Value::Object(map))
-        .map_err(|_| error("invalid Antigravity config", file, 0))?;
+    let manifest: Manifest = match serde_json::from_value(Value::Object(map)) {
+        Ok(manifest) => manifest,
+        Err(_) if lenient => return Ok(vec![]),
+        Err(_) => return Err(error("invalid Antigravity config", file, 0)),
+    };
     let mut found = vec![];
     for parent in &manifest.inherits {
         let path = place.resolve(&parent.path);
-        if !place.allows(&path) {
-            continue;
-        }
-        for item in listed(kind, &path, place, seen)? {
+        let inherited = Place {
+            base: crate::discovery::dirname(&path),
+            ..*place
+        };
+        for item in listed(kind, &path, &inherited, seen)? {
             if parent.keeps(item.path()) {
                 found.push(item);
             }
@@ -1097,11 +1119,17 @@ struct Found {
     global: Vec<String>,
     /// The rule files each workspace loads, by its directory.
     workspaces: HashMap<String, Vec<String>>,
+    /// The servers a setting turns off, which a tool cache must not bring back.
+    disabled: HashSet<String>,
 }
 
 /// What finds an Antigravity root's features.
 struct Finder<'a> {
     user_home: &'a str,
+    /// `--defaults`, which reads every server as on.
+    defaults: bool,
+    /// The resolved root a workspace being read must stay inside; none for `GEMINI_HOME`.
+    bound: Option<String>,
     /// Each plugin's choice in `config.json`, by its directory's name.
     choices: Map<String, Value>,
     found: Found,
@@ -1112,6 +1140,15 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
+    /// A config file's object, as [`config`] reads it; a workspace's that does not parse
+    /// declares nothing, as Antigravity ignores it, rather than failing the scan.
+    fn config(&self, file: &str) -> Result<Map<String, Value>, ScanError> {
+        match config(file) {
+            Err(_) if self.bound.is_some() => Ok(Map::new()),
+            read => read,
+        }
+    }
+
     /// Record `item`, added by `source` when not its own file, and the rule file it is into
     /// `scope`. A plugin's own components are recorded with it.
     fn add(
@@ -1183,11 +1220,11 @@ impl Finder<'_> {
     /// adds fields to the servers `file` declares, as an Agent Plugins plugin's namespace
     /// does.
     fn servers(&mut self, file: &str, extra: Option<&str>) -> Result<(), ScanError> {
-        let Some(Value::Object(servers)) = config(file)?.remove("mcpServers") else {
+        let Some(Value::Object(servers)) = self.config(file)?.remove("mcpServers") else {
             return Ok(());
         };
         let mut more = match extra {
-            Some(extra) => match config(extra)?.remove("mcpServers") {
+            Some(extra) => match self.config(extra)?.remove("mcpServers") {
                 Some(Value::Object(more)) => more,
                 _ => Map::new(),
             },
@@ -1201,7 +1238,9 @@ impl Finder<'_> {
             if let Some(Value::Object(fields)) = more.remove(&name) {
                 server.extend(fields);
             }
-            if server.get("disabled").and_then(Value::as_bool) == Some(true) {
+            // `--defaults` reads a server the user turned off as on.
+            if !self.defaults && server.get("disabled").and_then(Value::as_bool) == Some(true) {
+                self.found.disabled.insert(name);
                 continue;
             }
             let found = self.found.servers.entry(name.clone()).or_default();
@@ -1220,21 +1259,30 @@ impl Finder<'_> {
             scope.extend(rules.iter().cloned());
             return Ok(());
         }
-        let Some(file) = plugin_manifest(dir)? else {
-            return Ok(());
+        let bound = self.bound.clone();
+        let place = Place {
+            base: dir,
+            fallback: None,
+            bound: bound.as_deref(),
+            user_home: self.user_home,
         };
-        let manifest = config(&file)?;
+        let file = match plugin_manifest(dir)? {
+            Some(file) if place.allows(&file) => file,
+            _ => return Ok(()),
+        };
         let chosen = self
             .choices
             .get(base(dir))
             .and_then(|c| c.get("enabled"))
             .and_then(Value::as_bool);
+        // A plugin turned off is not read, so its manifest can't fail the scan.
         let on = match chosen {
             Some(on) => on,
-            None => manifest.get("disabled").and_then(Value::as_bool) != Some(true),
+            None => self.config(&file)?.get("disabled").and_then(Value::as_bool) != Some(true),
         };
         let mut rules = vec![];
         if on {
+            let manifest = self.config(&file)?;
             let spec = manifest
                 .get("$schema")
                 .and_then(Value::as_str)
@@ -1246,12 +1294,6 @@ impl Finder<'_> {
                 )?,
                 false => self.servers(&join(&[dir, "mcp_config.json"]), None)?,
             }
-            let place = Place {
-                base: dir,
-                fallback: None,
-                bound: None,
-                user_home: self.user_home,
-            };
             self.root(dir, &place, Some(&file), &mut rules)?;
         }
         self.plugins.insert(real, rules.clone());
@@ -1315,6 +1357,7 @@ impl Finder<'_> {
         let top = dirs.last().map_or(cwd, String::as_str);
         let bound = crate::discovery::realpath(top).ok();
         let mut scope = vec![];
+        self.bound = bound.clone();
         for dir in &dirs {
             for name in RULES {
                 let file = join(&[dir, name]);
@@ -1343,6 +1386,7 @@ impl Finder<'_> {
                 }
             }
         }
+        self.bound = None;
         self.found.workspaces.insert(cwd.into(), scope);
         Ok(())
     }
@@ -1367,7 +1411,8 @@ fn eager(server: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// The skill a `SKILL.md` in a project's `.agents/skills` is, by its directory's name.
+/// The skill a `SKILL.md` in a project's `.agents/skills`, or another customization root's,
+/// is, by its directory's name.
 fn project_skill(path: &str) -> Option<&str> {
     let mut parts = path.rsplit(['/', '\\']);
     let (file, name, skills, agents) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
@@ -1407,30 +1452,56 @@ fn server_of<'a>(
 /// Everything `at` offers: what each `GEMINI_HOME` and the root offer every conversation, and
 /// what each conversation's workspace offers its own.
 fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
-    let mut choices = Map::new();
-    if !at.defaults {
-        for home in at.homes {
-            // `config.json` holds credentials too; only `plugins` is kept.
-            if let Some(Value::Object(chosen)) =
-                config(&join(&[home, "config", "config.json"]))?.remove("plugins")
-            {
-                for (name, choice) in chosen {
-                    choices.entry(name).or_insert(choice);
-                }
-            }
-        }
+    // Each home's plugin choices in its `config.json`, which holds credentials too; only
+    // `plugins` is kept. `--defaults` reads none.
+    let mut chosen: Vec<Map<String, Value>> = vec![];
+    for home in at.homes {
+        let choices = match at.defaults {
+            true => None,
+            false => config(&join(&[home, "config", "config.json"]))?.remove("plugins"),
+        };
+        chosen.push(match choices {
+            Some(Value::Object(choices)) => choices,
+            _ => Map::new(),
+        });
     }
     let mut finder = Finder {
         user_home: at.user_home,
-        choices,
+        defaults: at.defaults,
+        bound: None,
+        choices: Map::new(),
         found: Found::default(),
         real: HashMap::default(),
         plugins: HashMap::default(),
     };
-    for home in at.homes {
+    // Each home's plugins follow its own choices.
+    for (home, choices) in at.homes.iter().zip(&chosen) {
+        finder.choices = choices.clone();
         finder.global(home, at.root)?;
     }
+    // A workspace's plugins follow the first home's choice for each.
+    finder.choices = Map::new();
+    for choices in &chosen {
+        for (name, choice) in choices {
+            finder
+                .choices
+                .entry(name.clone())
+                .or_insert_with(|| choice.clone());
+        }
+    }
     // The user's cross-tool skills, unless one in `GEMINI_HOME` has the name.
+    let homes: Vec<&std::path::Path> = at.homes.iter().map(std::path::Path::new).collect();
+    let gemini: HashSet<String> = finder
+        .found
+        .skills
+        .iter()
+        .filter(|(_, s)| {
+            s.files
+                .iter()
+                .any(|f| homes.iter().any(|h| std::path::Path::new(f).starts_with(h)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
     let shared = join(&[at.user_home, ".agents", "skills"]);
     let place = Place {
         base: at.user_home,
@@ -1440,7 +1511,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
     };
     for item in items(Kind::Skill, &shared, &Entry::default(), &place)? {
         if let Item::Skill { name, .. } = &item
-            && !finder.found.skills.contains_key(name)
+            && !gemini.contains(name)
         {
             finder.add(item, None, &mut vec![])?;
         }
@@ -1477,7 +1548,10 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
             .into_iter()
             .filter_map(|file| file.strip_suffix(".json").map(String::from))
             .collect();
-        found.servers.entry(server.clone()).or_default();
+        // A server a setting turned off stays off, whatever tools it left cached.
+        if !found.disabled.contains(&server) {
+            found.servers.entry(server.clone()).or_default();
+        }
         cached.insert(server, tools);
     }
 
@@ -2044,17 +2118,32 @@ mod tests {
         // A rule file with no valid trigger never loads.
         write(&[&config, "rules", "never.md"], "SYNTHETIC_PRIVATE\n");
         write(&[&config, "rules", "bogus.md"], &front("sometimes"));
+        // A trailing comment is no part of the value; an indented key belongs to another
+        // field, and a value in frontmatter that never closes is none.
+        write(
+            &[&config, "rules", "commented.md"],
+            &front("always_on # every turn"),
+        );
+        write(
+            &[&config, "rules", "nested.md"],
+            "---\ndescription: |\n  trigger: always_on\n---\n",
+        );
+        write(
+            &[&config, "rules", "open.md"],
+            "---\ntrigger: always_on\nSYNTHETIC_PRIVATE\n",
+        );
         write(&[&user_home, "team", "rules", "team.md"], &front("manual"));
         write(
             &[&config, "rules.json"],
             &json!({"entries": [{"path": "~/team/rules"}]}).to_string(),
         );
-        // A skills manifest inherits another's entries, less what it excludes.
+        // A skills manifest inherits another's entries, less what it excludes, each resolving
+        // its relative paths under its own directory.
         skill(&[&user_home, "team", "skills", "keep"]);
         skill(&[&user_home, "team", "skills", "skip"]);
         write(
             &[&user_home, "team", "skills.json"],
-            &json!({"entries": [{"path": "~/team/skills"}]}).to_string(),
+            &json!({"entries": [{"path": "skills"}]}).to_string(),
         );
         write(
             &[&config, "skills.json"],
@@ -2084,6 +2173,25 @@ mod tests {
             {"path": join(&[&user_home, "outside"])},
         ]});
         write(&[&repo, ".agents", "skills.json"], &entries.to_string());
+        // An entry naming one item directly still applies its filters, and a trailing
+        // separator still names the directory.
+        write(
+            &[&repo, "tools", "rules", "dropped.md"],
+            &front("always_on"),
+        );
+        write(&[&repo, "tools", "rules", "kept.md"], &front("always_on"));
+        let rules = json!({"entries": [
+            {"path": "tools/rules/dropped.md", "exclude": ["dropped.md"]},
+            {"path": "tools/rules/kept.md"},
+        ]});
+        write(&[&repo, ".agents", "rules.json"], &rules.to_string());
+        skill(&[&repo, "tools", "slashed"]);
+        // A workspace manifest that doesn't parse loads nothing rather than failing the scan.
+        write(&[&repo, ".agents", "agents.json"], r#"{"entries": ["x"]}"#);
+        write(
+            &[&repo, "_agents", "skills.json"],
+            &json!({"entries": [{"path": "tools/slashed/"}]}).to_string(),
+        );
         // A workspace plugin in the Agent Plugins format keeps its servers in `mcp.json`, with
         // Antigravity's own fields in its namespace.
         let plugin = join(&[&repo, "plugins", "kit2"]);
@@ -2108,7 +2216,7 @@ mod tests {
         skill(&[&plugin, "more", "extra"]);
         write(
             &[&plugin, "skills.json"],
-            &json!({"entries": [{"path": "more"}]}).to_string(),
+            &json!({"entries": [{"path": "more"}, {"path": "~/team/skills"}]}).to_string(),
         );
         write(
             &[&repo, ".agents", "plugins.json"],
@@ -2142,7 +2250,19 @@ mod tests {
             .unwrap();
             let linked = json!({"entries": [{"path": "tools/linked"}]});
             write(&[&repo, ".agent", "skills.json"], &linked.to_string());
+            // So is a manifest that is itself a symlink out of it.
+            let away = join(&[&user_home, "away-rules.json"]);
+            write(
+                &[&away],
+                &json!({"entries": [{"path": join(&[&user_home, "team", "rules"])}]}).to_string(),
+            );
+            write(&[&repo, "_agent", "keep.txt"], "");
+            std::os::unix::fs::symlink(&away, join(&[&repo, "_agent", "rules.json"])).unwrap();
         }
+        // A server turned off stays off though its tools are cached.
+        write(&[&root, "mcp", "off", "t.json"], "{}");
+        // `kit` is turned off, so its manifest is never read and can't fail the scan.
+        write(&[&config, "plugins", "kit", "plugin.json"], "{");
 
         let ids = vec!["p".to_string()];
         let history = read(&root, &transcripts(&root).unwrap(), &ids).unwrap();
@@ -2208,11 +2328,22 @@ mod tests {
         assert_eq!(read.last_used, parse_instant("2026-01-04T00:00:00Z"));
         let glob = rules("rules", "rust.md").unwrap();
         assert_eq!((glob.trigger, glob.uses), (Some(Trigger::Glob), 0));
-        assert!(rules("rules", "never.md").is_none());
-        assert!(rules("rules", "bogus.md").is_none());
+        for absent in ["never.md", "bogus.md", "nested.md", "open.md"] {
+            assert!(rules("rules", absent).is_none(), "{absent}");
+        }
+        let commented = rules("rules", "commented.md").unwrap();
+        assert_eq!(commented.trigger, Some(Trigger::AlwaysOn));
+        // Only the config's manifest adds the team's rules, not the one that leaves the repo.
         let team = rule(&join(&[&user_home, "team", "rules", "team.md"])).unwrap();
         assert_eq!(team.trigger, Some(Trigger::Manual));
         assert_eq!(team.sources, [join(&[&config, "rules.json"])]);
+        assert!(rule(&join(&[&repo, "tools", "rules", "dropped.md"])).is_none());
+        let kept = rule(&join(&[&repo, "tools", "rules", "kept.md"])).unwrap();
+        assert_eq!(kept.sources, [join(&[&repo, ".agents", "rules.json"])]);
+        assert_eq!(
+            skill("slashed").unwrap(),
+            [join(&[&repo, "_agents", "skills.json"])]
+        );
         let local = rule(&join(&[&sub, ".agents", "rules", "local.md"])).unwrap();
         assert_eq!((local.uses, local.sources.len()), (1, 0));
         let bundled = rule(&join(&[&plugin, "rules", "AGENTS.md"])).unwrap();
@@ -2227,6 +2358,21 @@ mod tests {
         let found = find(&at, &history).unwrap();
         let agents: Vec<&str> = found.agents.keys().map(String::as_str).collect();
         assert_eq!(agents, ["reviewer"]);
+
+        // `--defaults` reads a server the user turned off as on, and turns `kit` back on.
+        write(&[&config, "plugins", "kit", "plugin.json"], "{}");
+        let defaults = Inventory {
+            defaults: true,
+            ..at
+        };
+        let names: Vec<String> = features(&defaults, &history)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.kind == ContextKind::McpServer)
+            .map(|f| f.name)
+            .collect();
+        assert!(names.contains(&"off".to_string()));
+        assert!(names.contains(&"kit-server".to_string()));
     }
 
     /// A root selected through a symlink reads the settings of the home it was selected in,

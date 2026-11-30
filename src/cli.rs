@@ -371,9 +371,13 @@ fn show_progress_block(lines: &[String]) {
 /// The cells a progress line may take: one less than stderr's terminal is wide now, so
 /// neither the line nor the spaces blanking it wrap after the terminal shrinks.
 fn progress_room() -> usize {
-    let columns: usize =
-        terminal_size::terminal_size_of(io::stderr()).map_or(80, |(w, _)| w.0.into());
+    let (columns, _) = progress_size();
     columns.max(2) - 1
+}
+
+/// Dimensions for the progress drawn on stderr, with room for plain output off a terminal.
+fn progress_size() -> (usize, usize) {
+    crate::terminal::stream_size(&io::stderr()).unwrap_or((80, 24))
 }
 
 /// Clear the progress line or block, if one is showing, so what follows starts on a clean row.
@@ -602,9 +606,8 @@ impl Meter {
                     }
                     let total = shared.reading.total.load(Ordering::Relaxed);
                     let read = shared.reading.read.load(Ordering::Relaxed);
-                    let room = progress_room();
-                    let height = terminal_size::terminal_size_of(io::stderr())
-                        .map_or(24usize, |(_, h)| h.0.into());
+                    let (cols, height) = progress_size();
+                    let room = cols.max(2) - 1;
                     let rich_scan = shared.look.unicode && room >= 64 && height >= 14;
                     // The local scan may still be reading after the phase moves on, as
                     // when SSH hosts' prices or reports arrive first.
@@ -1295,8 +1298,7 @@ fn width() -> Option<usize> {
     if !stdout.is_terminal() {
         return None;
     }
-    let columns = terminal_size::terminal_size_of(&stdout).map_or(0, |(w, _)| w.0);
-    Some(if columns == 0 { 80 } else { columns.into() })
+    Some(crate::terminal::stream_size(&stdout).map_or(80, |(cols, _)| cols))
 }
 
 fn help(text: &str) -> String {
@@ -2802,8 +2804,11 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
         }
         Ok(())
     })();
-    // A destination that wrote is told the audit is over, and must end it cleanly; the
-    // rest are dropped, which stops them.
+    walked.and(end_walk(hosts))
+}
+
+/// End every remote audit that wrote. Dropping the others stops them.
+fn end_walk(hosts: Vec<WalkHost>) -> Result<(), ScanError> {
     let mut ended = Ok(());
     for host in hosts {
         if let (Side::There { remote, .. }, true) = (host.side, host.wrote)
@@ -2813,7 +2818,7 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             ended = Err(error);
         }
     }
-    walked.and(ended)
+    ended
 }
 
 /// How many pieces of advice `vibes` has once `doctor`'s walk ends, none when the walk should
@@ -2869,62 +2874,9 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
     }
 
     impl WalkBridge<'_> {
-        fn preview_measured_events(
+        fn preview_events(
             &mut self,
-            events: &[Vec<crate::doctor::Event>],
-        ) -> Result<DiffPreview, ScanError> {
-            let mut text = String::new();
-            let mut plans = vec![];
-            let mut has_work = vec![];
-            let mut file_count = 0usize;
-            let mut change_count = 0usize;
-            for (host, host_events) in self.hosts.iter_mut().zip(events) {
-                let any_yes = host_events
-                    .iter()
-                    .any(|e| !matches!(e, crate::doctor::Event::Choose { yes: false, .. }));
-                if !any_yes {
-                    plans.push(None);
-                    has_work.push(false);
-                    continue;
-                }
-                let shown = match &mut host.side {
-                    Side::Here { owner, .. } => {
-                        let plan = owner.plan(host_events)?;
-                        let shown = preview(&plan, &host.style);
-                        file_count += plan.file_count();
-                        change_count += plan.change_count();
-                        plans.push(Some(plan));
-                        shown
-                    }
-                    Side::There { remote, .. } => {
-                        let reviewed = remote.review(host_events)?;
-                        let safe = crate::safe::remote_text(&reviewed.preview, self.style.color);
-                        file_count += reviewed.files;
-                        change_count += reviewed.changes;
-                        plans.push(None);
-                        safe
-                    }
-                };
-                if !shown.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(shown.trim_start_matches('\n'));
-                }
-                has_work.push(true);
-            }
-            self.measured_plans = plans;
-            self.measured_work = has_work;
-            Ok(DiffPreview {
-                text,
-                file_count,
-                change_count,
-                backups: vec![],
-            })
-        }
-
-        fn preview_vibes_events(
-            &mut self,
+            tab: Tab,
             events: &[Vec<crate::doctor::Event>],
         ) -> Result<DiffPreview, ScanError> {
             let mut text = String::new();
@@ -2941,35 +2893,31 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     has_work.push(false);
                     continue;
                 }
-                let shown = if let Some(owner) = self.vibes_owners.get(idx).and_then(Option::as_ref)
-                {
-                    let plan = owner.plan(host_events)?;
-                    let shown = preview(&plan, &host.style);
-                    file_count += plan.file_count();
-                    change_count += plan.change_count();
-                    plans.push(Some(plan));
-                    shown
-                } else {
-                    match &mut host.side {
-                        Side::Here { owner, .. } => {
-                            let plan = owner.plan(host_events)?;
-                            let shown = preview(&plan, &host.style);
-                            file_count += plan.file_count();
-                            change_count += plan.change_count();
-                            plans.push(Some(plan));
-                            shown
-                        }
-                        Side::There { remote, .. } => {
-                            let reviewed = remote.review(host_events)?;
-                            let safe =
-                                crate::safe::remote_text(&reviewed.preview, self.style.color);
-                            file_count += reviewed.files;
-                            change_count += reviewed.changes;
-                            plans.push(None);
-                            safe
-                        }
+                let (shown, plan) = match &mut host.side {
+                    Side::Here { owner, .. } => {
+                        let owner = if tab == Tab::Vibes {
+                            self.vibes_owners
+                                .get(idx)
+                                .and_then(Option::as_ref)
+                                .unwrap_or(owner)
+                        } else {
+                            owner
+                        };
+                        let plan = owner.plan(host_events)?;
+                        let shown = preview(&plan, &host.style);
+                        file_count += plan.file_count();
+                        change_count += plan.change_count();
+                        (shown, Some(plan))
+                    }
+                    Side::There { remote, .. } => {
+                        let reviewed = remote.review(host_events)?;
+                        let safe = crate::safe::remote_text(&reviewed.preview, self.style.color);
+                        file_count += reviewed.files;
+                        change_count += reviewed.changes;
+                        (safe, None)
                     }
                 };
+                plans.push(plan);
                 if !shown.is_empty() {
                     if !text.is_empty() {
                         text.push('\n');
@@ -2978,13 +2926,20 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                 }
                 has_work.push(true);
             }
-            self.vibes_plans = plans;
-            self.vibes_work = has_work;
+            match tab {
+                Tab::Measured => {
+                    self.measured_plans = plans;
+                    self.measured_work = has_work;
+                }
+                Tab::Vibes => {
+                    self.vibes_plans = plans;
+                    self.vibes_work = has_work;
+                }
+            }
             Ok(DiffPreview {
                 text,
                 file_count,
                 change_count,
-                backups: vec![],
             })
         }
 
@@ -3055,7 +3010,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
             &mut self,
             events: &[Vec<crate::doctor::Event>],
         ) -> Result<DiffPreview, ScanError> {
-            self.preview_measured_events(events)
+            self.preview_events(Tab::Measured, events)
         }
 
         fn write_measured(&mut self) -> WriteResult {
@@ -3151,7 +3106,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
 
         fn preview_vibes(&mut self, rows: &[VibeRow]) -> Result<DiffPreview, ScanError> {
             let events = tui::vibes_events_from(rows, self.hosts.len());
-            self.preview_vibes_events(&events)
+            self.preview_events(Tab::Vibes, &events)
         }
 
         fn write_vibes(&mut self) -> WriteResult {
@@ -3239,15 +3194,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
     };
 
     let wrote = hosts.iter().any(|h| h.wrote);
-    let mut ended = Ok(());
-    for host in hosts {
-        if let (Side::There { remote, .. }, true) = (host.side, host.wrote)
-            && let Err(error) = remote.end()
-            && ended.is_ok()
-        {
-            ended = Err(error);
-        }
-    }
+    let ended = end_walk(hosts);
     match outcome {
         Ok(ExitKind::Done) => ended,
         Ok(ExitKind::Cancelled) => Err(cancelled(wrote)),

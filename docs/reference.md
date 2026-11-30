@@ -515,8 +515,9 @@ Its model, such as `gemini-4-neon-high`, is split into the model,
 split as Claude Code's are. For the CLI, the
 [`Main-session effort`](#main-session-effort) line names `model` in the
 profile's `settings.json`, which `/model` and `/effort` save, and for an
-Orchestrator model `orchestrator.planner` and `orchestrator.executor` beside
-it; a T3 instance's line is unknown,
+Orchestrator model `orchestrator` beside it, or once `/model` sets its roles,
+`orchestrator.planner` and `orchestrator.executor`, which then name the model
+too; a T3 instance's line is unknown,
 since T3 picks each thread's model. A [subagent model](#subagent-models) line
 names the custom agent file whose `model:` tier chose it.
 

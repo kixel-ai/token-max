@@ -1359,11 +1359,16 @@ to, taken from `conversation_summaries.db`; a workspace that no longer exists
 has no rule files to find. agy's built-in customization guide says a
 `model_decision` rule, like a skill, is listed by name and description and
 loaded only when the model chooses it, so its uses are `read_file` calls on
-it, as a skill's are on its `SKILL.md`; no conversation on the maintainer's
-host has used one yet to show the load. A `glob` rule loads when a matching file
+it, as a skill's are on its `SKILL.md`. A `glob` rule loads when a matching file
 is in play and a `manual` one when the user mentions it, and neither leaves a
 record beyond the prompt, which is not kept, so their uses are unrecorded
-rather than counted as none.
+rather than counted as none. A scratch `agy` 1.5.17 conversation with one rule
+per trigger bore this out: the model's first step read the `model_decision`
+rule with `read_file`, reading a file the `glob` rule matched left no step or
+call naming the rule, and an `@[name](file://…)` mention of the `manual` rule
+appeared only in the user's own prompt text, which token-max never reads. A
+`read_file` call on a `glob` or `manual` rule, as when the model finds it by
+listing the workspace, is not a load and isn't counted.
 
 Which files and fields load follows `agy plugin validate` on synthetic plugins
 (1.5.17): a manifest's directory entry loads the items directly inside it, or

@@ -31,9 +31,9 @@ It builds every target on GitHub's runners: `x86_64` and `aarch64` Linux,
 glibc (2.28) and static musl, both macOS, and `x86_64` and `aarch64`
 Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
 holding only the binary in a `token-max-<target>-v<version>/` directory, which
-is also `cargo binstall`'s default layout. `run.sh` and `doctor --ssh`
-take the musl archives on Linux, so they run on any
-distribution. The archives' attestation names crabx's pipeline workflow as
+is also `cargo binstall`'s default layout. `run.sh` takes the musl archive on
+Linux, so it runs on any distribution; `doctor --ssh` fetches releases with
+`crabx`, which falls back to it on older glibc. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max
 --signer-workflow kixel-ai/crabx/.github/workflows/crabx.yml` checks. There
 are no checksum files: one from the same release would show only that the

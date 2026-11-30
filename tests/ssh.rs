@@ -1122,10 +1122,10 @@ fn background_controls_and_estimates_keep_their_remote_history() {
 }
 
 #[test]
-fn the_coordinator_copies_itself_once_and_replaces_older_copies() {
+fn the_coordinator_copies_itself_once_and_leaves_other_builds_copies() {
     let hosts = Hosts::new();
     hosts.host("devbox");
-    // An older build's copy, which this one replaces.
+    // Another build's copy, which a concurrent audit there may be running.
     let cache = hosts.cache("devbox");
     std::fs::create_dir_all(&cache).unwrap();
     script(&cache.join("token-max-0000000000000000"), "exit 2");
@@ -1150,11 +1150,29 @@ fn the_coordinator_copies_itself_once_and_replaces_older_copies() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert_eq!(cached, [copy_name()]);
+    assert_eq!(cached.len(), 2, "{cached:?}");
+    assert!(cached.contains(&copy_name()));
     assert_eq!(
         std::fs::read(cache.join(copy_name())).unwrap(),
         std::fs::read(BIN).unwrap()
     );
+    // Only its user may use it, and every connection was bounded.
+    assert_eq!(
+        std::fs::metadata(cache.join(copy_name()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
+    for option in [
+        "ConnectTimeout=",
+        "ServerAliveInterval=",
+        "ServerAliveCountMax=",
+    ] {
+        assert!(args.contains(option), "{option}: {args}");
+    }
 }
 
 #[test]
@@ -1200,97 +1218,143 @@ fn another_platform_finds_crabxs_custom_install_directory() {
 /// This build's analyzer fingerprint, which a destination's binary must report to stand in.
 const ANALYZER: &str = env!("TOKEN_MAX_ANALYZER");
 
+impl Hosts {
+    /// A `crabx` in `host`'s `PATH`, or its `npx` when `name` says so, which fetches a
+    /// `token-max` of `build` that runs this build's binary, logging what it was asked.
+    fn fetcher(&self, host: &str, name: &str, build: &str) {
+        self.replace(
+            host,
+            name,
+            &format!(
+                r#"echo "$*" >> "$TEST_ROOT/{host}.fetch"
+[ "$1" = -y ] && shift; [ "$1" = @kixel/crabx ] && shift
+case "$2" in --ssh-build) echo {build} ;; *) shift; exec "{BIN}" "$@" ;; esac"#
+            ),
+        );
+    }
+
+    /// What `host`'s fetcher was asked, one line per run.
+    fn fetched(&self, host: &str) -> Vec<String> {
+        std::fs::read_to_string(self.root.join(format!("{host}.fetch")))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[test]
+fn another_platform_fetches_this_build_with_crabx_or_else_npx() {
+    let version = env!("CARGO_PKG_VERSION");
+    for (host, tool) in [("crabx", "crabx"), ("npx", "npx")] {
+        let hosts = Hosts::new();
+        hosts.home(host);
+        hosts.elsewhere(host);
+        hosts.fetcher(host, tool, ANALYZER);
+        for _ in 0..2 {
+            let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
+            assert_eq!(status, 0, "{host}: {stderr}");
+            assert!(
+                stdout.starts_with("token-max: total over 2 hosts  "),
+                "{host}: {stdout}"
+            );
+        }
+        // Pinned to this version, which crabx verifies the attestation of and runs at once
+        // rather than after its unpinned release-age wait; nothing is cached by token-max.
+        let pinned = format!("token-max@{version}");
+        let fetched = hosts.fetched(host);
+        assert_eq!(fetched.len(), 4, "{host}: {fetched:?}");
+        for line in &fetched {
+            let expected = if tool == "npx" {
+                format!("-y @kixel/crabx {pinned} ")
+            } else {
+                format!("{pinned} ")
+            };
+            assert!(line.starts_with(&expected), "{host}: {line}");
+        }
+        assert!(!hosts.cache(host).exists(), "{host}");
+    }
+    // crabx is tried first; npx only when it is absent or fetches another build.
+    let hosts = Hosts::new();
+    hosts.home("both");
+    hosts.elsewhere("both");
+    hosts.fetcher("both", "crabx", "0123456789ab");
+    hosts.fetcher("both", "npx", ANALYZER);
+    let (status, _, stderr) = hosts.run(&["--ssh", "both"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(hosts.fetched("both").len(), 3);
+}
+
+#[test]
+fn a_fetched_build_that_is_not_this_one_fails_naming_it() {
+    let hosts = Hosts::new();
+    hosts.home("stale");
+    hosts.elsewhere("stale");
+    hosts.fetcher("stale", "crabx", "0123456789ab");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "stale"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    let crabx = hosts.root.join("remote/stale/crabx");
+    let expected = format!(
+        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {} token-max@{}: build 0123456789ab); {}\n",
+        crabx.display(),
+        env!("CARGO_PKG_VERSION"),
+        install()
+    );
+    assert_eq!(stderr, expected);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn a_linux_copy_that_cannot_run_uses_a_matching_musl_release() {
+fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
     let hosts = Hosts::new();
     let version = env!("CARGO_PKG_VERSION");
-    let target = support::TARGET;
-    let folder = format!("token-max-{target}-v{version}");
-    let archive_name = format!("{folder}.tgz");
-    for (host, build) in [
-        ("matching", ANALYZER),
-        ("cached", ANALYZER),
-        ("different", "0123456789ab"),
-        ("missing", ""),
-    ] {
+    for host in ["fetched", "cached"] {
         hosts.host(host);
-        let cache = hosts.cache(host);
-        let copy = cache.join(copy_name());
         if host == "cached" {
             // A copy checked on a newer Linux host can fail here when they share a cache.
-            script(&copy, "exit 127");
+            let cache = hosts.cache(host);
+            script(&cache.join(copy_name()), "exit 127");
         } else {
             hosts.missing_loader(host);
         }
-        let remote = hosts.root.join("remote").join(host);
-        let stage = remote.join(&folder);
-        if !build.is_empty() {
-            script(
-                &stage.join("token-max"),
-                &format!(
-                    r#"case "$1" in --ssh-build) echo {build} ;; *) exec "{BIN}" "$@" ;; esac"#
-                ),
-            );
-            assert!(
-                Command::new("tar")
-                    .current_dir(&remote)
-                    .args(["-czf", &archive_name, &folder])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        hosts.replace(host, "curl", &format!(r#"[ "$4" = "https://github.com/kixel-ai/token-max/releases/download/v{version}/{archive_name}" ] || exit 1
-exec cat "{}/{archive_name}" > "$3""#, remote.display()));
-
-        let release = cache.join(format!("token-max-v{version}-{target}"));
+        hosts.fetcher(host, "crabx", ANALYZER);
         let log = hosts.root.join("ssh.args");
         std::fs::write(&log, "").unwrap();
         for _ in 0..2 {
             let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
-            if build == ANALYZER {
-                assert_eq!(status, 0, "{stderr}");
-                assert!(
-                    stdout.starts_with("token-max: total over 2 hosts  "),
-                    "{stdout}"
-                );
-            } else {
-                assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-                assert!(
-                    stderr.contains("a copy of this token-max does not run there"),
-                    "{stderr}"
-                );
-                assert!(
-                    stderr.contains(&format!(
-                        "statically linked build here, such as run.sh's or one for {target}"
-                    )),
-                    "{stderr}"
-                );
-                if build.is_empty() {
-                    assert!(stderr.contains("could not download"), "{stderr}");
-                } else {
-                    assert!(
-                        stderr.contains(&format!("{}: build {build}", release.display())),
-                        "{stderr}"
-                    );
-                }
-            }
-            assert_eq!(release.exists(), !build.is_empty());
-            assert!(!copy.exists());
-        }
-        let args = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            args.matches(".download.XXXXXX").count(),
-            if build.is_empty() { 2 } else { 1 }
-        );
-        if build == ANALYZER {
-            assert_eq!(
-                args.matches(".copy.XXXXXX").count(),
-                usize::from(host != "cached")
+            assert_eq!(status, 0, "{host}: {stderr}");
+            assert!(
+                stdout.starts_with("token-max: total over 2 hosts  "),
+                "{host}: {stdout}"
             );
         }
+        let args = std::fs::read_to_string(&log).unwrap();
+        // The copy was sent the first time only: its rejection is remembered there.
+        assert_eq!(
+            args.matches(".copy.XXXXXX").count(),
+            usize::from(host == "fetched"),
+            "{host}"
+        );
+        assert!(
+            hosts
+                .fetched(host)
+                .iter()
+                .all(|line| line.starts_with(&format!("token-max@{version} "))),
+            "{host}"
+        );
+        assert!(!hosts.cache(host).join(copy_name()).exists() || host == "cached");
     }
+    // Without a fetcher the failure says the copy was rejected, and how to get a build.
+    hosts.host("bare");
+    hosts.missing_loader("bare");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(
+        stderr.starts_with(&format!(
+            "token-max: bare: a copy of this token-max does not run there, and no token-max there is this build {ANALYZER}; neither crabx nor npx"
+        )),
+        "{stderr}"
+    );
 }
 
 /// The tail of the error for a destination without this build, whichever way this build was made.
@@ -1303,72 +1367,43 @@ fn install() -> String {
     }
 }
 
-#[test]
-fn another_platform_skips_a_cached_release_that_is_not_this_build() {
-    let version = env!("CARGO_PKG_VERSION");
-    // Each names this version, which was all the run script used to ask.
-    for (host, release) in [
-        // A newer commit after the release, which reports the same version.
-        (
-            "newer",
-            format!(
-                r#"case "$1" in --ssh-build) echo 0123456789ab ;; *) echo '{version}' ;; esac"#
-            ),
-        ),
-        // The release itself, from before `--ssh-build` and `--ssh-scan`, which exits on them.
-        (
-            "before",
-            format!(r#"[ "$1" = --version ] && echo {version} && exit; exit 2"#),
-        ),
-    ] {
-        let hosts = Hosts::new();
-        let home = hosts.home(host);
-        let target = hosts.elsewhere(host);
-        let cache = hosts.cache(host);
-        let stale = cache.join(format!("token-max-v{version}-{target}"));
-        script(&stale, &release);
-        let bin = home.join(".local/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        symlink(BIN, bin.join("token-max")).unwrap();
-        let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
-        assert_eq!(status, 0, "{host}: {stderr}");
-        assert!(
-            stdout.starts_with("token-max: total over 2 hosts  "),
-            "{host}: {stdout}"
-        );
-        // Neither is downloaded over nor removed.
-        assert!(stale.exists(), "{host}");
-    }
+/// The tail of the error for a destination with no way to fetch this build.
+fn no_crabx() -> String {
+    format!(
+        "neither crabx nor npx is there to fetch it; install crabx there with `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh` or `cargo install crabx`, or {}",
+        install()
+    )
 }
 
 #[test]
 fn another_platform_without_this_build_fails_with_the_command_to_get_it() {
     let hosts = Hosts::new();
     let home = hosts.home("stale");
-    let target = hosts.elsewhere("stale");
+    hosts.elsewhere("stale");
     let version = env!("CARGO_PKG_VERSION");
-    // The cached release is another build, so nothing is downloaded over it, and an installed
-    // one is from before `--ssh-build`; both report this version.
-    let cached = hosts
-        .cache("stale")
-        .join(format!("token-max-v{version}-{target}"));
-    script(
-        &cached,
-        r#"case "$1" in --ssh-build) echo 0123456789ab ;; *) exit 2 ;; esac"#,
-    );
+    // An installed one from before `--ssh-build`, which reports this version.
     let old = home.join(".cargo/bin/token-max");
     script(
         &old,
         &format!(r#"[ "$1" = --version ] && echo {version} && exit; exit 2"#),
     );
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "stale"]);
+    // Another build's, which a relative `PATH` entry would otherwise run from where the shell
+    // starts, as would an empty one.
+    for dir in ["", "bin"] {
+        let planted = home.join(dir).join("token-max");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        script(&planted, &format!(r#"echo {ANALYZER}"#));
+    }
+    let (status, stdout, stderr) = run(hosts.command(&["--ssh", "stale"]).current_dir(&home).env(
+        "TEST_PATH",
+        format!("{}::bin", hosts.root.join("tools").display()),
+    ));
     assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
     let expected = format!(
-        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {}: build 0123456789ab, {}: it did not report its build); {}
+        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {}: it did not report its build); {}
 ",
-        cached.display(),
         old.display(),
-        install()
+        no_crabx()
     );
     assert_eq!(stderr, expected);
 }
@@ -1446,16 +1481,9 @@ fn any_failed_destination_fails_the_whole_report() {
     )
     .unwrap();
     let version = env!("CARGO_PKG_VERSION");
-    let target = if cfg!(target_os = "linux") {
-        "aarch64-apple-darwin"
-    } else {
-        "x86_64-unknown-linux-musl"
-    };
-    // The release is what a destination downloads without this build, so a failure to also names
-    // how to install this build.
     let bare = format!(
-        "bare: needs curl and tar to download the token-max {version} release for {target}; or {}\n",
-        install()
+        "bare: no token-max there is this build {ANALYZER}; {}\n",
+        no_crabx()
     );
     let other = format!(
         "other: the token-max {version} there, {}, is build 9.9.9+",
@@ -1502,11 +1530,19 @@ fn any_failed_destination_fails_the_whole_report() {
             assert!(stderr.ends_with(&format!("; {}\n", install())), "{stderr}");
         }
     }
-    // A failed copy leaves nothing behind.
-    for host in ["static", "permissions", "damaged"] {
+    // A failed copy leaves nothing behind, but a note that it does not run, so it is not
+    // sent again.
+    for host in ["permissions", "damaged"] {
         let cache = hosts.cache(host);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "{host}");
     }
+    assert_eq!(
+        std::fs::read_dir(hosts.cache("static"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>(),
+        [format!("{}.rejected", copy_name())]
+    );
     let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);
     assert_eq!(status, 2);
     assert!(stderr.ends_with(":1\n"), "{stderr}");
@@ -2521,4 +2557,81 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
         .current_dir(&here));
     assert_eq!(status, 2);
     assert!(stderr.contains("has no remote"), "{stderr}");
+}
+
+/// A destination on another platform whose `curl` serves an installer of a fake `crabx`, as
+/// crabx's does, and answers slowly enough that this host's own billing question comes first.
+fn without_crabx(hosts: &Hosts, host: &str) {
+    hosts.home(host);
+    hosts.elsewhere(host);
+    let uname = std::fs::read_to_string(hosts.root.join("remote").join(host).join("uname"))
+        .unwrap()
+        .replace("#!/bin/sh\n", "");
+    hosts.replace(host, "uname", &format!("sleep 1\n{uname}"));
+    hosts.fetcher(host, "crabx-fake", ANALYZER);
+    let fake = hosts.root.join("remote").join(host).join("crabx-fake");
+    hosts.replace(
+        host,
+        "curl",
+        &format!(
+            r#"echo "$*" > "$TEST_ROOT/curl.args"
+echo 'mkdir -p "$HOME/.local/bin" && cat "{}" > "$HOME/.local/bin/crabx" && chmod 755 "$HOME/.local/bin/crabx"'"#,
+            fake.display()
+        ),
+    );
+}
+
+#[test]
+fn a_destination_with_no_way_to_fetch_this_build_installs_crabx_when_asked() {
+    let hosts = Hosts::new();
+    without_crabx(&hosts, "bare");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    // This host's question first, since a destination's asks wait their turn behind it.
+    terminal.answer("How is ~/.claude paid for?", "a");
+    terminal.wait("bare has no token-max that runs there");
+    // An unclear answer asks again rather than installing.
+    terminal.answer("Install crabx on bare? [y]es, [n]o:", "maybe");
+    terminal.answer("Install crabx on bare? [y]es, [n]o:", "y");
+    terminal.answer("How is bare:~/.claude paid for?", "a");
+    terminal.wait("token-max: total over 2 hosts");
+    let (_, output, stderr) = terminal.finish();
+    assert!(!stderr.contains("crabx"), "{stderr}");
+    assert!(output.contains("token-max: total over 2 hosts"), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(hosts.root.join("curl.args")).unwrap(),
+        "--proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh\n"
+    );
+    let installed = hosts.root.join("homes/bare/.local/bin/crabx");
+    assert!(installed.is_file());
+    // The next run finds it there, on a `PATH` that lacks it, without asking.
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("token-max: total over 2 hosts"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn declining_to_install_crabx_fails_the_run_and_installs_nothing() {
+    let hosts = Hosts::new();
+    without_crabx(&hosts, "bare");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    terminal.answer("How is ~/.claude paid for?", "a");
+    terminal.answer("Install crabx on bare? [y]es, [n]o:", "n");
+    let (code, _, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "bare: no token-max there is this build {ANALYZER}; {}",
+            no_crabx()
+        )),
+        "{stderr}"
+    );
+    assert!(!hosts.root.join("curl.args").exists());
+    assert!(!hosts.root.join("homes/bare/.local").exists());
 }

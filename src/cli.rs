@@ -1,6 +1,6 @@
 //! The command line: arguments, progress, output streams, cancellation and exit codes.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -1525,6 +1525,9 @@ enum Arrival {
     Prices(Result<Catalog, ScanError>),
     /// A report destination's profiles, which it scans once their answers are sent.
     Profiles(usize, ssh::Profiles),
+    /// A destination with no way to fetch this build asks whether to install `crabx` there;
+    /// the answer goes back on the sender, whose drop cancels the destination.
+    Install(usize, mpsc::Sender<bool>),
     Host(usize, Result<Scanned, ScanError>),
 }
 
@@ -2011,13 +2014,40 @@ struct Asking<'a> {
     profiles: Vec<Option<ssh::Profiles>>,
     /// Everything else, for the loop that renders.
     early: Vec<Arrival>,
+    /// The hosts by index, for naming one in a question.
+    hosts: Vec<Option<String>>,
+    /// How questions print, when this run asks any.
+    style: Option<Style>,
 }
 
 impl Asking<'_> {
-    /// Keep `arrival`, failing on a host's or the prices' error.
-    fn keep(&mut self, arrival: Arrival) -> Result<(), ScanError> {
+    /// Keep `arrival`, failing on a host's or the prices' error, or answer a destination's
+    /// question, first stopping the `waiting` progress line that would draw over it.
+    fn keep(&mut self, arrival: Arrival, waiting: &mut Option<Meter>) -> Result<(), ScanError> {
         match arrival {
             Arrival::Profiles(at, profiles) => self.profiles[at] = Some(profiles),
+            Arrival::Install(at, answer) => {
+                let Some(style) = &self.style else {
+                    // Only a run with questions lets a destination ask one.
+                    return Ok(());
+                };
+                // Dropping the meter clears its line.
+                let resume = waiting.take().map(|meter| meter.shared.clone());
+                let host = self.hosts[at].as_deref().unwrap_or("this host");
+                let yes = confirm_install(
+                    host,
+                    style,
+                    &mut io::stdin().lock(),
+                    &mut io::stdout().lock(),
+                )
+                .map_err(|_| terminal_failed())?;
+                let _ = answer.send(yes);
+                *waiting = resume.map(|shared| {
+                    let meter = Meter::start(shared);
+                    meter.phase("Connecting to SSH hosts");
+                    meter
+                });
+            }
             Arrival::Host(_, Err(error)) | Arrival::Prices(Err(error)) => return Err(error),
             arrival => self.early.push(arrival),
         }
@@ -2034,7 +2064,7 @@ impl Asking<'_> {
         let mut answers = IndexMap::default();
         for root in roots {
             while let Ok(arrival) = self.results.try_recv() {
-                self.keep(arrival)?;
+                self.keep(arrival, &mut None)?;
             }
             let answer = self
                 .questions
@@ -2052,8 +2082,13 @@ impl Asking<'_> {
         Ok(answers)
     }
 
-    /// Destination `index`'s profiles, waiting for them to arrive.
-    fn wait(&mut self, index: usize) -> Result<ssh::Profiles, ScanError> {
+    /// Destination `index`'s profiles, waiting for them to arrive under the progress line
+    /// `waiting`, which stops while a question is asked.
+    fn wait(
+        &mut self,
+        index: usize,
+        waiting: &mut Option<Meter>,
+    ) -> Result<ssh::Profiles, ScanError> {
         loop {
             if let Some(profiles) = self.profiles[index].take() {
                 return Ok(profiles);
@@ -2062,7 +2097,40 @@ impl Asking<'_> {
                 .results
                 .recv()
                 .map_err(|_| ScanError::new("cancelled; no report produced"))?;
-            self.keep(arrival)?;
+            self.keep(arrival, waiting)?;
+        }
+    }
+}
+
+/// Ask whether to install `crabx` on `host`, which has no way to fetch this build, and read the
+/// answer; end of input, as with the billing questions, is no.
+fn confirm_install(
+    host: &str,
+    style: &Style,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<bool> {
+    let host = crate::safe::terminal_text(host);
+    let note = format!(
+        "{host} has no token-max that runs there, and neither crabx nor npx to fetch one. \
+         `{}` installs crabx into that user's install directory (~/.local/bin, or $CRABX_INSTALL_DIR), and crabx then fetches an attested token-max {} release.",
+        ssh::CRABX_INSTALL,
+        crate::build_info::VERSION
+    );
+    let prompt = style.ask(&format!("Install crabx on {host}?"), "[y]es, [n]o");
+    write!(output, "{}", style.line(&note))?;
+    loop {
+        write!(output, "{prompt}")?;
+        output.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            writeln!(output)?;
+            return Ok(false);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(true),
+            "n" | "no" => return Ok(false),
+            _ => {}
         }
     }
 }
@@ -2147,16 +2215,24 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         payments.push(pay);
         hosts.push(Some(destination.clone()));
         let shown = shown.clone();
+        let may_ask = ask.is_some();
         thread::spawn(move || {
             let audit = || {
-                let connected = ssh::connect(&destination, since, scope)?;
+                let cancelled = || ScanError::new("cancelled; no report produced");
+                let consent = || {
+                    let (answer, reply) = mpsc::channel();
+                    sender
+                        .send(Arrival::Install(index, answer))
+                        .map_err(|_| cancelled())?;
+                    reply.recv().map_err(|_| cancelled())
+                };
+                let consent: Option<ssh::Consent> = may_ask.then_some(&consent);
+                let connected = ssh::connect(&destination, since, scope, consent)?;
                 let paid = match connected.profiles() {
                     Some(profiles) => {
                         let _ = sender.send(Arrival::Profiles(index, profiles.clone()));
                         // Dropped unanswered when this host fails first.
-                        payment
-                            .recv()
-                            .map_err(|_| ScanError::new("cancelled; no report produced"))?
+                        payment.recv().map_err(|_| cancelled())?
                     }
                     None => Paid::default(),
                 };
@@ -2182,6 +2258,8 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         results: &results,
         profiles: hosts.iter().map(|_| None).collect(),
         early: vec![],
+        hosts: hosts.clone(),
+        style: ask.as_ref().map(|ask| ask.style.clone()),
     };
     if let Some(ask) = &ask {
         enter(Phase::Asking);
@@ -2216,7 +2294,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let asked = (|| {
             for (index, pay) in (1..).zip(&payments) {
                 // Shown while a destination still connects, or this host still reads.
-                let waiting = (asking.profiles[index].is_none())
+                let mut waiting = (asking.profiles[index].is_none())
                     .then_some(shown.clone())
                     .flatten()
                     .map(|shown| {
@@ -2224,7 +2302,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                         meter.phase("Connecting to SSH hosts");
                         meter
                     });
-                let profiles = asking.wait(index)?;
+                let profiles = asking.wait(index, &mut waiting)?;
                 drop(waiting);
                 let style = Style {
                     home: profiles.home,
@@ -2271,8 +2349,9 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let mut scanned: Vec<_> = inline.into_iter().collect();
         for arrival in early.into_iter().chain(results) {
             match arrival {
-                // Asked about already, or nobody is asked.
-                Arrival::Profiles(..) => {}
+                // Asked about already, or nobody is asked, and a destination that asks to
+                // install crabx has been asked before its profiles arrive.
+                Arrival::Profiles(..) | Arrival::Install(..) => {}
                 Arrival::Host(index, result) => scanned.push((index, result?)),
                 Arrival::Prices(loaded) => {
                     let loaded = loaded?;
@@ -3512,6 +3591,46 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn plain_style() -> Style {
+        Style {
+            color: false,
+            unicode: false,
+            width: None,
+            home: None,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn installing_crabx_takes_a_yes_and_nothing_else_but_a_no() {
+        let answer = |input: &str| {
+            let mut output = vec![];
+            let yes = confirm_install("devbox", &plain_style(), &mut input.as_bytes(), &mut output)
+                .unwrap();
+            (yes, String::from_utf8(output).unwrap())
+        };
+        let (yes, shown) = answer("y\n");
+        assert!(yes);
+        // It names the host and the exact command, which says whose directory it installs into.
+        assert!(
+            shown.contains("devbox has no token-max that runs there"),
+            "{shown}"
+        );
+        assert!(shown.contains(ssh::CRABX_INSTALL), "{shown}");
+        assert!(
+            shown.ends_with("Install crabx on devbox? [y]es, [n]o: "),
+            "{shown}"
+        );
+        assert!(answer("YES\n").0);
+        assert!(!answer("n\n").0);
+        // An unclear answer asks again, and the end of input declines.
+        let (yes, shown) = answer("maybe\ny\n");
+        assert!(yes);
+        assert_eq!(shown.matches("Install crabx on devbox?").count(), 2);
+        assert!(!answer("").0);
+        assert!(!answer("maybe\n").0);
+    }
+
     #[test]
     fn a_failed_host_stops_the_questions_before_the_next_one() {
         let (sender, results) = mpsc::channel();
@@ -3528,14 +3647,10 @@ mod tests {
             results: &results,
             profiles: vec![None, None, None],
             early: vec![],
+            hosts: vec![None, Some("devbox".into()), Some("laptop".into())],
+            style: None,
         };
-        let style = Style {
-            color: false,
-            unicode: false,
-            width: None,
-            home: None,
-            host: None,
-        };
+        let style = plain_style();
         // Failing before it prompts, so this test never reads its own stdin.
         let error = asking
             .ask(&["/home/me/.claude".into()], &style)

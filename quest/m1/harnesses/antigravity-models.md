@@ -37,8 +37,7 @@ What agy shows (`agy changelog` through 1.5.20, `agy models` and `--help`):
 - Built-in subagents include `pro` (Gemini 4 Argon) and `flash` (Gemini 3.8
   Flash), plus `research` and `browser`. Custom agents are Markdown files in
   `.agents/agents/`, the config's agents folder, and `agents.json` entries,
-  which [the sources quest](/quest/m1/harnesses/antigravity-sources.md)
-  finds. Find the frontmatter keys that set a custom agent's model and
+  which `antigravity::find` collects in `Found::agents`. Find the frontmatter keys that set a custom agent's model and
   effort, and whether any setting changes a built-in's model.
 
 Agent decisions, for review:
@@ -53,8 +52,3 @@ Agent decisions, for review:
 Drop the "Antigravity has no agent setting token-max reads" comment in
 `src/subagents.rs`. Update `docs/reference.md` (Main-session effort, Subagent
 models, Antigravity) and `docs/semantics.md`.
-
-## Required
-
-- [Sources](/quest/m1/harnesses/antigravity-sources.md) - finds the custom
-  agent files and manifests whose settings these lines name

@@ -88,6 +88,32 @@ replace. A declined or failed upgrade
 changes neither the report nor the exit code. `run.sh` and `run.ps1` always
 run the latest release, so they never see the offer.
 
+### Repeat runs
+
+`doctor` and `vibes` keep what reading each Claude Code and Codex transcript
+derived in `token-max/scan` under `$XDG_CACHE_HOME` or `~/.cache`, apart from
+the price cache and the downloaded binaries. An entry holds the counts, times,
+IDs and digests the report is built from, compressed, never a prompt or a
+reply. On a large history it took about 6% of the transcripts' size.
+
+A later run applies an unchanged transcript's entry instead of reading the
+transcript. It reads a transcript again when the file's identity, length or
+modification time changed, or the subagent metadata beside it, and when its
+profiles, their roots, `--since` or the token-max build differ. A transcript
+that depended on an earlier one, such as a request that names a shape another
+transcript recorded, is read again when what it found there changed. One
+written in the 2 seconds before the scan began is read but not kept, since a
+later write in the same clock tick could leave it looking unchanged. An entry
+is replaced whole, so an interrupted or concurrent run leaves the old entry or
+the new one, and a damaged entry is read as none. Entries no run used, such as
+a deleted transcript's, are removed at the end of the next run.
+
+Settings, prices, T3 Code's database, OpenCode and Antigravity are read on every
+run, and the analysis always runs again, so the cache changes only how long a
+run takes, never its report. Deleting the directory is always safe: the next
+run reads every transcript. `sessions`, `audit` and the scans on `--ssh`
+destinations keep none.
+
 ## Applying changes
 
 On a terminal at least 48 columns by 20 rows, `doctor` shows its changes as an

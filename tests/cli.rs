@@ -948,7 +948,10 @@ fn arguments_follow_strict_parse_args() {
     let base = prices_args(&w);
     let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
     for (extra, message) in [
-        (&["positional"][..], "unexpected argument \"positional\""),
+        (
+            &["positional"][..],
+            "unexpected positional argument at position 5",
+        ),
         (
             &["--json"],
             "--json is unavailable. Use token-max sessions or token-max audit for JSON",
@@ -958,7 +961,10 @@ fn arguments_follow_strict_parse_args() {
         (&["--since", "-x"], "--since requires a value"),
         (&["-x"], "unknown option \"-x\""),
         (&["-vx"], "unknown option \"-x\""),
-        (&["--", "positional"], "unexpected argument \"positional\""),
+        (
+            &["--", "positional"],
+            "unexpected positional argument at position 6",
+        ),
         (&["--no-json"], "unknown option \"--no-json\""),
         (
             &["--harness", "codex"],
@@ -975,6 +981,11 @@ fn arguments_follow_strict_parse_args() {
     }
     // Help wins over version at the top level, including in a short group.
     let top = |args: &[&str]| run(&mut command(&w, args));
+    let opaque = "https://user:SYNTHETIC_PRIVATE_TOKEN@host/o/r";
+    assert_eq!(
+        top(&["audit", "--all", "--", opaque]),
+        (2, String::new(), "{\"error\":\"unexpected positional argument at position 3; use token-max audit --help\"}\n".into())
+    );
     let (status, stdout, _) = top(&["-hv"]);
     assert_eq!(
         (status, stdout.starts_with("token-max: agent settings")),
@@ -1015,7 +1026,7 @@ fn arguments_follow_strict_parse_args() {
         "token-max: --since goes after token-max doctor, vibes, sessions or audit; use --help\n"
     );
     for (arg, message) in [
-        ("report", "unknown command \"report\""),
+        ("report", "unknown command at position 1"),
         ("--bogus", "unknown option \"--bogus\""),
         ("-x", "unknown option \"-x\""),
     ] {

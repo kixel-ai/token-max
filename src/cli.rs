@@ -141,7 +141,7 @@ Usage: token-max vibes [options]
   --ssh HOST              Also read an SSH destination, putting this build there first if needed (repeatable)
   --plain                 Plain text without color or decorative Unicode, asking line by line
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
-  -v, --version          Show the package version
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one card for each piece of advice token-max doctor leaves out because no transcript
@@ -179,7 +179,7 @@ Usage: token-max sessions [options]
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also export an SSH destination's sessions, putting this build there first if needed (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
-  -v, --version          Show the package version
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one JSON object per line for each Claude Code, Codex, OpenCode or Antigravity session with a
@@ -222,7 +222,7 @@ Usage: token-max audit [options]
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also audit an SSH destination, putting this build there first if needed (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
-  -v, --version          Show the package version
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one JSON object of where Claude Code and Codex sessions spent tokens they need not
@@ -259,7 +259,7 @@ Usage: token-max skill audit
   --claude-dir DIR  Install into this Claude Code home only (repeatable)
   --project         Install into the current directory's .agents, and .claude if it exists
   --force           Replace a token-audit SKILL.md that differs from this build's
-  -v, --version        Show the package version
+  -v, --version     Show the package version
   -h, --help        Show this help
 
 The token-audit skill has an agent such as Claude Code or Codex run token-max audit, read
@@ -1186,22 +1186,22 @@ enum OptionValue<'a> {
 /// Parse strictly: no positionals, no unknown options, no inline values for
 /// booleans, and a dash-led separate value is rejected as ambiguous.
 fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
-    let positional = |arg: &str| {
-        let arg = display(arg);
-        options.error(match options {
-            Options::Top => format!("unknown command {arg}"),
-            Options::Skill => format!("unknown skill command or unexpected argument {arg}"),
-            _ => format!("unexpected argument {arg}"),
-        })
+    let positional = |index: usize| {
+        let message = match options {
+            Options::Top => "unknown command",
+            Options::Skill => "unknown skill command or unexpected positional argument",
+            _ => "unexpected positional argument",
+        };
+        options.error(format_args!("{message} at position {}", index + 1))
     };
     let mut values = Values::default();
-    let mut rest = args.iter();
+    let mut rest = args.iter().enumerate();
     let mut ssh_conflict = None;
-    while let Some(arg) = rest.next() {
+    while let Some((index, arg)) = rest.next() {
         if arg == "--" {
             // Everything after the terminator is positional.
-            if let Some(arg) = rest.next() {
-                return Err(positional(arg));
+            if let Some((index, _)) = rest.next() {
+                return Err(positional(index));
             }
             break;
         }
@@ -1228,7 +1228,7 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
                 inline
                     .or_else(|| {
                         rest.next()
-                            .map(String::as_str)
+                            .map(|(_, value)| value.as_str())
                             .filter(|v| v.len() == 1 || !v.starts_with('-'))
                     })
                     .map(str::to_owned)
@@ -1260,7 +1260,7 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
                 }
             }
         } else {
-            return Err(positional(arg));
+            return Err(positional(index));
         }
     }
     if values.ssh_scan {

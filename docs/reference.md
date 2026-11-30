@@ -19,8 +19,8 @@ which `doctor` leaves out.
 print JSON for other tools, and `token-max skill` installs and serves the
 [`token-audit` skill](#token-audit-skill). Bare
 `token-max` prints the commands and
-exits 2. Options follow a command. `--version` and `-v` also work on their
-own and print the package version. Relative paths resolve from the working
+exits 2. Options follow a command. `--version` and `-v` print the package
+version on their own or after any command. Relative paths resolve from the working
 directory. Reports go to stdout; diagnostics go to stderr; exit codes are as
 described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collections::{IndexMap, IndexSet};
-use crate::context::{json_value, setting_text, typed_only};
+use crate::context::{json_value, setting_text, toml_value, typed_only};
 use crate::mcp::{Definition, Entry, Lock};
 use crate::model::{
     BackgroundFeature, BashCap, Billing, Bucket, CheckResult, CompactionCheck, ContextKind,
@@ -1790,9 +1790,7 @@ fn keys(harness: Harness, edits: &[Edit]) -> Vec<String> {
     let value = |value: &Value| -> String {
         match harness {
             Harness::Claude | Harness::OpenCode | Harness::Antigravity => value.to_string(),
-            Harness::Codex => toml::Value::try_from(value)
-                .expect("settings values are TOML values")
-                .to_string(),
+            Harness::Codex => toml_value(value).to_string(),
         }
     };
     // A string member reads as its text; any other keeps its shape, such as a denied server's
@@ -2414,7 +2412,7 @@ fn writable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir() || !m.permissions().readonly())
 }
 
-/// A question saving less than this every 30 days in total is not asked.
+/// Minimum saving every 30 days to ask a question or unfold a checklist entry by default.
 pub(crate) const ASKED_USD: f64 = 1.0;
 
 /// Whether the walk offers `fix` as an edit: a member whose file refuses its edit becomes a
@@ -2986,6 +2984,22 @@ impl BillingQuestions {
                 _ => {}
             }
         }
+    }
+
+    /// Count a question asked outside [`BillingQuestions::ask`], so the report still follows
+    /// as its own section.
+    pub fn asked(&mut self) {
+        self.asked = true;
+    }
+
+    /// Whether input ended, which skips every later question, on every host.
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Record that input ended at a question asked outside [`BillingQuestions::ask`].
+    pub fn end(&mut self) {
+        self.ended = true;
     }
 
     /// End the questions, so the report follows as its own section.
@@ -4753,11 +4767,27 @@ pub struct Written {
 fn apply(target: &Target, edits: &[Edit], removals: &[Entry]) -> Result<String, String> {
     let shown = target.resolved.display();
     let text = target.before.as_deref().unwrap_or("");
-    let paths: Vec<&[String]> = removals.iter().map(|e| e.path.as_slice()).collect();
     match target.harness {
-        Harness::Claude => apply_json(text, edits).and_then(|t| remove_json(&t, &paths)),
-        Harness::Codex => apply_toml(text, edits).and_then(|t| remove_toml(&t, &paths)),
-        Harness::OpenCode => crate::opencode::edit(text, edits, &paths),
+        Harness::Claude | Harness::Codex => {
+            let removals: Vec<_> = removals
+                .iter()
+                .map(|entry| Edit {
+                    path: entry.path.clone(),
+                    value: Value::Null,
+                    op: Op::Remove,
+                })
+                .collect();
+            let edits = edits.iter().chain(&removals);
+            if target.harness == Harness::Claude {
+                apply_json(text, edits)
+            } else {
+                apply_toml(text, edits)
+            }
+        }
+        Harness::OpenCode => {
+            let paths: Vec<&[String]> = removals.iter().map(|e| e.path.as_slice()).collect();
+            crate::opencode::edit(text, edits, &paths)
+        }
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     }
     .map_err(|reason| format!("{reason} in {shown}"))
@@ -5030,7 +5060,7 @@ pub fn finish(hosts: &[(&Summary, &[Written], &Style)], style: &Style) -> String
 }
 
 /// A settings.json with `edits` applied, keeping its key order and indentation.
-fn apply_json(text: &str, edits: &[Edit]) -> Result<String, String> {
+fn apply_json<'a>(text: &str, edits: impl IntoIterator<Item = &'a Edit>) -> Result<String, String> {
     let mut root = if text.trim().is_empty() {
         Value::Object(Map::new())
     } else {
@@ -5105,7 +5135,10 @@ fn indentation(text: &str) -> String {
 }
 
 /// A config.toml with `edits` applied, keeping its comments, order and formatting.
-pub(crate) fn apply_toml(text: &str, edits: &[Edit]) -> Result<String, String> {
+pub(crate) fn apply_toml<'a>(
+    text: &str,
+    edits: impl IntoIterator<Item = &'a Edit>,
+) -> Result<String, String> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
     let mut doc: DocumentMut = text
         .parse()
@@ -5220,86 +5253,6 @@ pub(crate) fn apply_toml(text: &str, edits: &[Edit]) -> Result<String, String> {
         }
     }
     Ok(doc.to_string())
-}
-
-/// A Claude Code state file without the keys at `paths`, keeping its key order and
-/// indentation. A key already gone is left so.
-fn remove_json(text: &str, paths: &[&[String]]) -> Result<String, String> {
-    if paths.is_empty() {
-        return Ok(text.into());
-    }
-    let mut root: Value =
-        serde_json::from_str(text).map_err(|_| "the file is not valid JSON".to_string())?;
-    for path in paths {
-        let (last, parents) = path.split_last().expect("entries name a key");
-        let mut node = root.as_object_mut();
-        for key in parents {
-            node = node
-                .and_then(|n| n.get_mut(key))
-                .and_then(Value::as_object_mut);
-        }
-        if let Some(node) = node {
-            node.shift_remove(last);
-        }
-    }
-    let mut out = Vec::new();
-    let indent = indentation(text);
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
-    root.serialize(&mut serde_json::Serializer::with_formatter(
-        &mut out, formatter,
-    ))
-    .expect("JSON values serialize");
-    let mut out = String::from_utf8(out).expect("JSON is UTF-8");
-    if text.ends_with('\n') {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-/// A config.toml without the tables at `paths`, keeping its comments and formatting. A
-/// table already gone is left so.
-fn remove_toml(text: &str, paths: &[&[String]]) -> Result<String, String> {
-    use toml_edit::{DocumentMut, Item};
-    if paths.is_empty() {
-        return Ok(text.into());
-    }
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|_| "the file is not valid TOML".to_string())?;
-    for path in paths {
-        let (last, parents) = path.split_last().expect("entries name a key");
-        let mut table = Some(doc.as_table_mut() as &mut dyn toml_edit::TableLike);
-        for key in parents {
-            table = table
-                .and_then(|t| t.get_mut(key))
-                .and_then(Item::as_table_like_mut);
-        }
-        if let Some(table) = table {
-            table.remove(last);
-        }
-    }
-    Ok(doc.to_string())
-}
-
-/// A JSON setting value as TOML.
-fn toml_value(value: &Value) -> toml_edit::Value {
-    match value {
-        Value::Bool(b) => (*b).into(),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => i.into(),
-            None => n.as_f64().unwrap_or(f64::NAN).into(),
-        },
-        Value::String(s) => s.as_str().into(),
-        Value::Array(items) => toml_edit::Value::Array(items.iter().map(toml_value).collect()),
-        Value::Object(fields) => {
-            let mut table = toml_edit::InlineTable::new();
-            for (key, v) in fields {
-                table.insert(key, toml_value(v));
-            }
-            toml_edit::Value::InlineTable(table)
-        }
-        Value::Null => "".into(),
-    }
 }
 
 /// Whether a TOML scalar equals a JSON one.
@@ -6191,9 +6144,9 @@ mod tests {
         ] {
             assert!(edited.contains(kept), "{kept:?} in {edited}");
         }
-        let parsed: toml::Table = toml::from_str(&edited).unwrap();
+        let parsed = crate::discovery::parse_toml(&edited).unwrap();
         assert_eq!(
-            serde_json::to_value(&parsed).unwrap(),
+            parsed,
             serde_json::json!({
                 "model": "gpt",
                 "model_auto_compact_token_limit": 200_000,
@@ -7871,9 +7824,9 @@ mod tests {
         };
         // The servers left configured.
         let servers = |text: &str| -> Vec<String> {
-            let table: toml::Table = toml::from_str(text).unwrap();
+            let table = crate::discovery::parse_toml(text).unwrap();
             table["mcp_servers"]
-                .as_table()
+                .as_object()
                 .unwrap()
                 .keys()
                 .cloned()

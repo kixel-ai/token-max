@@ -4443,7 +4443,7 @@ fn catalog_evidence(c: &ContextCost) -> String {
 
 fn catalog_control(c: &ContextCost) -> String {
     match c.skill.as_ref().and_then(|s| s.path.as_ref()) {
-        Some(path) => format!("Disable in config.toml with [[skills.config]], path = {}, enabled = false, which also removes explicit requests", toml::Value::String(path.clone())),
+        Some(path) => format!("Disable in config.toml with [[skills.config]], path = {}, enabled = false, which also removes explicit requests", toml_edit::Value::from(path.as_str())),
         None => "Disable control unavailable: the recorded catalog does not resolve an absolute SKILL.md path".into(),
     }
 }

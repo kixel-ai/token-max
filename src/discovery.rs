@@ -563,11 +563,44 @@ pub(crate) fn locale_compare(a: &str, b: &str) -> Ordering {
         .then_with(|| tertiary(a).cmp(&tertiary(b)))
 }
 
+/// Parse Codex settings into the shared JSON shape.
+pub(crate) fn parse_toml(text: &str) -> Option<Value> {
+    let document = toml_edit::Document::parse(text).ok()?;
+    toml_object(document.as_table())
+}
+
+fn toml_item(item: &toml_edit::Item) -> Option<Value> {
+    use toml_edit::Item;
+    match item {
+        Item::Value(value) => toml_json(value),
+        Item::Table(table) => toml_object(table),
+        Item::ArrayOfTables(tables) => Some(Value::Array(
+            tables
+                .iter()
+                .map(|table| toml_object(table))
+                .collect::<Option<_>>()?,
+        )),
+        Item::None => unreachable!("parsed TOML has a value for every key"),
+    }
+}
+
+fn toml_object(table: &dyn toml_edit::TableLike) -> Option<Value> {
+    let mut map = table
+        .iter()
+        .map(|(key, item)| Some((key.to_owned(), toml_item(item)?)))
+        .collect::<Option<Map<_, _>>>()?;
+    // Settings consumers such as the MCP cleanup walk enumerate keys in this order.
+    map.sort_keys();
+    Some(Value::Object(map))
+}
+
 /// Convert TOML into JSON: a date becomes an empty object, a non-finite float null.
-fn toml_json(value: toml::Value) -> Option<Value> {
+fn toml_json(value: &toml_edit::Value) -> Option<Value> {
+    use toml_edit::Value as Toml;
     Some(match value {
-        toml::Value::String(s) => Value::String(s),
-        toml::Value::Integer(n) => {
+        Toml::String(s) => Value::String(s.value().clone()),
+        Toml::Integer(n) => {
+            let n = *n.value();
             // An integer outside a double's safe-integer range fails the parse.
             if n.unsigned_abs() > crate::safe::MAX_SAFE_INTEGER as u64 {
                 return None;
@@ -575,19 +608,14 @@ fn toml_json(value: toml::Value) -> Option<Value> {
             Value::from(n)
         }
         // Non-finite floats behave like null in every check: never a number, string or boolean.
-        toml::Value::Float(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
-        toml::Value::Boolean(b) => Value::Bool(b),
-        // A date is an object without enumerable members.
-        toml::Value::Datetime(_) => Value::Object(Map::new()),
-        toml::Value::Array(items) => {
-            Value::Array(items.into_iter().map(toml_json).collect::<Option<_>>()?)
+        Toml::Float(f) => {
+            serde_json::Number::from_f64(*f.value()).map_or(Value::Null, Value::Number)
         }
-        toml::Value::Table(table) => Value::Object(
-            table
-                .into_iter()
-                .map(|(k, v)| Some((k, toml_json(v)?)))
-                .collect::<Option<_>>()?,
-        ),
+        Toml::Boolean(b) => Value::Bool(*b.value()),
+        // A date is an object without enumerable members.
+        Toml::Datetime(_) => Value::Object(Map::new()),
+        Toml::Array(items) => Value::Array(items.iter().map(toml_json).collect::<Option<_>>()?),
+        Toml::InlineTable(table) => return toml_object(table),
     })
 }
 
@@ -617,9 +645,7 @@ fn read_settings(file: &str, harness: Harness, max: u64) -> Result<Map<String, V
     };
     let value = match harness {
         Harness::Claude => serde_json::from_str::<Value>(text).ok(),
-        Harness::Codex => toml::from_str::<toml::Table>(text)
-            .ok()
-            .and_then(|table| toml_json(toml::Value::Table(table))),
+        Harness::Codex => parse_toml(text),
         Harness::OpenCode => crate::opencode::parse_config(text),
         Harness::Antigravity => serde_json::from_str::<Value>(text).ok(),
     };
@@ -3339,6 +3365,24 @@ mod tests {
     }
     use crate::test_support::{Workspace, make_request, native_path};
     use std::path::Path;
+
+    #[test]
+    fn codex_toml_preserves_settings_order_and_scalar_rules() {
+        let config = parse_toml(
+            r#"
+            year = 2026-11-30
+            [[servers]]
+            port = 42
+            limits = { z = inf, a = true }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.to_string(),
+            r#"{"servers":[{"limits":{"a":true,"z":null},"port":42}],"year":{}}"#
+        );
+        assert!(parse_toml("options = [{ limit = 9_007_199_254_740_992 }]").is_none());
+    }
 
     #[test]
     fn project_instructions_sit_between_a_directory_and_its_checkout_root() {

@@ -44,7 +44,3 @@ Implementation details:
   OpenCode and Antigravity profiles (instead of `unreachable!`), and note
   skipped harnesses in `token-max audit`'s `assumptions` when OpenCode or
   Antigravity profiles exist on the host.
-
-## Required
-
-- [SSH via crabx](/quest/m1/ssh-crabx.md) - settles SSH transport before adding remote slice support

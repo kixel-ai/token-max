@@ -1717,14 +1717,32 @@ mod unix {
 
     /// Run with stdout and stderr on separate terminals of `columns` cells.
     fn tty(command: &mut Command, columns: u16) -> (i32, String, String) {
-        let (stdout, out) = Pty::new(columns).drain();
-        let (stderr, err) = Pty::new(columns).drain();
+        tty_with(command, Some(columns), columns)
+    }
+
+    fn tty_with(
+        command: &mut Command,
+        stdout_cols: Option<u16>,
+        stderr_cols: u16,
+    ) -> (i32, String, String) {
+        let (stdout, out) = match stdout_cols {
+            Some(cols) => {
+                let (stdout, reader) = Pty::new(cols).drain();
+                (stdout, Some(reader))
+            }
+            None => (Stdio::piped(), None),
+        };
+        let (stderr, err) = Pty::new(stderr_cols).drain();
         command.stdout(stdout).stderr(stderr);
-        let mut child = command.spawn().unwrap();
+        let child = command.spawn().unwrap();
         // Close this process's copies of the slaves, so readers end when the child exits.
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        let status = child.wait().unwrap().code().unwrap();
-        (status, out.join().unwrap(), err.join().unwrap())
+        let output = child.wait_with_output().unwrap();
+        let stdout = out.map_or_else(
+            || String::from_utf8(output.stdout).unwrap(),
+            |reader| reader.join().unwrap(),
+        );
+        (output.status.code().unwrap(), stdout, err.join().unwrap())
     }
 
     #[test]
@@ -1770,6 +1788,19 @@ mod unix {
             stderr.contains(&format!("found {amount} more")),
             "{amount}: {stderr}"
         );
+        let mut c = command(&w, &args(&base, &["--plain"]));
+        let (status, _, narrow_stderr) = tty_with(&mut c, Some(200), 40);
+        assert_eq!(status, 1);
+        assert!(
+            narrow_stderr.contains("Checking settings"),
+            "{narrow_stderr}"
+        );
+        assert!(
+            narrow_stderr
+                .split(['\r', '\n'])
+                .all(|line| line.len() < 40),
+            "{narrow_stderr}"
+        );
         let (status, stdout, stderr) = invoke(&[], &[("NO_COLOR", "1")]);
         assert_eq!(status, 1, "{stderr}");
         assert!(!stdout.contains('\x1b'));
@@ -1794,7 +1825,8 @@ mod unix {
         assert!(!both.contains('\x1b') && !both.contains('→'));
         assert!(stdout.contains("Uncertainty:"));
         // Piped evidence is not wrapped, so the path in it stays whole.
-        let (_, stdout, stderr) = run(&mut command(&w, &args(&base, &["--details"])));
+        let (_, stdout, stderr) =
+            tty_with(&mut command(&w, &args(&base, &["--details"])), None, 40);
         assert_eq!(stderr, "");
         assert!(!stdout.contains('\x1b') && !stdout.contains('→'));
         assert!(

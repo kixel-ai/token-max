@@ -1,6 +1,6 @@
 //! The command line: arguments, progress, output streams, cancellation and exit codes.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -72,8 +72,8 @@ Usage: token-max doctor [options]
   -h, --help              Show this help
 
 It prices requests with the models.dev prices bundled in this build, dated in the report, and
-makes no network request of its own: only --ssh connects, to each destination, which may
-download this version's release there.
+makes no network request of its own: only --ssh connects, to each destination, where `crabx`
+fetches this version's release when no binary of this build is there to run.
 
 Prints which settings to change, with the evidence for each. When stdin and stdout are
 both a terminal, it then offers the changes it can make in sections, such as never-used
@@ -371,9 +371,13 @@ fn show_progress_block(lines: &[String]) {
 /// The cells a progress line may take: one less than stderr's terminal is wide now, so
 /// neither the line nor the spaces blanking it wrap after the terminal shrinks.
 fn progress_room() -> usize {
-    let columns: usize =
-        terminal_size::terminal_size_of(io::stderr()).map_or(80, |(w, _)| w.0.into());
+    let (columns, _) = progress_size();
     columns.max(2) - 1
+}
+
+/// Dimensions for the progress drawn on stderr, with room for plain output off a terminal.
+fn progress_size() -> (usize, usize) {
+    crate::terminal::stream_size(&io::stderr()).unwrap_or((80, 24))
 }
 
 /// Clear the progress line or block, if one is showing, so what follows starts on a clean row.
@@ -602,9 +606,8 @@ impl Meter {
                     }
                     let total = shared.reading.total.load(Ordering::Relaxed);
                     let read = shared.reading.read.load(Ordering::Relaxed);
-                    let room = progress_room();
-                    let height = terminal_size::terminal_size_of(io::stderr())
-                        .map_or(24usize, |(_, h)| h.0.into());
+                    let (cols, height) = progress_size();
+                    let room = cols.max(2) - 1;
                     let rich_scan = shared.look.unicode && room >= 64 && height >= 14;
                     // The local scan may still be reading after the phase moves on, as
                     // when SSH hosts' prices or reports arrive first.
@@ -1295,8 +1298,7 @@ fn width() -> Option<usize> {
     if !stdout.is_terminal() {
         return None;
     }
-    let columns = terminal_size::terminal_size_of(&stdout).map_or(0, |(w, _)| w.0);
-    Some(if columns == 0 { 80 } else { columns.into() })
+    Some(crate::terminal::stream_size(&stdout).map_or(80, |(cols, _)| cols))
 }
 
 fn help(text: &str) -> String {
@@ -1526,6 +1528,9 @@ enum Arrival {
     Prices(Result<Catalog, ScanError>),
     /// A report destination's profiles, which it scans once their answers are sent.
     Profiles(usize, ssh::Profiles),
+    /// A destination with no way to fetch this build asks whether to install `crabx` there;
+    /// the answer goes back on the sender, whose drop cancels the destination.
+    Install(usize, mpsc::Sender<bool>),
     Host(usize, Result<Scanned, ScanError>),
 }
 
@@ -2012,13 +2017,49 @@ struct Asking<'a> {
     profiles: Vec<Option<ssh::Profiles>>,
     /// Everything else, for the loop that renders.
     early: Vec<Arrival>,
+    /// The hosts by index, for naming one in a question.
+    hosts: Vec<Option<String>>,
+    /// How questions print, when this run asks any.
+    style: Option<Style>,
 }
 
 impl Asking<'_> {
-    /// Keep `arrival`, failing on a host's or the prices' error.
-    fn keep(&mut self, arrival: Arrival) -> Result<(), ScanError> {
+    /// Keep `arrival`, failing on a host's or the prices' error, or answer a destination's
+    /// question, first stopping the `waiting` progress line that would draw over it.
+    fn keep(&mut self, arrival: Arrival, waiting: &mut Option<Meter>) -> Result<(), ScanError> {
         match arrival {
             Arrival::Profiles(at, profiles) => self.profiles[at] = Some(profiles),
+            Arrival::Install(at, answer) => {
+                let Some(style) = &self.style else {
+                    // Only a run with questions lets a destination ask one.
+                    return Ok(());
+                };
+                // Input that ended skips every later question, as it does the billing ones.
+                if self.questions.is_ended() {
+                    let _ = answer.send(false);
+                    return Ok(());
+                }
+                // Dropping the meter clears its line.
+                let resume = waiting.take().map(|meter| meter.shared.clone());
+                self.questions.asked();
+                let host = self.hosts[at].as_deref().unwrap_or("this host");
+                let yes = confirm_install(
+                    host,
+                    style,
+                    &mut io::stdin().lock(),
+                    &mut io::stdout().lock(),
+                )
+                .map_err(|_| terminal_failed())?;
+                if yes.is_none() {
+                    self.questions.end();
+                }
+                let _ = answer.send(yes == Some(true));
+                *waiting = resume.map(|shared| {
+                    let meter = Meter::start(shared);
+                    meter.phase("Connecting to SSH hosts");
+                    meter
+                });
+            }
             Arrival::Host(_, Err(error)) | Arrival::Prices(Err(error)) => return Err(error),
             arrival => self.early.push(arrival),
         }
@@ -2035,7 +2076,7 @@ impl Asking<'_> {
         let mut answers = IndexMap::default();
         for root in roots {
             while let Ok(arrival) = self.results.try_recv() {
-                self.keep(arrival)?;
+                self.keep(arrival, &mut None)?;
             }
             let answer = self
                 .questions
@@ -2053,8 +2094,13 @@ impl Asking<'_> {
         Ok(answers)
     }
 
-    /// Destination `index`'s profiles, waiting for them to arrive.
-    fn wait(&mut self, index: usize) -> Result<ssh::Profiles, ScanError> {
+    /// Destination `index`'s profiles, waiting for them to arrive under the progress line
+    /// `waiting`, which stops while a question is asked.
+    fn wait(
+        &mut self,
+        index: usize,
+        waiting: &mut Option<Meter>,
+    ) -> Result<ssh::Profiles, ScanError> {
         loop {
             if let Some(profiles) = self.profiles[index].take() {
                 return Ok(profiles);
@@ -2063,7 +2109,40 @@ impl Asking<'_> {
                 .results
                 .recv()
                 .map_err(|_| ScanError::new("cancelled; no report produced"))?;
-            self.keep(arrival)?;
+            self.keep(arrival, waiting)?;
+        }
+    }
+}
+
+/// Ask whether to install `crabx` on `host`, which has no way to fetch this build, and read the
+/// answer, none at the end of input, as with the billing questions, which is no.
+fn confirm_install(
+    host: &str,
+    style: &Style,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<Option<bool>> {
+    let host = crate::safe::terminal_text(host);
+    let note = format!(
+        "{host} has no token-max that runs there, and neither crabx nor npx to fetch one. \
+         `{}` installs crabx into that user's install directory (~/.local/bin, or $CRABX_INSTALL_DIR), and crabx then fetches an attested token-max {} release.",
+        ssh::CRABX_INSTALL,
+        crate::build_info::VERSION
+    );
+    let prompt = style.ask(&format!("Install crabx on {host}?"), "[y]es, [n]o");
+    write!(output, "{}", style.line(&note))?;
+    loop {
+        write!(output, "{prompt}")?;
+        output.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            writeln!(output)?;
+            return Ok(None);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
+            _ => {}
         }
     }
 }
@@ -2148,16 +2227,24 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         payments.push(pay);
         hosts.push(Some(destination.clone()));
         let shown = shown.clone();
+        let may_ask = ask.is_some();
         thread::spawn(move || {
             let audit = || {
-                let connected = ssh::connect(&destination, since, scope)?;
+                let cancelled = || ScanError::new("cancelled; no report produced");
+                let consent = || {
+                    let (answer, reply) = mpsc::channel();
+                    sender
+                        .send(Arrival::Install(index, answer))
+                        .map_err(|_| cancelled())?;
+                    reply.recv().map_err(|_| cancelled())
+                };
+                let consent: Option<ssh::Consent> = may_ask.then_some(&consent);
+                let connected = ssh::connect(&destination, since, scope, consent)?;
                 let paid = match connected.profiles() {
                     Some(profiles) => {
                         let _ = sender.send(Arrival::Profiles(index, profiles.clone()));
                         // Dropped unanswered when this host fails first.
-                        payment
-                            .recv()
-                            .map_err(|_| ScanError::new("cancelled; no report produced"))?
+                        payment.recv().map_err(|_| cancelled())?
                     }
                     None => Paid::default(),
                 };
@@ -2183,6 +2270,8 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         results: &results,
         profiles: hosts.iter().map(|_| None).collect(),
         early: vec![],
+        hosts: hosts.clone(),
+        style: ask.as_ref().map(|ask| ask.style.clone()),
     };
     if let Some(ask) = &ask {
         enter(Phase::Asking);
@@ -2217,7 +2306,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let asked = (|| {
             for (index, pay) in (1..).zip(&payments) {
                 // Shown while a destination still connects, or this host still reads.
-                let waiting = (asking.profiles[index].is_none())
+                let mut waiting = (asking.profiles[index].is_none())
                     .then_some(shown.clone())
                     .flatten()
                     .map(|shown| {
@@ -2225,7 +2314,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                         meter.phase("Connecting to SSH hosts");
                         meter
                     });
-                let profiles = asking.wait(index)?;
+                let profiles = asking.wait(index, &mut waiting)?;
                 drop(waiting);
                 let style = Style {
                     home: profiles.home,
@@ -2272,8 +2361,9 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let mut scanned: Vec<_> = inline.into_iter().collect();
         for arrival in early.into_iter().chain(results) {
             match arrival {
-                // Asked about already, or nobody is asked.
-                Arrival::Profiles(..) => {}
+                // Asked about already, or nobody is asked, and a destination that asks to
+                // install crabx has been asked before its profiles arrive.
+                Arrival::Profiles(..) | Arrival::Install(..) => {}
                 Arrival::Host(index, result) => scanned.push((index, result?)),
                 Arrival::Prices(loaded) => {
                     let loaded = loaded?;
@@ -2802,8 +2892,11 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
         }
         Ok(())
     })();
-    // A destination that wrote is told the audit is over, and must end it cleanly; the
-    // rest are dropped, which stops them.
+    walked.and(end_walk(hosts))
+}
+
+/// End every remote audit that wrote. Dropping the others stops them.
+fn end_walk(hosts: Vec<WalkHost>) -> Result<(), ScanError> {
     let mut ended = Ok(());
     for host in hosts {
         if let (Side::There { remote, .. }, true) = (host.side, host.wrote)
@@ -2813,7 +2906,7 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             ended = Err(error);
         }
     }
-    walked.and(ended)
+    ended
 }
 
 /// How many pieces of advice `vibes` has once `doctor`'s walk ends, none when the walk should
@@ -2869,62 +2962,9 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
     }
 
     impl WalkBridge<'_> {
-        fn preview_measured_events(
+        fn preview_events(
             &mut self,
-            events: &[Vec<crate::doctor::Event>],
-        ) -> Result<DiffPreview, ScanError> {
-            let mut text = String::new();
-            let mut plans = vec![];
-            let mut has_work = vec![];
-            let mut file_count = 0usize;
-            let mut change_count = 0usize;
-            for (host, host_events) in self.hosts.iter_mut().zip(events) {
-                let any_yes = host_events
-                    .iter()
-                    .any(|e| !matches!(e, crate::doctor::Event::Choose { yes: false, .. }));
-                if !any_yes {
-                    plans.push(None);
-                    has_work.push(false);
-                    continue;
-                }
-                let shown = match &mut host.side {
-                    Side::Here { owner, .. } => {
-                        let plan = owner.plan(host_events)?;
-                        let shown = preview(&plan, &host.style);
-                        file_count += plan.file_count();
-                        change_count += plan.change_count();
-                        plans.push(Some(plan));
-                        shown
-                    }
-                    Side::There { remote, .. } => {
-                        let reviewed = remote.review(host_events)?;
-                        let safe = crate::safe::remote_text(&reviewed.preview, self.style.color);
-                        file_count += reviewed.files;
-                        change_count += reviewed.changes;
-                        plans.push(None);
-                        safe
-                    }
-                };
-                if !shown.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(shown.trim_start_matches('\n'));
-                }
-                has_work.push(true);
-            }
-            self.measured_plans = plans;
-            self.measured_work = has_work;
-            Ok(DiffPreview {
-                text,
-                file_count,
-                change_count,
-                backups: vec![],
-            })
-        }
-
-        fn preview_vibes_events(
-            &mut self,
+            tab: Tab,
             events: &[Vec<crate::doctor::Event>],
         ) -> Result<DiffPreview, ScanError> {
             let mut text = String::new();
@@ -2941,35 +2981,31 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     has_work.push(false);
                     continue;
                 }
-                let shown = if let Some(owner) = self.vibes_owners.get(idx).and_then(Option::as_ref)
-                {
-                    let plan = owner.plan(host_events)?;
-                    let shown = preview(&plan, &host.style);
-                    file_count += plan.file_count();
-                    change_count += plan.change_count();
-                    plans.push(Some(plan));
-                    shown
-                } else {
-                    match &mut host.side {
-                        Side::Here { owner, .. } => {
-                            let plan = owner.plan(host_events)?;
-                            let shown = preview(&plan, &host.style);
-                            file_count += plan.file_count();
-                            change_count += plan.change_count();
-                            plans.push(Some(plan));
-                            shown
-                        }
-                        Side::There { remote, .. } => {
-                            let reviewed = remote.review(host_events)?;
-                            let safe =
-                                crate::safe::remote_text(&reviewed.preview, self.style.color);
-                            file_count += reviewed.files;
-                            change_count += reviewed.changes;
-                            plans.push(None);
-                            safe
-                        }
+                let (shown, plan) = match &mut host.side {
+                    Side::Here { owner, .. } => {
+                        let owner = if tab == Tab::Vibes {
+                            self.vibes_owners
+                                .get(idx)
+                                .and_then(Option::as_ref)
+                                .unwrap_or(owner)
+                        } else {
+                            owner
+                        };
+                        let plan = owner.plan(host_events)?;
+                        let shown = preview(&plan, &host.style);
+                        file_count += plan.file_count();
+                        change_count += plan.change_count();
+                        (shown, Some(plan))
+                    }
+                    Side::There { remote, .. } => {
+                        let reviewed = remote.review(host_events)?;
+                        let safe = crate::safe::remote_text(&reviewed.preview, self.style.color);
+                        file_count += reviewed.files;
+                        change_count += reviewed.changes;
+                        (safe, None)
                     }
                 };
+                plans.push(plan);
                 if !shown.is_empty() {
                     if !text.is_empty() {
                         text.push('\n');
@@ -2978,13 +3014,20 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                 }
                 has_work.push(true);
             }
-            self.vibes_plans = plans;
-            self.vibes_work = has_work;
+            match tab {
+                Tab::Measured => {
+                    self.measured_plans = plans;
+                    self.measured_work = has_work;
+                }
+                Tab::Vibes => {
+                    self.vibes_plans = plans;
+                    self.vibes_work = has_work;
+                }
+            }
             Ok(DiffPreview {
                 text,
                 file_count,
                 change_count,
-                backups: vec![],
             })
         }
 
@@ -3055,7 +3098,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
             &mut self,
             events: &[Vec<crate::doctor::Event>],
         ) -> Result<DiffPreview, ScanError> {
-            self.preview_measured_events(events)
+            self.preview_events(Tab::Measured, events)
         }
 
         fn write_measured(&mut self) -> WriteResult {
@@ -3151,7 +3194,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
 
         fn preview_vibes(&mut self, rows: &[VibeRow]) -> Result<DiffPreview, ScanError> {
             let events = tui::vibes_events_from(rows, self.hosts.len());
-            self.preview_vibes_events(&events)
+            self.preview_events(Tab::Vibes, &events)
         }
 
         fn write_vibes(&mut self) -> WriteResult {
@@ -3239,15 +3282,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
     };
 
     let wrote = hosts.iter().any(|h| h.wrote);
-    let mut ended = Ok(());
-    for host in hosts {
-        if let (Side::There { remote, .. }, true) = (host.side, host.wrote)
-            && let Err(error) = remote.end()
-            && ended.is_ok()
-        {
-            ended = Err(error);
-        }
-    }
+    let ended = end_walk(hosts);
     match outcome {
         Ok(ExitKind::Done) => ended,
         Ok(ExitKind::Cancelled) => Err(cancelled(wrote)),
@@ -3543,6 +3578,47 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn plain_style() -> Style {
+        Style {
+            color: false,
+            unicode: false,
+            width: None,
+            home: None,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn installing_crabx_takes_a_yes_and_nothing_else_but_a_no() {
+        let answer = |input: &str| {
+            let mut output = vec![];
+            let yes = confirm_install("devbox", &plain_style(), &mut input.as_bytes(), &mut output)
+                .unwrap();
+            (yes, String::from_utf8(output).unwrap())
+        };
+        let (yes, shown) = answer("y\n");
+        assert_eq!(yes, Some(true));
+        // It names the host and the exact command, which says whose directory it installs into.
+        assert!(
+            shown.contains("devbox has no token-max that runs there"),
+            "{shown}"
+        );
+        assert!(shown.contains(ssh::CRABX_INSTALL), "{shown}");
+        assert!(
+            shown.ends_with("Install crabx on devbox? [y]es, [n]o: "),
+            "{shown}"
+        );
+        assert_eq!(answer("YES\n").0, Some(true));
+        assert_eq!(answer("n\n").0, Some(false));
+        // An unclear answer asks again, and the end of input is no answer, which skips every
+        // later question.
+        let (yes, shown) = answer("maybe\ny\n");
+        assert_eq!(yes, Some(true));
+        assert_eq!(shown.matches("Install crabx on devbox?").count(), 2);
+        assert_eq!(answer("").0, None);
+        assert_eq!(answer("maybe\n").0, None);
+    }
+
     #[test]
     fn a_failed_host_stops_the_questions_before_the_next_one() {
         let (sender, results) = mpsc::channel();
@@ -3559,14 +3635,10 @@ mod tests {
             results: &results,
             profiles: vec![None, None, None],
             early: vec![],
+            hosts: vec![None, Some("devbox".into()), Some("laptop".into())],
+            style: None,
         };
-        let style = Style {
-            color: false,
-            unicode: false,
-            width: None,
-            home: None,
-            host: None,
-        };
+        let style = plain_style();
         // Failing before it prompts, so this test never reads its own stdin.
         let error = asking
             .ask(&["/home/me/.claude".into()], &style)

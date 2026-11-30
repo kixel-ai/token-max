@@ -1525,7 +1525,7 @@ pub(crate) const PARTIAL_SHARE: &str = "Each percent is of a spend to which a pr
 pub(crate) fn opening_note(credit: &str, partial: bool) -> String {
     let mut notes = vec![];
     // A ~ before a percent marks its base, not an extrapolated figure.
-    if credit.contains("~$") {
+    if sampled(credit) {
         notes.push(TILDE);
     }
     if partial && credit.contains('%') {
@@ -3877,13 +3877,20 @@ pub(crate) fn monthly(usd: f64, since: Option<Millis>, until: Option<Millis>) ->
 /// A share of this host's spend as a whole percent, or under 1% when it rounds to none;
 /// none past 100%, which only a lower-bound base, an estimate, or overlapping savings give.
 /// A share of a spend left incomplete by a profile that priced none of its requests reads
-/// "at most" when it is a bound, and `~` otherwise.
+/// "at most" when it is a bound, rounded up so the true share never passes it, and `~`
+/// otherwise.
 pub(crate) fn share_text(share: Portion) -> Option<String> {
     let percent = share.of * 100.0;
+    let whole = match share.reads {
+        // The tolerance keeps float noise, such as 0.3 * 100 = 30.000000000000004, from
+        // adding a point.
+        Reads::AtMost => (percent - 1e-9).ceil(),
+        Reads::Whole | Reads::Rough => js_round(percent),
+    };
     let bare = if percent > 0.0 && percent < 0.5 {
         "<1%".to_string()
     } else if share.of <= 1.0 {
-        format!("{}%", js_number(js_round(percent)))
+        format!("{}%", js_number(whole))
     } else {
         return None;
     };
@@ -14907,6 +14914,10 @@ pub(crate) mod tests {
         // Under 1% is a bound already; a rough share is no bound at all.
         assert_eq!(share(0.004, Reads::AtMost).as_deref(), Some("<1%"));
         assert_eq!(share(0.3, Reads::AtMost).as_deref(), Some("at most 30%"));
+        // A bound rounds up: 3.4% of a floor may be 3.37% of the true spend.
+        assert_eq!(share(0.034, Reads::AtMost).as_deref(), Some("at most 4%"));
+        assert_eq!(share(0.006, Reads::AtMost).as_deref(), Some("at most 1%"));
+        assert_eq!(share(0.034, Reads::Rough).as_deref(), Some("~3%"));
         assert_eq!(share(0.004, Reads::Rough).as_deref(), Some("~<1%"));
         assert_eq!(share(0.3, Reads::Rough).as_deref(), Some("~30%"));
         assert_eq!(share(1.49, Reads::AtMost), None);
@@ -14955,6 +14966,10 @@ pub(crate) mod tests {
         assert_eq!(opening_note(exact, true), partial);
         // No percent to qualify.
         assert_eq!(opening_note(sampled, true), TILDE);
+        assert_eq!(
+            opening_note(&sampled.replace("~$40", "~<$0.01"), false),
+            TILDE
+        );
         // A ~ before a percent marks its base, not an extrapolated figure.
         assert_eq!(opening_note(&exact.replace("9%", "~9%"), true), partial);
         assert_eq!(

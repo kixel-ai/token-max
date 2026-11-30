@@ -1279,10 +1279,14 @@ pub struct Feature {
     /// `glob` or `manual` rule file, whose loads no transcript records.
     pub uses: u64,
     pub last_used: Option<Millis>,
-    /// A rule file's trigger; none for a server or skill.
+    /// A rule file's trigger; `manual` for a skill only the user's `/name` loads, as
+    /// `disable-model-invocation: true` makes one; none for a server or another skill.
     pub trigger: Option<Trigger>,
     /// A server's tools that Antigravity sends in every prompt rather than loading on use.
     pub eager: Vec<String>,
+    /// A skill known only from transcripts' reads of its `SKILL.md`, as in a workspace that
+    /// no longer exists, so whether Antigravity listed it for the model is unverified.
+    pub read_only: bool,
 }
 
 /// Where an Antigravity root's features are read from, and for whom.
@@ -1467,8 +1471,13 @@ impl Kind {
 /// One customization found, by the file or directory that is it.
 #[derive(Debug, PartialEq)]
 enum Item {
-    /// A skill, by its directory's name, and its `SKILL.md`.
-    Skill { name: String, file: String },
+    /// A skill, by the name Antigravity gives it, its `SKILL.md`, and whether the model is
+    /// offered it rather than only the user's `/name`.
+    Skill {
+        name: String,
+        file: String,
+        listed: bool,
+    },
     /// A rule file Antigravity loads, and when.
     Rule { file: String, trigger: Trigger },
     /// A custom agent, by its frontmatter's name, and its file.
@@ -1514,10 +1523,15 @@ fn item(kind: Kind, path: &str, place: &Place<'_>) -> Result<Option<Item>, ScanE
     Ok(match kind {
         Kind::Skill => {
             let file = join(&[path, "SKILL.md"]);
-            is_file(&file)?.then(|| Item::Skill {
-                name: base(path).into(),
-                file,
-            })
+            // A workspace's skill outside its bound is not read.
+            match is_file(&file)? && place.allows(&file) {
+                true => Some(Item::Skill {
+                    name: skill_name(&file)?.unwrap_or_else(|| base(path).into()),
+                    listed: offered(&file)?,
+                    file,
+                }),
+                false => None,
+            }
         }
         Kind::Rule if path.ends_with(".md") && is_file(path)? => {
             let trigger = match RULES.contains(&base(path)) {
@@ -1723,6 +1737,10 @@ struct Server {
 struct Skill {
     files: IndexSet<String>,
     sources: IndexSet<String>,
+    /// Whether any of its files is offered to the model, not only to the user's `/name`.
+    listed: bool,
+    /// Known only from transcripts' reads of its `SKILL.md`, not found where Antigravity looks.
+    read_only: bool,
 }
 
 /// A rule file found, by when it loads and what adds it.
@@ -1794,12 +1812,13 @@ impl Finder<'_> {
         scope: &mut Vec<String>,
     ) -> Result<(), ScanError> {
         match item {
-            Item::Skill { name, file } => {
+            Item::Skill { name, file, listed } => {
                 let skill = self.found.skills.entry(name).or_default();
                 skill
                     .sources
                     .insert(source.map_or_else(|| file.clone(), String::from));
                 skill.files.insert(file);
+                skill.listed |= listed;
             }
             Item::Rule { file, trigger } => {
                 let real = crate::discovery::realpath(&file).unwrap_or_else(|_| file.clone());
@@ -2083,13 +2102,37 @@ fn eager(server: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
+/// The name a skill's frontmatter gives it, which Antigravity lists it by; none when the
+/// frontmatter names none, so the skill takes its directory's name.
+fn skill_name(file: &str) -> Result<Option<String>, ScanError> {
+    Ok(frontmatter(file, "name")?.and_then(|n| label(&Value::from(n))))
+}
+
+/// Whether Antigravity offers the model the skill whose `SKILL.md` is `file`: unless its
+/// frontmatter's `disable-model-invocation` leaves only the user's `/name` to load it.
+fn offered(file: &str) -> Result<bool, ScanError> {
+    Ok(frontmatter(file, "disable-model-invocation")?
+        .is_none_or(|v| !v.eq_ignore_ascii_case("true")))
+}
+
 /// The skill a `SKILL.md` in a project's `.agents/skills`, or another customization root's,
-/// is, by its directory's name.
-fn project_skill(path: &str) -> Option<&str> {
+/// is, and whether the model is offered it: by its frontmatter, or by its directory's name
+/// and as offered, since the model read it, when the file can't be read, as in a workspace
+/// that no longer exists.
+fn project_skill(path: &str) -> Option<(String, bool)> {
     let mut parts = path.rsplit(['/', '\\']);
     let (file, name, skills, agents) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    (file == "SKILL.md" && skills == "skills" && DOT_DIRS.contains(&agents) && !name.is_empty())
-        .then_some(name)
+    if file != "SKILL.md" || skills != "skills" || !DOT_DIRS.contains(&agents) || name.is_empty() {
+        return None;
+    }
+    // A transcript names the path, so one that can't be read is a gone file, not an error.
+    Some((
+        skill_name(path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| name.into()),
+        offered(path).unwrap_or(true),
+    ))
 }
 
 /// The server of `servers` whose tool `tool` is: Antigravity names one `mcp_<server>_<tool>`.
@@ -2285,7 +2328,7 @@ pub(crate) fn features(
         }
     }
     // A project skill read from a workspace that no longer exists is still its skill.
-    let mut read: Vec<(String, String)> = vec![];
+    let mut read: Vec<(String, String, bool)> = vec![];
     // A server turned off still owns its tools' names, so another server's that share its
     // prefix aren't credited with them. A name one config enables and another disables is
     // one candidate.
@@ -2314,15 +2357,23 @@ pub(crate) fn features(
         match known {
             Some((kind, name)) => credit(kind, &name, call.time),
             None => {
-                if let Some(name) = project_skill(path) {
-                    read.push((name.into(), path.into()));
-                    credit(ContextKind::Skill, name, call.time);
+                if let Some((name, offered)) = project_skill(path) {
+                    credit(ContextKind::Skill, &name, call.time);
+                    read.push((name, path.into(), offered));
                 }
             }
         }
     }
-    for (name, path) in read {
+    // A skill found where Antigravity looks keeps what its files say; one known only by
+    // reads is offered when any read file offers it, whatever their order.
+    let inventoried: HashSet<String> = found.skills.keys().cloned().collect();
+    for (name, path, offered) in read {
+        let only_read = !inventoried.contains(&name);
         let skill = found.skills.entry(name).or_default();
+        if only_read {
+            skill.listed |= offered;
+            skill.read_only = true;
+        }
         skill.sources.insert(path.clone());
         skill.files.insert(path);
     }
@@ -2368,6 +2419,7 @@ pub(crate) fn features(
             last_used: (uses > 0).then_some(last),
             trigger: None,
             eager: vec![],
+            read_only: false,
         }
     };
     let mut features: Vec<Feature> = vec![];
@@ -2378,7 +2430,10 @@ pub(crate) fn features(
         });
     }
     for (name, skill) in found.skills {
-        features.push(feature(ContextKind::Skill, name, skill.sources));
+        let mut line = feature(ContextKind::Skill, name, skill.sources);
+        line.trigger = (!skill.listed).then_some(Trigger::Manual);
+        line.read_only = skill.read_only;
+        features.push(line);
     }
     for (file, rule) in found.rules {
         let mut line = feature(ContextKind::Instructions, file, rule.sources);
@@ -2982,13 +3037,35 @@ mod tests {
         write(&[&root, "mcp", "a_b", "y.json"], "{}");
         write(&[&home, "config", "skills", "notes", "SKILL.md"], "x");
         write(&[&root, "builtin", "skills", "guide", "SKILL.md"], "x");
+        // Named by its frontmatter, and offered only to the user's `/swarm`.
+        write(
+            &[&root, "builtin", "skills", "native_swarm", "SKILL.md"],
+            "---\nname: swarm\ndisable-model-invocation: true\n---\nSYNTHETIC_PRIVATE\n",
+        );
         write(&[&home, "GEMINI.md"], "x");
         let repo = join(&[&w.home.to_string_lossy(), "repo"]);
         std::fs::create_dir_all(join(&[&repo, ".git"])).unwrap();
         write(&[&repo, "AGENTS.md"], "x");
         let sub = join(&[&repo, "sub"]);
         write(&[&sub, "GEMINI.md"], "x");
-        write(&[&sub, ".agents", "skills", "lint", "SKILL.md"], "x");
+        write(
+            &[&sub, ".agents", "skills", "lint", "SKILL.md"],
+            "---\nname: linter\n---\n",
+        );
+        // A project skill read outside any conversation's workspace takes its frontmatter's name.
+        let other = join(&[&w.home.to_string_lossy(), "other"]);
+        let formatter = join(&[&other, ".agents", "skills", "fmt", "SKILL.md"]);
+        write(&[&formatter], "---\nname: formatter\n---\n");
+        let solo = join(&[&other, ".agents", "skills", "solo", "SKILL.md"]);
+        write(&[&solo], "---\ndisable-model-invocation: true\n---\n");
+        // Two copies of `dup`, read user-only first: the other still offers it.
+        let dup_solo = join(&[&other, ".agents", "skills", "dup-a", "SKILL.md"]);
+        write(
+            &[&dup_solo],
+            "---\nname: dup\ndisable-model-invocation: true\n---\n",
+        );
+        let dup = join(&[&other, ".agents", "skills", "dup-b", "SKILL.md"]);
+        write(&[&dup], "---\nname: dup\n---\n");
         let uri = match cfg!(windows) {
             true => format!("file:///{}", sub.replace('\\', "/")),
             false => format!("file://{sub}"),
@@ -3020,6 +3097,10 @@ mod tests {
                     {"name": "read_file", "args": path(&guide)},
                     // A project skill whose workspace is gone is still its skill.
                     {"name": "read_file", "args": path("/gone/.agents/skills/deploy/SKILL.md")},
+                    {"name": "read_file", "args": path(&formatter)},
+                    {"name": "read_file", "args": path(&solo)},
+                    {"name": "read_file", "args": path(&dup_solo)},
+                    {"name": "read_file", "args": path(&dup)},
                     {"name": "read_file", "args": path("/gone/notes.md")},
                     {"name": "SYNTHETIC PRIVATE", "args": {}},
                 ]),
@@ -3083,16 +3164,54 @@ mod tests {
         assert_eq!(get(ContextKind::Skill, "guide").0, 1);
         assert_eq!(get(ContextKind::Skill, "notes").0, 0);
         assert_eq!(
-            get(ContextKind::Skill, "lint"),
+            get(ContextKind::Skill, "linter"),
             (
                 0,
                 vec![join(&[&sub, ".agents", "skills", "lint", "SKILL.md"])]
+            )
+        );
+        assert_eq!(get(ContextKind::Skill, "formatter").0, 1);
+        assert_eq!(
+            get(ContextKind::Skill, "swarm"),
+            (
+                0,
+                vec![join(&[
+                    &root,
+                    "builtin",
+                    "skills",
+                    "native_swarm",
+                    "SKILL.md"
+                ])]
             )
         );
         assert_eq!(
             get(ContextKind::Skill, "deploy"),
             (1, vec!["/gone/.agents/skills/deploy/SKILL.md".to_string()])
         );
+        // Only `disable-model-invocation: true` keeps a skill off the model's list.
+        let at = Inventory {
+            root: &root,
+            homes: std::slice::from_ref(&home),
+            user_home: &user_home,
+            profiles: &ids,
+            since: None,
+            defaults: false,
+        };
+        let triggers: HashMap<String, (Option<Trigger>, bool)> = features(&at, &history)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|f| f.kind == ContextKind::Skill)
+            .map(|f| (f.name, (f.trigger, f.read_only)))
+            .collect();
+        assert_eq!(triggers["swarm"], (Some(Trigger::Manual), false));
+        assert_eq!(triggers["guide"], (None, false));
+        assert_eq!(triggers["formatter"], (None, true));
+        // A read doesn't make a user-only skill one the model is offered.
+        assert_eq!(triggers["solo"], (Some(Trigger::Manual), true));
+        assert_eq!(triggers["dup"], (None, true));
+        assert_eq!(triggers["deploy"], (None, true));
+        assert_eq!(triggers["linter"], (None, false));
         // A rule file applies to every conversation under its directory.
         assert_eq!(
             get(ContextKind::Instructions, &join(&[&home, "GEMINI.md"])).0,
@@ -3109,7 +3228,14 @@ mod tests {
         );
         // `config.json` turns `kit` off, and `shipped-off` ships off.
         let names: Vec<&str> = all.keys().map(|(_, n)| n.as_str()).collect();
-        for absent in ["kit-server", "kit-skill", "hidden"] {
+        for absent in [
+            "kit-server",
+            "kit-skill",
+            "hidden",
+            "lint",
+            "native_swarm",
+            "fmt",
+        ] {
             assert!(!names.contains(&absent), "{absent}");
         }
         // `--defaults` reads no `config.json`, so `kit` is on as its manifest ships it.

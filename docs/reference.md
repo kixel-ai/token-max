@@ -573,8 +573,8 @@ loads. A plugin is enabled unless `plugins.<dir>.enabled` in
 it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is the
 parent of each path the directory was selected by, before any symlink to it is
 resolved, and a skill or rule file read through either spelling of its path
-counts. Only names, paths, manifest entries and frontmatter `trigger` and
-`name` values are read, never a rule's, skill's or agent's body. The
+counts. Only names, paths, manifest entries and frontmatter `trigger`, `name` and
+`disable-model-invocation` values are read, never a rule's, skill's or agent's body. The
 `sessions` export reads none of these files. Its cache lifetime is not
 replayed, so its spend counts in the report's totals but gets no cache TTL,
 keepalive or effort line. Its compaction threshold gets a

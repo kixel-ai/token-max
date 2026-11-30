@@ -1364,8 +1364,23 @@ neither. A server turned off still competes for its tools' names, so its calls
 aren't credited to another, though they credit nothing; one setting turning a
 server off while another turns it on leaves it on. A read of a `SKILL.md` credits the skill found at that path, or, for
 any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
-no longer exists, the skill its directory names. Skills are named by their directory, so one skill in many
-workspaces is one line.
+no longer exists, the skill it is. A skill is named as `agy`'s `/skills` names
+it: by its `SKILL.md` frontmatter's `name`, else by its directory, which is also
+the name of a read whose file is gone. A skill known only from such reads,
+not found where Antigravity looks, says whether Antigravity listed it for the
+model is unverified, since a recorded call proves neither. So one skill in many workspaces is one
+line, and the built-in `native_swarm` is `swarm`. A skill with
+`disable-model-invocation: true` stays off the model's list and loads only when
+the user types its `/name`, so its line says so; whether such a load leaves a
+`read_file` call is unconfirmed. `disable-slash-command: true` hides a skill
+from `/skills` and `/name` only, so the model is still offered it and it keeps
+an ordinary line. `agy` 1.5.20 mounts some built-in skills, such as
+`generative_ui`, only under server-side experiments that leave no trace on
+disk (its prompt templates test `BuiltinSkillMounted`), and its `/skills`
+omitted `generative_ui`, `mcp-app-development`, `permissioned-github` and
+`plugin` on a maintainer host, so a built-in skill's line may name one the
+model is not offered. `/context` lists no skills before a conversation's first
+generation.
 
 A rule file's uses follow its frontmatter `trigger`, which `agy plugin
 validate` (1.5.17) accepts as `always_on`, `model_decision`, `glob` or

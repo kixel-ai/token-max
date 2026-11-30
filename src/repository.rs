@@ -99,9 +99,18 @@ impl RemoteKeys {
 
     fn contains(&self, address: &Address, root: Option<&str>) -> bool {
         match &address.key {
-            Key::Plain(key) => self.plain.contains(key),
+            // Recorded evidence lacks the checkout's `vcs`. The original spelling can be
+            // a marked helper argument, unless sanitizing it changed its address shape.
+            Key::Plain(key) => {
+                self.plain.contains(key)
+                    || (self.local.contains(&address.printed)
+                        && canonical(&address.printed).is_some())
+            }
             Key::Relative => {
-                root.is_some_and(|root| self.local.contains(&join(&[root, &address.printed])))
+                !self.local.is_empty()
+                    && root.is_some_and(|root| {
+                        self.local.contains(&relative_key(root, &address.printed))
+                    })
             }
             Key::Opaque => self.local.contains(&address.printed),
         }
@@ -130,7 +139,7 @@ pub enum Filter {
 impl Filter {
     /// The filter for the checkout containing `dir`; None when it is in no checkout.
     pub fn of(dir: &str) -> Result<Option<Filter>, ScanError> {
-        Ok(locate(dir)?.map(|found| {
+        Ok(locate(dir, true)?.map(|found| {
             if found.keys.is_empty() {
                 Filter::Common(found.common)
             } else {
@@ -158,7 +167,8 @@ impl<'a> Scope<'a> {
     /// Resolve a session directory's checkout once per host.
     pub(crate) fn checkout(&mut self, cwd: &str) -> Result<Option<&Checkout>, ScanError> {
         if !self.checkouts.contains_key(cwd) {
-            self.checkouts.insert(cwd.to_string(), locate(cwd)?);
+            let local = matches!(self.filter, Filter::Remotes(keys) if !keys.local.is_empty());
+            self.checkouts.insert(cwd.to_string(), locate(cwd, local)?);
         }
         Ok(self.checkouts[cwd].as_ref())
     }
@@ -213,7 +223,7 @@ pub struct Checkout {
 ///
 /// None when `cwd` no longer exists or cannot be read, is in no checkout, or has an
 /// unreadable config. Fails only on Git metadata Git itself would reject.
-pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
+fn locate(cwd: &str, local: bool) -> Result<Option<Checkout>, ScanError> {
     // The repository is evidence beside the session's cost, so a directory this host cannot
     // read, such as another user's or a dropped network mount, leaves it unknown rather than
     // failing the export. Git finds the checkout from the resolved path, past any symlink.
@@ -253,12 +263,15 @@ pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
         .iter()
         .filter_map(|remote| Address::from_config(&remote.url, remote.helper))
     {
-        let (keys, key) = match key {
-            Key::Plain(key) => (&mut keys.plain, key),
-            Key::Relative => (&mut keys.local, join(&[root, &printed])),
-            Key::Opaque => (&mut keys.local, printed.clone()),
+        let entry = match key {
+            Key::Plain(key) => Some((&mut keys.plain, key)),
+            Key::Relative if local => Some((&mut keys.local, relative_key(root, &printed))),
+            Key::Opaque if local => Some((&mut keys.local, printed.clone())),
+            _ => None,
         };
-        if !keys.contains(&key) {
+        if let Some((keys, key)) = entry
+            && !keys.contains(&key)
+        {
             keys.push(key);
         }
         if !urls.contains(&printed) {
@@ -274,19 +287,29 @@ pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
     }))
 }
 
-/// Identify checkout-relative paths without interpreting helper command arguments as paths.
+/// Recognize relative filenames, including names with spaces. A colon before the first
+/// separator instead denotes a transport or Windows drive prefix.
 fn relative_path(address: &str) -> bool {
     match Path::new(address).components().next() {
         Some(Component::CurDir | Component::ParentDir) => true,
-        Some(Component::Normal(_)) => {
-            !address.contains(char::is_whitespace)
-                && !address
-                    .split(['/', std::path::MAIN_SEPARATOR])
-                    .next()
-                    .is_some_and(|first| first.contains(':'))
-        }
+        Some(Component::Normal(first)) => !first.to_string_lossy().contains(':'),
         _ => false,
     }
+}
+
+/// Resolve against the checkout before collapsing any `..`, which can follow a symlink.
+fn relative_key(root: &str, address: &str) -> String {
+    let path = Path::new(root).join(address);
+    if let Ok(resolved) = realpath(path.to_str().expect("joined UTF-8 paths")) {
+        return resolved;
+    }
+    // A space-delimited argument string with no path component can be an opaque helper
+    // value even when the config that selects its helper is unavailable.
+    if !address.contains(['/', std::path::MAIN_SEPARATOR]) && address.contains(char::is_whitespace)
+    {
+        return address.into();
+    }
+    join(&[root, address])
 }
 
 /// Reduce a plain network address to a shared repository key. Classify the whole original
@@ -708,6 +731,76 @@ mod tests {
         assert!(scope.covers(Some(&no_remote), Some(&recorded)).unwrap());
     }
 
+    #[test]
+    fn relative_remote_paths_with_spaces_are_checkout_relative() {
+        let w = crate::test_support::Workspace::new();
+        let checkout = |name: &str| {
+            let root = w.home.join(name);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            fs::create_dir_all(root.join("mirror copies/project.git")).unwrap();
+            fs::write(
+                root.join(".git/config"),
+                "[remote \"origin\"]\nurl = mirror copies/project.git\n",
+            )
+            .unwrap();
+            realpath(root.to_str().unwrap()).unwrap()
+        };
+        let first = checkout("first");
+        let other = checkout("other");
+        let filter = Filter::of(&first).unwrap().unwrap();
+        let mut scope = Scope::new(&filter);
+        assert!(!scope.covers(Some(&other), None).unwrap());
+        assert!(
+            !scope
+                .covers(None, Address::parse("mirror copies/project.git").as_ref())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn recorded_helper_spelling_matches_the_coordinator_filter() {
+        let w = crate::test_support::Workspace::new();
+        fs::create_dir_all(w.home.join(".git")).unwrap();
+        fs::write(
+            w.home.join(".git/config"),
+            "[remote \"origin\"]\nurl = vault:team/project\nvcs = vault\n",
+        )
+        .unwrap();
+        let filter = Filter::of(w.home.to_str().unwrap()).unwrap().unwrap();
+        let recorded = Address::parse("vault:team/project").unwrap();
+        assert!(Scope::new(&filter).covers(None, Some(&recorded)).unwrap());
+        let wire: Filter = serde_json::from_value(serde_json::to_value(filter).unwrap()).unwrap();
+        assert!(!Scope::new(&wire).covers(None, Some(&recorded)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_remotes_follow_symlinks_before_parent_components() {
+        let w = crate::test_support::Workspace::new();
+        fs::create_dir_all(w.home.join("storage/project")).unwrap();
+        fs::create_dir_all(w.home.join("storage/mirror.git")).unwrap();
+        fs::create_dir_all(w.home.join("work/mirror.git")).unwrap();
+        std::os::unix::fs::symlink(w.home.join("storage/project"), w.home.join("work/current"))
+            .unwrap();
+        let checkout = |name: &str, remote: &str| {
+            let root = w.home.join(name);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            fs::write(
+                root.join(".git/config"),
+                format!("[remote \"origin\"]\nurl = {remote}\n"),
+            )
+            .unwrap();
+            realpath(root.to_str().unwrap()).unwrap()
+        };
+        let first = checkout("work/first", "../mirror.git");
+        let other = checkout("work/other", "../current/../mirror.git");
+        let same = checkout("storage/same", "../mirror.git");
+        let filter = Filter::of(&other).unwrap().unwrap();
+        let mut scope = Scope::new(&filter);
+        assert!(!scope.covers(Some(&first), None).unwrap());
+        assert!(scope.covers(Some(&same), None).unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_checkout_resolves_from_subdirectories_and_linked_worktrees() {
@@ -740,7 +833,7 @@ mod tests {
         std::os::unix::fs::symlink(main.join("src/deep"), &alias).unwrap();
         for cwd in [&main, &main.join("src/deep"), &work.join("sub"), &alias] {
             assert_eq!(
-                locate(&text(cwd)).unwrap().unwrap().urls,
+                locate(&text(cwd), false).unwrap().unwrap().urls,
                 expected,
                 "{cwd:?}"
             );
@@ -751,7 +844,7 @@ mod tests {
         let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
         std::fs::set_permissions(&locked, mode(0o000)).unwrap();
         let entered = std::fs::read_dir(&locked).is_ok();
-        let found = locate(&text(&locked.join("inside")));
+        let found = locate(&text(&locked.join("inside")), false);
         std::fs::set_permissions(&locked, mode(0o755)).unwrap();
         // Root reads it anyway.
         if !entered {
@@ -762,7 +855,7 @@ mod tests {
         for denied in [&work.join(".git"), &commondir] {
             std::fs::set_permissions(denied, mode(0o000)).unwrap();
             let readable = std::fs::read(denied).is_ok();
-            let found = locate(&text(&work.join("sub")));
+            let found = locate(&text(&work.join("sub")), false);
             std::fs::set_permissions(denied, mode(0o644)).unwrap();
             if !readable {
                 assert_eq!(found.unwrap(), None, "{denied:?}");
@@ -770,7 +863,7 @@ mod tests {
         }
         let file = main.join("src/file");
         std::fs::write(&file, "").unwrap();
-        assert_eq!(locate(&text(&file)).unwrap(), None);
+        assert_eq!(locate(&text(&file), false).unwrap(), None);
 
         // A submodule's own directory, a checkout without remotes, outside any checkout, gone.
         let module = w.home.join("super/.git/modules/sub");
@@ -779,19 +872,28 @@ mod tests {
         let sub = w.home.join("super/sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
-        assert_eq!(locate(&text(&sub)).unwrap().unwrap().urls, ["../sub"]);
+        assert_eq!(
+            locate(&text(&sub), false).unwrap().unwrap().urls,
+            ["../sub"]
+        );
         let bare = w.home.join("bare");
         std::fs::create_dir_all(bare.join(".git")).unwrap();
         std::fs::write(bare.join(".git/config"), "[core]\nbare = false\n").unwrap();
-        assert!(locate(&text(&bare)).unwrap().unwrap().urls.is_empty());
+        assert!(
+            locate(&text(&bare), false)
+                .unwrap()
+                .unwrap()
+                .urls
+                .is_empty()
+        );
         let outside = w.home.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        assert_eq!(locate(&text(&outside)).unwrap(), None);
-        assert_eq!(locate(&text(&main.join("gone"))).unwrap(), None);
-        assert_eq!(locate("relative").unwrap(), None);
+        assert_eq!(locate(&text(&outside), false).unwrap(), None);
+        assert_eq!(locate(&text(&main.join("gone")), false).unwrap(), None);
+        assert_eq!(locate("relative", false).unwrap(), None);
 
         std::fs::write(main.join(".git/config"), "[remote \"o\"\n").unwrap();
-        let error = locate(&text(&main)).unwrap_err();
+        let error = locate(&text(&main), false).unwrap_err();
         assert_eq!(error.message, "invalid git config");
         assert_eq!(error.location.unwrap().line, 1);
     }

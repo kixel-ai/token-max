@@ -2032,6 +2032,11 @@ impl Asking<'_> {
                     // Only a run with questions lets a destination ask one.
                     return Ok(());
                 };
+                // Input that ended skips every later question, as it does the billing ones.
+                if self.questions.is_ended() {
+                    let _ = answer.send(false);
+                    return Ok(());
+                }
                 // Dropping the meter clears its line.
                 let resume = waiting.take().map(|meter| meter.shared.clone());
                 self.questions.asked();
@@ -2043,7 +2048,10 @@ impl Asking<'_> {
                     &mut io::stdout().lock(),
                 )
                 .map_err(|_| terminal_failed())?;
-                let _ = answer.send(yes);
+                if yes.is_none() {
+                    self.questions.end();
+                }
+                let _ = answer.send(yes == Some(true));
                 *waiting = resume.map(|shared| {
                     let meter = Meter::start(shared);
                     meter.phase("Connecting to SSH hosts");
@@ -2105,13 +2113,13 @@ impl Asking<'_> {
 }
 
 /// Ask whether to install `crabx` on `host`, which has no way to fetch this build, and read the
-/// answer; end of input, as with the billing questions, is no.
+/// answer, none at the end of input, as with the billing questions, which is no.
 fn confirm_install(
     host: &str,
     style: &Style,
     input: &mut impl BufRead,
     output: &mut impl Write,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     let host = crate::safe::terminal_text(host);
     let note = format!(
         "{host} has no token-max that runs there, and neither crabx nor npx to fetch one. \
@@ -2127,11 +2135,11 @@ fn confirm_install(
         let mut line = String::new();
         if input.read_line(&mut line)? == 0 {
             writeln!(output)?;
-            return Ok(false);
+            return Ok(None);
         }
         match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
             _ => {}
         }
     }
@@ -3642,7 +3650,7 @@ mod tests {
             (yes, String::from_utf8(output).unwrap())
         };
         let (yes, shown) = answer("y\n");
-        assert!(yes);
+        assert_eq!(yes, Some(true));
         // It names the host and the exact command, which says whose directory it installs into.
         assert!(
             shown.contains("devbox has no token-max that runs there"),
@@ -3653,14 +3661,15 @@ mod tests {
             shown.ends_with("Install crabx on devbox? [y]es, [n]o: "),
             "{shown}"
         );
-        assert!(answer("YES\n").0);
-        assert!(!answer("n\n").0);
-        // An unclear answer asks again, and the end of input declines.
+        assert_eq!(answer("YES\n").0, Some(true));
+        assert_eq!(answer("n\n").0, Some(false));
+        // An unclear answer asks again, and the end of input is no answer, which skips every
+        // later question.
         let (yes, shown) = answer("maybe\ny\n");
-        assert!(yes);
+        assert_eq!(yes, Some(true));
         assert_eq!(shown.matches("Install crabx on devbox?").count(), 2);
-        assert!(!answer("").0);
-        assert!(!answer("maybe\n").0);
+        assert_eq!(answer("").0, None);
+        assert_eq!(answer("maybe\n").0, None);
     }
 
     #[test]

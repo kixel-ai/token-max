@@ -1866,12 +1866,9 @@ connection that then runs the audit:
   one cached there, token-max sends itself over SSH and the destination checks
   its SHA-256 and that it runs before caching it, so this needs no internet
   there. A copy that does not run, for example because the destination has an
-  older glibc, is not cached; the destination remembers that for that machine,
-  kernel and, on Linux, glibc version (a cache shared with another system, or
-  a glibc upgrade, sends it again) and later runs skip sending it, and the next
-  step applies. A Linux destination with no `getconf` on an absolute `PATH`
-  entry has no glibc version to name, so it remembers nothing and is sent the
-  copy on every run.
+  older glibc, stays cached and is not sent again; each run checks that it runs
+  there, so a cache shared with another system, or a glibc upgrade, uses it
+  where it runs, and otherwise the next step applies.
 - **Where no copy runs, or on another platform**, a binary there runs only when
   it is this build, which `token-max --ssh-build` tells by a fingerprint of the
   analyzer: every source file, the manifest and `Cargo.lock`, the same for a
@@ -1882,7 +1879,7 @@ connection that then runs the audit:
   that shell (taken as set, even relative), in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`
   (where crabx's installers and 0.0.1's put it), and in `$CARGO_HOME/bin`
   (default `~/.cargo/bin`), and runs the first that matches. A `token-max` that
-  is the same file as the `crabx` beside it is crabx's launcher, which runs the
+  is the same file as a `crabx` the search finds is crabx's launcher, which runs the
   release it saved without requiring an attestation, so it is not run; the
   `crabx` step below covers it. One that answers
   another fingerprint or none, such as a release before `--ssh-build`, is
@@ -1896,13 +1893,17 @@ connection that then runs the audit:
   2.28 or later and does not retry with a build that fails to start, so for an
   older or musl Linux destination, run a statically linked
   (musl) build of token-max here, which copies there and runs, or install this
-  build there with `cargo install`.
+  build there with `cargo install`. When a Linux copy did not run and the
+  destination reports no glibc, or one older than 2.28, through a `getconf` on
+  an absolute `PATH` entry, crabx is not offered and the run fails naming these
+  two.
 - **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
   ask whether to install crabx on that destination, naming the command,
   `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
   which installs only crabx into that user's `~/.local/bin` (or
   `$CRABX_INSTALL_DIR`), and carry on after a yes. After a no, at the end of
-  input, off a terminal, and for `sessions` and `audit`, the run fails and
+  input (which also skips every later question), off a terminal, and for
+  `sessions` and `audit`, the run fails and
   names the `curl` command, `cargo install crabx`, and the command that installs
   this build there: `cargo install --locked --git ... --rev <commit>`, pinned to
   the commit this build was made from. A build cannot know whether that commit

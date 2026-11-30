@@ -2994,6 +2994,16 @@ impl BillingQuestions {
         self.asked = true;
     }
 
+    /// Whether input ended, which skips every later question, on every host.
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Record that input ended at a question asked outside [`BillingQuestions::ask`].
+    pub fn end(&mut self) {
+        self.ended = true;
+    }
+
     /// End the questions, so the report follows as its own section.
     pub fn finish(self, output: &mut impl Write) -> io::Result<()> {
         if self.asked {

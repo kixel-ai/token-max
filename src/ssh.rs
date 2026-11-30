@@ -69,43 +69,39 @@ fn install() -> String {
 /// The scripts run on the destination through its login shell, which may not be POSIX: only
 /// `sh` reads them, and they hold no single quotes or backslashes. Each starts by naming the
 /// destination's platform as Rust's `std::env::consts` does, exiting 3 on any other, and its
-/// cache directory, which holds only binaries these scripts put there, and a stamp naming the
-/// machine, its kernel and, on Linux, its glibc, since systems can share a cache and an upgrade
-/// can make a rejected copy run. The glibc comes from a `getconf` on an absolute `PATH` entry,
-/// such as `/usr/bin`, and with none the stamp is empty, so nothing is remembered about a
-/// rejected copy there and each run sends it again. A relative
+/// cache directory, which holds only binaries these scripts put there. A relative
 /// `XDG_CACHE_HOME` is ignored, as the XDG specification says, since it would name a directory
 /// under whatever the login shell started in.
-const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; stamp=; if [ "$os" = macos ]; then stamp=$(uname -n)-$(uname -r); else lib=; set -f; IFS=:; for dir in $PATH; do case $dir in /*) if [ -x "$dir/getconf" ]; then lib=$("$dir/getconf" GNU_LIBC_VERSION 2>/dev/null </dev/null); break; fi ;; esac; done; unset IFS; set +f; [ -n "$lib" ] && stamp=$(uname -n)-$(uname -r)-${lib#* }; fi; "#;
+const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; "#;
 
 /// Finds this build on the destination and runs it, or says how to get it. Takes the
-/// coordinator's OS, architecture, copy name, version and analyzer fingerprint, whether its copy
-/// was rejected there (`1`) or not (`0`), then token-max's arguments.
+/// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
+/// token-max's arguments.
 ///
-/// Prints a `run` line naming what it execs, or `copy`, `nocrabx` or `none` and exits, after a
-/// `rejected` line when a marker left by a rejected copy made it skip asking for one. The
-/// path goes through `printf %s`, since dash's `echo` would act on a `\c` in it. On the
-/// coordinator's platform its exact copy takes precedence; Linux checks that it runs because
-/// systems can share a cache. Asking for a copy is the first answer there, unless this host's
-/// copy was rejected, which the flag and a marker beside the cache, named for that machine and
-/// kernel, remember. When no
-/// copy runs, or on another platform, an installed `token-max` stands in: the first that answers
-/// `--ssh-build` with this build's analyzer fingerprint. Next `crabx token-max@<version>`, then
-/// `npx -y @kixel/crabx token-max@<version>`, which fetch this version's release into their
-/// own cache, refusing one without a verified attestation, where it must answer the same. Each rejected candidate produces a
-/// `skipped <fingerprint or ?> <what it ran>` line. With no match, `nocrabx` says neither
-/// `crabx` nor `npx` is there, and `none` that one was and neither fetched this build.
+/// Prints a `run` line naming what it execs, or `copy`, `nocrabx`, `oldlibc` or `none` and
+/// exits, after a `rejected` line when the coordinator's copy is cached there but does not run.
+/// The path goes through `printf %s`, since dash's `echo` would act on a `\c` in it. On the
+/// coordinator's platform its exact copy takes precedence, and asking for one is the first
+/// answer when none is cached; one that is cached is run with `--version` first, each run, so a
+/// cache shared between systems, or an upgrade there, decides by what runs where it is used.
+/// When no copy runs, or on another platform, an installed `token-max` stands in: the first that
+/// answers `--ssh-build` with this build's analyzer fingerprint. Next `crabx token-max@<version>`,
+/// then `npx -y @kixel/crabx token-max@<version>`, which fetch this version's release into their
+/// own cache, refusing one without a verified attestation, where it must answer the same. Each
+/// rejected candidate produces a `skipped <fingerprint or ?> <what it ran>` line. With no match,
+/// `nocrabx` says neither `crabx` nor `npx` is there, `oldlibc` that neither is and crabx could
+/// not run there either, since a Linux copy that did not run points to a glibc older than crabx's
+/// 2.28 or none, and `none` that one was and neither fetched this build.
 ///
 /// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
 /// bin directories. Only `PATH` is a colon-separated list, and only its absolute entries
 /// count, since an empty or relative one names the directory the login shell started in; a
-/// `token-max` that is the same file as `crabx` beside it is crabx's launcher, which runs the
-/// release it saved without requiring an attestation, so it is left to the pinned run; a
-/// directory set in `$CRABX_INSTALL_DIR` is the person's own choice. A candidate
-/// reads no stdin, which the one that runs inherits.
+/// directory set in `$CRABX_INSTALL_DIR` is the person's own choice. The search finds `crabx` and
+/// `npx` first, so a `token-max` that is the same file as a `crabx` is crabx's launcher, which
+/// runs the release it saved without requiring an attestation, and is left to the pinned run. A
+/// candidate reads no stdin, which the one that runs inherits.
 const RUN: &str = r#"
 want=$5;
-copied=$6;
 ver=token-max@$4;
 probe() {
     label=$1;
@@ -118,28 +114,50 @@ probe() {
     echo;
     return 1;
 };
-look() {
-    if [ -x "$1/token-max" ] && [ "$1/token-max" -ef "$1/crabx" ]; then
-        :;
-    elif [ -x "$1/token-max" ] && probe "$1/token-max" "$1/token-max"; then
-        bin=$1/token-max;
-        return 0;
-    fi;
+walk() {
+    for dir in $PATH; do
+        case $dir in /*) "$1" "$dir" && return 0 ;; esac;
+    done;
+    for dir in ${CRABX_INSTALL_DIR:+"$CRABX_INSTALL_DIR"} "$xdg_bin" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
+        "$1" "$dir" && return 0;
+    done;
+    return 1;
+};
+tools() {
     [ -z "$crab" ] && [ -x "$1/crabx" ] && crab=$1/crabx;
     [ -z "$npx" ] && [ -x "$1/npx" ] && npx=$1/npx;
     return 1;
+};
+build() {
+    [ -x "$1/token-max" ] || return 1;
+    [ "$1/token-max" -ef "$1/crabx" ] && return 1;
+    [ -n "$crab" ] && [ "$1/token-max" -ef "$crab" ] && return 1;
+    probe "$1/token-max" "$1/token-max" && bin=$1/token-max;
+};
+glibc() {
+    lib=;
+    for dir in $PATH; do
+        case $dir in /*) if [ -x "$dir/getconf" ]; then lib=$("$dir/getconf" GNU_LIBC_VERSION 2>/dev/null </dev/null); break; fi ;; esac;
+    done;
+    lib=${lib#glibc };
+    major=${lib%%.*};
+    minor=${lib#*.};
+    minor=${minor%%.*};
+    case $major$minor in ""|*[!0-9]*) return 1 ;; esac;
+    [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 28 ]; };
 };
 bin=;
 via=;
 crab=;
 npx=;
+broken=0;
 if [ "$os $arch" = "$1 $2" ]; then
     own=$cache/$3;
-    if [ -n "$stamp" ] && [ -e "$own.rejected-$stamp" ]; then copied=1; echo rejected; fi;
-    if [ -x "$own" ] && { [ "$os" != linux ] || "$own" --version >/dev/null 2>&1 </dev/null; }; then
+    if [ -x "$own" ] && "$own" --version >/dev/null 2>&1 </dev/null; then
         bin=$own;
-    elif [ -x "$own" ] || [ "$copied" = 1 ]; then
-        :;
+    elif [ -x "$own" ]; then
+        broken=1;
+        echo rejected;
     else
         echo copy;
         exit 0;
@@ -148,29 +166,28 @@ fi;
 if [ -z "$bin" ]; then
     set -f;
     IFS=:;
-    for dir in $PATH; do
-        case $dir in /*) look "$dir" && break ;; esac;
-    done;
-    if [ -z "$bin" ]; then
-        xdg_bin=${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin};
-        for dir in ${CRABX_INSTALL_DIR:+"$CRABX_INSTALL_DIR"} "$xdg_bin" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
-            look "$dir" && break;
-        done;
-    fi;
-    unset IFS;
-    set +f;
+    xdg_bin=${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin};
+    walk tools;
+    walk build;
     if [ -z "$bin" ]; then
         if [ -n "$crab" ] && probe "$crab --require-attestation $ver" "$crab" --require-attestation "$ver"; then
             via=crab;
         elif [ -n "$npx" ] && probe "$npx -y @kixel/crabx --require-attestation $ver" "$npx" -y @kixel/crabx --require-attestation "$ver"; then
             via=npx;
         else
-            if [ -z "$crab$npx" ]; then echo nocrabx; else echo none; fi;
+            verdict=none;
+            if [ -z "$crab$npx" ]; then
+                verdict=nocrabx;
+                if [ "$broken" = 1 ] && [ "$os" = linux ]; then glibc || verdict=oldlibc; fi;
+            fi;
+            echo $verdict;
             exit 0;
         fi;
     fi;
+    unset IFS;
+    set +f;
 fi;
-shift 6;
+shift 5;
 case $via in
     crab) printf "run %s --require-attestation %s" "$crab" "$ver"; echo; exec "$crab" --require-attestation "$ver" "$@" ;;
     npx) printf "run %s -y @kixel/crabx --require-attestation %s" "$npx" "$ver"; echo; exec "$npx" -y @kixel/crabx --require-attestation "$ver" "$@" ;;
@@ -180,12 +197,12 @@ esac"#;
 /// Picks a SHA-256 command for a copy, since Linux and macOS ship different ones.
 const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; elif command -v shasum >/dev/null; then sum="shasum -a 256"; else exit 5; fi; mkdir -p "$cache" || exit 1; "#;
 
-/// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2` and it runs there.
-/// Each step writes beside the cache so the final move is an atomic rename. A binary that does
-/// not run leaves a `.rejected-<stamp>` marker unless the stamp is empty, so later runs of that
-/// system skip sending it while another system sharing the cache still gets it. Nothing else there is
-/// removed, since another audit may be running one of them.
-const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 700 "$tmp" || exit 1; "$tmp" --version >/dev/null 2>&1 || { [ -z "$stamp" ] || : >"$cache/$1.rejected-$stamp"; exit 4; }; mv -f "$tmp" "$cache/$1" || exit 1"#;
+/// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2`, then exits 4 when it
+/// does not run there. A binary that does not run stays cached, so the run script finds it
+/// there rather than being sent it again, and decides by running it each time, wherever the
+/// cache is shared. Each step writes beside the cache so the final move is an atomic rename.
+/// Nothing else there is removed, since another audit may be running one of them.
+const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 700 "$tmp" || exit 1; mv -f "$tmp" "$cache/$1" || exit 1; "$cache/$1" --version >/dev/null 2>&1 </dev/null || exit 4"#;
 
 /// Installs `crabx` for the destination's user with its own installer. The installer is
 /// fetched whole before it runs, so a failed download runs nothing, and it installs only
@@ -288,7 +305,7 @@ impl Scope {
     }
 }
 
-fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope, rejected: bool) -> String {
+fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     let since = since.map(iso);
     let command = match scope {
         Scope::Report { .. } => "doctor",
@@ -301,7 +318,6 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope, rejected: b
         &binary.name,
         VERSION,
         crate::build_info::ANALYZER,
-        if rejected { "1" } else { "0" },
         command,
         "--ssh-scan",
     ];
@@ -512,6 +528,9 @@ enum Found {
     Copy,
     /// Neither `crabx` nor `npx` is there to fetch this build.
     NoCrabx,
+    /// The same, and crabx could not run there if it were: the copy of this build that did not
+    /// run points to a glibc older than crabx's, or none.
+    OldLibc,
     /// No binary there is this build, and `crabx` or `npx` fetched another.
     Nothing,
 }
@@ -522,7 +541,7 @@ enum Copied {
     Untried,
     /// Cached there, so the script finding no copy would mean the cache does not keep it.
     Put,
-    /// It does not run there.
+    /// Cached there, but it does not run.
     Rejected,
 }
 
@@ -572,6 +591,7 @@ fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>, bo
         let found = match line {
             "copy" => Some(Found::Copy),
             "nocrabx" => Some(Found::NoCrabx),
+            "oldlibc" => Some(Found::OldLibc),
             "none" => Some(Found::Nothing),
             other if other.starts_with("run ") && other.len() > 4 => {
                 Some(Found::Run(other[4..].to_string()))
@@ -660,36 +680,50 @@ fn stand_in(ran: &str, binary: &Binary) -> bool {
     !ran.ends_with(&format!("/{}", binary.name))
 }
 
-/// Where crabx cannot help a Linux destination whose copy did not run: it needs glibc 2.28 or
-/// later and does not retry a build that fails to start, so an older or musl system takes a
-/// static build run here, which copies there, or this build installed there.
+/// The way out of a destination whose Linux copy did not run, when crabx cannot help.
 fn static_build(copied: Copied) -> &'static str {
     match copied {
         Copied::Rejected if cfg!(target_os = "linux") => {
-            "; a statically linked (musl) build of token-max run here would copy there and run"
+            "a statically linked (musl) build of token-max run here would copy there and run, or "
         }
         _ => "",
     }
 }
 
+/// What fetches this build on a destination where no binary is it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fetch {
+    /// `crabx` or `npx` is there and fetched another build.
+    Fetched,
+    /// Neither is there, and crabx could be installed.
+    Missing,
+    /// Neither is there, and crabx could not run: it needs glibc 2.28 or later.
+    Unusable,
+}
+
 /// The failure when no binary there is this build, naming each that was skipped and why, and
-/// the commands that get one there, which include `crabx`'s when it was not there to fetch it.
-fn no_match(skipped: &[Skipped], copied: Copied, no_crabx: bool) -> String {
+/// the commands that get one there. A copy that did not run on Linux points to a glibc older
+/// than crabx's, or none, where a statically linked build run here, which copies there and
+/// runs, or this build installed there, are the ways out.
+fn no_match(skipped: &[Skipped], copied: Copied, fetch: Fetch) -> String {
     let rejected = match copied {
         Copied::Rejected => format!("{COPY_REJECTED}, and "),
         Copied::Untried | Copied::Put => String::new(),
     };
     let static_build = static_build(copied);
-    let how = if no_crabx {
-        format!(
-            "neither crabx nor npx is there to fetch it; install crabx there with `{CRABX_INSTALL}` or `cargo install crabx`, or {}",
+    let how = match fetch {
+        Fetch::Fetched => install(),
+        Fetch::Missing => format!(
+            "neither crabx nor npx is there to fetch it; install crabx there with `{CRABX_INSTALL}` or `cargo install crabx`, or {static_build}{}",
             install()
-        )
-    } else {
-        install()
+        ),
+        Fetch::Unusable => format!(
+            "neither crabx nor npx is there to fetch it, and crabx needs glibc 2.28 or later, which that system lacks or does not report; {static_build}{}",
+            install()
+        ),
     };
     format!(
-        "{rejected}no token-max there is this build {}{}; {how}{static_build}",
+        "{rejected}no token-max there is this build {}{}; {how}",
         crate::build_info::ANALYZER,
         skipped_note(skipped),
     )
@@ -734,7 +768,7 @@ pub fn connect(
     let mut copied = Copied::Untried;
     let mut installed = false;
     let (mut session, stdout, ran) = loop {
-        let command = run_command(binary, since, scope, copied == Copied::Rejected);
+        let command = run_command(binary, since, scope);
         let (mut session, mut stdout) = spawn(destination, command, Stdio::piped())?;
         let (found, skipped, remembered) = match found(&mut stdout) {
             Ok(found) => found,
@@ -762,20 +796,23 @@ pub fn connect(
             // cache does not keep it.
             Found::Copy => {
                 return Err(session.fail(true, |_| {
-                    "token-max was put in its cache there but is still missing; another build may have replaced it, so run again".into()
+                    "token-max was put in its cache there but the cache did not keep it; check that its directory there, under $XDG_CACHE_HOME or ~/.cache, stays the same between sessions".into()
                 }));
             }
             // A release that still is not this build, since this one may be a development
             // build of the same version.
             Found::Nothing => {
-                return Err(session.fail(true, |_| no_match(&skipped, copied, false)));
+                return Err(session.fail(true, |_| no_match(&skipped, copied, Fetch::Fetched)));
+            }
+            Found::OldLibc => {
+                return Err(session.fail(true, |_| no_match(&skipped, copied, Fetch::Unusable)));
             }
             Found::NoCrabx => {
                 session.stop(true);
                 if installed {
                     return Err(ScanError::new(format!(
                         "{destination}: crabx was installed but is not in ~/.local/bin or $CRABX_INSTALL_DIR there; {}",
-                        no_match(&skipped, copied, true)
+                        no_match(&skipped, copied, Fetch::Missing)
                     )));
                 }
                 let accepted = match consent {
@@ -785,11 +822,13 @@ pub fn connect(
                 if !accepted {
                     return Err(ScanError::new(format!(
                         "{destination}: {}",
-                        no_match(&skipped, copied, true)
+                        no_match(&skipped, copied, Fetch::Missing)
                     )));
                 }
                 install_crabx(destination).map_err(|mut error| {
-                    error.message.push_str(static_build(copied));
+                    error
+                        .message
+                        .push_str(&format!("; {}{}", static_build(copied), install()));
                     error
                 })?;
                 installed = true;
@@ -1640,33 +1679,6 @@ mod tests {
         home.join(".cache/token-max/ssh")
     }
 
-    /// The machine, kernel and, on Linux, glibc `version` a rejected copy's marker names, as
-    /// the scripts do.
-    fn stamp(version: &str) -> String {
-        let output = Command::new("sh")
-            .args(["-c", "echo $(uname -n)-$(uname -r)"])
-            .output()
-            .unwrap();
-        let stamp = String::from_utf8(output.stdout).unwrap().trim().to_string();
-        match cfg!(target_os = "linux") {
-            true => format!("{stamp}-{version}"),
-            false => stamp,
-        }
-    }
-
-    /// Run the copy script on a binary that does not run, returning its exit status.
-    #[cfg(target_os = "linux")]
-    fn reject(home: &Path) -> Option<i32> {
-        let broken = home.join("broken");
-        script(&broken, "exit 127");
-        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
-        command(home, &format!("{SUM}{COPY}"), &["token-max-copy", &hash])
-            .stdin(std::fs::File::open(&broken).unwrap())
-            .status()
-            .unwrap()
-            .code()
-    }
-
     /// A `getconf` on `home`'s `PATH` that reports glibc `version`, as Linux does.
     fn glibc(home: &Path, version: &str) {
         tools(home);
@@ -1709,7 +1721,7 @@ mod tests {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"];
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
         release(
             &home.join("relative/token-max/ssh/token-max-copy"),
             "0.0.1",
@@ -1742,7 +1754,7 @@ mod tests {
             sh(
                 home,
                 RUN,
-                &[os, arch, "token-max-copy", version, build, "0", "doctor"],
+                &[os, arch, "token-max-copy", version, build, "doctor"],
             )
         };
         // The run line names what it runs.
@@ -1832,39 +1844,24 @@ mod tests {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let run = |os: &str, build: &str, rejected: &str| {
+        let run = |os: &str, build: &str| {
             sh(
                 home,
                 RUN,
-                &[
-                    os,
-                    arch,
-                    "token-max-copy",
-                    "0.0.1",
-                    build,
-                    rejected,
-                    "doctor",
-                ],
+                &[os, arch, "token-max-copy", "0.0.1", build, "doctor"],
             )
         };
-        // This platform's copy was rejected, or sending it would be the answer, and the marker a
-        // rejection leaves says the same.
+        // Sending the copy is the answer until one is cached, and one that does not run is
+        // passed over, on every platform, to what installed builds and crabx can do.
+        assert_eq!(run(os, BUILD), (Some(0), "copy\n".into()));
+        script(&cache(home).join("token-max-copy"), "exit 127");
         glibc(home, "2.35");
-        let marker = cache(home).join(format!("token-max-copy.rejected-{}", stamp("2.35")));
-        let other = cache(home).join("token-max-copy.rejected-elsewhere-1.0");
-        assert_eq!(run(os, BUILD, "0"), (Some(0), "copy\n".into()));
-        assert_eq!(run(os, BUILD, "1"), (Some(0), "nocrabx\n".into()));
-        std::fs::create_dir_all(cache(home)).unwrap();
-        // Another system's marker, as on a shared cache, says nothing about this one.
-        std::fs::write(&other, "").unwrap();
-        assert_eq!(run(os, BUILD, "0"), (Some(0), "copy\n".into()));
-        std::fs::write(&marker, "").unwrap();
-        assert_eq!(run(os, BUILD, "0"), (Some(0), "rejected\nnocrabx\n".into()));
+        assert_eq!(run(os, BUILD), (Some(0), "rejected\nnocrabx\n".into()));
         // crabx in an install directory a login shell's `PATH` lacks, pinned to this version.
         let crab = home.join(".local/bin/crabx");
         crabx(&crab, BUILD);
         assert_eq!(
-            run(os, BUILD, "0"),
+            run(os, BUILD),
             (
                 Some(0),
                 format!(
@@ -1879,11 +1876,11 @@ mod tests {
             "skipped cccccccccccc {} --require-attestation token-max@0.0.1\n",
             crab.display()
         );
-        assert_eq!(run("plan9", BUILD, "0"), (Some(0), format!("{skip}none\n")));
+        assert_eq!(run("plan9", BUILD), (Some(0), format!("{skip}none\n")));
         let npx = home.join(".cargo/bin/npx");
         crabx(&npx, BUILD);
         assert_eq!(
-            run("plan9", BUILD, "0"),
+            run("plan9", BUILD),
             (
                 Some(0),
                 format!(
@@ -1894,7 +1891,7 @@ mod tests {
         );
         // An installed token-max that is this build comes before either.
         release(&home.join(".local/bin/token-max"), "0.0.1", BUILD);
-        assert!(run("plan9", BUILD, "0").1.starts_with(&format!(
+        assert!(run("plan9", BUILD).1.starts_with(&format!(
             "run {}\n",
             home.join(".local/bin/token-max").display()
         )));
@@ -1912,7 +1909,6 @@ mod tests {
             "token-max-copy",
             "0.0.1",
             BUILD,
-            "0",
         ];
         let output = command(home, RUN, &args)
             .env("CRABX_INSTALL_DIR", "mine")
@@ -1925,52 +1921,98 @@ mod tests {
         assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn a_glibc_upgrade_makes_a_rejected_copy_worth_sending_again() {
+    fn a_cached_copy_that_does_not_run_is_judged_by_running_it_each_time() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"];
-        // A copy that failed to start under glibc 2.17, as `COPY` records it.
-        glibc(home, "2.17");
-        assert_eq!(reject(home), Some(4));
-        assert!(
-            cached(home)
-                .iter()
-                .any(|name| name.starts_with("token-max-copy.rejected-") && name.ends_with("-2.17"))
-        );
-        // Still rejected there, until the system's glibc changes.
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        glibc(home, "2.35");
+        let copy = cache(home).join("token-max-copy");
+        // Sent once and cached though it does not run, which is not sent again.
+        script(&copy, "exit 127");
         assert_eq!(
             sh(home, RUN, &args),
             (Some(0), "rejected\nnocrabx\n".into())
         );
-        glibc(home, "2.39");
-        assert_eq!(sh(home, RUN, &args), (Some(0), "copy\n".into()));
+        // Whatever shares the cache, or an upgrade there, that makes it run is then used.
+        script(&copy, r#"echo "copy $*""#);
+        assert_eq!(
+            sh(home, RUN, &args),
+            (Some(0), format!("run {}\ncopy doctor\n", copy.display()))
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_rejection_is_not_remembered_where_the_glibc_version_is_unknown() {
+    fn crabx_is_not_offered_where_a_rejected_linux_copy_says_it_cannot_run() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"];
-        // No `getconf` on an absolute `PATH` entry; one in a relative entry, or the empty
-        // one, is the directory the shell started in, and is never run.
-        tools(home);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        script(&cache(home).join("token-max-copy"), "exit 127");
+        let verdict = |home: &Path| sh(home, RUN, &args).1;
+        // From crabx's glibc 2.28 on, and only a version `getconf` reports.
+        for (version, expected) in [
+            ("2.35", "nocrabx"),
+            ("2.28", "nocrabx"),
+            ("3.0", "nocrabx"),
+            ("2.27", "oldlibc"),
+            ("2.17", "oldlibc"),
+            ("1.9", "oldlibc"),
+            ("x.y", "oldlibc"),
+        ] {
+            glibc(home, version);
+            assert_eq!(
+                verdict(home),
+                format!("rejected\n{expected}\n"),
+                "{version}"
+            );
+        }
+        // A system with no `getconf` on an absolute `PATH` entry, such as musl, reports none. One
+        // in a relative entry, or the empty one, is the directory the shell started in, and is
+        // never run.
         let _ = std::fs::remove_file(home.join("tools/getconf"));
-        let planted = "echo planted >\"$HOME/getconf.ran\"; echo glibc 2.17";
+        let planted = "echo planted >\"$HOME/getconf.ran\"; echo glibc 2.35";
         script(&home.join("getconf"), planted);
         script(&home.join("bin/getconf"), planted);
-        assert_eq!(reject(home), Some(4));
-        // The copy was rejected, and nothing says so next time, which sends it again.
-        assert!(cached(home).is_empty(), "{:?}", cached(home));
-        assert_eq!(sh(home, RUN, &args), (Some(0), "copy\n".into()));
+        assert_eq!(verdict(home), "rejected\noldlibc\n");
         assert!(!home.join("getconf.ran").exists());
-        // Within one run the coordinator's own flag still skips the copy.
-        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "1", "doctor"];
-        assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
+        // A crabx that is there is tried whatever the glibc, and a copy that runs needs none.
+        crabx(&home.join(".local/bin/crabx"), BUILD);
+        assert!(verdict(home).contains("run "), "{}", verdict(home));
+    }
+
+    #[test]
+    fn crabxs_launchers_are_not_probed_wherever_their_crabx_is() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let args = [
+            "plan9",
+            std::env::consts::ARCH,
+            "token-max-copy",
+            "0.0.1",
+            BUILD,
+            "doctor",
+        ];
+        // Found on the `PATH` before the install directory holding crabx, so only a search
+        // that finds crabx first can tell it.
+        crabx(&home.join(".local/bin/crabx"), BUILD);
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(home.join(".local/bin/crabx"), elsewhere.join("token-max"))
+            .unwrap();
+        let output = command(home, RUN, &args)
+            .env("PATH", format!("{}{}", elsewhere.display(), tools(home)))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "run {} --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1 doctor\n",
+                home.join(".local/bin/crabx").display()
+            )
+        );
     }
 
     #[test]
@@ -1988,7 +2030,6 @@ mod tests {
             "token-max-copy",
             "0.0.1",
             BUILD,
-            "0",
             "doctor",
         ];
         assert_eq!(
@@ -2035,7 +2076,6 @@ mod tests {
                 "token-max-copy",
                 "0.0.1",
                 "aaaaaaaaaaaa",
-                "0",
             ],
         )
         .stdin(std::fs::File::open(&input).unwrap())
@@ -2059,7 +2099,7 @@ mod tests {
         let output = command(
             home,
             RUN,
-            &[os, arch, "token-max-copy", "0.0.1", BUILD, "0", "doctor"],
+            &[os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"],
         )
         .env("XDG_CACHE_HOME", &cache)
         .output()
@@ -2071,7 +2111,7 @@ mod tests {
     }
 
     #[test]
-    fn the_copy_script_caches_only_an_intact_binary_that_runs() {
+    fn the_copy_script_caches_only_an_intact_binary_and_says_whether_it_runs() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let binary = home.join("binary");
@@ -2102,8 +2142,8 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        // A binary that does not run leaves nothing but a marker saying so, for this system.
-        glibc(home, "2.35");
+        // An intact binary that does not run is cached all the same and reported, so the run
+        // script finds it there and never needs it sent again.
         let broken = home.join("broken");
         script(&broken, "exit 127");
         let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
@@ -2112,7 +2152,7 @@ mod tests {
             cached(home),
             [
                 "token-max-0000000000000000",
-                format!("token-max-broken.rejected-{}", stamp("2.35")).as_str(),
+                "token-max-broken",
                 "token-max-copy"
             ]
         );

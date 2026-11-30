@@ -64,7 +64,7 @@ impl Hosts {
             let found = std::env::current_dir().unwrap().join(found);
             symlink(found, tools.join(tool)).unwrap();
         }
-        // Linux's glibc version, which a rejected copy's marker is named by.
+        // Linux's glibc version, which tells the run script whether crabx could run there.
         script(&tools.join("getconf"), "echo glibc 2.35");
         script(
             &root.join("bin/ssh"),
@@ -1334,7 +1334,8 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
             );
         }
         let args = std::fs::read_to_string(&log).unwrap();
-        // The copy was sent the first time only: its rejection is remembered there.
+        // The copy was sent the first time only: it stays cached there, not running, so the
+        // script goes on to crabx.
         assert_eq!(
             args.matches(".copy.XXXXXX").count(),
             usize::from(host == "fetched"),
@@ -1346,7 +1347,7 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
             ),
             "{host}"
         );
-        assert!(!hosts.cache(host).join(copy_name()).exists() || host == "cached");
+        assert!(hosts.cache(host).join(copy_name()).exists(), "{host}");
     }
     // Without a fetcher the failure says the copy was rejected, and how to get a build.
     hosts.host("bare");
@@ -1372,6 +1373,38 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
         .count();
     // The log holds the cached host's runs, which send none, and these two.
     assert_eq!(sent, 1);
+    // Where glibc is older than crabx's, or none, it is not offered, nor named as the way.
+    hosts.host("old");
+    hosts.missing_loader("old");
+    hosts.replace("old", "getconf", "echo glibc 2.17");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "old"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(
+        stderr.contains("crabx needs glibc 2.28 or later")
+            && stderr.contains("statically linked (musl) build")
+            && !stderr.contains("install crabx there"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn crabx_is_not_offered_on_a_terminal_where_it_cannot_run() {
+    let hosts = Hosts::new();
+    hosts.host("old");
+    hosts.missing_loader("old");
+    hosts.replace("old", "getconf", "echo glibc 2.17");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "old"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    terminal.answer("How is ~/.claude paid for?", "a");
+    let (code, output, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{output}");
+    assert!(!output.contains("Install crabx"), "{output}");
+    assert!(
+        stderr.contains("crabx needs glibc 2.28 or later"),
+        "{stderr}"
+    );
 }
 
 /// The tail of the error for a destination without this build, whichever way this build was made.
@@ -1557,10 +1590,7 @@ fn any_failed_destination_fails_the_whole_report() {
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
-    assert!(
-        matches!(&left[..], [one] if one.starts_with(&format!("{}.rejected-", copy_name()))),
-        "{left:?}"
-    );
+    assert!(left == [copy_name()], "{left:?}");
     let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);
     assert_eq!(status, 2);
     assert!(stderr.ends_with(":1\n"), "{stderr}");
@@ -2028,6 +2058,11 @@ impl Terminal {
     fn answer(&mut self, text: &str, answer: &str) {
         self.wait(text);
         std::io::Write::write_all(&mut self.master, format!("{answer}\n").as_bytes()).unwrap();
+    }
+
+    /// End the terminal's input, as Ctrl-D does at the start of a line.
+    fn eof(&mut self) {
+        std::io::Write::write_all(&mut self.master, &[4]).unwrap();
     }
 
     /// Wait for the run to end, returning its exit code, everything it printed and stderr.
@@ -2696,4 +2731,21 @@ fn declining_to_install_crabx_fails_the_run_and_installs_nothing() {
     );
     assert!(!hosts.root.join("curl.args").exists());
     assert!(!hosts.root.join("homes/bare/.local").exists());
+}
+
+#[test]
+fn an_earlier_end_of_input_skips_the_install_question_too() {
+    let hosts = Hosts::new();
+    without_crabx(&hosts, "bare");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    // Ctrl-D at the first question skips every later one, as it says.
+    terminal.wait("How is ~/.claude paid for?");
+    terminal.eof();
+    let (code, output, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{output}");
+    assert!(!output.contains("Install crabx"), "{output}");
+    assert!(stderr.contains("neither crabx nor npx"), "{stderr}");
+    assert!(!hosts.root.join("curl.args").exists());
 }

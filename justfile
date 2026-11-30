@@ -11,10 +11,12 @@ check:
 run *args:
     cargo run --release --locked -- {{args}}
 
+
 # Fail if Cargo.lock holds an HTTP or TLS client crate, so the binary has no code to reach a
-# network with; `zero-network` checks the same at run time.
+# network with; `zero-network` checks the same at run time. Only grep's "no match" passes: a
+# match or an unreadable lockfile fails.
 lockfile:
-    ! grep -E '^name = "(ureq|reqwest|hyper|h2|rustls|native-tls|openssl|curl|isahc|attohttpc|webpki)(-[a-z0-9-]+)?"$' Cargo.lock
+    grep -E '^name = "(ureq|reqwest|hyper|h2|rustls|native-tls|openssl|curl|isahc|attohttpc|webpki)(-[a-z0-9-]+)?"$' Cargo.lock; [ $? -eq 1 ]
 
 # Run doctor, vibes, sessions and audit on a synthetic home in an empty network namespace,
 # tracing them and every child process, and fail on any IPv4 or IPv6 socket, even one that
@@ -22,14 +24,16 @@ lockfile:
 zero-network:
     #!/usr/bin/env bash
     set -euo pipefail
-    for tool in unshare setpriv strace python3; do
+    for tool in unshare setpriv strace python3 jq; do
         command -v "$tool" > /dev/null || { echo "zero-network: needs $tool on Linux, where nix develop adds strace and python3" >&2; exit 1; }
     done
-    cargo build --locked
-    bin="$PWD/target/debug/token-max"
-    dir="$PWD/.tmp/zero-network"
-    rm -rf "$dir"
-    mkdir -p "$dir"
+    # The binary this build wrote, wherever CARGO_TARGET_DIR puts it.
+    bin="$(cargo build --locked --message-format=json-render-diagnostics \
+        | jq -r 'select(.reason == "compiler-artifact" and .target.name == "token-max" and (.target.kind | index("bin"))) | .executable')"
+    [ -x "$bin" ] || { echo "zero-network: cargo built no token-max binary" >&2; exit 1; }
+    mkdir -p .tmp
+    dir="$(mktemp -d "$PWD/.tmp/zero-network.XXXXXX")"
+    trap 'rm -rf "$dir"' EXIT
     python3 assets/demo/home.py "$dir/home"
     # Root makes the namespace, then the command runs as this user, so owner checks on the
     # synthetic home take the path a person's run takes.
@@ -54,21 +58,28 @@ zero-network:
             echo "zero-network: token-max $command exited $code" >&2
             exit 1
         fi
-        if grep AF_INET "$dir/$name.trace"; then
-            echo "zero-network: token-max $command opened an IPv4 or IPv6 socket" >&2
-            exit 1
-        fi
+        # Only grep's "no match" is clean: a match, or a trace it can't read, fails.
+        found=0
+        grep AF_INET "$dir/$name.trace" || found=$?
+        case "$found" in
+            1) ;;
+            0) echo "zero-network: token-max $command opened an IPv4 or IPv6 socket" >&2; exit 1 ;;
+            *) echo "zero-network: cannot read the trace of token-max $command" >&2; exit 1 ;;
+        esac
     done
     echo "zero-network: doctor, vibes, sessions and audit opened no IPv4 or IPv6 socket"
 
 # Refresh the bundled public prices from models.dev, keeping the fields pricing reads, one
-# model per line so a refresh diffs by model.
+# model per line so a refresh diffs by model. The new catalog and its fetch time are staged
+# together and replace the old pair only once this build's own parser accepts the catalog.
 prices:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .tmp
-    curl --fail --silent --show-error --proto =https --max-redirs 0 -o .tmp/api.json https://models.dev/api.json
-    fetched="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+    stage="$(mktemp -d "$PWD/.tmp/prices.XXXXXX")"
+    trap 'rm -rf "$stage"' EXIT
+    curl --fail --silent --show-error --proto =https --max-redirs 0 -o "$stage/api.json" https://models.dev/api.json
+    date -u +%Y-%m-%dT%H:%M:%S.000Z > "$stage/fetched"
     jq -r '
         def keep: {family, release_date, tool_call, status, modalities: (.modalities | if . == null then null else {output} end), cost}
             | with_entries(select(.value != null));
@@ -77,7 +88,9 @@ prices:
             + ((.value.models // {}) | to_entries | sort_by(.key) | map("\(.key | tojson): \(.value | keep | tojson)") | join(",\n"))
             + "\n}}")
         | "{\n" + join(",\n") + "\n}"
-    ' .tmp/api.json > .tmp/models.json
-    jq -e 'length > 0' .tmp/models.json > /dev/null
-    mv .tmp/models.json src/prices/models.json
-    echo "$fetched" > src/prices/fetched
+    ' "$stage/api.json" > "$stage/models.json"
+    # Pricing an empty profile still loads and validates the whole catalog.
+    mkdir "$stage/home"
+    HOME="$stage/home" cargo run --locked --quiet -- sessions --claude-dir "$stage/home" --prices-file "$stage/models.json" > /dev/null
+    mv "$stage/models.json" src/prices/models.json
+    mv "$stage/fetched" src/prices/fetched

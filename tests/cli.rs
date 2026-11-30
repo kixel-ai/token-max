@@ -1600,7 +1600,9 @@ fn a_fast_setting_with_no_recorded_usage_has_no_verdict_and_skips_unreadable_lin
 mod unix {
     use std::io::{Read, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -2295,11 +2297,46 @@ mod unix {
             let args = ["doctor", "--claude-dir", &claude, "--prices-file", &prices];
             let mut c = command(&w, &args);
             c.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let child = c.spawn().unwrap();
-            // The read is pending once the pipe has its reader, which opening it to write
-            // waits for.
-            let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+            let mut child = c.spawn().unwrap();
+            // Each wait is bounded, so a child that exits before reading its prices, or
+            // ignores the signal, fails the test instead of hanging it.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let past = |child: &mut std::process::Child, what: &str| {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{what}");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // The read is pending once the pipe has its reader; until then a nonblocking
+            // open to write fails with ENXIO.
+            let writer = loop {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).custom_flags(libc::O_NONBLOCK);
+                match options.open(&pipe) {
+                    Ok(writer) => break writer,
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            let mut stderr = String::new();
+                            child
+                                .stderr
+                                .take()
+                                .unwrap()
+                                .read_to_string(&mut stderr)
+                                .unwrap();
+                            panic!("exited {status} before reading its prices: {stderr}");
+                        }
+                        past(&mut child, "never read its prices");
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
             signal(child.id(), sig);
+            // The writer stays open, so only cancellation can end the pending read.
+            while child.try_wait().unwrap().is_none() {
+                past(&mut child, "did not exit after the signal");
+            }
             let output = child.wait_with_output().unwrap();
             drop(writer);
             let stdout = String::from_utf8(output.stdout).unwrap();

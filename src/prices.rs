@@ -2,7 +2,7 @@
 
 use crate::collections::{HashMap, IndexSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -548,8 +548,10 @@ fn millis(time: SystemTime) -> Option<i64> {
 }
 
 fn read_file(file: &Path) -> Result<Catalog, Failure> {
-    let mut catalog = parse_catalog(File::open(file)?)?;
-    let modified = millis(fs::metadata(file)?.modified()?).ok_or(Failure::Io)?;
+    // The open file's own time, so a catalog renamed over the path mid-read can't date it.
+    let file = File::open(file)?;
+    let modified = millis(file.metadata()?.modified()?).ok_or(Failure::Io)?;
+    let mut catalog = parse_catalog(&file)?;
     catalog.fetched_at = Some(iso(modified));
     Ok(catalog)
 }
@@ -2643,7 +2645,7 @@ mod tests {
     fn premium_tiers_on_gpt_5_5_and_earlier_are_priced_only_within_the_short_context() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         catalog["openai"]["models"]["gpt-5.5"] = json!({
             "family": "gpt",
             "release_date": "2026-04-23",
@@ -2695,7 +2697,7 @@ mod tests {
     fn a_legacy_context_rate_applies_only_above_a_documented_threshold() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         for model in ["gpt-5.5", "gpt-4.1"] {
             catalog["openai"]["models"][model] = json!({
                 "family": "gpt",
@@ -2766,7 +2768,7 @@ mod tests {
     fn a_legacy_field_beside_tiers_prices_by_the_tiers() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         catalog["openai"]["models"]["gpt-4.1"] = json!({
             "family": "gpt",
             "release_date": "2026-04-23",

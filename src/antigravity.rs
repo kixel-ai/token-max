@@ -20,10 +20,10 @@ use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::Env;
 use crate::discovery::{absent, error, join, resolve};
 use crate::model::{
-    Agent, AgentControls, AgyCompaction, Api, BillingPart, CompactionControls, ContextKind,
-    EventKind, EventMeta, Few, Harness, IdleAttribution, Location, Millis, Origin, PartKind,
-    PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot, StructuralEvent, Subagent,
-    Text, TtlControl, Usage, WindowControl,
+    Agent, AgentControls, AgentDefinition, AgyCompaction, Api, BillingPart, CompactionControls,
+    ContextKind, EffortControl, EventKind, EventMeta, Few, Harness, IdleAttribution, Location,
+    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot,
+    StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, count, digest, identity, label, parse_instant};
 use crate::sessions::Native;
@@ -46,8 +46,32 @@ pub(crate) const PROVIDER: &str = "google";
 /// models Antigravity also offers, which `google` lacks.
 const PARTNER: &str = "google-vertex";
 
-/// The reasoning efforts a recorded model slug can end in, such as `gemini-4-neon-high`.
-const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+/// The reasoning efforts a recorded model slug can end in, such as `gemini-4-neon-high`;
+/// `--effort` takes `max` too.
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The Gemini models Antigravity's [model docs](https://antigravity.google/docs/models)
+/// list, checked 2026-11-30, by their `google` catalog IDs; a subagent line compares with the
+/// cheapest of them.
+pub(crate) const OFFERED: [&str; 7] = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.6-flash",
+];
+
+/// Antigravity's documentation of what chooses the main session's model and effort.
+pub(crate) const EFFORT_SOURCES: [&str; 3] = [
+    "https://antigravity.google/docs/cli/reference (2026-11-30)",
+    "https://antigravity.google/docs/cli/commands/effort (2026-11-30)",
+    "https://antigravity.google/docs/models#orchestrator (2026-11-30)",
+];
+
+/// Why the main-session default is unknown when `settings.json` names no model.
+const NO_MODEL: &str = "no setting names the model, so Antigravity runs the default model and effort the account's plan gives, which no local file records";
 
 /// The database that names each conversation's workspace and parent, in the root.
 const SUMMARIES: &str = "conversation_summaries.db";
@@ -689,6 +713,145 @@ fn split_model(slug: &str) -> (String, Option<String>) {
     }
 }
 
+/// A saved `model` as its model and effort. `/model` and `/effort` save a model's label,
+/// such as `Gemini 4 Neon (High)`, whose parenthesized effort is split off, and `--model`
+/// takes a slug, such as `gemini-4-neon-high`, which is split as a recorded one is. A label
+/// with no effort, such as `Gemini 3.8 Flash`, keeps none.
+fn split_saved(value: &str) -> (String, Option<String>) {
+    if !value.contains(char::is_whitespace) {
+        return split_model(value);
+    }
+    let effort = value
+        .strip_suffix(')')
+        .and_then(|v| v.rsplit_once(" ("))
+        .map(|(model, effort)| (model, effort.to_ascii_lowercase()))
+        .filter(|(model, effort)| !model.is_empty() && EFFORTS.contains(&effort.as_str()));
+    match effort {
+        Some((model, effort)) => (catalog_id(model.trim()), Some(effort)),
+        None => (value.into(), None),
+    }
+}
+
+/// A Gemini label's catalog ID where Antigravity offers it, such as `gemini-4-neon` for
+/// `Gemini 4 Neon`, so the default reads as the recorded runs do; else the label.
+fn catalog_id(label: &str) -> String {
+    let id = label.to_ascii_lowercase().replace(' ', "-");
+    if OFFERED.contains(&id.as_str()) {
+        id
+    } else {
+        label.into()
+    }
+}
+
+/// Whether a saved model is an Orchestrator one, which plans and executes on two models
+/// whose efforts `orchestrator` sets: `Orchestrator (Neon)` by label, or
+/// `gemini-pro-orchestrator` and its planner variants by slug.
+fn orchestrator(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    value.starts_with("orchestrator") || value.starts_with("gemini-pro-orchestrator")
+}
+
+/// A native profile's main-session default from its `settings.json`, `file`: `model`, which
+/// `/model` and `/effort` save and whose label carries the effort, and for an Orchestrator
+/// model, `orchestrator`, which sets its planner's and executor's models and efforts. A
+/// session's `--model` and `--effort` aren't saved.
+pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str) -> EffortControl {
+    let model_owner = format!("{file}:model");
+    let control =
+        |model: Option<String>, level: Option<String>, owner: String, why: Option<String>| {
+            EffortControl {
+                model,
+                model_owner: model_owner.clone(),
+                effective: level.clone(),
+                level,
+                owner,
+                lowered: None,
+                caps: vec![],
+                default: None,
+                unresolved: why,
+                picked: None,
+                provider: None,
+            }
+        };
+    // A file token-max can't read leaves only this line unknown: the transcripts, which
+    // every other line and the session export read, don't depend on it.
+    let settings = match settings {
+        Ok(settings) => settings,
+        Err(e) => {
+            let why = format!("{file} cannot be read as JSON: {e}");
+            return control(None, None, model_owner.clone(), Some(why));
+        }
+    };
+    let value = match settings.get("model") {
+        // Antigravity saves no key for its default, the empty string.
+        None => "",
+        Some(Value::String(value)) => value.trim(),
+        Some(_) => {
+            let why = format!("model in {file} is not a string");
+            return control(None, None, model_owner.clone(), Some(why));
+        }
+    };
+    if value.is_empty() {
+        return control(None, None, model_owner.clone(), Some(NO_MODEL.into()));
+    }
+    if orchestrator(value) {
+        let key = "orchestrator";
+        // agy 1.5.15 and later default both roles to `high`, which the reader gates on the
+        // newest logged run (see [`gate_effort`]).
+        return match settings.get(key) {
+            None => control(
+                Some(value.into()),
+                Some("high".into()),
+                format!("{file}:{key}{}", crate::effort::MODEL_DEFAULT),
+                None,
+            ),
+            Some(_) => control(
+                Some(value.into()),
+                None,
+                format!("{file}:{key}"),
+                Some(format!(
+                    "{key} in {file} sets the planner's and executor's models and efforts, in keys Antigravity doesn't document"
+                )),
+            ),
+        };
+    }
+    match split_saved(value) {
+        (model, Some(level)) => control(Some(model), Some(level), model_owner.clone(), None),
+        (model, None) => control(
+            Some(model),
+            None,
+            format!("{model_owner}{}", crate::effort::MODEL_DEFAULT),
+            Some(format!(
+                "{value} names no effort, so it runs at the server's default for that model, which no local file records"
+            )),
+        ),
+    }
+}
+
+/// The release from which both Orchestrator roles default to `high`; before it, each
+/// defaulted to its model family's highest level.
+const ORCHESTRATOR_HIGH_SINCE: Needs = Needs::antigravity(5, 15);
+
+/// Leave an Orchestrator default of `high` unknown unless the newest logged run, `newest`,
+/// shows a release that defaults to it.
+pub(crate) fn gate_effort(effort: &mut EffortControl, newest: Option<&str>) {
+    let defaulted = effort.level.is_some()
+        && effort
+            .owner
+            .ends_with(&format!(":orchestrator{}", crate::effort::MODEL_DEFAULT));
+    if defaulted && !ORCHESTRATOR_HIGH_SINCE.met(newest) {
+        let ran = newest.map_or("no version its logs show".to_string(), |v| {
+            format!("agy {v}")
+        });
+        effort.level = None;
+        effort.effective = None;
+        effort.unresolved = Some(format!(
+            "agy before {} defaulted each Orchestrator role to its family's highest level, and the newest logged run was {ran}",
+            ORCHESTRATOR_HIGH_SINCE.number()
+        ));
+    }
+}
+
 /// Whether a model is Claude, whose cache bills writes Antigravity doesn't record.
 fn claude(model: &str) -> bool {
     model.starts_with("claude-")
@@ -1116,10 +1279,14 @@ pub struct Feature {
     /// `glob` or `manual` rule file, whose loads no transcript records.
     pub uses: u64,
     pub last_used: Option<Millis>,
-    /// A rule file's trigger; none for a server or skill.
+    /// A rule file's trigger; `manual` for a skill only the user's `/name` loads, as
+    /// `disable-model-invocation: true` makes one; none for a server or another skill.
     pub trigger: Option<Trigger>,
     /// A server's tools that Antigravity sends in every prompt rather than loading on use.
     pub eager: Vec<String>,
+    /// A skill known only from transcripts' reads of its `SKILL.md`, as in a workspace that
+    /// no longer exists, so whether Antigravity listed it for the model is unverified.
+    pub read_only: bool,
 }
 
 /// Where an Antigravity root's features are read from, and for whom.
@@ -1304,8 +1471,13 @@ impl Kind {
 /// One customization found, by the file or directory that is it.
 #[derive(Debug, PartialEq)]
 enum Item {
-    /// A skill, by its directory's name, and its `SKILL.md`.
-    Skill { name: String, file: String },
+    /// A skill, by the name Antigravity gives it, its `SKILL.md`, and whether the model is
+    /// offered it rather than only the user's `/name`.
+    Skill {
+        name: String,
+        file: String,
+        listed: bool,
+    },
     /// A rule file Antigravity loads, and when.
     Rule { file: String, trigger: Trigger },
     /// A custom agent, by its frontmatter's name, and its file.
@@ -1351,10 +1523,15 @@ fn item(kind: Kind, path: &str, place: &Place<'_>) -> Result<Option<Item>, ScanE
     Ok(match kind {
         Kind::Skill => {
             let file = join(&[path, "SKILL.md"]);
-            is_file(&file)?.then(|| Item::Skill {
-                name: base(path).into(),
-                file,
-            })
+            // A workspace's skill outside its bound is not read.
+            match is_file(&file)? && place.allows(&file) {
+                true => Some(Item::Skill {
+                    name: skill_name(&file)?.unwrap_or_else(|| base(path).into()),
+                    listed: offered(&file)?,
+                    file,
+                }),
+                false => None,
+            }
         }
         Kind::Rule if path.ends_with(".md") && is_file(path)? => {
             let trigger = match RULES.contains(&base(path)) {
@@ -1560,6 +1737,10 @@ struct Server {
 struct Skill {
     files: IndexSet<String>,
     sources: IndexSet<String>,
+    /// Whether any of its files is offered to the model, not only to the user's `/name`.
+    listed: bool,
+    /// Known only from transcripts' reads of its `SKILL.md`, not found where Antigravity looks.
+    read_only: bool,
 }
 
 /// A rule file found, by when it loads and what adds it.
@@ -1575,8 +1756,10 @@ struct Found {
     skills: IndexMap<String, Skill>,
     /// Each rule file by the path it was first found at.
     rules: IndexMap<String, Rule>,
-    /// Each custom agent's files, by name, for the model settings to name each one's model.
+    /// Each custom agent's files, by name, for the model settings to name each one's model:
+    /// those every conversation finds, and those each workspace adds, by its directory.
     agents: IndexMap<String, IndexSet<String>>,
+    workspace_agents: IndexMap<String, IndexMap<String, IndexSet<String>>>,
     /// The rule files every conversation loads.
     global: Vec<String>,
     /// The rule files each workspace loads, by its directory.
@@ -1584,6 +1767,9 @@ struct Found {
     /// The servers a setting turns off, which a tool cache must not bring back.
     disabled: HashSet<String>,
 }
+
+/// A plugin's rule files, and its agents by name and file.
+type Bundle = (Vec<String>, Vec<(String, String)>);
 
 /// What finds an Antigravity root's features.
 struct Finder<'a> {
@@ -1597,9 +1783,14 @@ struct Finder<'a> {
     found: Found,
     /// Each rule file's key by its resolved path, so one reached twice is one rule.
     real: HashMap<String, String>,
-    /// The rule files each plugin bundles, by the bound it was read in and its resolved
-    /// directory, once it was read.
-    plugins: HashMap<(Option<String>, String), Vec<String>>,
+    /// The rule files and agents each plugin bundles, by the bound it was read in and its
+    /// resolved directory, once it was read.
+    plugins: HashMap<(Option<String>, String), Bundle>,
+    /// The agents the plugin being read adds, by name and file, to replay where another
+    /// workspace reaches it.
+    bundled: Option<Vec<(String, String)>>,
+    /// The workspace being read, whose conversations alone find the agents it adds.
+    workspace: Option<String>,
 }
 
 impl Finder<'_> {
@@ -1621,12 +1812,13 @@ impl Finder<'_> {
         scope: &mut Vec<String>,
     ) -> Result<(), ScanError> {
         match item {
-            Item::Skill { name, file } => {
+            Item::Skill { name, file, listed } => {
                 let skill = self.found.skills.entry(name).or_default();
                 skill
                     .sources
                     .insert(source.map_or_else(|| file.clone(), String::from));
                 skill.files.insert(file);
+                skill.listed |= listed;
             }
             Item::Rule { file, trigger } => {
                 let real = crate::discovery::realpath(&file).unwrap_or_else(|_| file.clone());
@@ -1639,7 +1831,14 @@ impl Finder<'_> {
                 scope.push(key);
             }
             Item::Agent { name, file } => {
-                self.found.agents.entry(name).or_default().insert(file);
+                if let Some(bundled) = &mut self.bundled {
+                    bundled.push((name.clone(), file.clone()));
+                }
+                let agents = match &self.workspace {
+                    Some(cwd) => self.found.workspace_agents.entry(cwd.clone()).or_default(),
+                    None => &mut self.found.agents,
+                };
+                agents.entry(name).or_default().insert(file);
             }
             Item::Plugin { dir } => self.plugin(&dir, scope)?,
         }
@@ -1762,8 +1961,11 @@ impl Finder<'_> {
         // Read once per bound: another workspace may reach the same plugin but not its files.
         let real = crate::discovery::realpath(dir).unwrap_or_else(|_| dir.into());
         let key = (bound.clone(), real);
-        if let Some(rules) = self.plugins.get(&key) {
-            scope.extend(rules.iter().cloned());
+        if let Some((rules, agents)) = self.plugins.get(&key).cloned() {
+            scope.extend(rules);
+            for (name, file) in agents {
+                self.add(Item::Agent { name, file }, None, scope)?;
+            }
             return Ok(());
         }
         let mut rules = vec![];
@@ -1779,8 +1981,11 @@ impl Finder<'_> {
             )?,
             false => self.servers(&join(&[dir, "mcp_config.json"]), None, &place)?,
         }
-        self.root(dir, &place, Some(&file), &mut rules)?;
-        self.plugins.insert(key, rules.clone());
+        self.bundled = Some(vec![]);
+        let read = self.root(dir, &place, Some(&file), &mut rules);
+        let agents = self.bundled.take().unwrap_or_default();
+        read?;
+        self.plugins.insert(key, (rules.clone(), agents));
         scope.extend(rules);
         Ok(())
     }
@@ -1842,6 +2047,7 @@ impl Finder<'_> {
         let bound = crate::discovery::realpath(top).ok();
         let mut scope = vec![];
         self.bound = bound.clone();
+        self.workspace = Some(cwd.into());
         for dir in &dirs {
             for name in RULES {
                 let file = join(&[dir, name]);
@@ -1871,6 +2077,7 @@ impl Finder<'_> {
             }
         }
         self.bound = None;
+        self.workspace = None;
         self.found.workspaces.insert(cwd.into(), scope);
         Ok(())
     }
@@ -1895,13 +2102,37 @@ fn eager(server: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
+/// The name a skill's frontmatter gives it, which Antigravity lists it by; none when the
+/// frontmatter names none, so the skill takes its directory's name.
+fn skill_name(file: &str) -> Result<Option<String>, ScanError> {
+    Ok(frontmatter(file, "name")?.and_then(|n| label(&Value::from(n))))
+}
+
+/// Whether Antigravity offers the model the skill whose `SKILL.md` is `file`: unless its
+/// frontmatter's `disable-model-invocation` leaves only the user's `/name` to load it.
+fn offered(file: &str) -> Result<bool, ScanError> {
+    Ok(frontmatter(file, "disable-model-invocation")?
+        .is_none_or(|v| !v.eq_ignore_ascii_case("true")))
+}
+
 /// The skill a `SKILL.md` in a project's `.agents/skills`, or another customization root's,
-/// is, by its directory's name.
-fn project_skill(path: &str) -> Option<&str> {
+/// is, and whether the model is offered it: by its frontmatter, or by its directory's name
+/// and as offered, since the model read it, when the file can't be read, as in a workspace
+/// that no longer exists.
+fn project_skill(path: &str) -> Option<(String, bool)> {
     let mut parts = path.rsplit(['/', '\\']);
     let (file, name, skills, agents) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    (file == "SKILL.md" && skills == "skills" && DOT_DIRS.contains(&agents) && !name.is_empty())
-        .then_some(name)
+    if file != "SKILL.md" || skills != "skills" || !DOT_DIRS.contains(&agents) || name.is_empty() {
+        return None;
+    }
+    // A transcript names the path, so one that can't be read is a gone file, not an error.
+    Some((
+        skill_name(path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| name.into()),
+        offered(path).unwrap_or(true),
+    ))
 }
 
 /// The server of `servers` whose tool `tool` is: Antigravity names one `mcp_<server>_<tool>`.
@@ -1957,6 +2188,8 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
         found: Found::default(),
         real: HashMap::default(),
         plugins: HashMap::default(),
+        workspace: None,
+        bundled: None,
     };
     // Each home's plugins follow its own choices.
     for (home, choices) in at.homes.iter().zip(&chosen) {
@@ -2009,10 +2242,49 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
 /// supplies is. Skills, rule files and plugins are those in `GEMINI_HOME` and its `config`,
 /// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
 /// root and manifest in each directory from a conversation's workspace up to its repository's
-/// root, with the rule files `GEMINI.md` and `AGENTS.md` there.
-pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feature>, ScanError> {
+/// root, with the rule files `GEMINI.md` and `AGENTS.md` there. Beside them, each custom
+/// agent file found the same way, with the model tier its frontmatter names, those a
+/// workspace adds in its directory's controls.
+pub(crate) fn features(
+    at: &Inventory<'_>,
+    history: &History,
+) -> Result<(Vec<Feature>, AgentControls), ScanError> {
     let windowed = |time: Millis| at.since.is_none_or(|since| time >= since);
     let mut found = find(at, history)?;
+    let definitions = |agents: &IndexMap<String, IndexSet<String>>, project: Option<&str>| {
+        let mut definitions = vec![];
+        for (name, files) in agents {
+            for file in files {
+                definitions.push(AgentDefinition {
+                    name: name.clone(),
+                    file: file.clone(),
+                    project: project.map(String::from),
+                    model: frontmatter(file, "model")?.filter(|m| !m.is_empty()),
+                    effort: None,
+                    modified: crate::subagents::modified(file),
+                    key: None,
+                    provider: None,
+                });
+            }
+        }
+        Ok::<_, ScanError>(definitions)
+    };
+    // A workspace's conversations find its own agents first, then every conversation's.
+    let mut agents = AgentControls {
+        definitions: definitions(&found.agents, None)?,
+        ..AgentControls::default()
+    };
+    for (cwd, own) in &found.workspace_agents {
+        let mut scoped = definitions(own, Some(cwd))?;
+        scoped.extend(agents.definitions.iter().cloned());
+        agents.directories.insert(
+            cwd.clone(),
+            AgentControls {
+                definitions: scoped,
+                ..AgentControls::default()
+            },
+        );
+    }
     // Servers whose tools Antigravity cached, as the one T3 Code supplies is known.
     let cache = join(&[at.root, "mcp"]);
     let mut cached: HashMap<String, HashSet<String>> = HashMap::default();
@@ -2056,7 +2328,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         }
     }
     // A project skill read from a workspace that no longer exists is still its skill.
-    let mut read: Vec<(String, String)> = vec![];
+    let mut read: Vec<(String, String, bool)> = vec![];
     // A server turned off still owns its tools' names, so another server's that share its
     // prefix aren't credited with them. A name one config enables and another disables is
     // one candidate.
@@ -2085,15 +2357,23 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         match known {
             Some((kind, name)) => credit(kind, &name, call.time),
             None => {
-                if let Some(name) = project_skill(path) {
-                    read.push((name.into(), path.into()));
-                    credit(ContextKind::Skill, name, call.time);
+                if let Some((name, offered)) = project_skill(path) {
+                    credit(ContextKind::Skill, &name, call.time);
+                    read.push((name, path.into(), offered));
                 }
             }
         }
     }
-    for (name, path) in read {
+    // A skill found where Antigravity looks keeps what its files say; one known only by
+    // reads is offered when any read file offers it, whatever their order.
+    let inventoried: HashSet<String> = found.skills.keys().cloned().collect();
+    for (name, path, offered) in read {
+        let only_read = !inventoried.contains(&name);
         let skill = found.skills.entry(name).or_default();
+        if only_read {
+            skill.listed |= offered;
+            skill.read_only = true;
+        }
         skill.sources.insert(path.clone());
         skill.files.insert(path);
     }
@@ -2139,6 +2419,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
             last_used: (uses > 0).then_some(last),
             trigger: None,
             eager: vec![],
+            read_only: false,
         }
     };
     let mut features: Vec<Feature> = vec![];
@@ -2149,7 +2430,10 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         });
     }
     for (name, skill) in found.skills {
-        features.push(feature(ContextKind::Skill, name, skill.sources));
+        let mut line = feature(ContextKind::Skill, name, skill.sources);
+        line.trigger = (!skill.listed).then_some(Trigger::Manual);
+        line.read_only = skill.read_only;
+        features.push(line);
     }
     for (file, rule) in found.rules {
         let mut line = feature(ContextKind::Instructions, file, rule.sources);
@@ -2163,12 +2447,92 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         }
         features.push(line);
     }
-    Ok(features)
+    Ok((features, agents))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_saved_model_names_the_default_and_its_effort() {
+        use serde_json::json;
+        const FILE: &str = "/agy/settings.json";
+        let resolve = |settings: Value| {
+            let c = effort(Ok(settings.as_object().unwrap().clone()), FILE);
+            (c.model, c.level, c.owner, c.unresolved.is_some())
+        };
+        let model = format!("{FILE}:model");
+        // `/model` and `/effort` save a label; `--model`'s slug form is read too.
+        // A label Antigravity offers reads as its catalog ID, as the recorded runs do.
+        for value in ["Gemini 4 Neon (High)", "gemini-4-neon-high"] {
+            assert_eq!(
+                resolve(json!({"model": value})),
+                (
+                    Some("gemini-4-neon".into()),
+                    Some("high".into()),
+                    model.clone(),
+                    false
+                )
+            );
+        }
+        assert_eq!(
+            resolve(json!({"model": "Gemini 4 Neon (XHigh)"}))
+                .1
+                .as_deref(),
+            Some("xhigh")
+        );
+        // A label with no effort runs at the server's default, which no file records.
+        let (name, level, owner, unknown) = resolve(json!({"model": "Claude Opus 5.5 (thinking)"}));
+        assert_eq!(
+            (name.as_deref(), level, unknown),
+            (Some("Claude Opus 5.5 (thinking)"), None, true)
+        );
+        assert_eq!(owner, format!("{model}{}", crate::effort::MODEL_DEFAULT));
+        // No saved model, or the empty default, leaves the plan's default unknown.
+        for settings in [json!({}), json!({"model": ""})] {
+            assert_eq!(resolve(settings), (None, None, model.clone(), true));
+        }
+        // Orchestrator's roles default to high until `orchestrator` sets them.
+        let orchestrated = resolve(json!({"model": "Orchestrator (Neon)"}));
+        assert_eq!(orchestrated.1.as_deref(), Some("high"));
+        assert_eq!(
+            orchestrated.2,
+            format!("{FILE}:orchestrator{}", crate::effort::MODEL_DEFAULT)
+        );
+        let set = resolve(json!({"model": "gemini-pro-orchestrator", "orchestrator": {}}));
+        assert_eq!(
+            (set.1, set.2, set.3),
+            (None, format!("{FILE}:orchestrator"), true)
+        );
+        // A model of another type, or a file that doesn't parse, leaves only this line unknown.
+        assert_eq!(
+            resolve(json!({"model": 1})),
+            (None, None, model.clone(), true)
+        );
+        let unreadable = effort(
+            Err(crate::discovery::error("invalid settings file", FILE, 1)),
+            FILE,
+        );
+        assert!(unreadable.unresolved.unwrap().contains("cannot be read"));
+        // The Orchestrator default holds only from agy 1.5.15.
+        for (newest, holds) in [
+            (Some("1.5.15"), true),
+            (Some("1.5.14"), false),
+            (None, false),
+        ] {
+            let mut c = effort(
+                Ok(json!({"model": "Orchestrator (Neon)"})
+                    .as_object()
+                    .unwrap()
+                    .clone()),
+                FILE,
+            );
+            gate_effort(&mut c, newest);
+            assert_eq!(c.level.is_some(), holds, "{newest:?}");
+            assert_eq!(c.unresolved.is_none(), holds, "{newest:?}");
+        }
+    }
 
     #[test]
     fn a_slug_splits_off_only_a_known_effort() {
@@ -2673,13 +3037,35 @@ mod tests {
         write(&[&root, "mcp", "a_b", "y.json"], "{}");
         write(&[&home, "config", "skills", "notes", "SKILL.md"], "x");
         write(&[&root, "builtin", "skills", "guide", "SKILL.md"], "x");
+        // Named by its frontmatter, and offered only to the user's `/swarm`.
+        write(
+            &[&root, "builtin", "skills", "native_swarm", "SKILL.md"],
+            "---\nname: swarm\ndisable-model-invocation: true\n---\nSYNTHETIC_PRIVATE\n",
+        );
         write(&[&home, "GEMINI.md"], "x");
         let repo = join(&[&w.home.to_string_lossy(), "repo"]);
         std::fs::create_dir_all(join(&[&repo, ".git"])).unwrap();
         write(&[&repo, "AGENTS.md"], "x");
         let sub = join(&[&repo, "sub"]);
         write(&[&sub, "GEMINI.md"], "x");
-        write(&[&sub, ".agents", "skills", "lint", "SKILL.md"], "x");
+        write(
+            &[&sub, ".agents", "skills", "lint", "SKILL.md"],
+            "---\nname: linter\n---\n",
+        );
+        // A project skill read outside any conversation's workspace takes its frontmatter's name.
+        let other = join(&[&w.home.to_string_lossy(), "other"]);
+        let formatter = join(&[&other, ".agents", "skills", "fmt", "SKILL.md"]);
+        write(&[&formatter], "---\nname: formatter\n---\n");
+        let solo = join(&[&other, ".agents", "skills", "solo", "SKILL.md"]);
+        write(&[&solo], "---\ndisable-model-invocation: true\n---\n");
+        // Two copies of `dup`, read user-only first: the other still offers it.
+        let dup_solo = join(&[&other, ".agents", "skills", "dup-a", "SKILL.md"]);
+        write(
+            &[&dup_solo],
+            "---\nname: dup\ndisable-model-invocation: true\n---\n",
+        );
+        let dup = join(&[&other, ".agents", "skills", "dup-b", "SKILL.md"]);
+        write(&[&dup], "---\nname: dup\n---\n");
         let uri = match cfg!(windows) {
             true => format!("file:///{}", sub.replace('\\', "/")),
             false => format!("file://{sub}"),
@@ -2711,6 +3097,10 @@ mod tests {
                     {"name": "read_file", "args": path(&guide)},
                     // A project skill whose workspace is gone is still its skill.
                     {"name": "read_file", "args": path("/gone/.agents/skills/deploy/SKILL.md")},
+                    {"name": "read_file", "args": path(&formatter)},
+                    {"name": "read_file", "args": path(&solo)},
+                    {"name": "read_file", "args": path(&dup_solo)},
+                    {"name": "read_file", "args": path(&dup)},
                     {"name": "read_file", "args": path("/gone/notes.md")},
                     {"name": "SYNTHETIC PRIVATE", "args": {}},
                 ]),
@@ -2754,6 +3144,7 @@ mod tests {
             };
             features(&at, &history)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|f| ((f.kind, f.name), (f.uses, f.sources)))
                 .collect::<IndexMap<_, _>>()
@@ -2773,16 +3164,54 @@ mod tests {
         assert_eq!(get(ContextKind::Skill, "guide").0, 1);
         assert_eq!(get(ContextKind::Skill, "notes").0, 0);
         assert_eq!(
-            get(ContextKind::Skill, "lint"),
+            get(ContextKind::Skill, "linter"),
             (
                 0,
                 vec![join(&[&sub, ".agents", "skills", "lint", "SKILL.md"])]
+            )
+        );
+        assert_eq!(get(ContextKind::Skill, "formatter").0, 1);
+        assert_eq!(
+            get(ContextKind::Skill, "swarm"),
+            (
+                0,
+                vec![join(&[
+                    &root,
+                    "builtin",
+                    "skills",
+                    "native_swarm",
+                    "SKILL.md"
+                ])]
             )
         );
         assert_eq!(
             get(ContextKind::Skill, "deploy"),
             (1, vec!["/gone/.agents/skills/deploy/SKILL.md".to_string()])
         );
+        // Only `disable-model-invocation: true` keeps a skill off the model's list.
+        let at = Inventory {
+            root: &root,
+            homes: std::slice::from_ref(&home),
+            user_home: &user_home,
+            profiles: &ids,
+            since: None,
+            defaults: false,
+        };
+        let triggers: HashMap<String, (Option<Trigger>, bool)> = features(&at, &history)
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|f| f.kind == ContextKind::Skill)
+            .map(|f| (f.name, (f.trigger, f.read_only)))
+            .collect();
+        assert_eq!(triggers["swarm"], (Some(Trigger::Manual), false));
+        assert_eq!(triggers["guide"], (None, false));
+        assert_eq!(triggers["formatter"], (None, true));
+        // A read doesn't make a user-only skill one the model is offered.
+        assert_eq!(triggers["solo"], (Some(Trigger::Manual), true));
+        assert_eq!(triggers["dup"], (None, true));
+        assert_eq!(triggers["deploy"], (None, true));
+        assert_eq!(triggers["linter"], (None, false));
         // A rule file applies to every conversation under its directory.
         assert_eq!(
             get(ContextKind::Instructions, &join(&[&home, "GEMINI.md"])).0,
@@ -2799,7 +3228,14 @@ mod tests {
         );
         // `config.json` turns `kit` off, and `shipped-off` ships off.
         let names: Vec<&str> = all.keys().map(|(_, n)| n.as_str()).collect();
-        for absent in ["kit-server", "kit-skill", "hidden"] {
+        for absent in [
+            "kit-server",
+            "kit-skill",
+            "hidden",
+            "lint",
+            "native_swarm",
+            "fmt",
+        ] {
             assert!(!names.contains(&absent), "{absent}");
         }
         // `--defaults` reads no `config.json`, so `kit` is on as its manifest ships it.
@@ -2898,7 +3334,7 @@ mod tests {
         skill(&[&user_home, ".agents", "skills", "shared"]);
         write(
             &[&config, "agents", "reviewer.md"],
-            "---\nname: reviewer\ndescription: d\n---\nSYNTHETIC_PRIVATE\n",
+            "---\nname: reviewer\ndescription: d\nmodel: flash # fast\n---\nSYNTHETIC_PRIVATE\n",
         );
         write(
             &[&config, "agents", "nameless.md"],
@@ -2932,6 +3368,10 @@ mod tests {
         skill(&[&repo, "tools", "slashed"]);
         // A workspace manifest that doesn't parse loads nothing rather than failing the scan.
         write(&[&repo, ".agents", "agents.json"], r#"{"entries": ["x"]}"#);
+        write(
+            &[&sub, ".agents", "agents", "local.md"],
+            "---\nname: local\ndescription: d\nmodel: pro\n---\n",
+        );
         write(
             &[&repo, "_agents", "skills.json"],
             &json!({"entries": [{"path": "tools/slashed/"}]}).to_string(),
@@ -3051,8 +3491,8 @@ mod tests {
             since: None,
             defaults: false,
         };
-        let all: IndexMap<(ContextKind, String), Feature> = features(&at, &history)
-            .unwrap()
+        let (all, agents) = features(&at, &history).unwrap();
+        let all: IndexMap<(ContextKind, String), Feature> = all
             .into_iter()
             .map(|f| ((f.kind, f.name.clone()), f))
             .collect();
@@ -3140,10 +3580,27 @@ mod tests {
             assert_eq!(rule(&join(&[&home, "GEMINI.md"])).unwrap().uses, 3);
         }
 
-        // Custom agents are found for the model settings to name; one with no name never loads.
-        let found = find(&at, &history).unwrap();
-        let agents: Vec<&str> = found.agents.keys().map(String::as_str).collect();
-        assert_eq!(agents, ["reviewer"]);
+        // Custom agents are found for the model settings to name, each with the tier its
+        // frontmatter names; one with no name never loads. A workspace's own agents apply
+        // only to its conversations, ahead of every conversation's.
+        let names = |defs: &[AgentDefinition]| -> Vec<(String, Option<String>)> {
+            defs.iter()
+                .map(|a| (a.file.clone(), a.model.clone()))
+                .collect()
+        };
+        let reviewer = (
+            join(&[&config, "agents", "reviewer.md"]),
+            Some("flash".into()),
+        );
+        assert_eq!(names(&agents.definitions), std::slice::from_ref(&reviewer));
+        let local = (
+            join(&[&sub, ".agents", "agents", "local.md"]),
+            Some("pro".into()),
+        );
+        let scoped: Vec<_> = agents.directories.values().collect();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(names(&scoped[0].definitions), [local, reviewer]);
+        assert!(agents.directories.contains_key(&sub));
 
         // `--defaults` reads a server the user turned off as on, and turns `kit` back on.
         write(&[&config, "plugins", "kit", "plugin.json"], "{}");
@@ -3153,6 +3610,7 @@ mod tests {
         };
         let names: Vec<String> = features(&defaults, &history)
             .unwrap()
+            .0
             .into_iter()
             .filter(|f| f.kind == ContextKind::McpServer)
             .map(|f| f.name)
@@ -3207,13 +3665,27 @@ mod tests {
             found: Found::default(),
             real: HashMap::default(),
             plugins: HashMap::default(),
+            workspace: None,
+            bundled: None,
         };
+        // A repository's plugin bundles an agent every workspace under it finds.
+        let two = repo("two");
+        let kit = join(&[&two, ".agents", "plugins", "kit"]);
+        write(&[&kit, "plugin.json"], "{}");
+        write(&[&kit, "agents", "helper.md"], "---\nname: helper\n---\n");
+        let (x, y) = (join(&[&two, "x"]), join(&[&two, "y"]));
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
         let (a, b) = (join(&[&both, "a"]), join(&[&both, "b"]));
-        for cwd in [&mine, &theirs, &a, &b] {
+        for cwd in [&mine, &theirs, &a, &b, &x, &y] {
             finder.workspace(cwd).unwrap();
         }
         let rules = |cwd: &str| finder.found.workspaces[cwd].len();
         assert_eq!([&mine, &theirs, &a, &b].map(|cwd| rules(cwd)), [1, 0, 1, 0]);
+        for cwd in [&x, &y] {
+            let agents = &finder.found.workspace_agents[cwd.as_str()];
+            assert_eq!(agents["helper"].len(), 1, "{cwd}");
+        }
     }
 
     /// A root selected through a symlink reads the settings of the home it was selected in,
@@ -3284,6 +3756,7 @@ mod tests {
         };
         let servers: Vec<String> = features(&at, &history)
             .unwrap()
+            .0
             .into_iter()
             .filter(|f| f.kind == ContextKind::McpServer)
             .map(|f| f.name)

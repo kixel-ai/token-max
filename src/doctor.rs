@@ -1030,7 +1030,7 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
     if crate::effort::accepted(control, profile.harness) {
         return None;
     }
-    let ((model, effort), _) = crate::effort::pick(profile.harness);
+    let ((model, effort), _) = crate::effort::pick(profile.harness)?;
     let file = profile.settings_file.as_str();
     // Each change: the setting that decides it, its edit when it is in `file`, and its step.
     let mut changes: Vec<(&str, Option<Edit>, String)> = vec![];

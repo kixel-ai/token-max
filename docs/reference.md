@@ -3,6 +3,11 @@
 Every flag, report section and check. [Replay semantics](semantics.md) covers
 the accounting underneath.
 
+- [Running it](#running-it) · [Applying changes](#applying-changes) · [Profiles](#profiles) · [Other hosts over SSH](#other-hosts-over-ssh)
+- [Prices](#prices) · [Plans and API prices](#plans-and-api-prices) · [Window](#window) · [Exit codes](#exit-codes-and-unreadable-lines)
+- [Reading the report](#reading-the-report) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
+- [Session export](#session-export) · [Transcript audit](#transcript-audit) · [Token audit skill](#token-audit-skill)
+
 ## Running it
 
 `token-max doctor` prints the report. When stdin and stdout are both a
@@ -14,7 +19,8 @@ which `doctor` leaves out.
 print JSON for other tools, and `token-max skill` installs and serves the
 [`token-audit` skill](#token-audit-skill). Bare
 `token-max` prints the commands and
-exits 2; options follow a command. Relative paths resolve from the working
+exits 2. Options follow a command. `--version` and `-v` print the package
+version on their own or after any command. Relative paths resolve from the working
 directory. Reports go to stdout; diagnostics go to stderr; exit codes are as
 described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.
@@ -45,7 +51,7 @@ Alpine, use `run.sh` or `cargo install`.
 token-max never checks for a newer release, so upgrade it the way it was
 installed: an unpinned `crabx token-max` picks up each release on its own,
 `run.sh` and `run.ps1` always run the latest one, and Cargo and Nix upgrade
-it with their own commands. Claude Code and Codex change fast enough that an
+it with their own commands. Supported harnesses change fast enough that an
 older build's advice, and the [prices](#prices) it bundles, can be out of date;
 the report dates its prices.
 
@@ -506,8 +512,12 @@ its tool calls' names, and the Markdown file a `read_file` call names are read.
 Its model, such as `gemini-4-neon-high`, is split into the model,
 `gemini-4-neon`, and the effort, `high`, and priced at Google's catalog entry
 (see [Prices](#prices)). A main conversation and each subagent it started are
-split as Claude Code's are, and a subagent model line names no setting, since
-token-max reads none that chooses one.
+split as Claude Code's are. For the CLI, the
+[`Main-session effort`](#main-session-effort) line names `model` in the
+profile's `settings.json`, which `/model` and `/effort` save, and for an
+Orchestrator model `orchestrator` beside it; a T3 instance's line is unknown,
+since T3 picks each thread's model. A [subagent model](#subagent-models) line
+names the custom agent file whose `model:` tier chose it.
 
 Each MCP server, skill and rule file Antigravity offers gets a line with the
 uses its transcripts record and says its cost is unmeasured, since no
@@ -569,8 +579,8 @@ loads. A plugin is enabled unless `plugins.<dir>.enabled` in
 it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is the
 parent of each path the directory was selected by, before any symlink to it is
 resolved, and a skill or rule file read through either spelling of its path
-counts. Only names, paths, manifest entries and frontmatter `trigger` and
-`name` values are read, never a rule's, skill's or agent's body. The
+counts. Only names, paths, manifest entries and frontmatter `trigger`, `name` and
+`disable-model-invocation` values are read, never a rule's, skill's or agent's body. The
 `sessions` export reads none of these files. Its cache lifetime is not
 replayed, so its spend counts in the report's totals but gets no cache TTL,
 keepalive or effort line. Its compaction threshold gets a
@@ -693,14 +703,23 @@ them at 1h too, and the line and its `--details` uncertainty say so.
 
 ## Window
 
-`--since YYYY-MM-DD` means midnight UTC; ISO instants must include a timezone.
-Without it, each Claude bucket starts at its latest observed write-TTL transition,
+`--since YYYY-MM-DD` means midnight UTC. ISO instants must include a timezone.
+`doctor`, `vibes`, `sessions` and `audit` also accept positive whole hours or
+days ago, such as `24h`, `7d`, `14d` or `30d`. A day is 24 elapsed hours.
+For SSH runs, the coordinating host resolves the bound once and sends that
+instant to each destination.
+
+Without a bound, each Claude bucket starts at its latest observed write-TTL transition,
 or the available history when no transition is recorded. A transition can also be
 a billing or agent-policy change. Reports label today's settings applied to
 history and do not invent historical settings. Recommendations name the owning
 setting or environment override.
 
 ## Exit codes and unreadable lines
+
+When a downstream reader closes stdout while a report or export is being
+written, token-max returns the exit code it already computed without a
+diagnostic. A `doctor` report that recommends a change still exits `1`.
 
 `vibes` exits `0`, or `2` for a failed scan, unreadable or invalid `--prices-file`, invalid argument or
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
@@ -960,7 +979,7 @@ own version and advises nothing.
 ## Savings against the defaults
 
 Under the headline and its total, one line sums what this host's current settings save
-against the Claude Code and Codex defaults, such as "Compared with defaults,
+against each harness's defaults, such as "Compared with defaults,
 your settings save about $945/mo, 2% of this host's spend". Every line whose
 setting differs from its default gets a note under it naming the default and
 what the current value saves against it, such as `default 5m, saves $410/mo`,
@@ -1230,7 +1249,7 @@ still show.
 While `doctor` checks settings, the line also counts the checks done, such as
 `7/11 checks`, one per kind of check however long each runs, and tallies two
 figures as each check lands: what the current
-settings save against the Claude Code and Codex defaults, as the report's
+settings save against their harness defaults, as the report's
 "Compared with defaults" line sums them, and what the changes found so far
 save, as the total under the report's headline sums them. Each figure keeps
 the report's kinds apart: a saving that depends on how usage is paid, such as
@@ -1278,7 +1297,14 @@ options, and `--ssh` as `doctor` does;
 ```sh
 token-max sessions --since 2026-11-01
 token-max sessions --ssh devbox
+token-max sessions --since 7d --harness codex --limit 20
 ```
+
+`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
+`--limit N` keeps the newest N matching sessions across all hosts, measured by
+their first request in the selected window. Each host scans its selected history
+and sends at most its newest N matching rows. The coordinator merges those rows,
+keeps the newest N overall, and prints them oldest first.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -1615,8 +1641,11 @@ no row holds their trigger. No recorded compaction shows a trigger under the
 changed settings, so an unset window there rests on the tuned default.
 
 Candidates come from current controls, price-tier boundaries, provider limits,
-and measured resumed-prefix geometry. Added compactions use observed summary and resumed-prefix sizes in matching
-cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
+and measured resumed-prefix geometry. For a setting that covers only models with
+untiered prices, the replay also tries up to three evenly spaced windows across
+the range of recorded input sizes above the resumed-prefix candidates and below
+the current threshold. Added compactions use observed summary and resumed-prefix
+sizes in matching cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
 charged once, including when earlier hypothetical passes might replace them.
 Summary generation and cold resumed prefixes are included in net savings. Larger
 observed summaries/prefixes, cold-summary costs, and the extra re-read spend that
@@ -2096,7 +2125,7 @@ an exit code.
 | [Bash timeout cap](#bash-timeout-cap) | Every Claude settings file: the cap beside the long waits measured under it. |
 | [Transcript retention](#transcript-retention) | A Claude profile whose `cleanupPeriodDays` is under 365, the default of 30 included: the disk its transcripts take, and the change to 365. |
 | [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and 240K for Codex, beside `doctor`'s replay of it. |
-| [Main-session default](#main-session-default) | Every resolved main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
+| [Main-session default](#main-session-default) | Every resolved Claude Code and Codex main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
 | [Subagent default](#subagent-default) | A profile that sets `CLAUDE_CODE_SUBAGENT_EFFORT` or Codex's `agents.default_subagent_reasoning_effort`: past `high` the provider's guidance and the change to `high`, and an upgrade when the latest Claude Code ignores the variable. |
 | An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. |
 | Explore subagent | Claude's built-in Explore ran off Haiku: what it cost, the same tokens on the cheapest model, the model guide's tip, and the agent file that follows it as a step by hand. |
@@ -2242,7 +2271,8 @@ the scan read it.
 Kixel's pick of a main-session default is Claude Opus 5.5
 (`claude-opus-5-5`) at `medium` for Claude Code and Sol 6.2 (`gpt-6.2-sol`)
 at `high` for Codex; Opus 5.5 at `high` and Sol 6.2 at `xhigh` are fine
-defaults too (`PICKS` in `src/effort.rs`). Each resolved
+defaults too (`PICKS` in `src/effort.rs`); Kixel picks no Antigravity
+default. Each resolved Claude Code and Codex
 [`Main-session effort`](#main-session-effort) line gets a card comparing the
 model and the level it runs at with the pick. Any other default, a different
 model or a different level, is advised to move to the pick, and one
@@ -2460,24 +2490,32 @@ is repriced, no saving is claimed, and the line gives no verdict; `doctor`
 never offers to change it. A default token-max cannot resolve, such as a T3
 thread's selection, is unknown.
 
-Each resolved default gets a [`Main-session default`](#main-session-default)
-card in `vibes`, which suggests Kixel's pick and quotes the
-provider's guidance past `high`. See
+Each resolved Claude Code and Codex default gets a
+[`Main-session default`](#main-session-default) card in `vibes`, which
+suggests Kixel's pick and quotes the provider's guidance past `high`; Kixel
+picks no Antigravity default, so its line has no card. The Antigravity CLI's
+line names `model` in its `settings.json`, whose label, such as
+`Gemini 4 Neon (High)`, carries the effort, and is unknown when no model is
+saved, since the plan's default is in no local file; a T3 instance's is
+unknown, as T3 picks each thread's. See
 [default effort](semantics.md#main-session-effort) for how the default
 resolves.
 
 ## Subagent models
 
 The report gives every Claude Code subagent
-type (Explore, Plan, general-purpose, forks and each custom agent) and every
-Codex agent role its own line: what it cost over how many runs, the models and
-reasoning efforts it ran on, where its model came from, and what the same
-recorded tokens would cost on the provider's cheapest current model (the
-newest Haiku, or the cheapest current GPT). Like feature costs, these are
-totals over the whole window. Each line names the settings that change the
+type (Explore, Plan, general-purpose, forks and each custom agent), every
+Codex agent role and every Antigravity agent its own line: what it cost over
+how many runs, the models and reasoning efforts it ran on, where its model came
+from, and what the same recorded tokens would cost on the provider's cheapest
+current model (the newest Haiku, the cheapest current GPT, or the cheapest
+Gemini model Antigravity offers, Gemini 3.8 Flash). Like feature costs, these
+are totals over the whole window. Each line names the settings that change the
 model and the effort, such as `model:` and `effort:` in
-`~/.claude/agents/Explore.md`, or a Codex role file's `model` and `[agents]
-default_subagent_model`. A file that replaces a built-in such as Explore must
+`~/.claude/agents/Explore.md`, a Codex role file's `model` and `[agents]
+default_subagent_model`, or an Antigravity agent file's `model:` tier; an
+Antigravity built-in such as `pro` has no setting, and no Antigravity agent
+file sets an effort. A file that replaces a built-in such as Explore must
 restate its tool restriction and system prompt.
 
 The lines are evidence, never recommendations: their dot is dim, with no

@@ -492,7 +492,8 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
     if e.base.action != Action::Keep || c.model.is_none() {
         return None;
     }
-    let ((model, effort), others) = crate::effort::pick(e.harness);
+    // A harness Kixel picked no default for, such as Antigravity, gets no card.
+    let ((model, effort), others) = crate::effort::pick(e.harness)?;
     let pick = default_pair(Some(model), Some(effort));
     let fine: Vec<String> = others
         .iter()
@@ -592,7 +593,7 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
             &[OPENAI_REASONING],
         ),
         Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity have no effort control")
+            unreachable!("Kixel picks no OpenCode or Antigravity default")
         }
     };
     Some(Item {
@@ -2684,6 +2685,9 @@ fn figure(estimate: Option<Estimate>) -> String {
 fn reprice_text(c: &SubagentCost) -> String {
     match (&c.cheapest, &c.reprice) {
         (None, _) => "The price catalog has no cheapest current model for its provider.".into(),
+        (Some(model), None) if c.harness == Harness::Antigravity => {
+            format!("It already ran on {model}, the cheapest current model Antigravity offers.")
+        }
         (Some(model), None) => {
             format!("It already ran on {model}, its provider's cheapest current model.")
         }
@@ -5843,9 +5847,21 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             format!("MCP server {}", f.name),
             "An MCP server whose tools Antigravity loads for the model when it uses them, or in every prompt for an eager tool.",
         ),
+        (ContextKind::Skill, Some(Trigger::Manual)) if f.read_only => (
+            format!("Skill {}", f.name),
+            "A skill known only from a transcript's read of its SKILL.md, whose disable-model-invocation would leave it to the user's /name, so whether Antigravity offered it is unverified.",
+        ),
+        (ContextKind::Skill, _) if f.read_only => (
+            format!("Skill {}", f.name),
+            "A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.",
+        ),
+        (ContextKind::Skill, Some(Trigger::Manual)) => (
+            format!("Skill {}", f.name),
+            "A skill Antigravity loads only when the user types its /name, since disable-model-invocation keeps it off the model's list.",
+        ),
         (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
-            "A skill Antigravity lists for the model, which reads its SKILL.md to use it.",
+            "A skill found on disk, which Antigravity lists for the model to read its SKILL.md, unless a server-side experiment holds a built-in one back.",
         ),
         (_, Some(Trigger::ModelDecision)) => (
             out.home(&f.name),
@@ -5902,8 +5918,12 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             (used, setting)
         }
         ContextKind::Skill => (
-            match f.uses {
-                0 => "Its SKILL.md was never read".into(),
+            match (f.trigger, f.uses) {
+                (Some(Trigger::Manual), 0) => {
+                    "Its SKILL.md was never read, and a typed /name may load it without a read"
+                        .into()
+                }
+                (_, 0) => "Its SKILL.md was never read".into(),
                 _ => format!("Its SKILL.md was read {times}{last}"),
             },
             match f.sources.as_slice() {
@@ -5934,7 +5954,8 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         }
     };
     row.value = match f.kind {
-        ContextKind::Instructions => String::new(),
+        // Whether a skill is offered can rest on an experiment no file records.
+        ContextKind::Instructions | ContextKind::Skill => String::new(),
         _ => "on".into(),
     };
     row.amount = Some(("costs", UNMEASURED.into()));
@@ -6365,7 +6386,7 @@ fn allowlist_note(p: &Profile, model: &str, main: Option<&str>) -> Option<String
 /// Kixel's pick, named by the setting the edit writes. None when the edit leaves the
 /// model as it is.
 fn written_default(control: &EffortControl, p: &Profile) -> Option<EffortControl> {
-    let ((model, _), _) = crate::effort::pick(p.harness);
+    let ((model, _), _) = crate::effort::pick(p.harness)?;
     if control.model.as_deref() == Some(model) {
         return None;
     }
@@ -6681,6 +6702,19 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
             "Its replay did not price a {} window, so what the cap costs is not measured.",
             tokens(cap)
         ),
+    };
+    // A priced replay names a tier it assumed for charges that record none.
+    let standard = priced.is_some()
+        && replayed.is_some_and(|s| {
+            crate::prices::standard_assumed(&s.comparison_cost)
+                || crate::prices::standard_assumed(&s.baseline_comparison_cost)
+        });
+    let cost = if standard {
+        format!(
+            "{cost} Some of its charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier."
+        )
+    } else {
+        cost
     };
     // How this card stands beside the line's measured verdict, which it does not change.
     let verdict = match doctor {
@@ -7486,7 +7520,7 @@ fn preamble(report: &Report, conditional: u64, out: &mut Out<'_>) {
     if conditional > 0 {
         out.line(
             &format!(
-                "{} Codex requests are priced at an assumed service tier, which their records leave unclear; Recorded usage and coverage below shows each tier's cost.",
+                "{} requests are priced at an assumed service tier, which their records leave unclear; Recorded usage and coverage below names each assumption and, for Codex, each tier's cost.",
                 count(conditional)
             ),
             0,
@@ -7657,7 +7691,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     let conditional: u64 = report
         .historical
         .iter()
-        .filter(|g| !g.tier_sensitivity.is_empty())
         .map(|g| g.conditional_requests)
         .sum();
     // Only --details explains what was read and what was left out or assumed; the short
@@ -10334,6 +10367,7 @@ pub(crate) mod tests {
             last_used,
             trigger: None,
             eager: vec![],
+            read_only: false,
         };
         let rule = |name: &str, sources: &[&str], uses, trigger| Feature {
             trigger: Some(trigger),
@@ -10358,6 +10392,31 @@ pub(crate) mod tests {
                 1,
                 Some(NOV1),
             ),
+            Feature {
+                read_only: true,
+                ..feature(
+                    ContextKind::Skill,
+                    "deploy",
+                    &["/gone/.agents/skills/deploy/SKILL.md"],
+                    1,
+                    Some(NOV1),
+                )
+            },
+            Feature {
+                trigger: Some(Trigger::Manual),
+                read_only: true,
+                ..feature(
+                    ContextKind::Skill,
+                    "solo",
+                    &["/gone/.agents/skills/solo/SKILL.md"],
+                    0,
+                    None,
+                )
+            },
+            Feature {
+                trigger: Some(Trigger::Manual),
+                ..feature(ContextKind::Skill, "swarm", &["/b/swarm/SKILL.md"], 0, None)
+            },
             rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn),
             Feature {
                 last_used: Some(NOV1),
@@ -10406,6 +10465,18 @@ pub(crate) mod tests {
             skill.evidence,
             format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")
         );
+        let swarm = report_line(&details, "Skill swarm");
+        assert_eq!(
+            swarm.evidence,
+            format!(
+                "Its SKILL.md was never read, and a typed /name may load it without a read. {unmeasured}"
+            )
+        );
+        // Only a skill found where Antigravity looks is said to be listed for the model.
+        let known = "What: A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.";
+        assert_eq!(details.matches(known).count(), 1);
+        let solo = "What: A skill known only from a transcript's read of its SKILL.md, whose disable-model-invocation would leave it to the user's /name, so whether Antigravity offered it is unverified.";
+        assert_eq!(details.matches(solo).count(), 1);
         let rules = report_line(&details, "/work/repo/AGENTS.md");
         assert_eq!(rules.setting, "the file itself");
         assert_eq!(

@@ -509,14 +509,13 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
         &["--defaults"],
         &["--max-cost-per-use", "2"],
         &["--ssh-scan"],
-        &["-v"],
         &["--bogus"],
     ] {
         let (status, stdout, stderr) = invoke("vibes", extra);
         assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
-        assert_eq!(
-            stderr, "token-max: invalid arguments; use token-max vibes --help\n",
-            "{extra:?}"
+        assert!(
+            stderr.contains(extra[0]) && stderr.contains("token-max vibes --help"),
+            "{extra:?}: {stderr}"
         );
     }
     let (status, help, _) = invoke("vibes", &["--help"]);
@@ -733,6 +732,14 @@ fn a_tool_only_recommendation_sets_exit_one() {
     ));
     assert_eq!(status, 1, "{stderr}\n{stdout}");
     assert!(stdout.contains("mcp__docs__write"), "{stdout}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = command(&w, &args(&base, &["--max-cost-per-use", "0.001"]))
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(closed.status.code(), Some(1), "{closed:?}");
+    assert!(closed.stderr.is_empty(), "{closed:?}");
     let report = analysis(&w, |d| d.claude_dirs = vec![native_path(&w.claude)], 0.001);
     assert!(report.checks.iter().all(|c| c.action() != Action::Change));
     let server = report.context.iter().find(|c| c.name == "docs").unwrap();
@@ -896,7 +903,7 @@ fn text_handles_all_clear_empty_windows_missing_histories_bundled_and_file_price
     for gone in [&["--offline"][..], &["--price-cache", &absent]] {
         let (status, _, stderr) = invoke(gone);
         assert_eq!(status, 2);
-        assert!(stderr.contains("invalid arguments"), "{stderr}");
+        assert!(stderr.contains("unknown option"), "{stderr}");
     }
     let (status, help, stderr) = invoke(&["--help"]);
     assert_eq!(status, 0, "{stderr}");
@@ -913,7 +920,7 @@ fn text_handles_all_clear_empty_windows_missing_histories_bundled_and_file_price
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        "token-max: invalid arguments; use token-max doctor --help\n"
+        "token-max: unknown option \"--bogus\"; use token-max doctor --help\n"
     );
     let (status, _, stderr) = invoke(&["--max-cost-per-use", "lots"]);
     assert_eq!(status, 2);
@@ -940,27 +947,45 @@ fn arguments_follow_strict_parse_args() {
     let w = Workspace::new();
     let base = prices_args(&w);
     let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
-    for extra in [
-        &["positional"][..],
-        &["--json"],
-        &["--plain=1"],
-        &["--since"],
-        &["--since", "-x"],
-        &["-x"],
-        &["-vx"],
-        &["--", "positional"],
-        &["--no-json"],
+    for (extra, message) in [
+        (
+            &["positional"][..],
+            "unexpected positional argument at position 5",
+        ),
+        (
+            &["--json"],
+            "--json is unavailable. Use token-max sessions or token-max audit for JSON",
+        ),
+        (&["--plain=1"], "--plain does not take a value"),
+        (&["--since"], "--since requires a value"),
+        (&["--since", "-x"], "--since requires a value"),
+        (&["-x"], "unknown option \"-x\""),
+        (&["-vx"], "unknown option \"-x\""),
+        (
+            &["--", "positional"],
+            "unexpected positional argument at position 6",
+        ),
+        (&["--no-json"], "unknown option \"--no-json\""),
+        (
+            &["--harness", "codex"],
+            "--harness goes after token-max sessions",
+        ),
+        (&["--ssh-scan"], "--ssh-scan conflicts with --claude-dir"),
     ] {
         let (status, stdout, stderr) = invoke(extra);
-        assert_eq!(status, 2, "{extra:?}");
-        assert_eq!(stdout, "");
+        assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
         assert_eq!(
-            stderr, "token-max: invalid arguments; use token-max doctor --help\n",
-            "{extra:?}"
+            stderr,
+            format!("token-max: {message}; use token-max doctor --help\n")
         );
     }
-    // The version and the command list belong to the bare command.
+    // Help wins over version at the top level, including in a short group.
     let top = |args: &[&str]| run(&mut command(&w, args));
+    let opaque = "https://user:SYNTHETIC_PRIVATE_TOKEN@host/o/r";
+    assert_eq!(
+        top(&["audit", "--all", "--", opaque]),
+        (2, String::new(), "{\"error\":\"unexpected positional argument at position 3; use token-max audit --help\"}\n".into())
+    );
     let (status, stdout, _) = top(&["-hv"]);
     assert_eq!(
         (status, stdout.starts_with("token-max: agent settings")),
@@ -971,10 +996,26 @@ fn arguments_follow_strict_parse_args() {
         (status, stdout),
         (0, format!("{}\n", env!("CARGO_PKG_VERSION")))
     );
-    assert_eq!(
-        invoke(&["-v"]),
-        (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new())
-    );
+    for prefix in [
+        &[][..],
+        &["doctor"],
+        &["vibes"],
+        &["sessions"],
+        &["audit"],
+        &["skill"],
+        &["skill", "audit"],
+        &["skill", "filter"],
+        &["skill", "install"],
+    ] {
+        for flag in ["-v", "--version"] {
+            let args = [prefix, &[flag]].concat();
+            assert_eq!(
+                top(&args),
+                (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
+                "{args:?}"
+            );
+        }
+    }
     let (status, stdout, stderr) = top(&[]);
     assert_eq!((status, &*stdout), (2, ""));
     assert!(stderr.starts_with("token-max: agent settings") && stderr.contains("\n  doctor "));
@@ -982,14 +1023,19 @@ fn arguments_follow_strict_parse_args() {
     assert_eq!(status, 2);
     assert_eq!(
         stderr,
-        "token-max: options follow a command, such as token-max doctor --since 2026-11-01; use --help\n"
+        "token-max: --since goes after token-max doctor, vibes, sessions or audit; use --help\n"
     );
-    for args in [&["report"][..], &["--bogus"], &["-x"]] {
-        let (status, _, stderr) = top(args);
-        assert_eq!(status, 2, "{args:?}");
+    for (arg, message) in [
+        ("report", "unknown command at position 1"),
+        ("--bogus", "unknown option \"--bogus\""),
+        ("-x", "unknown option \"-x\""),
+    ] {
+        let (status, _, stderr) = top(&[arg]);
+        assert_eq!(status, 2, "{arg}");
         assert_eq!(
-            stderr, "token-max: invalid arguments; use --help\n",
-            "{args:?}"
+            stderr,
+            format!("token-max: {message}; use --help\n"),
+            "{arg}"
         );
     }
     for (value, message) in [
@@ -1045,23 +1091,81 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
         invoke(&["--since", "2030-01-01"]),
         (0, String::new(), String::new())
     );
-    for extra in [
-        &["--json"][..],
-        &["--details"],
-        &["--max-cost-per-use", "1"],
-        &["-v"],
+    for (extra, message) in [
+        (
+            &["--json"][..],
+            "--json is unnecessary here because this command already writes JSON",
+        ),
+        (&["--details"], "--details goes after token-max doctor"),
+        (
+            &["--max-cost-per-use", "1"],
+            "--max-cost-per-use goes after token-max doctor",
+        ),
+        (
+            &["--harness", "t3"],
+            "--harness requires claude, codex, opencode or antigravity",
+        ),
+        (
+            &["--limit", "0"],
+            "--limit requires a whole number above zero",
+        ),
     ] {
         let (status, stdout, stderr) = invoke(extra);
         assert_eq!((status, &*stdout), (2, ""), "{extra:?}");
-        assert_eq!(
-            stderr,
-            "{\"error\":\"invalid arguments; use token-max sessions --help\"}\n"
+        let error: Value = serde_json::from_str(&stderr).unwrap();
+        assert!(
+            error["error"].as_str().unwrap().starts_with(message),
+            "{stderr}"
         );
     }
+    assert_eq!(invoke(&["--harness", "claude", "--limit", "1"]).1, stdout);
+    assert_eq!(
+        invoke(&["--harness", "codex"]),
+        (0, String::new(), String::new())
+    );
     let (status, help, _) = invoke(&["--help"]);
     assert!(status == 0 && help.starts_with("token-max sessions:"));
     let (_, help, _) = run(&mut command(&w, &["--help"]));
     assert!(help.contains("\n  sessions "), "{help}");
+}
+
+#[test]
+fn closing_stdout_exits_cleanly_for_reports_and_machine_output() {
+    let w = Workspace::new();
+    w.fixture();
+    w.settings(r#"{"promptCacheTtl":"1h"}"#);
+    let base = prices_args(&w);
+    for name in ["doctor", "sessions"] {
+        let mut args = vec![name];
+        args.extend(base.iter().map(String::as_str));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command(&w, &args)
+            .stdout(Stdio::from(writer))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert!(output.stderr.is_empty(), "{name}: {output:?}");
+    }
+}
+
+#[test]
+fn relative_since_reaches_all_scan_commands() {
+    let w = Workspace::new();
+    w.fixture();
+    let base = prices_args(&w);
+    for name in ["doctor", "vibes", "sessions", "audit"] {
+        let mut args = vec![name, "--since", "24h"];
+        args.extend(base.iter().map(String::as_str));
+        if name == "audit" {
+            args.push("--all");
+        }
+        let (status, _, stderr) = run(&mut command(&w, &args));
+        assert!(
+            status < 2 && stderr.is_empty(),
+            "{name}: {status}: {stderr}"
+        );
+    }
 }
 
 /// `--opencode-dir` selects an OpenCode data directory alone, whose database it reads
@@ -1168,6 +1272,50 @@ fn sessions_exports_antigravity_conversations_the_directory_flag_selects() {
     assert_eq!((status, &*stderr), (0, ""));
     let line: Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(line["complete"], false);
+}
+
+/// An Antigravity profile's `Main-session effort` line reads the label `/model` saved in
+/// its `settings.json`, byte order mark and all, with no verdict, and `vibes` has no pick
+/// for it.
+#[test]
+fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
+    let w = Workspace::new();
+    let root = w.home.join("agy");
+    let logs = root.join("brain/conv-1/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let step = json!({"step_index": 1, "type": "PLANNER_RESPONSE",
+        "created_at": "2026-01-01T00:00:01Z", "model": "gemini-4-neon-medium",
+        "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 10});
+    std::fs::write(logs.join("transcript.jsonl"), format!("{step}\n")).unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        "\u{feff}{\"model\": \"Gemini 4 Neon (High)\"}",
+    )
+    .unwrap();
+    w.fixture();
+    let prices = native_path(fixture("prices.json"));
+    let dir = native_path(&root);
+    let invoke = |extra: &[&str]| {
+        let mut args = extra.to_vec();
+        args.extend(["--antigravity-dir", &dir, "--prices-file", &prices]);
+        run(&mut command(&w, &args))
+    };
+    let (status, report, stderr) = invoke(&["doctor", "--details"]);
+    assert_eq!((status, &*stderr), (0, ""), "{report}");
+    let line = report
+        .lines()
+        .find(|l| l.contains("The default is set to"))
+        .expect(&report);
+    assert!(
+        line.contains(
+            "The default is set to high on gemini-4-neon. Ran gemini-4-neon at medium 1 time"
+        ),
+        "{line}"
+    );
+    assert!(line.contains("settings.json:model."), "{line}");
+    let (status, vibes, stderr) = invoke(&["vibes"]);
+    assert_eq!((status, &*stderr), (0, ""), "{vibes}");
+    assert!(!vibes.contains("Main-session default"), "{vibes}");
 }
 
 /// `vibes` advises an OpenCode upgrade only when a plain version before 2.3.2 created the
@@ -1534,7 +1682,7 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     let (status, stdout, stderr) = invoke(&["--bogus"]);
     assert_eq!(status, 2, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(stderr.contains("invalid arguments"), "{stderr}");
+    assert!(stderr.contains("unknown option"), "{stderr}");
 
     std::fs::write(
         &transcript,

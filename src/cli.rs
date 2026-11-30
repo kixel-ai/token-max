@@ -20,13 +20,13 @@ use crate::doctor::{
     BillingQuestions, Confirm, Fix, Found, Landed, Offers, Owner, Selection, Style, Total, Walking,
     ask, confirm, finish, opening, preview, write, wrote,
 };
-use crate::model::{Billing, Location, Millis, Scan, Verdict};
+use crate::model::{Billing, Harness, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
 use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
 use crate::safe::{ScanError, display};
-use crate::sessions::{Session, export};
+use crate::sessions::{Options as SessionOptions, Session, export};
 use crate::ssh::{self, Reply, Scope};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, Look, WrapOptions, paint, wrap_text};
 use crate::totals::{Counts, Totals};
@@ -56,7 +56,7 @@ const DOCTOR_HELP: &str = "token-max doctor: agent settings that use less of a C
 
 Usage: token-max doctor [options]
 
-  --since YYYY-MM-DD|ISO  Select from midnight UTC or an instant with timezone
+  --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
@@ -132,7 +132,7 @@ const VIBES_HELP: &str = "token-max vibes: advice the transcripts can't price, w
 
 Usage: token-max vibes [options]
 
-  --since YYYY-MM-DD|ISO  Select from midnight UTC or an instant with timezone
+  --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
@@ -141,6 +141,7 @@ Usage: token-max vibes [options]
   --ssh HOST              Also read an SSH destination, putting this build there first if needed (repeatable)
   --plain                 Plain text without color or decorative Unicode, asking line by line
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one card for each piece of advice token-max doctor leaves out because no transcript
@@ -168,7 +169,9 @@ const SESSIONS_HELP: &str =
 
 Usage: token-max sessions [options]
 
-  --since YYYY-MM-DD|ISO  Count requests from midnight UTC or an instant with timezone
+  --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
+  --harness NAME          Select claude, codex, opencode or antigravity
+  --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
@@ -176,6 +179,7 @@ Usage: token-max sessions [options]
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also export an SSH destination's sessions, putting this build there first if needed (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one JSON object per line for each Claude Code, Codex, OpenCode or Antigravity session with a
@@ -212,12 +216,13 @@ Usage: token-max audit [options]
   --all                   Audit every session, not only the current repository's
   --repo DIR              Audit the repository of the Git checkout at DIR instead
   --limit N               Keep N entries in each ranked list (default: 10)
-  --since YYYY-MM-DD|ISO  Select from midnight UTC or an instant with timezone (default: 14 days ago)
+  --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 7d, default: 14d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also audit an SSH destination, putting this build there first if needed (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one JSON object of where Claude Code and Codex sessions spent tokens they need not
@@ -254,6 +259,7 @@ Usage: token-max skill audit
   --claude-dir DIR  Install into this Claude Code home only (repeatable)
   --project         Install into the current directory's .agents, and .claude if it exists
   --force           Replace a token-audit SKILL.md that differs from this build's
+  -v, --version     Show the package version
   -h, --help        Show this help
 
 The token-audit skill has an agent such as Claude Code or Codex run token-max audit, read
@@ -1048,12 +1054,13 @@ fn enter(phase: Phase) {
 }
 
 /// The parsed flags: each string option's value, every value of a repeatable one, and each switch.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Values {
     since: Option<String>,
     max_cost_per_use: Option<String>,
     repo: Option<String>,
     limit: Option<String>,
+    harness: Option<String>,
     all: bool,
     plain: bool,
     details: bool,
@@ -1074,112 +1081,227 @@ struct Values {
 }
 
 impl Values {
-    /// The string option named `name`, or None for an unknown or boolean option.
-    fn string(&mut self, name: &str, value: String) -> Option<()> {
-        match name {
-            "since" => self.since = Some(value),
-            "max-cost-per-use" => self.max_cost_per_use = Some(value),
-            "repo" => self.repo = Some(value),
-            "limit" => self.limit = Some(value),
-            "claude-dir" => self.claude_dirs.push(value),
-            "codex-dir" => self.codex_dirs.push(value),
-            "opencode-dir" => self.opencode_dirs.push(value),
-            "antigravity-dir" => self.antigravity_dirs.push(value),
-            "t3-dir" => self.t3_dirs.push(value),
-            "ssh" => self.ssh.push(value),
-            "prices-file" => self.prices_file = Some(value),
-            _ => return None,
-        }
-        Some(())
-    }
+    fn option(&mut self, name: &str) -> Option<OptionValue<'_>> {
+        use OptionValue::{Flag, One, Repeat};
 
-    fn flag(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
-            "all" => &mut self.all,
-            "plain" => &mut self.plain,
-            "details" => &mut self.details,
-            "defaults" => &mut self.defaults,
-            "version" => &mut self.version,
-            "help" => &mut self.help,
-            "project" => &mut self.project,
-            "force" => &mut self.force,
-            "ssh-scan" => &mut self.ssh_scan,
+            "since" => One(&mut self.since),
+            "max-cost-per-use" => One(&mut self.max_cost_per_use),
+            "repo" => One(&mut self.repo),
+            "limit" => One(&mut self.limit),
+            "harness" => One(&mut self.harness),
+            "claude-dir" => Repeat(&mut self.claude_dirs),
+            "codex-dir" => Repeat(&mut self.codex_dirs),
+            "opencode-dir" => Repeat(&mut self.opencode_dirs),
+            "antigravity-dir" => Repeat(&mut self.antigravity_dirs),
+            "t3-dir" => Repeat(&mut self.t3_dirs),
+            "ssh" => Repeat(&mut self.ssh),
+            "prices-file" => One(&mut self.prices_file),
+            "all" => Flag(&mut self.all),
+            "plain" => Flag(&mut self.plain),
+            "details" => Flag(&mut self.details),
+            "defaults" => Flag(&mut self.defaults),
+            "version" => Flag(&mut self.version),
+            "help" => Flag(&mut self.help),
+            "project" => Flag(&mut self.project),
+            "force" => Flag(&mut self.force),
+            "ssh-scan" => Flag(&mut self.ssh_scan),
             _ => return None,
         })
     }
+}
 
-    fn is_string(name: &str) -> bool {
-        matches!(
-            name,
-            "since"
-                | "max-cost-per-use"
-                | "repo"
-                | "limit"
-                | "claude-dir"
-                | "codex-dir"
-                | "opencode-dir"
-                | "antigravity-dir"
-                | "t3-dir"
-                | "ssh"
-                | "prices-file"
-        )
+/// Where flags are being parsed, for command-specific diagnostics and help.
+#[derive(Clone, Copy)]
+enum Options {
+    Top,
+    Doctor,
+    Vibes,
+    Sessions,
+    Audit,
+    Skill,
+    Install,
+}
+
+impl Options {
+    fn help(self) -> &'static str {
+        match self {
+            Self::Top => "--help",
+            Self::Doctor => "token-max doctor --help",
+            Self::Vibes => "token-max vibes --help",
+            Self::Sessions => "token-max sessions --help",
+            Self::Audit => "token-max audit --help",
+            Self::Skill | Self::Install => "token-max skill --help",
+        }
     }
+
+    fn error(self, message: impl std::fmt::Display) -> ScanError {
+        ScanError::new(format!("{message}; use {}", self.help()))
+    }
+
+    /// The commands that accept a known option, shown if it is used in the wrong place.
+    fn placement(self, name: &str) -> Result<(), ScanError> {
+        use Options::{Audit, Doctor, Install, Sessions, Vibes};
+
+        let (allowed, commands) = match name {
+            "help" | "version" => return Ok(()),
+            "since" | "ssh" | "prices-file" | "codex-dir" | "t3-dir" => (
+                matches!(self, Doctor | Vibes | Sessions | Audit),
+                "doctor, vibes, sessions or audit",
+            ),
+            "claude-dir" => (
+                matches!(self, Doctor | Vibes | Sessions | Audit | Install),
+                "doctor, vibes, sessions, audit or skill install",
+            ),
+            "opencode-dir" | "antigravity-dir" => (
+                matches!(self, Doctor | Vibes | Sessions),
+                "doctor, vibes or sessions",
+            ),
+            "limit" => (matches!(self, Sessions | Audit), "sessions or audit"),
+            "plain" => (matches!(self, Doctor | Vibes), "doctor or vibes"),
+            "all" | "repo" => (matches!(self, Audit), "audit"),
+            "harness" => (matches!(self, Sessions), "sessions"),
+            "details" | "defaults" | "max-cost-per-use" => (matches!(self, Doctor), "doctor"),
+            "project" | "force" => (matches!(self, Install), "skill install"),
+            "ssh-scan" => {
+                return if matches!(self, Doctor | Sessions | Audit) {
+                    Ok(())
+                } else {
+                    Err(self.error("--ssh-scan is reserved for SSH destinations"))
+                };
+            }
+            _ => unreachable!("placement is only checked for known options"),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(self.error(format_args!("--{name} goes after token-max {commands}")))
+        }
+    }
+}
+
+enum OptionValue<'a> {
+    Flag(&'a mut bool),
+    One(&'a mut Option<String>),
+    Repeat(&'a mut Vec<String>),
 }
 
 /// Parse strictly: no positionals, no unknown options, no inline values for
 /// booleans, and a dash-led separate value is rejected as ambiguous.
-fn parse(args: &[String]) -> Option<Values> {
+fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
+    let positional = |index: usize| {
+        let message = match options {
+            Options::Top => "unknown command",
+            Options::Skill => "unknown skill command or unexpected positional argument",
+            _ => "unexpected positional argument",
+        };
+        options.error(format_args!("{message} at position {}", index + 1))
+    };
     let mut values = Values::default();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
+    let mut rest = args.iter().enumerate();
+    let mut ssh_conflict = None;
+    while let Some((index, arg)) = rest.next() {
         if arg == "--" {
             // Everything after the terminator is positional.
-            return rest.next().is_none().then_some(values);
+            if let Some((index, _)) = rest.next() {
+                return Err(positional(index));
+            }
+            break;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline) = match long.split_once('=') {
-                Some((name, value)) => (name, Some(value.to_string())),
-                None => (long, None),
-            };
-            if Values::is_string(name) {
-                let value = match inline {
-                    Some(value) => value,
-                    None => {
-                        let value = rest.next()?;
-                        if value.len() > 1 && value.starts_with('-') {
-                            return None;
-                        }
-                        value.clone()
-                    }
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            if name == "json" {
+                let message = if matches!(options, Options::Sessions | Options::Audit) {
+                    "--json is unnecessary here because this command already writes JSON"
+                } else {
+                    "--json is unavailable. Use token-max sessions or token-max audit for JSON"
                 };
-                values.string(name, value)?;
-            } else {
-                if inline.is_some() {
-                    return None;
+                return Err(options.error(message));
+            }
+            let target = values.option(name).ok_or_else(|| {
+                options.error(format_args!(
+                    "unknown option {}",
+                    display(&format!("--{name}"))
+                ))
+            })?;
+            options.placement(name)?;
+            let mut value = || {
+                inline
+                    .or_else(|| {
+                        rest.next()
+                            .map(|(_, value)| value.as_str())
+                            .filter(|v| v.len() == 1 || !v.starts_with('-'))
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(|| options.error(format_args!("--{name} requires a value")))
+            };
+            match target {
+                OptionValue::One(slot) => *slot = Some(value()?),
+                OptionValue::Repeat(items) => items.push(value()?),
+                OptionValue::Flag(flag) if inline.is_none() => *flag = true,
+                OptionValue::Flag(_) => {
+                    return Err(options.error(format_args!("--{name} does not take a value")));
                 }
-                *values.flag(name)? = true;
+            }
+            if !matches!(name, "ssh-scan" | "since" | "defaults" | "help" | "version") {
+                ssh_conflict.get_or_insert(name);
             }
         } else if let Some(shorts) = arg.strip_prefix('-')
             && !shorts.is_empty()
         {
             // A group of short booleans, such as `-vh`.
             for c in shorts.chars() {
-                let name = match c {
-                    'v' => "version",
-                    'h' => "help",
-                    _ => return None,
-                };
-                *values.flag(name)? = true;
+                match c {
+                    'v' => values.version = true,
+                    'h' => values.help = true,
+                    c => {
+                        return Err(options
+                            .error(format_args!("unknown option {}", display(&format!("-{c}")))));
+                    }
+                }
             }
         } else {
-            return None;
+            return Err(positional(index));
         }
     }
-    Some(values)
+    if values.ssh_scan {
+        if let Some(name) = ssh_conflict {
+            return Err(options.error(format_args!("--ssh-scan conflicts with --{name}")));
+        }
+        if matches!(options, Options::Audit) && values.since.as_deref().is_none_or(str::is_empty) {
+            return Err(options.error("--ssh-scan requires --since"));
+        }
+    }
+    if values.all && values.repo.is_some() {
+        return Err(options.error("--all conflicts with --repo"));
+    }
+    if values.project && !values.claude_dirs.is_empty() {
+        return Err(options.error("--project conflicts with --claude-dir"));
+    }
+    Ok(values)
 }
 
-/// Parse `--since` as midnight UTC of a date or an ISO instant with an explicit offset.
-fn since(value: &str) -> Result<Millis, ScanError> {
+/// Parse a UTC date, a zoned ISO instant or elapsed hours or days before `now`.
+fn since(value: &str, now: Millis) -> Result<Millis, ScanError> {
+    const HOUR: Millis = 60 * 60 * 1000;
+    let span = value
+        .strip_suffix('h')
+        .map(|n| (n, HOUR))
+        .or_else(|| value.strip_suffix('d').map(|n| (n, 24 * HOUR)));
+    if let Some((number, unit)) = span {
+        return number
+            .parse::<Millis>()
+            .ok()
+            .filter(|&n| n > 0 && number.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.checked_mul(unit))
+            .and_then(|elapsed| now.checked_sub(elapsed))
+            .filter(|&start| jiff::Timestamp::from_millisecond(start).is_ok())
+            .ok_or_else(|| {
+                ScanError::new("--since requires an in-range positive span, such as 24h or 7d")
+            });
+    }
     let b = value.as_bytes();
     let date = b.len() >= 10
         && b[..4].iter().all(u8::is_ascii_digit)
@@ -1203,7 +1325,7 @@ fn since(value: &str) -> Result<Millis, ScanError> {
     };
     if !(date && (b.len() == 10 || instant())) {
         return Err(ScanError::new(
-            "--since requires YYYY-MM-DD (UTC) or an ISO instant with timezone",
+            "--since requires YYYY-MM-DD (UTC), an ISO instant with timezone, or a span such as 24h or 7d",
         ));
     }
     let invalid = || ScanError::new("invalid --since date");
@@ -1611,23 +1733,34 @@ pub(crate) fn render(scan: Scan, options: Render<'_>) -> Result<Rendered, ScanEr
     })
 }
 
-/// Whether options that only the coordinator decides were given to a destination, which scans
-/// with its own discovery while only the window crosses SSH.
-fn chosen_here(values: &Values) -> bool {
-    values.prices_file.is_some()
-        || !values.claude_dirs.is_empty()
-        || !values.codex_dirs.is_empty()
-        || !values.opencode_dirs.is_empty()
-        || !values.antigravity_dirs.is_empty()
-        || !values.t3_dirs.is_empty()
-        || !values.ssh.is_empty()
+/// The shared help and version flags take precedence over command execution.
+fn information(values: &Values, text: &str) -> Option<(Output, u8)> {
+    if values.help {
+        Some((Output::Text(help(text)), 0))
+    } else if values.version {
+        Some((Output::Text(format!("{}\n", crate::build_info::VERSION)), 0))
+    } else {
+        None
+    }
+}
+
+fn positive_limit(value: Option<&str>) -> Result<Option<usize>, ScanError> {
+    value
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| ScanError::new("--limit requires a whole number above zero"))
+        })
+        .transpose()
 }
 
 /// The `--since` bound; an empty value is absent.
 fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
     match values.since.as_deref() {
         None | Some("") => Ok(None),
-        Some(value) => since(value).map(Some),
+        Some(value) => since(value, crate::reader::now()).map(Some),
     }
 }
 
@@ -1641,27 +1774,32 @@ fn price_file(prices_file: Option<String>) -> Option<PathBuf> {
 
 /// `token-max sessions`: price each session on the selected hosts.
 fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
-    let invalid = || ScanError::new("invalid arguments; use token-max sessions --help");
-    let mut values = parse(args).ok_or_else(invalid)?;
-    if values.help {
-        return Ok((Output::Text(help(SESSIONS_HELP)), 0));
-    }
-    let report_only = values.plain
-        || values.details
-        || values.defaults
-        || values.version
-        || values.max_cost_per_use.is_some()
-        || audit_only(&values);
-    if report_only {
-        return Err(invalid());
+    let mut values = parse(args, Options::Sessions)?;
+    if let Some(output) = information(&values, SESSIONS_HELP) {
+        return Ok(output);
     }
     let since = window(&values)?;
     if values.ssh_scan {
-        if chosen_here(&values) {
-            return Err(invalid());
-        }
         return Ok((Output::Written, ssh::serve(since, Scope::Sessions)));
     }
+    let limit = positive_limit(values.limit.as_deref())?;
+    let harness = values
+        .harness
+        .as_deref()
+        .map(|name| {
+            [
+                Harness::Claude,
+                Harness::Codex,
+                Harness::OpenCode,
+                Harness::Antigravity,
+            ]
+            .into_iter()
+            .find(|harness| harness.as_str() == name)
+            .ok_or_else(|| {
+                ScanError::new("--harness requires claude, codex, opencode or antigravity")
+            })
+        })
+        .transpose()?;
     let (discovery, destinations) = hosts(&mut values)?;
     let replies = gather(Gather {
         since,
@@ -1669,7 +1807,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
-        job: Job::Sessions,
+        job: Job::Sessions(SessionOptions { harness, limit }),
         home: None,
         progress: None,
         ask: None,
@@ -1692,8 +1830,9 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     }
     // Stable, so a tie keeps each host's own order, then the order hosts were selected in.
     sessions.sort_by_key(|(start, _)| *start);
+    let skip = limit.map_or(0, |limit| sessions.len().saturating_sub(limit));
     let mut lines = vec![];
-    for (_, session) in sessions {
+    for (_, session) in sessions.into_iter().skip(skip) {
         write_json(&mut lines, &session)
             .map_err(|_| ScanError::new("analysis failed; no report produced"))?;
     }
@@ -1701,44 +1840,24 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     Ok((Output::Text(lines), 0))
 }
 
-/// Whether any option only `token-max audit` or `token-max skill install` takes is set.
-fn audit_only(values: &Values) -> bool {
-    values.all || values.repo.is_some() || values.limit.is_some() || install_only(values)
-}
-
-/// Whether any option only `token-max skill install` takes is set.
-fn install_only(values: &Values) -> bool {
-    values.project || values.force
-}
-
 /// `token-max skill`: print the token-audit skill's instructions, or install its stub.
 fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
-    let invalid = || ScanError::new("invalid arguments; use token-max skill --help");
     let (command, rest) = match args.first().map(String::as_str) {
         Some(command @ ("audit" | "filter" | "install")) => (Some(command), &args[1..]),
         _ => (None, args),
     };
-    let values = parse(rest).ok_or_else(invalid)?;
-    let allowed = Values {
-        help: values.help,
-        project: values.project,
-        force: values.force,
-        claude_dirs: values.claude_dirs.clone(),
-        ..Values::default()
+    let options = if command == Some("install") {
+        Options::Install
+    } else {
+        Options::Skill
     };
-    if values != allowed {
-        return Err(invalid());
-    }
-    if values.help {
-        return Ok((Output::Text(help(SKILL_HELP)), 0));
+    let values = parse(rest, options)?;
+    if let Some(output) = information(&values, SKILL_HELP) {
+        return Ok(output);
     }
     match command {
-        Some("audit") if values == Values::default() => {
-            Ok((Output::Text(crate::skill::PROMPT.into()), 0))
-        }
-        Some("filter") if values == Values::default() => {
-            Ok((Output::Text(crate::skill::FILTER.into()), 0))
-        }
+        Some("audit") => Ok((Output::Text(crate::skill::PROMPT.into()), 0)),
+        Some("filter") => Ok((Output::Text(crate::skill::FILTER.into()), 0)),
         Some("install") => {
             let project = values.project.then(std::env::current_dir).transpose();
             let options = crate::skill::Install {
@@ -1750,73 +1869,42 @@ fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
                 codex_env: env_nonempty("CODEX_HOME").map(PathBuf::from),
                 claude_dirs: values.claude_dirs.into_iter().map(PathBuf::from).collect(),
             };
-            if options.project.is_some() && !options.claude_dirs.is_empty() {
-                return Err(ScanError::new(
-                    "--project installs into the current directory, so it takes no --claude-dir",
-                ));
-            }
             Ok((Output::Text(crate::skill::install(&options)?), 0))
         }
-        _ => Err(invalid()),
+        _ => Err(Options::Skill.error("expected skill audit, filter or install")),
     }
 }
 
 /// `token-max audit`: rank the selected sessions' hotspots on every host.
 fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
-    let invalid = || ScanError::new("invalid arguments; use token-max audit --help");
-    let mut values = parse(args).ok_or_else(invalid)?;
-    if values.help {
-        return Ok((Output::Text(help(AUDIT_HELP)), 0));
+    let mut values = parse(args, Options::Audit)?;
+    if let Some(output) = information(&values, AUDIT_HELP) {
+        return Ok(output);
     }
-    if values.plain
-        || values.details
-        || values.defaults
-        || values.version
-        || values.max_cost_per_use.is_some()
-        || install_only(&values)
-        // The audit reads Claude Code and Codex transcripts only.
-        || !values.opencode_dirs.is_empty()
-        || !values.antigravity_dirs.is_empty()
-        || (values.all && values.repo.is_some())
-    {
-        return Err(invalid());
-    }
-    let limit = match values.limit.as_deref() {
-        None => 10,
-        Some(value) => value
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or_else(|| ScanError::new("--limit requires a whole number above zero"))?,
-    };
+    let limit = positive_limit(values.limit.as_deref())?.unwrap_or(10);
     if values.ssh_scan {
-        // The coordinator names the window and sends the filter and limit with its job.
-        if chosen_here(&values) || audit_only(&values) || values.since.is_none() {
-            return Err(invalid());
-        }
         return Ok((Output::Written, ssh::serve(window(&values)?, Scope::Audit)));
     }
-    let now = crate::reader::now();
-    let since = window(&values)?.unwrap_or(now - 14 * 24 * 60 * 60 * 1000);
+    let since = window(&values)?.unwrap_or_else(|| crate::reader::now() - 14 * 24 * 60 * 60 * 1000);
     let filter = if values.all {
         Filter::All
     } else {
         let (dir, named) = match values.repo.take() {
-            Some(dir) => (dir, true),
-            None => {
-                let cwd = std::env::current_dir()
-                    .map_err(|_| ScanError::new("cannot read the current directory"))?;
-                (cwd.to_string_lossy().into_owned(), false)
-            }
+            Some(dir) => (PathBuf::from(dir), true),
+            None => (
+                std::env::current_dir()
+                    .map_err(|_| ScanError::new("cannot read the current directory"))?,
+                false,
+            ),
         };
         let absolute =
             std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
-        let found = Filter::of(&absolute.to_string_lossy())?;
-        match found {
+        match Filter::of(&absolute.to_string_lossy())? {
             Some(filter) => filter,
             None if named => {
                 return Err(ScanError::new(format!(
-                    "--repo {dir} is not in a Git checkout"
+                    "--repo {} is not in a Git checkout",
+                    display(&dir.to_string_lossy())
                 )));
             }
             None => {
@@ -1933,25 +2021,8 @@ fn run(args: &[String]) -> Result<(Output, u8), ScanError> {
         }
         Some(_) => {}
     }
-    let invalid = || ScanError::new("invalid arguments; use --help");
-    let values = parse(args).ok_or_else(invalid)?;
-    let bare = Values {
-        help: values.help,
-        version: values.version,
-        ..Values::default()
-    };
-    if values != bare {
-        return Err(ScanError::new(
-            "options follow a command, such as token-max doctor --since 2026-11-01; use --help",
-        ));
-    }
-    if values.help {
-        return Ok((Output::Text(help(HELP)), 0));
-    }
-    if values.version {
-        return Ok((Output::Text(format!("{}\n", crate::build_info::VERSION)), 0));
-    }
-    Err(invalid())
+    let values = parse(args, Options::Top)?;
+    information(&values, HELP).ok_or_else(|| Options::Top.error("expected a command"))
 }
 
 /// The selected hosts: this host's discovery, and the SSH destinations.
@@ -2173,7 +2244,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let shown = progress.map(|look| Arc::new(Shown::new(look, reading.clone(), whose, tally)));
     let scope = match job {
         Job::Report { .. } => Scope::Report { defaults },
-        Job::Sessions => Scope::Sessions,
+        Job::Sessions(_) => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
     let remote = !destinations.is_empty();
@@ -2193,8 +2264,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             walk: *walk,
             vibes: *vibes,
         },
-        Job::Sessions => Job::Sessions,
-        Job::Audit { .. } => job.clone(),
+        Job::Sessions(_) | Job::Audit { .. } => job.clone(),
     };
     let (sender, results) = mpsc::channel();
     {
@@ -2381,7 +2451,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     phase(match job {
                         Job::Report { .. } => "Checking settings",
-                        Job::Sessions => "Pricing sessions",
+                        Job::Sessions(_) => "Pricing sessions",
                         Job::Audit { .. } => "Auditing sessions",
                     });
                     catalog = Some(loaded);
@@ -2419,7 +2489,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 },
                             )?))
                         }
-                        Job::Sessions => Reply::Sessions(export(&scan, catalog)?),
+                        Job::Sessions(options) => Reply::Sessions(export(&scan, catalog, options)?),
                         Job::Audit {
                             filter,
                             limit,
@@ -2475,33 +2545,14 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
 /// command's changes when stdin and stdout are a terminal.
 fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     let advice = command == Command::Vibes;
-    let invalid = || {
-        ScanError::new(if advice {
-            "invalid arguments; use token-max vibes --help"
-        } else {
-            "invalid arguments; use token-max doctor --help"
-        })
+    let (options, text) = if advice {
+        (Options::Vibes, VIBES_HELP)
+    } else {
+        (Options::Doctor, DOCTOR_HELP)
     };
-    let mut values = parse(args).ok_or_else(invalid)?;
-    if audit_only(&values) {
-        return Err(invalid());
-    }
-    // Advice has no verdict to tune, evidence cards to expand or settings to pretend away.
-    if advice
-        && (values.details
-            || values.defaults
-            || values.version
-            || values.ssh_scan
-            || values.max_cost_per_use.is_some())
-    {
-        return Err(invalid());
-    }
-    if values.help {
-        let text = if advice { VIBES_HELP } else { DOCTOR_HELP };
-        return Ok((Output::Text(help(text)), 0));
-    }
-    if values.version {
-        return Ok((Output::Text(format!("{}\n", crate::build_info::VERSION)), 0));
+    let mut values = parse(args, options)?;
+    if let Some(output) = information(&values, text) {
+        return Ok(output);
     }
     let since = window(&values)?;
     let max_cost_per_use_usd = match values.max_cost_per_use.as_deref() {
@@ -2509,13 +2560,6 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         Some(value) => max_cost_per_use(value)?,
     };
     if values.ssh_scan {
-        if values.plain
-            || values.details
-            || values.max_cost_per_use.is_some()
-            || chosen_here(&values)
-        {
-            return Err(invalid());
-        }
         return Ok((
             Output::Written,
             ssh::serve(
@@ -3556,11 +3600,16 @@ pub fn main() -> ExitCode {
         _ => Phase::Writing,
     });
     let written = match result {
-        Ok((Output::Text(text), code)) => io::stdout()
-            .lock()
-            .write_all(text.as_bytes())
-            .and_then(|()| io::stdout().lock().flush())
-            .map(|()| code),
+        Ok((Output::Text(text), code)) => {
+            let mut stdout = io::stdout().lock();
+            match stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(code),
+                written => written.map(|()| code),
+            }
+        }
         Ok((Output::Usage(text), code)) => {
             let _ = io::stderr().lock().write_all(text.as_bytes());
             Ok(code)
@@ -4303,10 +4352,37 @@ mod tests {
         assert_eq!(serde_json::from_str::<String>(&line).unwrap(), text);
     }
 
+    #[test]
+    fn since_subtracts_elapsed_hours_and_days_and_rejects_invalid_spans() {
+        let now = 1_793_491_200_123;
+        for (text, hours) in [("24h", 24), ("7d", 168), ("14d", 336), ("30d", 720)] {
+            let expected = jiff::Timestamp::from_millisecond(now)
+                .unwrap()
+                .checked_sub(jiff::SignedDuration::from_hours(hours))
+                .unwrap();
+            assert_eq!(
+                since(text, now).unwrap(),
+                expected.as_millisecond(),
+                "{text}"
+            );
+        }
+        for text in [
+            "0h",
+            "1.5d",
+            "-1d",
+            "+1d",
+            "1w",
+            "10000000d",
+            "9223372036854775807d",
+        ] {
+            assert!(since(text, now).is_err(), "{text}");
+        }
+    }
+
     /// Expected instants are what Node's `Date.parse` returns for the same text.
     #[test]
     fn since_reads_dates_and_instants_like_javascript() {
-        let at = |text: &str| since(text).map_err(|e| e.message);
+        let at = |text: &str| since(text, 1_793_491_200_000).map_err(|e| e.message);
         for (text, millis) in [
             ("2026-11-01", 1_793_491_200_000),
             ("2026-11-01T00:00Z", 1_793_491_200_000),

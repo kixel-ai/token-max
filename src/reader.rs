@@ -220,6 +220,15 @@ fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value>
     a.filter(|v| !v.is_null()).or(b)
 }
 
+/// A Claude reply's identity, `message.id` then `requestId` then `requestRef`; snapshots
+/// sharing it merge into one request.
+fn reply_key<'a>(raw: &'a Map<String, Value>, m: &'a Map<String, Value>) -> Option<&'a Value> {
+    coalesce(
+        coalesce(m.get("id"), raw.get("requestId")),
+        raw.get("requestRef"),
+    )
+}
+
 /// A member that is a string.
 fn string<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     map.get(key).and_then(Value::as_str)
@@ -488,6 +497,25 @@ fn part(
         speed: text(member(u, "speed")),
         geo: text(member(u, "inference_geo")),
     })
+}
+
+/// The tier a reply's executor iterations record when its usage records none at the top level,
+/// any other tier before standard, so a later boundary priced from it can't miss Priority.
+fn iteration_tier(u: &Map<String, Value>) -> Option<Text> {
+    let Some(Value::Array(items)) = u.get("iterations") else {
+        return None;
+    };
+    let tiers: Vec<Text> = items
+        .iter()
+        .map(object)
+        .filter(|i| string(i, "type") != Some("advisor_message"))
+        .filter_map(|i| text(member(i, "service_tier")))
+        .collect();
+    tiers
+        .iter()
+        .find(|t| crate::prices::tier_name(t) != "default")
+        .or(tiers.first())
+        .cloned()
 }
 
 fn claude_parts(raw: &Value, model: Option<Text>) -> Result<Vec<BillingPart>, ScanError> {
@@ -904,6 +932,8 @@ struct Context {
     /// The context window Codex last recorded as usable.
     usable_window: Option<i64>,
     pricing: Option<Arc<Pricing>>,
+    /// The message ID of the reply `pricing` came from.
+    reply: Option<Text>,
     profiles: Profiles,
 }
 
@@ -917,6 +947,7 @@ impl Context {
         self.effort = None;
         self.usable_window = None;
         self.pricing = None;
+        self.reply = None;
     }
 }
 
@@ -1001,6 +1032,7 @@ impl FileState {
                 effort: None,
                 usable_window: None,
                 pricing: None,
+                reply: None,
                 profiles: strings.profiles(&snapshot.profiles),
             },
             spawn: (subagent && snapshot.harness == Harness::Claude)
@@ -1499,8 +1531,9 @@ impl Reader {
     }
 
     /// Read every Antigravity root's transcripts once, as the profiles that read it, and for a
-    /// report, given `--defaults`, the MCP servers, skills and rule files each root offers. A
-    /// T3 instance's root is its own, so its sessions need no join to T3's threads.
+    /// report, given `--defaults`, the MCP servers, skills, rule files and custom agents each
+    /// root offers, the agents into its profiles' controls. A T3 instance's root is its own,
+    /// so its sessions need no join to T3's threads.
     fn antigravity(
         &mut self,
         profiles: &mut [Profile],
@@ -1526,6 +1559,7 @@ impl Reader {
             entry.1.extend(homes);
             entry.2.push(p.id.clone());
         }
+        let mut agents: Vec<(Vec<String>, crate::model::AgentControls)> = vec![];
         // Each root's newest run version, for its profiles once the roots are read.
         let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
@@ -1542,8 +1576,9 @@ impl Reader {
                     since: self.since,
                     defaults,
                 };
-                self.antigravity
-                    .extend(crate::antigravity::features(&at, &history)?);
+                let (features, controls) = crate::antigravity::features(&at, &history)?;
+                self.antigravity.extend(features);
+                agents.push((ids, controls));
             }
             for (session, file) in &history.sessions {
                 self.sessions.recorded(session, file);
@@ -1559,11 +1594,21 @@ impl Reader {
             }
             snapshots.extend(history.snapshots);
         }
+        // Antigravity's agent controls are only these files, which `subagents::discover`
+        // reads after the transcripts.
+        for (ids, controls) in agents {
+            for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
+                p.agents.clone_from(&controls);
+            }
+        }
         for p in profiles.iter_mut() {
-            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root)
-                && let Some(agy) = p.compaction.antigravity.as_mut()
-            {
-                agy.newest = version.clone();
+            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root) {
+                if let Some(agy) = p.compaction.antigravity.as_mut() {
+                    agy.newest = version.clone();
+                }
+                if let Some(effort) = p.effort.as_mut() {
+                    crate::antigravity::gate_effort(effort, version.as_deref());
+                }
             }
         }
         Ok(())
@@ -1814,10 +1859,23 @@ impl Reader {
                 && let Some(model) = label(member(m, "model"))
             {
                 set(&mut context.model, Some(&model));
+                // Another snapshot of the same reply keeps a tier an earlier one recorded, as
+                // its merged request does.
+                let id = reply_key(raw, m)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                let same = id.is_some() && context.reply.as_deref() == id;
+                set(&mut context.reply, id);
+                let tier = text(member(u, "service_tier"))
+                    .or_else(|| iteration_tier(u))
+                    .or_else(|| {
+                        same.then(|| context.pricing.as_ref()?.tier.clone())
+                            .flatten()
+                    });
                 let pricing = Pricing {
                     model: context.model.clone(),
                     provider: context.provider.clone(),
-                    tier: text(member(u, "service_tier")),
+                    tier,
                     speed: text(member(u, "speed")),
                     geo: text(member(u, "inference_geo")),
                 };
@@ -1846,10 +1904,7 @@ impl Reader {
             if selected && m.is_empty() {
                 return Err(ScanError::new("missing assistant message"));
             }
-            let recorded = coalesce(
-                coalesce(m.get("id"), raw.get("requestId")),
-                raw.get("requestRef"),
-            );
+            let recorded = reply_key(raw, m);
             let name = match recorded {
                 Some(Value::String(s)) if !s.is_empty() => identity(s),
                 _ if !selected => identity(&line_key(snapshot, location)),
@@ -2852,10 +2907,11 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         if r.source.as_deref().is_some_and(|s| s.starts_with("agent:")) {
             r.agent = Agent::Subagent;
         }
-        // A compact request's own iterations are summary work; an advisor call it made is
-        // still the advisor's, billed at the advisor's model.
+        // A compact request's own message iterations are summary work; an advisor call it
+        // made is still the advisor's, billed at the advisor's model, and an iteration of
+        // unknown type stays unknown, so it isn't priced as a summary.
         if matches!(r.source.as_deref(), Some("compact" | "compaction")) {
-            for p in r.parts.iter_mut().filter(|p| p.kind != PartKind::Advisor) {
+            for p in r.parts.iter_mut().filter(|p| p.kind == PartKind::Message) {
                 p.kind = PartKind::Compaction;
             }
         }
@@ -3556,6 +3612,7 @@ mod tests {
         record["message"]["usage"]["iterations"] = json!([
             {"type": "message", "input_tokens": 1, "output_tokens": 2},
             {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 9, "output_tokens": 1},
+            {"type": "future_kind", "input_tokens": 5, "output_tokens": 1},
         ]);
         write(
             w.claude.join("projects/project/main.jsonl"),
@@ -3563,7 +3620,10 @@ mod tests {
         );
         let data = scan(&options(&w)).unwrap();
         let kinds: Vec<_> = data.requests[0].parts.iter().map(|p| p.kind).collect();
-        assert_eq!(kinds, [PartKind::Compaction, PartKind::Advisor]);
+        assert_eq!(
+            kinds,
+            [PartKind::Compaction, PartKind::Advisor, PartKind::Unknown]
+        );
     }
 
     #[test]
@@ -4460,6 +4520,104 @@ mod tests {
         // The window belongs to the model that recorded it, so a switch forgets it, whether
         // a turn's context or the thread's settings record the switch.
         assert_eq!(windows, [None, Some(258_400), None, Some(380_000), None]);
+    }
+
+    #[test]
+    fn a_later_snapshot_of_a_reply_keeps_the_tier_a_boundary_is_priced_from() {
+        let w = Workspace::new();
+        let reply = |id: &str, tier: Option<&str>| {
+            let mut record = assistant("session", id);
+            let mut iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 2});
+            if let Some(tier) = tier {
+                iteration["service_tier"] = tier.into();
+            }
+            record["message"]["usage"]["iterations"] = json!([iteration]);
+            record
+        };
+        let boundary = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "session",
+            "uuid": "boundary",
+            "timestamp": "2026-11-01T00:00:01Z",
+            "compactMetadata": { "trigger": "auto" },
+        });
+        let tier = |records: &[Value]| {
+            write(w.claude.join("projects/project/main.jsonl"), jsonl(records));
+            let data = scan(&options(&w)).unwrap();
+            let e = data
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::Compaction)
+                .expect("a boundary");
+            e.pricing
+                .as_ref()
+                .and_then(|p| p.tier.as_deref().map(String::from))
+        };
+        let first = reply("message", Some("priority"));
+        let later = reply("message", None);
+        assert_eq!(
+            tier(&[first.clone(), later.clone(), boundary.clone()]),
+            Some("priority".into())
+        );
+        // Another reply records its own tier, or none.
+        let other = reply("other", None);
+        assert_eq!(tier(&[first, other, boundary.clone()]), None);
+        // Snapshots without `message.id` are one reply by `requestId` or `requestRef`, as their
+        // merged request is.
+        for key in ["requestId", "requestRef"] {
+            let without = |tier: Option<&str>, value: &str| {
+                let mut record = reply("unused", tier);
+                record["message"].as_object_mut().unwrap().remove("id");
+                record[key] = value.into();
+                record
+            };
+            assert_eq!(
+                tier(&[
+                    without(Some("priority"), "same"),
+                    without(None, "same"),
+                    boundary.clone()
+                ]),
+                Some("priority".into()),
+                "{key}"
+            );
+            assert_eq!(
+                tier(&[
+                    without(Some("priority"), "one"),
+                    without(None, "two"),
+                    boundary.clone()
+                ]),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_boundary_takes_an_iteration_tier_when_the_reply_records_none() {
+        let usage = |iterations: Value| {
+            json!({"iterations": iterations})
+                .as_object()
+                .cloned()
+                .expect("an object")
+        };
+        let tier = |iterations: Value| iteration_tier(&usage(iterations)).map(|t| t.to_string());
+        assert_eq!(
+            tier(json!([
+                {"type": "message", "service_tier": "standard"},
+                {"type": "compaction", "service_tier": "priority"},
+            ])),
+            Some("priority".into())
+        );
+        assert_eq!(
+            tier(json!([{"type": "message", "service_tier": "standard"}])),
+            Some("standard".into())
+        );
+        assert_eq!(
+            tier(json!([{"type": "advisor_message", "service_tier": "priority"}])),
+            None
+        );
+        assert_eq!(tier(json!([{"type": "message"}])), None);
     }
 
     #[test]

@@ -5,8 +5,12 @@ check:
     just lockfile
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
+    just test
     if [ "$(uname)" = Linux ] && sudo -n true 2>/dev/null; then just zero-network; else echo "zero-network: skipped, it needs Linux and passwordless sudo"; fi
+
+[positional-arguments]
+test *args:
+    cargo test --locked "$@"
 
 run *args:
     cargo run --release --locked -- {{args}}

@@ -22,8 +22,8 @@ use crate::model::{
     Usage, UsageEstimate, Usd, WindowBasisKind,
 };
 use crate::prices::{
-    Catalog, PRICE_SOURCES, PairedSavings, Pairs, Sample, Sum, add_costs, conditional_tier,
-    price_part, price_request, server_cost, tier_sensitivity, unknown_cost, zero_cost,
+    Catalog, PRICE_SOURCES, PairedSavings, Pairs, Sample, Sum, add_costs, assumed_tier, price_part,
+    price_request, server_cost, tier_sensitivity, unknown_cost, zero_cost,
 };
 use crate::rows::Group;
 use crate::safe::{ScanError, identity, iso};
@@ -273,9 +273,10 @@ pub fn compaction_charges(scan: &mut Scan, catalog: &Catalog) -> Vec<CompactionC
         ];
         if let Some(i) = linked {
             let r = all.get_mut(i);
-            // A summary request's advisor call is still the advisor's, at its own model.
+            // A summary request's advisor call is still the advisor's, at its own model, and
+            // an iteration of unknown type stays unknown, so it isn't priced as a summary.
             if !has_compaction(r) {
-                for p in r.parts.iter_mut().filter(|p| p.kind != PartKind::Advisor) {
+                for p in r.parts.iter_mut().filter(|p| p.kind == PartKind::Message) {
                     p.kind = PartKind::Compaction;
                 }
             }
@@ -1025,9 +1026,8 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
                 if let Some(usd) = c.total_usd {
                     sample.add(usd);
                     priced_requests += 1;
-                    conditional_requests +=
-                        u64::from(r.parts.iter().any(|p| conditional_tier(r, p)));
                 }
+                conditional_requests += u64::from(assumed_tier_charge(catalog, r));
                 cost.add(&c);
             }
             HistoricalCost {
@@ -1328,6 +1328,17 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
         .map(String::from)
         .collect(),
         scan,
+    })
+}
+
+/// Whether a charge in `r` is priced at an assumed tier. A part whose own total is unknown
+/// counts when part of it is priced, since that part still reaches the spend floor.
+fn assumed_tier_charge(catalog: &Catalog, r: &Request) -> bool {
+    r.parts.iter().any(|p| {
+        assumed_tier(r, p) && {
+            let c = price_part(catalog, r, p);
+            c.total_usd.is_some() || c.known_usd > Usd::ZERO
+        }
     })
 }
 
@@ -2020,13 +2031,20 @@ mod tests {
         advisor.kind = PartKind::Advisor;
         advisor.tier = None;
         summary.parts.push(advisor);
+        let mut unknown = summary.parts[0].clone();
+        unknown.kind = PartKind::Unknown;
+        summary.parts.push(unknown);
         let mut event = boundary("boundary", &summary.session, summary.time + 1);
         event.request = Some(summary.id.clone());
         let mut scan = data(vec![summary], vec![event]);
         compaction_charges(&mut scan, &prices());
         let r = &scan.requests[0];
         let kinds: Vec<_> = r.parts.iter().map(|p| p.kind).collect();
-        assert_eq!(kinds, [PartKind::Compaction, PartKind::Advisor]);
+        // An iteration of unknown type isn't priced as summary work.
+        assert_eq!(
+            kinds,
+            [PartKind::Compaction, PartKind::Advisor, PartKind::Unknown]
+        );
         // Still priced at its executor's standard tier, which is now the summary's.
         assert!(price_part(&prices(), r, &r.parts[1]).total_usd.is_some());
     }
@@ -2576,6 +2594,28 @@ mod tests {
                 .count();
             assert_eq!(estimated, usize::from(layout == "mixed"), "{layout}");
         }
+    }
+
+    /// A tierless Claude part counts as an assumed tier when any of it is priced, though a
+    /// cache write without its lifetime split leaves its total unknown.
+    #[test]
+    fn a_partly_priced_tierless_part_counts_as_an_assumed_tier() {
+        let catalog = prices();
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        assert!(assumed_tier_charge(&catalog, &r));
+        r.parts[0].usage.write5m = None;
+        r.parts[0].usage.write1h = None;
+        let c = price_part(&catalog, &r, &r.parts[0]);
+        assert_eq!(c.total_usd, None);
+        assert!(c.known_usd > Usd::ZERO);
+        assert!(assumed_tier_charge(&catalog, &r));
+        // Nothing priced leaves no assumed charge, nor does a recorded tier.
+        r.parts[0].usage = Usage::default();
+        assert!(!assumed_tier_charge(&catalog, &r));
+        let mut r = make_request();
+        r.parts[0].tier = Some("standard".into());
+        assert!(!assumed_tier_charge(&catalog, &r));
     }
 
     #[test]

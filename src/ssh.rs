@@ -872,26 +872,15 @@ impl Connected {
             let outcome = stream.value(limit);
             let _ = steps.send(Step::Outcome(outcome, Box::new(stream)));
         });
-        // What the job asked for, once it is sent: sessions or an audit, or whether it is
-        // walked and whether it is `vibes`' advice instead of the report.
         let mut requested = None;
-        // The most entries an audit's list may hold.
-        let mut entries = 0;
         let (outcome, mut stream) = loop {
             match arrived.recv() {
                 Ok(Step::Request(request)) => {
-                    requested = Some(match request.job {
-                        Job::Sessions { .. } => None,
-                        Job::Audit { limit, .. } => {
-                            entries = limit;
-                            None
-                        }
-                        Job::Report { walk, vibes, .. } => Some((walk, vibes)),
-                    });
                     if let Some(stdin) = session.stdin.as_mut() {
                         // A destination that already failed has stopped reading; its outcome says why.
                         let _ = wire::write(&mut BufWriter::new(stdin), &request);
                     }
+                    requested = Some(request.job);
                 }
                 Ok(Step::Outcome(outcome, stream)) => break (outcome, stream),
                 Ok(Step::Cancelled) | Err(_) => {
@@ -959,9 +948,15 @@ impl Connected {
                     "token-max sent its result before its request".into()
                 }));
             }
-            (Some(Some((true, asked))), Reply::Report(_) | Reply::Vibes(_), Some(offers))
-                if asked == vibes =>
-            {
+            (
+                Some(Job::Report {
+                    walk: true,
+                    vibes: asked,
+                    ..
+                }),
+                Reply::Report(_) | Reply::Vibes(_),
+                Some(offers),
+            ) if asked == vibes => {
                 if let Err(error) = offers.check() {
                     return Err(session.fail(true, |_| format!("token-max there {error}")));
                 }
@@ -984,16 +979,33 @@ impl Connected {
                     _ => unreachable!("matched a report or advice"),
                 });
             }
-            (Some(None), Reply::Sessions(_), None) if scope == Scope::Sessions => {}
-            (Some(None), Reply::Audit(audit), None) if scope == Scope::Audit => {
+            (Some(Job::Sessions(options)), Reply::Sessions(sessions), None) => {
+                if options.limit.is_some_and(|limit| sessions.len() > limit)
+                    || options
+                        .harness
+                        .is_some_and(|harness| sessions.iter().any(|row| row.harness != harness))
+                {
+                    return Err(session.fail(true, |_| {
+                        "token-max there sent sessions outside the requested selection".into()
+                    }));
+                }
+            }
+            (Some(Job::Audit { limit: entries, .. }), Reply::Audit(audit), None) => {
                 if !audit.within(entries) {
                     return Err(session.fail(true, |_| {
                         format!("token-max there sent a list longer than the {entries} entries asked for")
                     }));
                 }
             }
-            (Some(Some((false, asked))), Reply::Report(_) | Reply::Vibes(_), None)
-                if asked == vibes => {}
+            (
+                Some(Job::Report {
+                    walk: false,
+                    vibes: asked,
+                    ..
+                }),
+                Reply::Report(_) | Reply::Vibes(_),
+                None,
+            ) if asked == vibes => {}
             _ => return Err(session.wrong_result(None)),
         }
         if let Err(error) = stream.end() {
@@ -1325,7 +1337,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         let asked = match request.job {
             Job::Report { .. } => matches!(scope, Scope::Report { .. }),
-            Job::Sessions { .. } => scope == Scope::Sessions,
+            Job::Sessions(_) => scope == Scope::Sessions,
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
@@ -1340,8 +1352,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 walk,
                 vibes,
             } => (*max_cost_per_use_usd, format, *walk, *vibes),
-            Job::Sessions { filter } => {
-                let sessions = export(&scan, &request.catalog, filter)?;
+            Job::Sessions(options) => {
+                let sessions = export(&scan, &request.catalog, options)?;
                 return Ok((Outcome::Sessions { since, sessions }, None));
             }
             Job::Audit {

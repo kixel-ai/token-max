@@ -29,7 +29,7 @@ use crate::model::{Billing, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
 use crate::repository::Filter;
-use crate::sessions::Session;
+use crate::sessions::{self, Session};
 use crate::totals::Totals;
 use crate::vibes::Item;
 
@@ -83,8 +83,8 @@ pub enum Job {
         /// Answer with [`Outcome::Vibes`] instead of the report.
         vibes: bool,
     },
-    /// `token-max sessions`' lines matching the repository on the destination.
-    Sessions { filter: Filter },
+    /// `token-max sessions`' first matching lines on the destination.
+    Sessions(sessions::Options),
     /// `token-max audit`'s findings since `since` for the sessions `filter` selects, each
     /// ranking cut to `limit`. The destination scans with [`crate::reader::Reach::Replay`], so
     /// the first request in the window has its predecessor however old.

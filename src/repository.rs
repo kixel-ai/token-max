@@ -46,15 +46,16 @@ pub fn url(value: &str) -> Option<String> {
 }
 
 /// Which sessions a repository selection covers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Filter {
     /// Every session.
+    #[default]
     All,
-    /// Sessions in a repository with one of these remotes, each [`canonical`].
+    /// Sessions in a repository with one of these canonical remotes.
     Remotes(Vec<String>),
     /// Sessions in a checkout sharing this resolved Git common directory, for a repository
-    /// with no remote; it names a directory on this host alone.
+    /// with no comparable remote; it names a directory on this host alone.
     Common(String),
 }
 
@@ -62,10 +63,11 @@ impl Filter {
     /// The filter for the checkout containing `dir`; None when it is in no checkout.
     pub fn of(dir: &str) -> Result<Option<Filter>, ScanError> {
         Ok(locate(dir)?.map(|found| {
-            if found.urls.is_empty() {
+            let remotes: Vec<_> = found.urls.iter().filter_map(|url| canonical(url)).collect();
+            if remotes.is_empty() {
                 Filter::Common(found.common)
             } else {
-                Filter::Remotes(found.urls.iter().map(|u| canonical(u)).collect())
+                Filter::Remotes(remotes)
             }
         }))
     }
@@ -106,8 +108,8 @@ impl<'a> Scope<'a> {
             Filter::Remotes(remotes) => Some(remotes),
             Filter::Common(_) => None,
         };
-        if let (Some(remotes), Some(url)) = (remotes, recorded)
-            && remotes.contains(&canonical(url))
+        if let (Some(remotes), Some(key)) = (remotes, recorded.and_then(canonical))
+            && remotes.contains(&key)
         {
             return Ok(true);
         }
@@ -117,7 +119,11 @@ impl<'a> Scope<'a> {
         };
         Ok(match filter {
             Filter::All => true,
-            Filter::Remotes(remotes) => found.urls.iter().any(|u| remotes.contains(&canonical(u))),
+            Filter::Remotes(remotes) => found
+                .urls
+                .iter()
+                .filter_map(|url| canonical(url))
+                .any(|key| remotes.contains(&key)),
             Filter::Common(common) => &found.common == common,
         })
     }
@@ -186,8 +192,17 @@ pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
 
 /// A remote URL reduced to what names the repository, so the HTTPS and SSH forms of one
 /// remote compare equal: no scheme, user, `.git` suffix or trailing slash, with the host in
-/// lowercase and an scp-style `host:path` read as `host/path`.
-pub fn canonical(url: &str) -> String {
+/// lowercase and an scp-style `host:path` read as `host/path`. A remote helper's address is
+/// opaque and can contain credentials in command arguments.
+fn canonical(url: &str) -> Option<String> {
+    if url.split_once("::").is_some_and(|(transport, _)| {
+        !transport.is_empty()
+            && transport
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    }) {
+        return None;
+    }
     let (rest, scp) = match url.find("://") {
         Some(at) => (&url[at + 3..], false),
         None => (url, true),
@@ -207,7 +222,7 @@ pub fn canonical(url: &str) -> String {
     let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
-    format!("{host}/{path}")
+    Some(format!("{host}/{path}"))
 }
 
 /// Whether this host lacks permission to read the `.git` pointer file at `root` or the

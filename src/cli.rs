@@ -27,7 +27,7 @@ use crate::replay::{AnalyzeOptions, analyze};
 use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
 use crate::repository::Filter;
 use crate::safe::{ScanError, display};
-use crate::sessions::{Session, export};
+use crate::sessions::{Options as SessionOptions, Session, export};
 use crate::ssh::{self, Reply, Scope};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, Look, WrapOptions, paint, wrap_text};
 use crate::totals::{Counts, Totals};
@@ -1805,7 +1805,11 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
-        job: Job::Sessions { filter },
+        job: Job::Sessions(SessionOptions {
+            filter,
+            harness,
+            limit,
+        }),
         home: None,
         progress: None,
         ask: None,
@@ -1822,9 +1826,6 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
                     host.as_deref().unwrap_or("this host")
                 ))
             })?;
-            if harness.is_some_and(|h| h != session.harness) {
-                continue;
-            }
             session.host = host.clone();
             sessions.push((start, session));
         }
@@ -1906,7 +1907,7 @@ fn repo_filter(repo: Option<String>, all: bool, ssh: &[String]) -> Result<Filter
     if matches!(filter, Filter::Common(_)) && !ssh.is_empty() {
         let hint = if all { "omit --repo" } else { "use --all" };
         return Err(ScanError::new(format!(
-            "the repository has no remote, so SSH hosts cannot match it; {hint}"
+            "the repository has no remote that SSH hosts can match; {hint}"
         )));
     }
     Ok(filter)
@@ -2175,7 +2176,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let shown = progress.map(|look| Arc::new(Shown::new(look, reading.clone(), whose, tally)));
     let scope = match job {
         Job::Report { .. } => Scope::Report { defaults },
-        Job::Sessions { .. } => Scope::Sessions,
+        Job::Sessions(_) => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
     let remote = !destinations.is_empty();
@@ -2195,7 +2196,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             walk: *walk,
             vibes: *vibes,
         },
-        Job::Sessions { .. } | Job::Audit { .. } => job.clone(),
+        Job::Sessions(_) | Job::Audit { .. } => job.clone(),
     };
     let (sender, results) = mpsc::channel();
     {
@@ -2366,7 +2367,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     phase(match job {
                         Job::Report { .. } => "Checking settings",
-                        Job::Sessions { .. } => "Pricing sessions",
+                        Job::Sessions(_) => "Pricing sessions",
                         Job::Audit { .. } => "Auditing sessions",
                     });
                     catalog = Some(loaded);
@@ -2404,9 +2405,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 },
                             )?))
                         }
-                        Job::Sessions { filter } => {
-                            Reply::Sessions(export(&scan, catalog, filter)?)
-                        }
+                        Job::Sessions(options) => Reply::Sessions(export(&scan, catalog, options)?),
                         Job::Audit {
                             filter,
                             limit,

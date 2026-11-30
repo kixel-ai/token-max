@@ -1872,8 +1872,6 @@ mod tests {
 
     #[test]
     fn a_repository_matches_by_remote_in_any_form_or_by_its_shared_git_directory() {
-        use crate::repository;
-
         let w = Workspace::new();
         let dir = |path: &str| {
             let path = w.home.join(path);
@@ -1884,7 +1882,7 @@ mod tests {
         std::fs::create_dir_all(w.home.join("remote/.git")).unwrap();
         std::fs::write(
             w.home.join("remote/.git/config"),
-            "[remote \"origin\"]\n\turl = git@GitHub.com:o/r.git\n",
+            "[remote \"origin\"]\n\turl = git@GitHub.com:o/r.git\n[remote \"helper\"]\n\turl = ext::ssh host -i SYNTHETIC_PRIVATE_TOKEN\n",
         )
         .unwrap();
         let sub = dir("remote/sub");
@@ -1903,17 +1901,9 @@ mod tests {
         .unwrap();
         let elsewhere = dir("elsewhere");
 
-        // A token in the query never reaches the key that is printed and sent.
-        assert_eq!(
-            repository::canonical("https://github.com/o/r.git?token=SECRET#x"),
-            // slash ok: a remote's key, not a file path
-            "github.com/o/r"
-        );
-        // Nor does a token a remote helper's command passes before its SSH destination.
-        assert!(
-            !repository::canonical("ext::ssh -i SECRET git@git.example %S /r").contains("SECRET")
-        );
-        let https = Filter::Remotes(vec![repository::canonical("https://github.com/o/r/")]);
+        // A Git helper's command arguments must never become a repository key.
+        // slash ok: a remote's key, not a file path
+        let https = Filter::Remotes(vec!["github.com/o/r".into()]);
         assert_eq!(Filter::of(&sub).unwrap(), Some(https.clone()));
         let mut scope = Scope::new(&https);
         assert!(scope.covers(Some(&remote), None).unwrap());
@@ -1922,7 +1912,10 @@ mod tests {
         // Codex's recorded remote counts even where the directory is gone.
         assert!(
             scope
-                .covers(Some("/gone"), Some("ssh://git@github.com:22/o/r.git"))
+                .covers(
+                    Some("/gone"),
+                    Some("ssh://git@github.com:22/o/r.git?token=SYNTHETIC_PRIVATE_TOKEN#x"),
+                )
                 .unwrap()
         );
 

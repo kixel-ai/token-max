@@ -1294,12 +1294,14 @@ token-max sessions --since 7d --repo . --harness codex --limit 20
 
 `--repo DIR` matches the checkout's canonical remote URLs against the remote
 recorded in the session or any remote in its current checkout. Each host
-matches its own sessions before sending them. For a checkout with no remote,
-it matches by shared Git directory and is available on local-only runs.
+matches its own sessions before sending them. Git remote-helper commands are
+excluded from matching. For a checkout with no comparable remote, selection
+matches by shared Git directory and is available on local-only runs.
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
 `--limit N` prints the first N matching sessions in chronological order,
-counting across all hosts. Hosts still scan their selected history. The
-coordinator applies the harness filter and the limit.
+counting across all hosts. Hosts still scan their selected history, then send
+only the first N matching rows when a limit is set. The coordinator merges
+those rows in chronological order and applies the global limit.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -1381,7 +1383,7 @@ checkout, it fails and says to pick one. A session belongs to the repository
 when Codex recorded one of its remotes, or when the checkout now containing the
 session's directory has one, compared without scheme, user, port, `.git` or
 trailing slash, so `git@host:o/r.git` matches `https://host/o/r`. A repository
-with no remote matches the sessions whose checkout shares its Git directory,
+with no comparable remote matches the sessions whose checkout shares its Git directory,
 any linked worktree included; that names a directory on this host alone, so it
 cannot be combined with `--ssh`. A session whose directory is gone or in no
 checkout, and that Codex recorded no remote for, is left out. Without `--since`

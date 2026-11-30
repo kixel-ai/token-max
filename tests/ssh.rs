@@ -49,7 +49,7 @@ impl Hosts {
         // Linux ships sha256sum and macOS shasum; either checks a copy.
         let optional = ["sha256sum", "shasum", "gzip"];
         for tool in [
-            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar",
+            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "tee",
         ]
         .into_iter()
         .chain(optional)
@@ -1890,17 +1890,28 @@ fn sessions_from_every_host_interleave_by_first_request() {
     std::fs::create_dir_all(local.join(".git")).unwrap();
     std::fs::write(
         local.join(".git/config"),
-        "[remote \"origin\"]\nurl = git@HOST:o/r.git\n",
+        "[remote \"origin\"]\nurl = git@HOST:o/r.git\n[remote \"helper\"]\nurl = ext::ssh host -i SYNTHETIC_PRIVATE_TOKEN\n",
     )
     .unwrap();
-    for filters in [
-        &["--limit", "1"][..],
-        &["--repo", local.to_str().unwrap(), "--harness", "claude"],
+    hosts.fake(
+        "devbox",
+        &format!(r#"'{BIN}' "$@" | tee "$TEST_ROOT/reply""#),
+    );
+    for (filters, expected) in [
+        (&["--limit", "1"][..], &found[..1]),
+        (
+            &["--repo", local.to_str().unwrap(), "--harness", "claude"],
+            &found[..1],
+        ),
+        (&["--harness", "codex", "--limit", "1"], &found[..0]),
     ] {
         let args = [&["--ssh", "devbox"][..], filters].concat();
         let (status, stdout, stderr) = run_sessions(&args);
         assert_eq!((status, stderr.as_str()), (0, ""));
-        assert_eq!(lines(&stdout), &found[..1]);
+        assert_eq!(lines(&stdout), expected);
+        let reply = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+        let sent = &lines(&reply)[1]["sessions"]["sessions"];
+        assert_eq!(sent.as_array().unwrap().len(), expected.len());
     }
 
     // The destination's lines are what it prints itself, under its name.

@@ -11,6 +11,15 @@ check:
 run *args:
     cargo run --release --locked -- {{args}}
 
+# Build the debug binary and print its path, wherever CARGO_TARGET_DIR puts it.
+[private]
+bin:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="$(cargo build --locked --message-format=json-render-diagnostics \
+        | jq -r 'select(.reason == "compiler-artifact" and .target.name == "token-max" and (.target.kind | index("bin"))) | .executable')"
+    [ -x "$bin" ] || { echo "cargo built no token-max binary" >&2; exit 1; }
+    echo "$bin"
 
 # Fail if Cargo.lock holds an HTTP or TLS client crate, so the binary has no code to reach a
 # network with; `zero-network` checks the same at run time. Only grep's "no match" passes: a
@@ -27,10 +36,7 @@ zero-network:
     for tool in unshare setpriv strace python3 jq; do
         command -v "$tool" > /dev/null || { echo "zero-network: needs $tool on Linux, where nix develop adds strace and python3" >&2; exit 1; }
     done
-    # The binary this build wrote, wherever CARGO_TARGET_DIR puts it.
-    bin="$(cargo build --locked --message-format=json-render-diagnostics \
-        | jq -r 'select(.reason == "compiler-artifact" and .target.name == "token-max" and (.target.kind | index("bin"))) | .executable')"
-    [ -x "$bin" ] || { echo "zero-network: cargo built no token-max binary" >&2; exit 1; }
+    bin="$(just bin)"
     mkdir -p .tmp
     dir="$(mktemp -d "$PWD/.tmp/zero-network.XXXXXX")"
     trap 'rm -rf "$dir"' EXIT
@@ -89,8 +95,11 @@ prices:
             + "\n}}")
         | "{\n" + join(",\n") + "\n}"
     ' "$stage/api.json" > "$stage/models.json"
+    # Build with the caller's HOME, where a rustup toolchain and Cargo's registry cache live;
+    # only the run sees the empty one.
+    bin="$(just bin)"
     # Pricing an empty profile still loads and validates the whole catalog.
     mkdir "$stage/home"
-    HOME="$stage/home" cargo run --locked --quiet -- sessions --claude-dir "$stage/home" --prices-file "$stage/models.json" > /dev/null
+    HOME="$stage/home" "$bin" sessions --claude-dir "$stage/home" --prices-file "$stage/models.json" > /dev/null
     mv "$stage/models.json" src/prices/models.json
     mv "$stage/fetched" src/prices/fetched

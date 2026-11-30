@@ -70,12 +70,16 @@ pub(crate) fn installs<'a>(
             .as_deref()
             .or_else(|| labels.get(&*r.session).copied().flatten())
     };
-    // Each member's own install is keyed None, and each pinned client by its name. A request
-    // whose client stays unknown may be the install's, so it joins it, but any request that
-    // names its client outranks it there, and while it is the latest it is not taken as one
-    // an upgrade reaches.
+    // Each member's own install is keyed None, and each pinned client by its name. On a native
+    // Claude profile, a request whose client stays unknown may be a pinned client's, so it
+    // joins the install but any request that names its client outranks it there, and while
+    // it is the latest it is not taken as one an upgrade reaches. Every Codex, OpenCode and
+    // T3 request is the install's, so the latest wins whatever it recorded.
     type Key<'k> = (usize, Option<&'k str>);
-    let rank = |r: &'a Request| (client(r).is_some(), when(r));
+    let rank = |p: &Profile, r: &'a Request| {
+        let native = p.harness == Harness::Claude && p.t3.is_none();
+        (native && client(r).is_some(), when(r))
+    };
     let mut last: Vec<(Key<'a>, &'a Request)> = Vec::new();
     for &r in &requests {
         for (i, p) in members.iter().enumerate() {
@@ -84,7 +88,7 @@ pub(crate) fn installs<'a>(
             }
             let pinned = client(r).filter(|_| !interactive(p, client(r)));
             match last.iter_mut().find(|(k, _)| *k == (i, pinned)) {
-                Some((_, l)) if rank(r) >= rank(l) => *l = r,
+                Some((_, l)) if rank(p, r) >= rank(p, l) => *l = r,
                 Some(_) => {}
                 None => last.push(((i, pinned), r)),
             }
@@ -453,6 +457,29 @@ mod tests {
             ]),
             [(true, true, v("2.1.316")), (false, false, v("2.1.316"))]
         );
+        // A Codex profile's requests are all its install's, so the latest wins even when only
+        // an older one recorded its originator.
+        let mut codex = make_profile("codex", "/c");
+        codex.harness = crate::model::Harness::Codex;
+        let request = |time, client: Option<&str>, version: &str| {
+            let mut r = make_request();
+            r.harness = crate::model::Harness::Codex;
+            r.time = time;
+            r.session = format!("s{time}").into();
+            r.profiles = vec!["codex".into()].into();
+            r.client = client.map(Into::into);
+            r.version = Some(version.into());
+            r
+        };
+        for (old, new) in [(Some("codex_cli_rs"), None), (None, Some("codex_cli_rs"))] {
+            let requests = [request(10, old, "0.155.0"), request(20, new, "0.171.0")];
+            let installs = super::installs(&[&codex], &requests, &Default::default());
+            assert_eq!(
+                self::listed(&installs),
+                [("codex", true, true, Some("0.171.0"))],
+                "{old:?} {new:?}"
+            );
+        }
     }
 
     #[test]

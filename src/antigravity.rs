@@ -1357,11 +1357,11 @@ fn item(kind: Kind, path: &str, place: &Place<'_>) -> Result<Option<Item>, ScanE
     Ok(match kind {
         Kind::Skill => {
             let file = join(&[path, "SKILL.md"]);
-            match is_file(&file)? {
+            // A workspace's skill outside its bound is not read.
+            match is_file(&file)? && place.allows(&file) {
                 true => Some(Item::Skill {
                     name: skill_name(&file)?.unwrap_or_else(|| base(path).into()),
-                    listed: frontmatter(&file, "disable-model-invocation")?
-                        .is_none_or(|v| !v.eq_ignore_ascii_case("true")),
+                    listed: offered(&file)?,
                     file,
                 }),
                 false => None,
@@ -1915,22 +1915,31 @@ fn skill_name(file: &str) -> Result<Option<String>, ScanError> {
     Ok(frontmatter(file, "name")?.and_then(|n| label(&Value::from(n))))
 }
 
+/// Whether Antigravity offers the model the skill whose `SKILL.md` is `file`: unless its
+/// frontmatter's `disable-model-invocation` leaves only the user's `/name` to load it.
+fn offered(file: &str) -> Result<bool, ScanError> {
+    Ok(frontmatter(file, "disable-model-invocation")?
+        .is_none_or(|v| !v.eq_ignore_ascii_case("true")))
+}
+
 /// The skill a `SKILL.md` in a project's `.agents/skills`, or another customization root's,
-/// is: by its frontmatter's name, or its directory's when the file names none or can't be
-/// read, as in a workspace that no longer exists.
-fn project_skill(path: &str) -> Option<String> {
+/// is, and whether the model is offered it: by its frontmatter, or by its directory's name
+/// and as offered, since the model read it, when the file can't be read, as in a workspace
+/// that no longer exists.
+fn project_skill(path: &str) -> Option<(String, bool)> {
     let mut parts = path.rsplit(['/', '\\']);
     let (file, name, skills, agents) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     if file != "SKILL.md" || skills != "skills" || !DOT_DIRS.contains(&agents) || name.is_empty() {
         return None;
     }
     // A transcript names the path, so one that can't be read is a gone file, not an error.
-    Some(
+    Some((
         skill_name(path)
             .ok()
             .flatten()
             .unwrap_or_else(|| name.into()),
-    )
+        offered(path).unwrap_or(true),
+    ))
 }
 
 /// The server of `servers` whose tool `tool` is: Antigravity names one `mcp_<server>_<tool>`.
@@ -2085,7 +2094,7 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         }
     }
     // A project skill read from a workspace that no longer exists is still its skill.
-    let mut read: Vec<(String, String)> = vec![];
+    let mut read: Vec<(String, String, bool)> = vec![];
     // A server turned off still owns its tools' names, so another server's that share its
     // prefix aren't credited with them. A name one config enables and another disables is
     // one candidate.
@@ -2114,19 +2123,21 @@ pub(crate) fn features(at: &Inventory<'_>, history: &History) -> Result<Vec<Feat
         match known {
             Some((kind, name)) => credit(kind, &name, call.time),
             None => {
-                if let Some(name) = project_skill(path) {
+                if let Some((name, offered)) = project_skill(path) {
                     credit(ContextKind::Skill, &name, call.time);
-                    read.push((name, path.into()));
+                    read.push((name, path.into(), offered));
                 }
             }
         }
     }
-    for (name, path) in read {
-        let skill = found.skills.entry(name).or_default();
+    for (name, path, offered) in read {
+        // A skill found where Antigravity looks keeps what its files say.
+        let skill = found.skills.entry(name).or_insert_with(|| Skill {
+            listed: offered,
+            ..Skill::default()
+        });
         skill.sources.insert(path.clone());
         skill.files.insert(path);
-        // The model read it, so it was offered one.
-        skill.listed = true;
     }
 
     // The window's conversations, and those each always-on rule file applies to.
@@ -2725,6 +2736,8 @@ mod tests {
         let other = join(&[&w.home.to_string_lossy(), "other"]);
         let formatter = join(&[&other, ".agents", "skills", "fmt", "SKILL.md"]);
         write(&[&formatter], "---\nname: formatter\n---\n");
+        let solo = join(&[&other, ".agents", "skills", "solo", "SKILL.md"]);
+        write(&[&solo], "---\ndisable-model-invocation: true\n---\n");
         let uri = match cfg!(windows) {
             true => format!("file:///{}", sub.replace('\\', "/")),
             false => format!("file://{sub}"),
@@ -2757,6 +2770,7 @@ mod tests {
                     // A project skill whose workspace is gone is still its skill.
                     {"name": "read_file", "args": path("/gone/.agents/skills/deploy/SKILL.md")},
                     {"name": "read_file", "args": path(&formatter)},
+                    {"name": "read_file", "args": path(&solo)},
                     {"name": "read_file", "args": path("/gone/notes.md")},
                     {"name": "SYNTHETIC PRIVATE", "args": {}},
                 ]),
@@ -2861,6 +2875,8 @@ mod tests {
         assert_eq!(triggers["swarm"], Some(Trigger::Manual));
         assert_eq!(triggers["guide"], None);
         assert_eq!(triggers["formatter"], None);
+        // A read doesn't make a user-only skill one the model is offered.
+        assert_eq!(triggers["solo"], Some(Trigger::Manual));
         // A rule file applies to every conversation under its directory.
         assert_eq!(
             get(ContextKind::Instructions, &join(&[&home, "GEMINI.md"])).0,

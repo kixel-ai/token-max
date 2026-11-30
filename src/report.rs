@@ -5849,7 +5849,7 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         ),
         (ContextKind::Skill, _) => (
             format!("Skill {}", f.name),
-            "A skill Antigravity lists for the model, which reads its SKILL.md to use it.",
+            "A skill found on disk, which Antigravity lists for the model to read its SKILL.md, unless a server-side experiment holds a built-in one back.",
         ),
         (_, Some(Trigger::ModelDecision)) => (
             out.home(&f.name),

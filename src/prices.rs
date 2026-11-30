@@ -131,6 +131,15 @@ fn executor_tiers(r: &Request) -> impl Iterator<Item = Option<&str>> {
         .map(|e| e.tier.as_deref().map(tier_name))
 }
 
+/// Whether `r` is priced as Anthropic's API and every tier its parts record is standard.
+fn standard_request(r: &Request) -> bool {
+    r.provider.as_deref() == Some("anthropic")
+        && r.parts
+            .iter()
+            .filter_map(|e| e.tier.as_deref().map(tier_name))
+            .all(|t| t == "default")
+}
+
 /// Choose a pricing scenario without promoting requested controls into billing evidence.
 fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'static str> {
     if r.issues
@@ -143,29 +152,26 @@ fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'sta
         return Ok(tier);
     }
     // An advisor call records no tier of its own, and Priority Tier needs a commitment on
-    // each model, so the call takes its executor's: standard when no executor iteration
-    // records another tier, barring a commitment on the advisor model alone. A request
-    // that records no tier at all is standard only when priced as Anthropic's API and no
-    // other iteration of it, a compaction one included, shows another tier.
+    // each model, so the call takes its executor's: standard when every executor iteration
+    // records standard, barring a commitment on the advisor model alone. Otherwise, as for a
+    // message or compaction iteration that records no tier, such as through some gateways,
+    // a tierless part is standard only when its request is priced as Anthropic's API and no
+    // part of it, a compaction one included, shows another tier.
     if p.kind == PartKind::Advisor {
-        let mut recorded = executor_tiers(r).flatten().peekable();
-        let standard = if recorded.peek().is_some() {
-            recorded.all(|t| t == "default")
-        } else {
-            // Without an executor iteration, as when a replay drops the idle summary that
-            // held the request's tier, nothing is left to show it.
-            r.provider.as_deref() == Some("anthropic")
-                && executor_tiers(r).next().is_some()
-                && r.parts
-                    .iter()
-                    .filter_map(|e| e.tier.as_deref().map(tier_name))
-                    .all(|t| t == "default")
-        };
+        let mut executors = executor_tiers(r).peekable();
+        let standard = executors.peek().is_some()
+            && (executor_tiers(r).all(|t| t == Some("default")) || standard_request(r));
         return if standard {
             Ok("standard")
         } else {
             Err("an advisor call's service tier is not recorded")
         };
+    }
+    if r.harness == Harness::Claude
+        && matches!(p.kind, PartKind::Message | PartKind::Compaction)
+        && standard_request(r)
+    {
+        return Ok("standard");
     }
     if r.harness != Harness::Codex
         || r.provider.as_deref() != Some("openai")
@@ -1231,8 +1237,10 @@ fn selected_rates(
     }
     let mut factor = 1.0;
     let tier = service_tier(r, p)?;
-    if p.kind == PartKind::Advisor && p.tier.is_none() {
-        assumptions.push(if executor_tiers(r).all(|t| t.is_none()) {
+    if p.tier.is_none() && (p.kind == PartKind::Advisor || r.harness == Harness::Claude) {
+        assumptions.push(if p.kind != PartKind::Advisor {
+            "this iteration records no service tier; priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier".into()
+        } else if executor_tiers(r).all(|t| t.is_none()) {
             "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change".into()
         } else {
             "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change".into()
@@ -1821,6 +1829,72 @@ mod tests {
         // An advisor alone has no executor iteration to show a tier.
         r.parts = vec![advisor.clone()];
         assert_eq!(price_part(&catalog, &r, &advisor).total_usd, None);
+    }
+
+    #[test]
+    fn a_tierless_claude_iteration_is_standard_only_when_nothing_shows_another_tier() {
+        let catalog = prices();
+        let request = |provider: &str, tiers: &[(PartKind, Option<&str>)]| {
+            let mut r = make_request();
+            let mut meta = (*r.meta).clone();
+            meta.provider = Some(provider.into());
+            r.meta = meta.into();
+            r.parts = tiers
+                .iter()
+                .map(|(kind, tier)| BillingPart {
+                    kind: *kind,
+                    tier: tier.map(Into::into),
+                    ..r.parts[0].clone()
+                })
+                .collect();
+            r
+        };
+        let (message, compaction) = (PartKind::Message, PartKind::Compaction);
+        let standard = request("anthropic", &[(message, Some("standard"))]);
+        let recorded = price_part(&catalog, &standard, &standard.parts[0]);
+        let r = request("anthropic", &[(message, None), (compaction, None)]);
+        for p in &r.parts {
+            let cost = price_part(&catalog, &r, p);
+            assert_eq!(cost.total_usd, recorded.total_usd);
+            assert!(
+                cost.assumptions
+                    .iter()
+                    .any(|a| a.starts_with("this iteration records no service tier"))
+            );
+        }
+        // Another provider, or Priority on any part, leaves the tier unknown.
+        let unpriced = [
+            request("amazon-bedrock", &[(message, None)]),
+            request(
+                "anthropic",
+                &[(message, None), (compaction, Some("priority"))],
+            ),
+            request(
+                "anthropic",
+                &[(compaction, None), (message, Some("priority"))],
+            ),
+        ];
+        for r in &unpriced {
+            assert_eq!(price_part(&catalog, r, &r.parts[0]).total_usd, None);
+        }
+        // An advisor checks every part once an executor iteration records no tier, so one
+        // standard message cannot outvote a Priority compaction iteration.
+        let advisor = (PartKind::Advisor, None);
+        let r = request(
+            "anthropic",
+            &[
+                (message, Some("standard")),
+                (message, None),
+                (compaction, Some("priority")),
+                advisor,
+            ],
+        );
+        assert_eq!(price_part(&catalog, &r, &r.parts[3]).total_usd, None);
+        let r = request(
+            "anthropic",
+            &[(message, Some("standard")), (message, None), advisor],
+        );
+        assert!(price_part(&catalog, &r, &r.parts[2]).total_usd.is_some());
     }
 
     /// Recorded Codex usage, normalized as the reader does.

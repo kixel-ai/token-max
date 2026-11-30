@@ -47,7 +47,7 @@ T3 ownership:
 - [#248](https://github.com/kixel-ai/token-max/pull/248): an unreadable
   `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` still allows the Explore `model: haiku`
   step. A shared subagent row shows only the first profile's effort.
-  `version::latest_where` counts requests T3 couldn't settle.
+  `version::installs` counts requests T3 couldn't settle.
 - [#259](https://github.com/kixel-ai/token-max/pull/259): with
   `--codex-dir`, a `T3 Code`-labelled request counts as native in
   `owned_by`.
@@ -61,14 +61,6 @@ T3 ownership:
   `antigravity_instance` passes the resolved root as an alias, so a
   symlinked `antigravity-acp` reads its target's parent as `GEMINI_HOME`.
 
-Version gates, settled with [the version gates quest](/quest/m1/rereview/version-gates.md):
-
-- [#247](https://github.com/kixel-ai/token-max/pull/247): `version::latest`
-  ignores an older SDK client. Three lookups see only the window, so a
-  profile with no request after `--since` goes unchecked: `doctor::gate`,
-  the subagent card (`report.rs` ~668, ~690) and the compaction cap's
-  `unmeasured`.
-
 OpenCode and Antigravity:
 
 - [#283](https://github.com/kixel-ai/token-max/pull/283): a skill switch
@@ -76,8 +68,6 @@ OpenCode and Antigravity:
   `config.json`. With no global file yet, `outranking_files` skips the
   `OPENCODE_CONFIG` layer. One out-of-range number in `opencode.db` fails
   the whole scan.
-- [#295](https://github.com/kixel-ai/token-max/pull/295): the TTL version
-  gate sees only Anthropic and summary requests.
 - [#290](https://github.com/kixel-ai/token-max/pull/290): the upgrade card
   takes the newest session among requests, so a newer session with no usage
   yet is missed. This needs a version for each session.

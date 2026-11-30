@@ -26,7 +26,7 @@ use crate::report::{
 };
 use crate::safe::{ScanError, terminal_text};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, RED, WrapOptions, YELLOW, paint, wrap_escaped};
-use crate::version::{Needs, Upgrade};
+use crate::version::Needs;
 
 /// Whose spend a share is of, for a host's own changes.
 const THIS_HOST: &str = "this host's";
@@ -553,7 +553,13 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
                 Definition::Deny(deny) if !whole => {
                     deny.by_hand("its tools' names do not show where its name ends")
                 }
-                d => gate(d, &members, &report.scan.requests, &patch.file),
+                d => gate(
+                    d,
+                    &members,
+                    crate::version::history(&report.scan),
+                    &report.scan.sessions,
+                    &patch.file,
+                ),
             })
             .collect();
     }
@@ -601,33 +607,24 @@ fn holds_its_tools(server: &str) -> bool {
 
 /// A `deniedMcpServers` entry where the latest Claude Code of every one of `members` matches
 /// it by name, else its step by hand, or an upgrade and the entry to add to `file` after it.
-fn gate(
+fn gate<'a>(
     definition: Definition,
-    members: &[&Profile],
-    requests: &[crate::model::Request],
+    members: &[&'a Profile],
+    requests: impl IntoIterator<Item = &'a crate::model::Request>,
+    sessions: &crate::sessions::Sessions,
     file: &str,
 ) -> Definition {
     let Definition::Deny(deny) = definition else {
         return definition;
     };
-    let versions = crate::version::latest(members, requests);
     let (minor, patch) = deny.since;
-    let needs = Needs::claude(minor, patch);
-    // With no recorded session, the version is unrecorded.
-    let upgrade = match versions.first() {
-        Some(_) => needs.unmet(versions.iter().copied()),
-        None => Some(Upgrade {
-            needs,
-            ran: None,
-            command: None,
-            several: false,
-        }),
-    };
-    let Some(upgrade) = upgrade else {
+    let gate =
+        Needs::claude(minor, patch).gate(&crate::version::installs(members, requests, sessions));
+    let Some(upgrade) = gate.held else {
         return Definition::Deny(deny);
     };
     // Only an old interactive install is worth upgrading; an SDK app pins its own.
-    let advice = needs.advice(members, requests);
+    let advice = gate.advice;
     let what = "blocking just this server by name with a deniedMcpServers entry";
     let Some(upgrade) = advice else {
         return deny.by_hand(&upgrade.why(what));
@@ -7081,16 +7078,21 @@ mod tests {
                 .collect()
         };
         let both = [&native, &other];
+        let none = crate::sessions::Sessions::default();
         // Every profile's latest Claude Code must match it by name.
         let new = ran(&[
             ("native", "cli", Some("2.1.182")),
             ("other", "cli", Some("2.1.331")),
         ]);
-        assert_eq!(gate(blocked("p"), &both, &new, "s.json"), blocked("p"));
+        assert_eq!(
+            gate(blocked("p"), &both, &new, &none, "s.json"),
+            blocked("p")
+        );
         let Definition::Manual { step, reason } = gate(
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.90")), ("other", "cli", None)]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7109,6 +7111,7 @@ mod tests {
                 ("other", "cli", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7123,6 +7126,7 @@ mod tests {
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.331")), ("other", "cli", None)]),
+            &none,
             "s.json",
         ) else {
             panic!("an unrecorded Claude Code is a step by hand")
@@ -7133,29 +7137,31 @@ mod tests {
             "{reason}"
         );
         assert!(matches!(
-            gate(blocked("p"), &both, &[], "s.json"),
+            gate(blocked("p"), &both, &[], &none, "s.json"),
             Definition::Manual { .. }
         ));
         // An Agent SDK app pinned to an old Claude Code on the same file holds the entry back,
-        // and names no upgrade, both when the interactive install already matches it and when
-        // it is old too, since upgrading the install alone would still hold the entry back.
-        for cli in ["2.1.331", "2.1.90"] {
-            let Definition::Manual { step, reason } = gate(
-                blocked("p"),
-                &[&native],
-                &ran(&[
-                    ("native", "cli", Some(cli)),
-                    ("native", "sdk-ts", Some("2.1.90")),
-                ]),
-                "s.json",
-            ) else {
-                panic!("an older SDK's Claude Code is a step by hand")
-            };
-            assert_eq!(step, "uninstall the plugin");
-            assert!(
-                reason.ends_with("but its latest session ran 2.1.90"),
-                "{reason}"
-            );
+        // and names no upgrade, whether it ran before or after the interactive install, and
+        // both when the install already matches it and when it is old too, since upgrading
+        // the install alone would still hold the entry back.
+        for (cli, ends) in [
+            (
+                "2.1.331",
+                "but a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.90",
+            ),
+            ("2.1.90", "but its latest session ran 2.1.90"),
+        ] {
+            let cli = ("native", "cli", Some(cli));
+            let sdk = ("native", "sdk-ts", Some("2.1.90"));
+            for order in [[cli, sdk], [sdk, cli]] {
+                let Definition::Manual { step, reason } =
+                    gate(blocked("p"), &[&native], &ran(&order), &none, "s.json")
+                else {
+                    panic!("an older SDK's Claude Code is a step by hand")
+                };
+                assert_eq!(step, "uninstall the plugin");
+                assert!(reason.ends_with(ends), "{reason}");
+            }
         }
         // When only the interactive install is old, upgrading it unlocks the entry.
         let Definition::Manual { step, .. } = gate(
@@ -7165,6 +7171,7 @@ mod tests {
                 ("native", "sdk-ts", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")

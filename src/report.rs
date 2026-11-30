@@ -631,9 +631,11 @@ struct SubagentLine<'a> {
     lead: &'a Profile,
     /// The profile tag the card's name carries.
     profile: String,
-    /// Every profile the line covers, the lead included.
+    /// The profiles the line covers.
     members: Vec<&'a Profile>,
-    requests: &'a [crate::model::Request],
+    /// The installs that read the settings of every profile the line covers, over their
+    /// whole history.
+    installs: Vec<crate::version::Install<'a>>,
 }
 
 /// The default subagent effort as `vibes` shows it: the level and the model it pairs with,
@@ -663,13 +665,12 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
     }
     // A profile whose latest Claude Code predates the variable runs subagents at the main
     // session's effort, whatever it says.
-    let ignored = match p.harness {
-        Harness::Claude => {
-            SUBAGENT_EFFORT_SINCE.unmet(crate::version::latest(&line.members, line.requests))
-        }
-        Harness::Codex | Harness::OpenCode | Harness::Antigravity => None,
+    let gate = match p.harness {
+        // A profile with no recorded session has no version to say it waits on.
+        Harness::Claude if !line.installs.is_empty() => SUBAGENT_EFFORT_SINCE.gate(&line.installs),
+        _ => Default::default(),
     };
-    if let Some(ignored) = &ignored {
+    if let Some(ignored) = &gate.held {
         // An unrecorded or unreadable version may already read the variable.
         let run = if ignored
             .ran
@@ -687,7 +688,7 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             capitalize(&ignored.why("CLAUDE_CODE_SUBAGENT_EFFORT"))
         );
         // Only an old interactive install is worth upgrading; an SDK app pins its own.
-        if let Some(advice) = SUBAGENT_EFFORT_SINCE.advice(&line.members, line.requests) {
+        if let Some(advice) = &gate.advice {
             let _ = write!(
                 text,
                 " {} for the setting to apply.",
@@ -728,10 +729,10 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             unreachable!("OpenCode and Antigravity have no subagent effort control")
         }
     };
-    if ignored.is_some() {
+    if gate.held.is_some() {
         sources.push(CLAUDE_CHANGELOG.into());
     }
-    let quiet = guidance.is_none() && ignored.is_none();
+    let quiet = guidance.is_none() && gate.held.is_none();
     Some(Item {
         name: tagged("Subagent default".into(), &line.profile),
         value: if guidance.is_some() {
@@ -8453,11 +8454,16 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             } else {
                 tag(&ids, &subagent_owner, out)
             };
+            let installs = crate::version::installs(
+                &members,
+                crate::version::history(&report.scan),
+                &report.scan.sessions,
+            );
             let line = SubagentLine {
                 lead: members[0],
                 profile,
+                installs,
                 members,
-                requests: &report.scan.requests,
             };
             vibes.extend(subagent_item(&line, out));
         }
@@ -11876,6 +11882,30 @@ pub(crate) mod tests {
             c.text
         );
         assert!(c.sources.iter().any(|s| s == CLAUDE_CHANGELOG));
+        // A session before `--since` still shows the install the next session runs.
+        {
+            let mut report = synthetic();
+            report.checks.clear();
+            report.context.clear();
+            report.scan.profiles[0].agents.effort = Some(Owned {
+                value: "medium".into(),
+                owner: variable.clone(),
+            });
+            for r in &mut report.scan.requests {
+                r.client = Some("cli".into());
+                r.version = Some("2.1.315".into());
+            }
+            report.scan.cache_context.requests = std::mem::take(&mut report.scan.requests);
+            let c = advice(&report, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name == "Subagent default")
+                .expect("a card");
+            assert!(
+                c.text.contains("but its latest session ran 2.1.315"),
+                "{}",
+                c.text
+            );
+        }
         // An unrecorded version may already read the variable, so it advises no upgrade.
         {
             let mut report = synthetic();
@@ -12034,6 +12064,7 @@ pub(crate) mod tests {
         let mut old = report.scan.requests[0].clone();
         old.id = "other-request".into();
         old.profiles = vec!["other".into()].into();
+        old.client = Some("cli".into());
         old.version = Some("2.1.315".into());
         report.scan.requests.push(old);
         let cards: Vec<Item> = advice(&report, ReportOptions::default())

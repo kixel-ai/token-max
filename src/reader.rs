@@ -739,13 +739,11 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
                 let rest = &self.buffer[self.start..self.end];
                 let newline = memchr::memchr(b'\n', rest);
                 let part = &rest[..newline.unwrap_or(rest.len())];
-                // A line past the cap is observed a piece at a time, so the names it holds
-                // still count as seen, and is unreadable.
+                // A line past the cap is drained unread and unreadable; it could have
+                // mentioned any feature, which then can't count as unused.
                 if self.oversized.is_some() || self.pending.len() + part.len() > self.max_line {
-                    let held = std::mem::take(&mut self.pending);
-                    self.snapshot.unreadable.observe(&held);
-                    self.snapshot.unreadable.observe(part);
-                    let so_far = self.oversized.unwrap_or(held.len() as u64);
+                    let held = std::mem::take(&mut self.pending).len() as u64;
+                    let so_far = self.oversized.unwrap_or(held);
                     self.oversized = Some(so_far + part.len() as u64);
                     match newline {
                         Some(index) => {
@@ -753,6 +751,7 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
                             self.oversized = None;
                             self.snapshot.lines += 1;
                             self.snapshot.skipped_lines += 1;
+                            self.snapshot.unreadable.unsearched();
                         }
                         None => self.start = self.end,
                     }
@@ -3778,9 +3777,8 @@ mod tests {
         assert_eq!(lines, [1, 3, 5]);
         assert_eq!((snapshot.lines, snapshot.skipped_lines), (5, 2));
         assert_eq!(snapshot.deferred_bytes, long.len() as u64);
-        // The names in a line too long to parse still count as seen.
-        assert!(snapshot.unreadable.names_every("mcp__long__tool"));
-        assert!(!snapshot.unreadable.names_every("absent"));
+        // A line too long to search could have named anything.
+        assert!(snapshot.unreadable.names_every("absent"));
 
         // `read_line` holds at most the cap, consuming the rest of the line.
         let mut line = vec![];

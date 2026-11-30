@@ -382,11 +382,8 @@ fn effect<'a>(rules: &[(&str, &'a str)], id: &str) -> Option<&'a str> {
 /// Whether `text` matches `pattern` as OpenCode's permission wildcards do: `*` matches any
 /// run of characters and `?` any one. A project's config is anyone's to write, so the match
 /// backtracks only to the last `*`, taking time in proportion to the two lengths' product
-/// at worst, and a pattern past [`MAX_GLOB`] matches nothing.
+/// at worst; the text, a skill's name, is short.
 fn glob(pattern: &str, text: &str) -> bool {
-    if pattern.len() > MAX_GLOB {
-        return false;
-    }
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
@@ -415,9 +412,6 @@ fn glob(pattern: &str, text: &str) -> bool {
     }
     pattern[p..].iter().all(|c| *c == '*')
 }
-
-/// The longest permission pattern matched, in bytes; any real rule is far shorter.
-const MAX_GLOB: usize = 4096;
 
 /// Whether a rule after the one a change appends to `file`'s `permissions` could allow a
 /// skill again: an agent's own rules, which OpenCode appends after the global ones, or a
@@ -1663,7 +1657,6 @@ mod tests {
         let stars = "a*".repeat(200) + "b";
         assert!(!glob(&stars, &"a".repeat(4000)));
         assert!(glob(&stars, &("a".repeat(4000) + "b")));
-        assert!(!glob(&"*".repeat(MAX_GLOB + 1), "a"));
     }
 
     #[test]

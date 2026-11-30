@@ -175,15 +175,18 @@ hand keeps its own line. Then the confirm shows how each settings file would cha
 a diff with a line of context around each change, removed lines in red and
 added ones in green. Values that may be secrets show as `••••` (`****`
 without Unicode), keeping their keys: each variable or header of an MCP server
-(`env` and `headers` in Claude Code, `env` and `http_headers` in Codex,
-a profile's servers included), each variable in a Claude settings file's `env`
-block that no accepted change sets, Claude Code's credential helpers
-(`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`,
-`otelHeadersHelper`) and signed-in `oauthAccount`, each Codex model provider's
-`http_headers` and `query_params`, and each variable in Codex's
-`shell_environment_policy.set`. In any URL, such as a remote MCP server's, the
-userinfo, each query parameter's value and the fragment show masked too. A
-Codex `config.toml` that does not parse shows every line masked. Then one question asks whether to write the accepted
+(`env` and `headers` in Claude Code, `env`, `http_headers` and `bearer_token`
+in Codex, a profile's servers included), each variable in a Claude settings
+file's `env` block that no accepted change sets, Claude Code's credential
+helpers (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+`gcpAuthRefresh`, `otelHeadersHelper`) and signed-in `oauthAccount`, each Codex
+model provider's `http_headers`, `query_params` and
+`experimental_bearer_token`, and each variable in Codex's
+`shell_environment_policy.set`. In any URL in a value, such as a remote MCP
+server's, the userinfo, each query parameter's value and the fragment show
+masked too, and a URL whose userinfo can't be told from its query shows masked
+whole; comments show as written. A Codex `config.toml` that does not parse
+shows every line masked. Then one question asks whether to write the accepted
 changes, naming each file; nothing is written before that yes, end of input is a no,
 and a no says nothing was written. Each file is then written once, with every
 edit accepted for it. After the confirm, a `NOT WRITTEN` section per file
@@ -472,8 +475,9 @@ change is written to the global file with the highest precedence that exists,
 or a new `opencode.json`, keeping its comments, key order and layout; a change
 the file's shape cannot take, such as a key under a value that is no object,
 is shown as a step by hand instead. Credentials in the file, anything under
-a `headers`, `env`, `environment` or `oauth` key, any API key, and any URL's
-userinfo, query values and fragment, show masked in the confirm's diff. The `sessions` export, T3's `opencode` instances and
+a `headers`, `env`, `environment` or `oauth` key, any API key, and the
+userinfo, query values and fragment of any URL in a value, show masked in the
+confirm's diff. The `sessions` export, T3's `opencode` instances and
 `--ssh` hosts read OpenCode the same way; `audit` does not.
 
 Every assistant step OpenCode recorded usage for is one request, priced from
@@ -1277,7 +1281,9 @@ config. URLs are read from the
 repository's own config file, in the order it lists them, without following
 includes or applying `insteadOf` rewrites, and are printed without userinfo,
 query or fragment, so a credential such as `https://user:token@host` or
-`https://host/r.git?access_token=t` never leaves the host. A config
+`https://host/r.git?access_token=t` never leaves the host; a URL whose
+userinfo can't be told from its query, such as `https://host?x=a@b`, is left
+out. A config
 Git would reject fails the export, naming the file and line.
 
 Every string prints with terminal controls and direction overrides escaped as

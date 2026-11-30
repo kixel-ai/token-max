@@ -22,6 +22,8 @@ const LONGEST_NAME: usize = 256;
 pub struct Unreadable {
     /// Hashes of the names, MCP servers and ids in the unreadable lines' bytes.
     names: HashSet<u64>,
+    /// Set by a line too long to search, which could mention any name.
+    unsearched: bool,
     /// Hashes of the tool call ids the unreadable lines' bytes name as results.
     results: HashSet<u64>,
     /// Tool results, in parsed records or unreadable lines, whose id matches no parsed
@@ -51,6 +53,17 @@ fn skill_key(token: &str) -> u64 {
 }
 
 impl Unreadable {
+    /// Take in a line too long to hold, and so to search: from then on it could mention
+    /// any feature, so none counts as unused on the strength of this file.
+    pub fn unsearched(&mut self) {
+        self.unsearched = true;
+    }
+
+    /// Whether the lines hold the name or marker hashed as `key`.
+    fn holds(&self, key: u64) -> bool {
+        self.unsearched || self.names.contains(&key)
+    }
+
     /// Take in one unreadable line: its names and the ids of the results it holds.
     pub fn observe(&mut self, line: &[u8]) {
         // Claude names a result's call by `tool_use_id`. Codex names it by `call_id`, or by
@@ -138,27 +151,25 @@ impl Unreadable {
             .filter(|p| !p.is_empty())
             .all(|p| {
                 if fold {
-                    self.names.contains(&skill_key(p))
+                    self.holds(skill_key(p))
                 } else {
-                    self.names.contains(&hash(p))
+                    self.holds(hash(p))
                 }
             })
     }
 
     /// Whether the lines mention the row's feature by the name a call records it under.
     pub fn mentions(&self, kind: ContextKind, name: &str) -> bool {
-        let has = |text: &str| self.names.contains(&hash(text));
+        let has = |text: &str| self.holds(hash(text));
         // A name made of several tokens, such as `plugin:skill`, needs every one. Skill
         // names fold case, as a skill call resolves its name; the others do not.
         let named = |name: &str, fold: bool| self.named(name, fold);
         match kind {
-            ContextKind::Tool if name == "Artifact" => self.names.contains(&artifact_marker()),
+            ContextKind::Tool if name == "Artifact" => self.holds(artifact_marker()),
             ContextKind::Tool => named(name, false),
             ContextKind::Skill => named(name, true),
             // A call names `mcp__server__tool`; a native Codex completion names its server.
-            ContextKind::McpServer => {
-                self.names.contains(&server_marker(name)) || named(name, false)
-            }
+            ContextKind::McpServer => self.holds(server_marker(name)) || named(name, false),
             ContextKind::McpTool => {
                 let split = name.strip_prefix("mcp__").and_then(|n| n.split_once("__"));
                 named(name, false)

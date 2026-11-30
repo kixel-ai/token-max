@@ -9,8 +9,10 @@ use sha2::{Digest, Sha256};
 use crate::model::{Id, Location, Millis};
 
 /// The largest settings or config file read whole; one past it is refused rather than
-/// read into memory, since a project's files are anyone's to write.
-pub const MAX_CONFIG_BYTES: u64 = 64 << 20;
+/// read into memory, since a project's files are anyone's to write. It is about the longest
+/// string Node holds, so no file Claude Code itself can read, such as a `~/.claude.json`
+/// grown with project history, is refused.
+pub const MAX_CONFIG_BYTES: u64 = 512 << 20;
 
 /// Open `path` for reading only when it is a regular file. On Unix it opens without
 /// blocking, so a named pipe or a device someone put in its place can't hang the scan;
@@ -49,6 +51,45 @@ pub fn read_regular_capped(
         return Err(std::io::ErrorKind::FileTooLarge.into());
     }
     Ok(bytes)
+}
+
+/// The parts of a URL after its `scheme://` that may hold a credential, split apart so a
+/// printer can drop or mask them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UrlParts<'a> {
+    /// Whether it had userinfo, such as `user:token@`.
+    pub userinfo: bool,
+    /// The host, any port, and the path.
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub fragment: Option<&'a str>,
+}
+
+/// Split what follows a URL's `scheme://`. The userinfo runs to the last `@` before the
+/// path, past any `?` or `#` a password may hold unencoded; None when a `?` or `#` before
+/// that `@` leaves unclear whether it ends userinfo or sits in a query, so nothing of the
+/// URL can safely be printed.
+pub fn url_parts(rest: &str) -> Option<UrlParts<'_>> {
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let (userinfo, rest) = match authority.rfind('@') {
+        Some(at) if authority[..at].contains(['?', '#']) => return None,
+        Some(at) => (true, &rest[at + 1..]),
+        None => (false, rest),
+    };
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (rest, None),
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    Some(UrlParts {
+        userinfo,
+        path,
+        query,
+        fragment,
+    })
 }
 
 /// A file name suffix no concurrent writer in this or another process will pick, and no

@@ -20,38 +20,28 @@ pub enum Source {
 }
 
 /// A remote URL as it may be printed: without userinfo, query or fragment, any of which can
-/// hold a credential that must not leave the host, and None when it is empty or holds
-/// control characters.
+/// hold a credential that must not leave the host, and None when it is empty, holds control
+/// characters, or can't be split safely (see [`crate::safe::url_parts`]).
 pub fn url(value: &str) -> Option<String> {
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
-    let (prefix, rest) = match value.find("://") {
-        Some(at) => value.split_at(at + 3),
-        // Git reads `[user@]host:path` as SSH when a colon comes before any slash.
-        None => match value.find([':', '/']) {
-            Some(colon) if value[colon..].starts_with(':') => ("", value),
-            _ => return Some(value.into()),
-        },
-    };
-    // A URL's userinfo runs to its last `@` before the path, even past a `?` or `#` a
-    // password may hold unencoded, so none of it is taken for the host.
-    let host_end = if prefix.is_empty() {
-        rest.find(':').expect("checked above")
-    } else {
-        rest.find('/').unwrap_or(rest.len())
-    };
-    let rest = match rest[..host_end].rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    // As in `canonical`, only a URL has a query or fragment; an scp-style path keeps them.
-    let rest = match prefix.is_empty() {
-        true => rest,
-        false => rest.split(['?', '#']).next().unwrap_or(rest),
-    };
-    let url = format!("{prefix}{rest}");
-    (!url.is_empty()).then_some(url)
+    if let Some(at) = value.find("://") {
+        let (prefix, rest) = value.split_at(at + 3);
+        return Some(format!("{prefix}{}", crate::safe::url_parts(rest)?.path));
+    }
+    // Git reads `[user@]host:path` as SSH when a colon comes before any slash. As in
+    // `canonical`, only a URL has a query or fragment; an scp-style path keeps them.
+    match value.find([':', '/']) {
+        Some(colon) if value[colon..].starts_with(':') => {
+            let rest = match value[..colon].rfind('@') {
+                Some(at) => &value[at + 1..],
+                None => value,
+            };
+            (!rest.is_empty()).then(|| rest.into())
+        }
+        _ => Some(value.into()),
+    }
 }
 
 /// The remote URLs of the Git checkout containing `cwd`, in the order its config lists them.
@@ -354,8 +344,11 @@ mod tests {
             ),
             ("https://host/o/r#token", Some("https://host/o/r")),
             ("https://host?token=t", Some("https://host")),
-            // A password may hold an unencoded `?` or `#`.
-            ("https://u:p?a#b@host/o/r", Some("https://host/o/r")),
+            // An `@` after a `?` or `#` before the path may end a password that holds them
+            // unencoded, or sit in a query, so nothing of it is printed.
+            ("https://u:p?a@host/o/r", None),
+            ("https://host?x=a@b", None),
+            ("https://host/o/r?x=a@b", Some("https://host/o/r")),
             ("git@host:o/r?x#y", Some("host:o/r?x#y")),
             ("ssh://git@host/o/r", Some("ssh://host/o/r")),
             ("git@github.com:o/r.git", Some("github.com:o/r.git")),

@@ -2132,7 +2132,7 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match fs::read(&resolved) {
+        let before = match read_settings(&resolved) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes)
                     .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
@@ -2157,7 +2157,7 @@ impl Target {
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before = match fs::read(&self.resolved) {
+        self.before = match read_settings(&self.resolved) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8 text"))?,
             ),
@@ -2169,7 +2169,7 @@ impl Target {
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match fs::read(&self.resolved) {
+        let now = match read_settings(&self.resolved) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -2335,6 +2335,12 @@ fn fill(
     }
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// A settings file's bytes, read as discovery reads it, since a person may swap the file
+/// for a named pipe or a huge one while the walk waits on them.
+fn read_settings(path: &Path) -> io::Result<Vec<u8>> {
+    crate::safe::read_regular_capped(path, crate::safe::MAX_CONFIG_BYTES)
 }
 
 /// Whether this process may write `path`.
@@ -4498,7 +4504,9 @@ fn mask_json(text: &str, mask: &str, secret: impl Fn(&[Option<&str>]) -> bool) -
 
 /// `text` with each URL in it losing its userinfo, each query parameter's value and its
 /// fragment to `mask`, since any of them can carry a token, such as a remote MCP server's
-/// `?api_key=`; None when it holds no URL with any of them.
+/// `?api_key=`; None when it holds no URL with any of them. A URL runs to the next
+/// whitespace, so one that can't be split safely (see [`crate::safe::url_parts`]) is
+/// masked whole after its scheme.
 fn mask_urls(text: &str, mask: &str) -> Option<String> {
     let scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
     let mut out = String::with_capacity(text.len());
@@ -4506,7 +4514,7 @@ fn mask_urls(text: &str, mask: &str) -> Option<String> {
     while let Some(at) = rest.find("://") {
         let start = rest[..at].trim_end_matches(scheme).len();
         let end = rest[at + 3..]
-            .find(|c: char| c.is_whitespace() || "\"'<>`".contains(c))
+            .find(char::is_whitespace)
             .map_or(rest.len(), |e| at + 3 + e);
         out.push_str(&rest[..at + 3]);
         let url = &rest[at + 3..end];
@@ -4516,39 +4524,30 @@ fn mask_urls(text: &str, mask: &str) -> Option<String> {
             out.push_str(url);
             continue;
         }
-        // Userinfo runs to the last `@` before the path, as `repository::url` reads it.
-        let host = url.find('/').unwrap_or(url.len());
-        let url = match url[..host].rfind('@') {
-            Some(at) => {
-                out.push_str(&format!("{mask}@"));
-                changed = true;
-                &url[at + 1..]
-            }
-            None => url,
-        };
-        let (url, fragment) = match url.split_once('#') {
-            Some((url, _)) => (url, true),
-            None => (url, false),
-        };
-        match url.split_once('?') {
-            Some((path, query)) => {
-                let query: Vec<String> = query
-                    .split('&')
-                    .map(|pair| match pair.split_once('=') {
-                        Some((name, _)) => format!("{name}={mask}"),
-                        // A bare parameter may be the token itself.
-                        None => mask.to_string(),
-                    })
-                    .collect();
-                out.push_str(&format!("{path}?{}", query.join("&")));
-                changed = true;
-            }
-            None => out.push_str(url),
-        }
-        if fragment {
-            out.push_str(&format!("#{mask}"));
+        let Some(parts) = crate::safe::url_parts(url) else {
+            out.push_str(mask);
             changed = true;
+            continue;
+        };
+        if parts.userinfo {
+            out.push_str(&format!("{mask}@"));
         }
+        out.push_str(parts.path);
+        if let Some(query) = parts.query {
+            let query: Vec<String> = query
+                .split('&')
+                .map(|pair| match pair.split_once('=') {
+                    Some((name, _)) => format!("{name}={mask}"),
+                    // A bare parameter may be the token itself.
+                    None => mask.to_string(),
+                })
+                .collect();
+            out.push_str(&format!("?{}", query.join("&")));
+        }
+        if parts.fragment.is_some() {
+            out.push_str(&format!("#{mask}"));
+        }
+        changed |= parts.userinfo || parts.query.is_some() || parts.fragment.is_some();
     }
     out.push_str(rest);
     changed.then_some(out)
@@ -4620,17 +4619,23 @@ fn mask_toml(text: &str, mask: &str) -> String {
             }
         }
     };
-    // `table.*.key` for each `key`, under `parent` when it is a table.
+    // `table.*.key` for each `key`, under `parent` when it is a table: each value of a
+    // table, or the value itself.
     let each = |parent: Option<&mut dyn TableLike>, keys: &[&str]| {
         for (_, entry) in parent.into_iter().flat_map(|t| t.iter_mut()) {
             if let Some(entry) = entry.as_table_like_mut() {
                 for key in keys {
-                    hide(table(entry.get_mut(key)));
+                    match entry.get_mut(key) {
+                        Some(Item::Value(value)) if !value.is_inline_table() => {
+                            replace(value, mask, mask);
+                        }
+                        item => hide(table(item)),
+                    }
                 }
             }
         }
     };
-    let servers = ["env", "http_headers"];
+    let servers = ["env", "http_headers", "bearer_token"];
     each(table(doc.get_mut("mcp_servers")), &servers);
     for (_, profile) in table(doc.get_mut("profiles"))
         .into_iter()
@@ -4642,7 +4647,7 @@ fn mask_toml(text: &str, mask: &str) -> String {
     }
     each(
         table(doc.get_mut("model_providers")),
-        &["http_headers", "query_params"],
+        &["http_headers", "query_params", "experimental_bearer_token"],
     );
     if let Some(policy) = table(doc.get_mut("shell_environment_policy")) {
         hide(table(policy.get_mut("set")));
@@ -7631,10 +7636,10 @@ mod tests {
         assert_eq!(masked.lines().count(), text.lines().count());
 
         // A profile's servers, a provider's headers and query, and every URL's credentials.
-        let text = "[profiles.p.mcp_servers.s]\nenv = { K = \"v\" }\nhttp_headers = { A = \"b\" }\n\n[model_providers.m]\nbase_url = \"https://u:p@host/v1?key=k&x\"\nhttp_headers = { A = \"b\" }\nquery_params = { \"api-version\" = \"1\" }\n\n[mcp_servers.r]\nurl = \"https://host/mcp#t\" # kept\nargs = [\"--to\", \"see https://host/a?token=t now\"]\n";
+        let text = "[profiles.p.mcp_servers.s]\nenv = { K = \"v\" }\nhttp_headers = { A = \"b\" }\n\n[model_providers.m]\nbase_url = \"https://u:p@host/v1?key=k&x\"\nhttp_headers = { A = \"b\" }\nquery_params = { \"api-version\" = \"1\" }\nexperimental_bearer_token = \"sk\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#t\" # kept\nbearer_token = \"t\"\nargs = [\"--to\", \"see https://host/a?token=t now\"]\n";
         assert_eq!(
             mask_toml(text, "****"),
-            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nargs = [\"--to\", \"see https://host/a?token=**** now\"]\n"
+            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = [\"--to\", \"see https://host/a?token=**** now\"]\n"
         );
         // A file that does not parse can't say where its secrets are, so none of it shows.
         assert_eq!(mask_toml("a = \"sk\"\n[b\nc", "****"), "****\n****\n****");
@@ -7659,6 +7664,11 @@ mod tests {
         assert_eq!(mask_urls("a://b", "*"), None);
         assert_eq!(mask_urls("://x?y=1", "*"), None);
         assert_eq!(mask_urls("ftp://h/p", "*"), None);
+        // An `@` past a `?` before the path could end a password, so the URL is hidden whole.
+        assert_eq!(
+            mask_urls("at https://h?x=a@b/p 'q'", "*").as_deref(),
+            Some("at https://* 'q'")
+        );
     }
 
     /// The main-session default `file` gives on `harness`, resolved as discovery does.

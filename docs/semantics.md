@@ -23,12 +23,15 @@ counts, opaque identities, times, whitelisted structural metadata, and the first
 sentence of each description a skill or tool ships, which is configuration. A file
 that changes identity or shrinks fails. Appended bytes are outside the snapshot.
 A line longer than 256 MiB is never held whole: it is skipped as unreadable,
-its names still counted as seen. A settings, config or Git metadata file is read
-only when it is a regular file of at most 64 MiB, so a named pipe, a device or
-an oversized file in a project fails the scan rather than hanging it or
-exhausting memory. Of the process environment and each settings file's `env`
-block, only the variables some reader reads by name are kept, so a credential
-such as `ANTHROPIC_API_KEY` never enters a scan.
+and since it could have named any feature, no feature counts as unused on that
+file's evidence. A settings, config or Git metadata file is read only when it
+is a regular file of at most 512 MiB, about the longest string Node holds, so a
+named pipe, a device or an oversized file in a project fails the scan rather
+than hanging it or exhausting memory. Of the process environment, only the
+variables some reader reads by name are kept, and the environment readers
+resolve from settings files' `env` blocks keeps only those too, so a
+credential such as `ANTHROPIC_API_KEY` in the shell never enters a scan; a
+settings file is still parsed whole while it is read.
 The report counts skipped lines, and `--details` the files with a deferred final line. Metadata storage grows with requests/events, not transcript text.
 
 Records whose timestamp proves they precede `--since` stay outside selected

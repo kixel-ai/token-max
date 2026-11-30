@@ -38,7 +38,7 @@ impl Totals {
     pub fn new(report: &Report, fixes: &[Fix], credit: Option<Credit>) -> Self {
         let spend = Spend::new(report);
         let mut savings = Total::of(fixes);
-        savings.set_share(spend.monthly());
+        savings.set_share(spend.rate());
         let Counts {
             requests,
             tokens,
@@ -64,7 +64,7 @@ impl Totals {
         self.spend.merge(&other.spend);
         self.monthly += other.monthly;
         self.savings.merge(&other.savings);
-        self.savings.set_share(self.monthly);
+        self.savings.set_share(self.rate());
         // Every host runs with the same `--defaults`, so either both have a credit or neither.
         if let (Some(credit), Some(other)) = (&mut self.credit, &other.credit) {
             credit.merge(other);
@@ -85,7 +85,15 @@ impl Totals {
     /// spend of `whose`, such as "these hosts'"; None under `--defaults`.
     pub fn credit(&self, whose: &str) -> Option<String> {
         let credit = self.credit.as_ref()?;
-        Some(credit.text(self.monthly, whose))
+        Some(credit.text(self.rate(), whose))
+    }
+
+    /// What the hosts spend every 30 days, and what kind of total that is.
+    pub fn rate(&self) -> Rate {
+        Rate {
+            usd: self.monthly,
+            base: self.spend.base(),
+        }
     }
 }
 
@@ -305,6 +313,14 @@ impl Spent {
         self.partial |= other.partial;
     }
 
+    /// What a share of this spend is of.
+    pub fn base(&self) -> Base {
+        Base {
+            partial: self.partial,
+            extrapolated: self.margin.is_some(),
+        }
+    }
+
     /// The spend as a report's header writes it, such as "~$9,392 ± $4.72", "at least $120",
     /// or "~$9,392 ± $4.72 plus at least $120" when only some groups priced nothing.
     pub fn text(&self) -> String {
@@ -324,6 +340,129 @@ impl Spent {
                 "{} plus requests with no known price",
                 approx(measured, self.margin, "")
             )
+        }
+    }
+}
+
+/// What a share of spend is divided by: whether some group priced none of its requests, so the
+/// spend counts only their known part, and whether the rest is extrapolated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Base {
+    pub partial: bool,
+    pub extrapolated: bool,
+}
+
+impl Base {
+    /// How a share of this spend reads, its figure exact or bounded above when `capped`. Only a
+    /// spend that is a lower bound, partial with nothing extrapolated, bounds a share from
+    /// above; an extrapolated one can exceed what was really spent.
+    pub fn reads(self, capped: bool) -> Reads {
+        match (self.partial, self.extrapolated, capped) {
+            (false, _, _) => Reads::Whole,
+            (true, false, true) => Reads::AtMost,
+            _ => Reads::Rough,
+        }
+    }
+}
+
+impl std::ops::BitOr for Base {
+    type Output = Base;
+
+    /// The base of hosts' spends added up: partial or extrapolated where any is.
+    fn bitor(self, other: Base) -> Base {
+        Base {
+            partial: self.partial || other.partial,
+            extrapolated: self.extrapolated || other.extrapolated,
+        }
+    }
+}
+
+/// How a share of spend may be read, ordered from the most to the least it claims.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Reads {
+    /// Of a spend that counts every request, priced or extrapolated: as it is.
+    #[default]
+    Whole,
+    /// Of a lower bound, its figure exact or bounded above: the true share is at most it.
+    AtMost,
+    /// Of an incomplete spend, as no bound: roughly.
+    Rough,
+}
+
+/// A figure's share of a spend, and how it may be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Portion {
+    /// The figure divided by the spend.
+    pub of: f64,
+    pub reads: Reads,
+}
+
+impl std::ops::Add for Portion {
+    type Output = Portion;
+
+    /// Two shares of one spend added, read as loosely as the looser one.
+    fn add(self, other: Portion) -> Portion {
+        Portion {
+            of: self.of + other.of,
+            reads: self.reads.max(other.reads),
+        }
+    }
+}
+
+/// A spend every 30 days, the base of a saving's share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rate {
+    pub usd: f64,
+    pub base: Base,
+}
+
+impl Rate {
+    /// `usd` over the same time as a share of this spend, `capped` when `usd` is exact or
+    /// bounded above; None when the spend is none.
+    pub fn share(&self, usd: f64, capped: bool) -> Option<Portion> {
+        (self.usd > 0.0).then(|| Portion {
+            of: usd / self.usd,
+            reads: self.base.reads(capped),
+        })
+    }
+}
+
+impl std::ops::Add for Rate {
+    type Output = Rate;
+
+    /// Hosts' rates added up.
+    fn add(self, other: Rate) -> Rate {
+        Rate {
+            usd: self.usd + other.usd,
+            base: self.base | other.base,
+        }
+    }
+}
+
+impl std::iter::Sum for Rate {
+    fn sum<I: Iterator<Item = Rate>>(rates: I) -> Rate {
+        rates.fold(Rate::default(), |a, b| a + b)
+    }
+}
+
+#[cfg(test)]
+impl From<f64> for Portion {
+    /// A share `of` a whole spend.
+    fn from(of: f64) -> Portion {
+        Portion {
+            of,
+            reads: Reads::Whole,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<f64> for Rate {
+    /// A whole spend of `usd` every 30 days.
+    fn from(usd: f64) -> Rate {
+        Rate {
+            usd,
+            base: Base::default(),
         }
     }
 }
@@ -467,6 +606,55 @@ mod tests {
             spend(100.0, Some(Margin::Usd(4.0)), 0.0, true).text(),
             "~$100 ± $4 plus requests with no known price"
         );
+    }
+
+    /// A share read "at most" never understates the share of what was really spent, and the
+    /// spends where it could are read roughly instead.
+    #[test]
+    fn a_share_reads_as_a_bound_only_where_the_true_share_cannot_exceed_it() {
+        let estimate = |usd, margin| Some(Estimate { usd, margin });
+        // A profile priced in full at $90 and one that priced nothing, known to cost $10 of
+        // what really came to $30: the spend, $100, is short of the $120 spent.
+        let floor = Spent::estimated([(estimate(90.0, None), 90.0), (None, 10.0)]);
+        let line = floor.base().reads(true);
+        assert_eq!(line, Reads::AtMost);
+        assert!(20.0 / 120.0 <= 20.0 / floor.usd);
+        // A line that is itself extrapolated or a lower bound bounds nothing.
+        assert_eq!(floor.base().reads(false), Reads::Rough);
+        // Extrapolated to $90 ± $20 where $70 was spent: the spend, $100, passes the $80 spent,
+        // so the true share of a $20 line, 25%, exceeds its 20%.
+        let over = Spent::estimated([
+            (estimate(90.0, Some(Margin::Usd(20.0))), 60.0),
+            (None, 10.0),
+        ]);
+        assert!(20.0 / 80.0 > 20.0 / over.usd);
+        assert_eq!(over.base().reads(true), Reads::Rough);
+        // A whole spend reads as it is, and hosts' spends add up as loosely as the loosest.
+        let whole = Spent::estimated([(estimate(90.0, Some(Margin::Usd(20.0))), 60.0)]);
+        assert_eq!(whole.base().reads(false), Reads::Whole);
+        let rate = |spent: &Spent| Rate {
+            usd: spent.usd,
+            base: spent.base(),
+        };
+        assert_eq!((rate(&whole) + rate(&floor)).base.reads(true), Reads::Rough);
+        assert_eq!(
+            [rate(&floor), rate(&floor)]
+                .into_iter()
+                .sum::<Rate>()
+                .share(20.0, true),
+            Some(Portion {
+                of: 0.1,
+                reads: Reads::AtMost
+            })
+        );
+        assert_eq!(rate(&Spent::default()).share(1.0, true), None);
+        let sum = Portion::from(0.1)
+            + Portion {
+                of: 0.2,
+                reads: Reads::AtMost,
+            };
+        assert_eq!(sum.reads, Reads::AtMost);
+        assert!((sum.of - 0.3).abs() < 1e-12);
     }
 
     #[test]

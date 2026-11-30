@@ -7,6 +7,7 @@ use crate::model::{
     T3IdleMode, Ttl,
 };
 use crate::report::{approx, monthly, tokens};
+use crate::totals::Rate;
 use serde::{Deserialize, Serialize};
 
 /// A setting whose current value differs from its default, and what that saves.
@@ -493,8 +494,16 @@ impl Sum {
 
     /// Such as "save about $40/mo, 9% of this host's spend", or without its verb when `lead`
     /// is false, such as "$40/mo more, 9% of this host's spend". The share is of `monthly`,
-    /// the spend every 30 days of `whose`, and left out when that is none.
-    fn text(&self, about_word: &str, lead: bool, monthly: f64, whose: &str) -> String {
+    /// the spend every 30 days of `whose`, and left out when that is none; `estimated` when
+    /// some of the sum is an estimate, which bounds nothing.
+    fn text(
+        &self,
+        about_word: &str,
+        lead: bool,
+        monthly: Rate,
+        whose: &str,
+        estimated: bool,
+    ) -> String {
         let (verb, usd, more) = if self.usd < 0.0 {
             ("cost", -self.usd, " more")
         } else {
@@ -506,9 +515,9 @@ impl Sum {
         } else {
             about_word
         };
-        let share = (monthly > 0.0)
-            .then(|| crate::report::share_text(usd / monthly))
-            .flatten()
+        let share = monthly
+            .share(usd, self.margin.is_none() && !estimated)
+            .and_then(crate::report::share_text)
             .map_or_else(String::new, |s| format!(", {s} of {whose} spend"));
         let verb = if lead {
             format!("{verb} ")
@@ -590,11 +599,13 @@ impl Credit {
     }
 
     /// Concise single-line credit summary for the interactive TUI Hero card (never truncates mid-sentence).
-    pub fn short_text(&self, monthly: f64) -> Option<String> {
+    pub fn short_text(&self, monthly: Rate) -> Option<String> {
+        let capped = self.measured.margin.is_none() && self.estimated == 0;
         let share = |usd: f64| {
-            (monthly > 0.0 && usd > 0.0)
-                .then(|| crate::report::share_text(usd / monthly))
-                .flatten()
+            monthly
+                .share(usd, capped)
+                .filter(|_| usd > 0.0)
+                .and_then(crate::report::share_text)
                 .map_or_else(String::new, |s| format!(" ({s})"))
         };
         if self.measured.settings > 0 {
@@ -638,7 +649,7 @@ impl Credit {
 
     /// The line under the report's headline, each percent of `monthly`, the spend every 30
     /// days of `whose`, such as "this host's".
-    pub fn text(&self, monthly: f64, whose: &str) -> String {
+    pub fn text(&self, monthly: Rate, whose: &str) -> String {
         let (measured, up_to, up_to_more) = (&self.measured, &self.up_to, &self.up_to_more);
         if self.priced() + self.unmeasured == 0 {
             return "No setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default.".into();
@@ -656,7 +667,7 @@ impl Credit {
         if measured.settings > 0 {
             let mut text = format!(
                 "your settings {}",
-                measured.text("about ", true, monthly, whose)
+                measured.text("about ", true, monthly, whose, self.estimated > 0)
             );
             text += &match self.estimated {
                 0 => String::new(),
@@ -671,7 +682,7 @@ impl Credit {
                     "{} whose default depends on how usage is paid {} up to {}",
                     settings(sum.settings),
                     verb(sum.settings, action),
-                    sum.text("", false, monthly, whose)
+                    sum.text("", false, monthly, whose, false)
                 ));
             }
         }
@@ -760,8 +771,9 @@ mod tests {
 
     #[test]
     fn the_credit_sums_what_was_measured_and_counts_the_rest() {
-        let text =
-            |baselines: &[Baseline], monthly, whose| Credit::of(baselines).text(monthly, whose);
+        let text = |baselines: &[Baseline], monthly: f64, whose| {
+            Credit::of(baselines).text(monthly.into(), whose)
+        };
         assert_eq!(
             text(&[], 10_000.0, "this host's"),
             "No setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default."
@@ -826,7 +838,7 @@ mod tests {
         ]));
         // $10.40 twice is $21, not $10 twice; margins of 30 and 40 combine as 3-4-5.
         assert_eq!(
-            credit.text(4_000.0, "these hosts'"),
+            credit.text(4_000.0.into(), "these hosts'"),
             "Compared with defaults, your settings save ~$200/mo ± $50, 5% of these hosts' spend. 2 settings whose default depends on how usage is paid save up to $21/mo, 1% of these hosts' spend. 1 more setting differs by an amount not measured. Overlapping settings may save less."
         );
         // It crosses SSH as a destination's figures.

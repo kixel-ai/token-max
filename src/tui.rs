@@ -51,7 +51,7 @@ pub(crate) struct Hero {
     pub requests: u64,
     pub sessions: u64,
     pub spend_text: String,
-    pub monthly_spend: f64,
+    pub monthly_spend: crate::totals::Rate,
     pub credit: Option<String>,
     pub caveats: Vec<String>,
     pub host_count: usize,
@@ -924,17 +924,25 @@ impl App {
                 let sel = self.selected_usd();
                 let avail = self.total_available_usd();
                 // The share is of the measured savings alone, as the walk's running total says.
-                let measured: f64 = self
+                let (mut measured, mut capped) = (0.0, true);
+                for m in self
                     .groups
                     .iter()
                     .flat_map(|g| &g.members)
                     .filter(|m| m.checked)
                     .filter(|m| !is_unset_main_ttl(&m.fix) || self.billing != BillingMode::Auto)
-                    .filter_map(|m| effective_saving(&m.fix, self.billing))
-                    .sum();
-                let pct = (self.hero.monthly_spend > 0.0 && measured > 0.0)
-                    .then(|| share_text(measured / self.hero.monthly_spend))
-                    .flatten()
+                {
+                    if let Some(usd) = effective_saving(&m.fix, self.billing) {
+                        measured += usd;
+                        capped &= crate::report::capped(m.fix.margin, m.fix.verb);
+                    }
+                }
+                let pct = self
+                    .hero
+                    .monthly_spend
+                    .share(measured, capped)
+                    .filter(|_| measured > 0.0)
+                    .and_then(share_text)
                     .map_or_else(String::new, |s| format!(" ({s} of spend)"));
                 let mut pills = vec![];
                 if self.has_unset_main_ttl {
@@ -3146,7 +3154,7 @@ mod tests {
             saving: Some(usd),
             margin: None,
             verb: "saves",
-            share: Some(usd / 1000.0),
+            share: Some((usd / 1000.0).into()),
             what: format!("{name} description."),
             evidence: format!("Measured on 100 requests saving ${usd:.0}/mo."),
             how: How::Edit(Patch {
@@ -3253,7 +3261,7 @@ mod tests {
             ),
         ];
 
-        let owner = Owner::new(fixes, vec![], None, 1000.0);
+        let owner = Owner::new(fixes, vec![], None, 1000.0.into());
         let style = Style {
             width: Some(80),
             color: true,
@@ -3270,7 +3278,7 @@ mod tests {
             requests: 10_000,
             sessions: 120,
             spend_text: "$1,000".into(),
-            monthly_spend: 1000.0,
+            monthly_spend: 1000.0.into(),
             credit: Some("Already saving ~$3,546/mo (9%) vs defaults".into()),
             caveats: vec!["Sample caveat".into()],
             host_count: 1,
@@ -3663,8 +3671,8 @@ mod tests {
             )
         };
         let owners = [
-            Owner::new(vec![fix()], vec![], None, 100.0),
-            Owner::new(vec![fix()], vec![], None, 100.0),
+            Owner::new(vec![fix()], vec![], None, 100.0.into()),
+            Owner::new(vec![fix()], vec![], None, 100.0.into()),
         ];
         let style = Style {
             width: Some(80),
@@ -3753,7 +3761,7 @@ mod tests {
                 )
             },
         ];
-        let owner = Owner::new(fixes, vec![], None, 3000.0);
+        let owner = Owner::new(fixes, vec![], None, 3000.0.into());
         let style = Style {
             width: Some(48),
             color: false,
@@ -3767,7 +3775,7 @@ mod tests {
             style: &style,
         }];
         let hero = Hero {
-            monthly_spend: 3000.0,
+            monthly_spend: 3000.0.into(),
             sessions: 1234,
             requests: 123_456,
             spend_text: "$3,000".into(),

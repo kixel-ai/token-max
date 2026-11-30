@@ -792,7 +792,13 @@ separate samples, and the title shows it as `~$9,392 ± $4.72`. An unpriced
 request is never extrapolated below what it is known to cost, such as its tokens
 beside an unknown server fee. A profile that priced none of its requests adds
 only its known part, a lower bound, shown as `~$9,392 ± $4.72 plus at least
-$120`, so a share can read high; `--details`' line explaining the percents says so.
+$120`, so a share can read high, and every percent of such a spend says so where
+it is printed. When the rest of the spend is priced in full, the spend is a
+lower bound, so the percent of a line whose own figure is exact or "up to" reads
+`at most 3%`: the true share can only be smaller. Otherwise it reads `~3%`,
+since an extrapolated spend can pass what was really spent and a figure that is
+itself extrapolated or "at least" bounds nothing; such a share may be off
+either way. A note under the headline says what the two marks mean.
 A percent that would pass 100%, which only such a lower bound, an
 extrapolated figure, or a sum of overlapping savings can give, is left out;
 the line still ranks by it.

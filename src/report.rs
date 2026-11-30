@@ -26,7 +26,7 @@ use crate::safe::{display, iso, parse_instant, terminal_text};
 use crate::terminal::{
     BOLD, DIM, GREEN, RED, WrapOptions, YELLOW, cells, wrap_escaped, wrap_spans,
 };
-use crate::totals::{Finding, Spent};
+use crate::totals::{Finding, Portion, Rate, Reads, Spent};
 use crate::vibes::Item;
 
 /// How to lay out the text report; presentation never changes the analysis.
@@ -1141,19 +1141,31 @@ impl Spend {
             .unwrap_or_else(|| monthly(self.spent.usd, self.since, Some(self.until)))
     }
 
-    /// The share of this host's spend that `usd`, spent within the window, makes.
+    /// What this host spends every 30 days, and what kind of total that is.
+    pub(crate) fn rate(&self) -> Rate {
+        Rate {
+            usd: self.monthly(),
+            base: self.spent.base(),
+        }
+    }
+
+    /// The share of this host's spend that `usd`, spent within the window, makes, `capped`
+    /// when `usd` is exact or bounded above.
     ///
     /// A line's own window lies inside the host's, since a profile's history starts no
     /// earlier than the host's first request, so its total divides the host's directly.
-    fn share(&self, usd: f64) -> Option<f64> {
-        let total = self.spent.usd;
-        (total > 0.0).then(|| usd / total)
+    fn share(&self, usd: f64, capped: bool) -> Option<Portion> {
+        Rate {
+            usd: self.spent.usd,
+            base: self.spent.base(),
+        }
+        .share(usd, capped)
     }
 
-    /// The share of this host's spend that `usd` every 30 days makes, at the window's rate.
-    fn of_month(&self, usd: f64) -> Option<f64> {
-        let host = self.monthly();
-        (host > 0.0).then(|| usd / host)
+    /// The share of this host's spend that `usd` every 30 days makes, at the window's rate,
+    /// `capped` when `usd` is exact or bounded above.
+    fn of_month(&self, usd: f64, capped: bool) -> Option<Portion> {
+        self.rate().share(usd, capped)
     }
 }
 
@@ -1502,16 +1514,22 @@ fn totals_title(
 /// What a figure marked `~` assumes, said once.
 pub(crate) const TILDE: &str = "A ~ figure extrapolates from the priced requests to the unpriced ones, assuming they resemble each other; ± is its 95% margin of error.";
 
+/// What a percent of a spend left incomplete by a profile that priced none of its requests
+/// claims, as `share_text` marks it.
+pub(crate) const PARTIAL_SHARE: &str = "Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced: one marked at most can only be smaller, and one marked ~ may be off either way.";
+
 /// The note under the credit that opens the walk, saying what each host's footer says only
-/// after it: what a `~` in `credit` assumes, and that its percents leave out the profiles that
-/// priced none of their requests, when the spend is `partial`. Empty when neither applies.
+/// after it: what a `~` figure in `credit` assumes, and that its percents leave out the
+/// profiles that priced none of their requests, when the spend is `partial`. Empty when
+/// neither applies.
 pub(crate) fn opening_note(credit: &str, partial: bool) -> String {
     let mut notes = vec![];
-    if credit.contains('~') {
+    // A ~ before a percent marks its base, not an extrapolated figure.
+    if credit.contains("~$") {
         notes.push(TILDE);
     }
     if partial && credit.contains('%') {
-        notes.push("Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so a true share may be smaller.");
+        notes.push(PARTIAL_SHARE);
     }
     notes.join(" ")
 }
@@ -1920,26 +1938,39 @@ impl Listing {
             out.line(&together, 0, PLAIN);
         }
         if let Some(credit) = &self.credit {
-            out.line(&credit.text(self.spend.monthly(), whose), 0, PLAIN);
+            out.line(&credit.text(self.spend.rate(), whose), 0, PLAIN);
         }
         let left = head.left.text();
         // A blank line sets the notes and legend apart, when any follow.
-        if out.options.details || out.options.color || head.tilde || !left.is_empty() {
+        if out.options.details
+            || out.options.color
+            || head.tilde
+            || !left.is_empty()
+            || self.spend.spent.partial
+        {
             out.blank();
         }
         if out.options.details {
             let spend = self.spend;
             let spent = spend.spent.text();
-            // With a profile that priced nothing, the base is only what could be priced, so a share can read high.
-            let base = if !spend.spent.partial && spend.spent.margin.is_some() {
-                format!(
-                    "{whose} spend over the window, {spent}, extrapolated from the requests that could be priced"
+            // With a profile that priced nothing, the base is only what could be priced, which
+            // `PARTIAL_SHARE` explains after it.
+            let (base, partial) = if !spend.spent.partial && spend.spent.margin.is_some() {
+                (
+                    format!(
+                        "{whose} spend over the window, {spent}, extrapolated from the requests that could be priced"
+                    ),
+                    String::new(),
                 )
             } else if !spend.spent.partial {
-                format!("{whose} spend over the window, {spent}")
+                (
+                    format!("{whose} spend over the window, {spent}"),
+                    String::new(),
+                )
             } else {
-                format!(
-                    "{whose} spend over the window, {spent}, since a profile that priced none of its requests adds only what could be priced, so a line's true share may be smaller"
+                (
+                    format!("{whose} spend over the window, {spent}"),
+                    format!(" {PARTIAL_SHARE}"),
                 )
             };
             // Joined hosts' windows can differ, so a saving's percent is of the sum of each
@@ -1952,7 +1983,7 @@ impl Listing {
             });
             out.line(
                 &format!(
-                    "Savings are per 30 days at the window's rate, and costs are totals over the window; each percent is of {base}.{rated}{} A tool, skill, MCP server or auto memory that was never used is recommended off, and one that cost more than {} per use (--max-cost-per-use) is worth considering off.",
+                    "Savings are per 30 days at the window's rate, and costs are totals over the window; each percent is of {base}.{partial}{rated}{} A tool, skill, MCP server or auto memory that was never used is recommended off, and one that cost more than {} per use (--max-cost-per-use) is worth considering off.",
                     if head.tilde {
                         format!(" {TILDE}")
                     } else {
@@ -1972,6 +2003,9 @@ impl Listing {
             }
             if head.tilde {
                 out.line(TILDE, 0, DIM);
+            }
+            if self.spend.spent.partial {
+                out.line(PARTIAL_SHARE, 0, DIM);
             }
         }
         if out.options.color {
@@ -3842,13 +3876,30 @@ pub(crate) fn monthly(usd: f64, since: Option<Millis>, until: Option<Millis>) ->
 
 /// A share of this host's spend as a whole percent, or under 1% when it rounds to none;
 /// none past 100%, which only a lower-bound base, an estimate, or overlapping savings give.
-pub(crate) fn share_text(share: f64) -> Option<String> {
-    let percent = share * 100.0;
-    if percent > 0.0 && percent < 0.5 {
-        Some("<1%".into())
+/// A share of a spend left incomplete by a profile that priced none of its requests reads
+/// "at most" when it is a bound, and `~` otherwise.
+pub(crate) fn share_text(share: Portion) -> Option<String> {
+    let percent = share.of * 100.0;
+    let bare = if percent > 0.0 && percent < 0.5 {
+        "<1%".to_string()
+    } else if share.of <= 1.0 {
+        format!("{}%", js_number(js_round(percent)))
     } else {
-        (share <= 1.0).then(|| format!("{}%", js_number(js_round(percent))))
-    }
+        return None;
+    };
+    Some(match share.reads {
+        Reads::Whole => bare,
+        // Under 1% is a bound already.
+        Reads::AtMost if bare.starts_with('<') => bare,
+        Reads::AtMost => format!("at most {bare}"),
+        Reads::Rough => format!("~{bare}"),
+    })
+}
+
+/// Whether a saving read with `verb`, such as "saves up to", is exact or bounded above:
+/// neither extrapolated nor only a lower bound.
+pub(crate) fn capped(margin: Option<Margin>, verb: &str) -> bool {
+    margin.is_none() && verb != AT_LEAST
 }
 
 /// Why keepalive pings stay off.
@@ -4836,7 +4887,7 @@ struct Row {
     #[serde(deserialize_with = "amount")]
     amount: Option<(&'static str, String)>,
     /// That figure's share of this host's spend, which ranks the line.
-    share: Option<f64>,
+    share: Option<Portion>,
     /// The profile it belongs to, when the report covers several.
     profile: String,
     /// The setting that changes it, or the edit `doctor` offers for a change.
@@ -4947,11 +4998,19 @@ impl Row {
     /// Its share again, of `spend`: what it costs of the spend over the window, or what it
     /// saves of the spend every 30 days.
     fn reshare(&mut self, spend: &Spend) {
+        let capped = self.capped();
         self.share = match (self.cost, self.saving) {
-            (Some((cost, _)), _) => spend.share(cost.usd),
-            (None, Some(usd)) => spend.of_month(usd),
+            (Some((cost, _)), _) => spend.share(cost.usd, capped),
+            (None, Some(usd)) => spend.of_month(usd, capped),
             (None, None) => None,
         };
+    }
+
+    /// Whether its figure is exact or bounded above, so its share of a spend that is a lower
+    /// bound bounds the true share: neither extrapolated nor only a lower bound itself.
+    fn capped(&self) -> bool {
+        let verb = self.amount.as_ref().map_or("", |(verb, _)| verb);
+        capped(self.margin, verb) && !matches!(self.cost, Some((_, true)))
     }
 
     /// A change the report recommends or suggests, which leads the list.
@@ -4972,7 +5031,8 @@ impl Row {
                 Some(e) => approx(e.usd, e.margin, ""),
             },
         ));
-        self.share = estimate.and_then(|e| spend.share(e.usd));
+        let capped = self.capped();
+        self.share = estimate.and_then(|e| spend.share(e.usd, capped));
     }
 
     /// What it saves every 30 days, `verb` such as "saves up to", and how far that may be off
@@ -4990,7 +5050,7 @@ impl Row {
         match usd {
             Some(usd) => {
                 self.amount = Some((verb, approx(usd, self.margin, "/mo")));
-                self.share = spend.of_month(usd);
+                self.share = spend.of_month(usd, self.capped());
             }
             None => {
                 self.amount = Some(("saving", "not measured".into()));
@@ -5049,7 +5109,7 @@ fn by_share(a: &Row, b: &Row) -> std::cmp::Ordering {
             .amount
             .as_ref()
             .is_some_and(|(verb, _)| verb.starts_with("saves"));
-        r.share.filter(|_| r.offered() == saving)
+        r.share.map(|s| s.of).filter(|_| r.offered() == saving)
     };
     by_saving(rank(a), rank(b))
 }
@@ -6899,7 +6959,7 @@ pub(crate) struct Recommendation<'a> {
     /// How the saving reads, such as "saves up to".
     pub verb: &'static str,
     /// The saving's share of this host's spend every 30 days.
-    pub share: Option<f64>,
+    pub share: Option<Portion>,
     pub source: Source<'a>,
     pub origin: Origin,
 }
@@ -6981,7 +7041,7 @@ pub(crate) fn recommendations(report: &Report, unicode: bool) -> Vec<Recommendat
             saving,
             margin,
             verb,
-            share: saving.and_then(|usd| out.spend.of_month(usd)),
+            share: saving.and_then(|usd| out.spend.of_month(usd, capped(margin, verb))),
             source: Source::Check(result),
             origin: Origin::Check(index),
         });
@@ -7008,7 +7068,7 @@ pub(crate) fn recommendations(report: &Report, unicode: bool) -> Vec<Recommendat
             saving,
             margin,
             verb,
-            share: saving.and_then(|usd| out.spend.of_month(usd)),
+            share: saving.and_then(|usd| out.spend.of_month(usd, capped(margin, verb))),
             source: Source::Piece(c),
             origin: Origin::Context(index),
         });
@@ -10332,7 +10392,7 @@ pub(crate) mod tests {
         // The totals' savings and spend are what adding up each host's own come to.
         let mut savings = here.head.savings;
         savings.merge(&here.head.savings);
-        savings.set_share(2.0 * here.spend.monthly());
+        savings.set_share(here.spend.rate() + here.spend.rate());
         assert_eq!(joined.head.savings, savings);
         let mut spent = here.spend.spent;
         spent.merge(&here.spend.spent);
@@ -10346,7 +10406,9 @@ pub(crate) mod tests {
             // Two hosts that spend the same halve each line's share.
             for row in [mine, theirs] {
                 match (alone.share, row.share) {
-                    (Some(alone), Some(joined)) => assert!((alone - 2.0 * joined).abs() < 1e-9),
+                    (Some(alone), Some(joined)) => assert!(
+                        (alone.of - 2.0 * joined.of).abs() < 1e-9 && alone.reads == joined.reads
+                    ),
                     (alone, joined) => assert_eq!(alone, joined, "{row:?}"),
                 }
             }
@@ -14723,19 +14785,22 @@ pub(crate) mod tests {
             until: 30 * DAY as Millis,
             rate: None,
         };
-        assert_eq!(spend.share(10.0), Some(10.0 / 300.0));
-        assert_eq!(spend.of_month(10.0), Some(10.0 / 300.0));
+        assert_eq!(spend.share(10.0, true), Some((10.0 / 300.0).into()));
+        assert_eq!(spend.of_month(10.0, true), Some((10.0 / 300.0).into()));
         let week = Spend {
             until: 15 * DAY as Millis,
             ..spend
         };
-        assert_eq!(week.share(10.0), Some(10.0 / 300.0));
-        assert_eq!(week.of_month(10.0), Some(10.0 / 600.0));
+        assert_eq!(week.share(10.0, true), Some((10.0 / 300.0).into()));
+        assert_eq!(week.of_month(10.0, true), Some((10.0 / 600.0).into()));
         let none = Spend {
             spent: Spent::default(),
             ..spend
         };
-        assert_eq!((none.share(1.0), none.of_month(1.0)), (None, None));
+        assert_eq!(
+            (none.share(1.0, true), none.of_month(1.0, true)),
+            (None, None)
+        );
     }
 
     #[test]
@@ -14762,10 +14827,58 @@ pub(crate) mod tests {
         }
         let summary = text(&report, None, true);
         assert!(
-            summary.contains(", since a profile that priced none of its requests adds only what could be priced, so a line's true share may be smaller."),
+            summary.contains(&format!(
+                " this host's spend over the window, at least $0.01. {PARTIAL_SHARE}"
+            )),
             "{summary}"
         );
         assert!(summary.lines().next().unwrap().contains(", at least $"));
+    }
+
+    /// Every percent `text` prints, with the word before it, such as ("at most", "3%").
+    fn percents(text: &str) -> Vec<(&str, &str)> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        words
+            .windows(2)
+            .filter(|w| w[1].trim_end_matches([',', '.', ')']).ends_with('%'))
+            .map(|w| (w[0], w[1]))
+            .collect()
+    }
+
+    #[test]
+    fn a_share_of_a_partial_spend_reads_as_a_bound_only_when_it_is_one() {
+        // A profile that priced none of its requests, the rest priced in full: the spend is a
+        // lower bound, so each exact line's share is at most its percent, without --details.
+        let mut report = synthetic_report();
+        let mut unpriced = report.historical[0].clone();
+        unpriced.estimate = None;
+        unpriced.cost.known_usd = Usd::from_f64(0.01);
+        report.historical.push(unpriced);
+        let floor = text(&report, None, false).replace(TILDE, "");
+        assert!(floor.contains(PARTIAL_SHARE), "{floor}");
+        let shown = percents(&floor);
+        assert!(!shown.is_empty(), "{floor}");
+        for (before, percent) in &shown {
+            assert!(
+                *before == "most" || percent.starts_with(['<', '~']),
+                "{before} {percent} in {floor}"
+            );
+        }
+        // The rest extrapolated: the spend can exceed what was spent, so no share is a bound.
+        let priced = &mut report.historical[0].estimate;
+        *priced = priced.map(|e| Estimate {
+            margin: Some(Margin::Usd(e.usd / 10.0)),
+            ..e
+        });
+        let rough = text(&report, None, false).replace(TILDE, "");
+        let shown = percents(&rough);
+        assert!(!shown.is_empty(), "{rough}");
+        for (before, percent) in &shown {
+            assert!(
+                before != &"most" && percent.starts_with('~'),
+                "{before} {percent} in {rough}"
+            );
+        }
     }
 
     #[test]
@@ -14787,9 +14900,16 @@ pub(crate) mod tests {
             .filter_map(|w| w.strip_suffix('%')?.parse::<f64>().ok());
         assert!(percents.clone().all(|p| p <= 100.0), "{summary}");
         assert!(percents.count() > 0, "{summary}");
-        assert_eq!(share_text(0.004).as_deref(), Some("<1%"));
-        assert_eq!(share_text(1.0).as_deref(), Some("100%"));
-        assert_eq!(share_text(1.49), None);
+        let share = |of: f64, reads| share_text(Portion { of, reads });
+        assert_eq!(share(0.004, Reads::Whole).as_deref(), Some("<1%"));
+        assert_eq!(share(1.0, Reads::Whole).as_deref(), Some("100%"));
+        assert_eq!(share(1.49, Reads::Whole), None);
+        // Under 1% is a bound already; a rough share is no bound at all.
+        assert_eq!(share(0.004, Reads::AtMost).as_deref(), Some("<1%"));
+        assert_eq!(share(0.3, Reads::AtMost).as_deref(), Some("at most 30%"));
+        assert_eq!(share(0.004, Reads::Rough).as_deref(), Some("~<1%"));
+        assert_eq!(share(0.3, Reads::Rough).as_deref(), Some("~30%"));
+        assert_eq!(share(1.49, Reads::AtMost), None);
     }
 
     #[test]
@@ -14797,7 +14917,7 @@ pub(crate) mod tests {
         let line = |name: &str, mark, verb: &'static str, share: f64| {
             let mut row = Row::new(mark, name.into(), String::new());
             row.amount = Some((verb, String::new()));
-            row.share = Some(share);
+            row.share = Some(share.into());
             row
         };
         let mut rows = [
@@ -14827,7 +14947,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_opening_note_explains_only_what_the_credit_shows() {
-        let partial = "Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so a true share may be smaller.";
+        let partial = PARTIAL_SHARE;
         let exact =
             "Compared with defaults, your settings save about $40/mo, 9% of this host's spend.";
         let sampled = "Compared with defaults, your settings save ~$40/mo ± $6.";
@@ -14835,6 +14955,8 @@ pub(crate) mod tests {
         assert_eq!(opening_note(exact, true), partial);
         // No percent to qualify.
         assert_eq!(opening_note(sampled, true), TILDE);
+        // A ~ before a percent marks its base, not an extrapolated figure.
+        assert_eq!(opening_note(&exact.replace("9%", "~9%"), true), partial);
         assert_eq!(
             opening_note(&sampled.replace('.', ", 9% of this host's spend."), true),
             format!("{TILDE} {partial}")

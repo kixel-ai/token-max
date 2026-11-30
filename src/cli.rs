@@ -1468,7 +1468,7 @@ enum Side {
     Here {
         owner: Owner,
         /// Its spend every 30 days.
-        monthly: f64,
+        monthly: crate::totals::Rate,
         /// The report lines whose changes the walk wrote, which can move what `vibes` advises.
         written: Vec<Origin>,
     },
@@ -2555,7 +2555,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                     fixes,
                     turned_off,
                 } = *rendered;
-                let monthly = printed.totals.monthly;
+                let monthly = printed.totals.rate();
                 let side = walk.then(|| {
                     let (fixes, turned_off) = if advice {
                         (vibes::fixes(&printed.vibes), vec![])
@@ -2715,12 +2715,12 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             if let Some(sum) = &sum {
                 h.requests = sum.requests;
                 h.sessions = sum.sessions;
-                h.monthly_spend = sum.monthly;
+                h.monthly_spend = sum.rate();
                 h.spend_text = sum.spend.text();
                 h.credit = sum
                     .credit
                     .as_ref()
-                    .and_then(|c| c.short_text(sum.monthly));
+                    .and_then(|c| c.short_text(sum.rate()));
             }
             h
         });

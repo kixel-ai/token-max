@@ -1405,7 +1405,7 @@ mod tests {
         assert_eq!(cards[0].value, "off -> on");
         assert!(!cards[0].quiet);
         // The walk writes the one edit, keeping the rest of the file.
-        let owner = crate::vibes::owner(&cards[..1], None, 100.0);
+        let owner = crate::vibes::owner(&cards[..1], None, 100.0.into());
         let plan = owner
             .plan(&[crate::doctor::Event::Choose {
                 offer: 0,

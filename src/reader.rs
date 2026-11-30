@@ -2714,7 +2714,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             let effects = cache
                 .load(key)
                 .filter(|entry| reader.exposure.holds(&entry.lookups))
-                .and_then(|entry| Some((entry.effects::<Effect>()?, entry.counts)));
+                .and_then(|entry| Some((cache.effects::<Effect>(&entry)?, entry.counts)));
             if let Some((effects, counts)) = effects {
                 #[cfg(test)]
                 crate::evidence::HITS.with(|h| h.set(h.get() + 1));

@@ -483,6 +483,8 @@ pub struct RequestedSpeed {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub evidence: RequestEvidence,
+    /// Shared with the events its response records, which name it.
+    #[serde(with = "crate::evidence::shared")]
     pub id: Text,
     pub time: Millis,
     pub end_time: Millis,
@@ -730,6 +732,7 @@ pub struct StructuralEvent {
     pub time: Millis,
     pub kind: EventKind,
     pub location: Location,
+    #[serde(with = "crate::evidence::shared_option")]
     pub request: Option<Text>,
     pub tool_id: Option<Id>,
     pub settings: Settings,

@@ -8,27 +8,32 @@ exit status.
 
 ## Plan
 
-With the scan cache, an unchanged 30 GB history (33,011 Claude Code and Codex
-transcripts, 1.39M requests) ran about 55% fewer user-mode instructions than
-main, but its wall time fell far less. It still reads about 7.5 GB per run
-outside the transcripts, mostly T3 Code's 20 GB `statev2.sqlite`. Analysis
-takes about 140 s of the run and is never cached. Decoding and applying cache
-entries runs on the scan's single thread, and peak RSS rose from 6.2 to
-7.4 GiB.
+With the scan cache, an unchanged 30 GB history (34,271 Claude Code and Codex
+transcripts, 1.38M requests) runs about half the user-mode instructions of
+main, but its wall time falls far less. A phase-timed unchanged run on desktop
+spent about 35 s applying cache entries, 31 s attributing T3 Code requests from
+its 20 GB `statev2.sqlite`, 6 s on OpenCode, Antigravity and controls, and
+100-120 s in analysis, which is never cached. Decoding and applying entries
+runs on the scan's single thread. Peak RSS on an unchanged run is about
+0.4 GiB above main's.
 
-Profile an unchanged run end to end before choosing what to change: entry
-decoding and applying, T3 attribution, OpenCode and Antigravity reads, and
-analysis. Candidates include the following:
+Profile an unchanged run end to end before choosing what to change. Candidates
+include the following:
 
+- Reuse analysis results whose inputs did not change.
+- Key T3's attribution on the database's state.
 - Decode entries on worker threads ahead of applying them.
 - Apply a cache hit's effects as they decode, rather than collecting them
-  first, which raises peak RSS.
-- Emit a Session effect only when it differs from the file's last, and
-  SubagentKind once per file. Both are now emitted per record in every scan.
-- Key T3's attribution on the database's state.
-- Reuse analysis results whose inputs did not change. Measure on a quiet
-host. Desktop's gateways and agents moved wall times by up to 2× between
-identical runs, so report instruction counts beside wall time.
+  first.
+
+Merging a file's consecutive Session effects into one was tried and changed
+neither instructions nor the cache's size measurably, so it was dropped.
+
+Measure on a quiet host, and count instructions with the run pinned to one core
+type. Desktop's Intel hybrid CPU counts E-core instructions only part of the
+time when other agents use the counters, so unpinned totals varied by 10%
+between identical runs; pinned to the P-cores (`taskset -c 0-7`,
+`cpu_core/instructions/u`) they repeat to 0.1%.
 
 ## Related
 

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::collections::HashMap;
+use crate::collections::{HashMap, HashSet};
 
 /// One shared value as an entry stores it: an earlier value's index, or the value itself.
 #[derive(Serialize, Deserialize)]
@@ -31,9 +31,16 @@ struct Writing {
     kept: Vec<Box<dyn Any>>,
 }
 
+/// What reading an entry has met: its shared values by index, and the identifiers every
+/// entry a scan reads shares one copy of.
+struct Decoding {
+    table: Vec<Box<dyn Any>>,
+    texts: HashSet<crate::model::Text>,
+}
+
 thread_local! {
     static WRITING: RefCell<Option<Writing>> = const { RefCell::new(None) };
-    static READING: RefCell<Option<Vec<Box<dyn Any>>>> = const { RefCell::new(None) };
+    static READING: RefCell<Option<Decoding>> = const { RefCell::new(None) };
 }
 
 /// Writes values one after another, storing each shared value once.
@@ -62,16 +69,25 @@ impl Encoder {
 
 /// Reads values an [`Encoder`] wrote, in order.
 pub(crate) struct Decoder<'a> {
-    table: Option<Vec<Box<dyn Any>>>,
+    state: Option<Decoding>,
     rest: &'a [u8],
 }
 
 impl<'a> Decoder<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    /// Read `bytes`, sharing identifiers with `texts`.
+    pub(crate) fn new(bytes: &'a [u8], texts: HashSet<crate::model::Text>) -> Self {
         Self {
-            table: Some(vec![]),
+            state: Some(Decoding {
+                table: vec![],
+                texts,
+            }),
             rest: bytes,
         }
+    }
+
+    /// The identifiers, with any this entry added.
+    pub(crate) fn texts(self) -> HashSet<crate::model::Text> {
+        self.state.map(|s| s.texts).unwrap_or_default()
     }
 
     /// Whether every value has been read.
@@ -81,9 +97,9 @@ impl<'a> Decoder<'a> {
 
     /// The next value.
     pub(crate) fn next<T: DeserializeOwned>(&mut self) -> Result<T, postcard::Error> {
-        READING.with(|r| r.replace(self.table.take()));
+        READING.with(|r| r.replace(self.state.take()));
         let read = postcard::take_from_bytes(self.rest);
-        self.table = READING.with(|r| r.replace(None));
+        self.state = READING.with(|r| r.replace(None));
         let (value, rest) = read?;
         self.rest = rest;
         Ok(value)
@@ -114,7 +130,7 @@ fn read<T: Clone + 'static, E: serde::de::Error>(index: u32) -> Result<T, E> {
     READING.with(|r| {
         r.borrow()
             .as_ref()
-            .and_then(|r| r.get(index as usize))
+            .and_then(|r| r.table.get(index as usize))
             .and_then(|v| v.downcast_ref::<T>())
             .cloned()
             .ok_or_else(|| E::custom("unknown shared value"))
@@ -124,7 +140,7 @@ fn read<T: Clone + 'static, E: serde::de::Error>(index: u32) -> Result<T, E> {
 fn keep<T: 'static>(value: T) {
     READING.with(|r| {
         if let Some(r) = r.borrow_mut().as_mut() {
-            r.push(Box::new(value));
+            r.table.push(Box::new(value));
         }
     });
 }
@@ -250,15 +266,33 @@ where
     match Wire::<(Option<B>, usize, Arc<[crate::model::Text]>)>::deserialize(deserializer)? {
         Wire::Seen(index) => read(index),
         Wire::New((base, keep_count, tail)) => {
-            let node = build(base, keep_count, tail);
+            let node = build(base, keep_count, shared_texts(tail));
             keep(node.clone());
             Ok(node)
         }
     }
 }
 
+/// `texts` as the copies every entry read shares: a list names identifiers many lists in
+/// many transcripts name, which a fresh read shares too.
+fn shared_texts(texts: Arc<[crate::model::Text]>) -> Arc<[crate::model::Text]> {
+    READING.with(|r| match r.borrow_mut().as_mut() {
+        Some(r) => texts
+            .iter()
+            .map(|text| match r.texts.get(&**text) {
+                Some(shared) => shared.clone(),
+                None => {
+                    r.texts.insert(text.clone());
+                    text.clone()
+                }
+            })
+            .collect(),
+        None => texts,
+    })
+}
+
 /// The first bytes of every entry, naming its format.
-const MAGIC: &[u8] = b"token-max scan cache 4\n";
+const MAGIC: &[u8] = b"token-max scan cache 5\n";
 
 /// The zstd level entries are compressed at: an entry repeats many identifiers, so even the
 /// fastest level keeps about a quarter of its bytes, and populating the cache stays cheap.
@@ -401,34 +435,38 @@ impl Counts {
     }
 }
 
-/// One transcript's entry, read whole.
+/// One transcript's entry, whose effects wait in the cache's buffer until read.
 pub(crate) struct Entry {
     pub counts: Counts,
     pub lookups: crate::exposure::Lookups,
-    bytes: Vec<u8>,
+    /// Where the effects end.
     effects: usize,
-}
-
-impl Entry {
-    /// Its effects, in record order; None when any fails to read.
-    pub(crate) fn effects<T: DeserializeOwned>(&self) -> Option<Vec<T>> {
-        let mut decoder = Decoder::new(&self.bytes[self.effects..]);
-        let mut effects = vec![];
-        while !decoder.is_empty() {
-            effects.push(decoder.next().ok()?);
-        }
-        Some(effects)
-    }
 }
 
 /// An entry's name, key and uncompressed contents, for the writer thread.
 type Write = (String, Vec<u8>, Vec<u8>);
 
+/// What the writer thread reuses from one entry to the next: the compressor's tables, and
+/// the buffer an entry is built in.
+struct Writer {
+    dir: std::path::PathBuf,
+    compressor: zstd::bulk::Compressor<'static>,
+    bytes: Vec<u8>,
+}
+
 /// The scan cache's directory, and the entries one scan used.
 pub(crate) struct Cache {
     dir: std::path::PathBuf,
     /// Entries this scan used or wrote, which collecting keeps.
-    used: crate::collections::HashSet<String>,
+    used: HashSet<String>,
+    /// The identifiers entries read so far name, one copy each.
+    texts: HashSet<crate::model::Text>,
+    /// The decompressor's tables, and buffers for the entry last read, its contents, reused
+    /// from one entry to the next.
+    decompressor: Option<zstd::bulk::Decompressor<'static>>,
+    file: Vec<u8>,
+    /// The effects, then the counts and lookups.
+    contents: Vec<u8>,
     /// Compresses and writes entries off the scan's thread, a few behind it at most.
     writer: Option<(
         std::sync::mpsc::SyncSender<Write>,
@@ -441,6 +479,10 @@ impl Cache {
         Self {
             dir,
             used: Default::default(),
+            texts: Default::default(),
+            decompressor: None,
+            file: vec![],
+            contents: vec![],
             writer: None,
         }
     }
@@ -449,22 +491,57 @@ impl Cache {
     pub(crate) fn load(&mut self, key: &Key) -> Option<Entry> {
         let name = key.name();
         self.used.insert(name.clone());
-        let bytes = std::fs::read(self.dir.join(&name)).ok()?;
-        let (stored, compressed) = parse(&bytes)?;
+        self.file.clear();
+        let mut file = std::fs::File::open(self.dir.join(&name)).ok()?;
+        std::io::Read::read_to_end(&mut file, &mut self.file).ok()?;
+        let (stored, compressed) = parse(&self.file)?;
         // A changed transcript's entry is rejected before the work of decompressing it.
         if stored != *key {
             return None;
         }
-        let bytes = zstd::decode_all(compressed).ok()?;
-        let (counts, rest) = postcard::take_from_bytes::<Counts>(&bytes).ok()?;
+        let size = zstd::bulk::Decompressor::upper_bound(compressed)?;
+        let decompressor = match &mut self.decompressor {
+            Some(decompressor) => decompressor,
+            None => self
+                .decompressor
+                .insert(zstd::bulk::Decompressor::new().ok()?),
+        };
+        self.contents.clear();
+        self.contents.try_reserve(size).ok()?;
+        decompressor
+            .decompress_to_buffer(compressed, &mut self.contents)
+            .ok()?;
+        // The counts and lookups follow the effects, whose length ends the contents.
+        let (contents, effects) = self.contents.split_last_chunk::<4>()?;
+        let effects = usize::try_from(u32::from_le_bytes(*effects)).ok()?;
+        let (counts, rest) = postcard::take_from_bytes::<Counts>(contents.get(effects..)?).ok()?;
         let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
-        let effects = bytes.len() - rest.len();
+        if !rest.is_empty() {
+            return None;
+        }
         Some(Entry {
             counts,
             lookups,
-            bytes,
             effects,
         })
+    }
+
+    /// The effects of `entry`, in record order; None when any fails to read.
+    pub(crate) fn effects<T: DeserializeOwned>(&mut self, entry: &Entry) -> Option<Vec<T>> {
+        let mut decoder = Decoder::new(
+            self.contents.get(..entry.effects)?,
+            std::mem::take(&mut self.texts),
+        );
+        let mut effects = vec![];
+        let mut whole = true;
+        while whole && !decoder.is_empty() {
+            match decoder.next() {
+                Ok(effect) => effects.push(effect),
+                Err(_) => whole = false,
+            }
+        }
+        self.texts = decoder.texts();
+        whole.then_some(effects)
     }
 
     /// Store what reading the transcript under `key` derived; [`write`] replaces its entry.
@@ -480,16 +557,30 @@ impl Cache {
         let Ok(header) = postcard::to_stdvec(key) else {
             return;
         };
+        // Appended to the effects rather than copied ahead of them; the effects' length ends
+        // the contents.
+        let effects = effects.finish();
+        let Ok(length) = u32::try_from(effects.len()) else {
+            return;
+        };
         let body =
-            postcard::to_stdvec(counts).and_then(|bytes| postcard::to_extend(lookups, bytes));
+            postcard::to_extend(counts, effects).and_then(|b| postcard::to_extend(lookups, b));
         let Ok(mut body) = body else { return };
-        body.extend_from_slice(&effects.finish());
+        body.extend_from_slice(&length.to_le_bytes());
         let (sender, _) = self.writer.get_or_insert_with(|| {
             let (sender, receiver) = std::sync::mpsc::sync_channel::<Write>(16);
             let dir = self.dir.clone();
             let writing = std::thread::spawn(move || {
+                let Ok(compressor) = zstd::bulk::Compressor::new(LEVEL) else {
+                    return;
+                };
+                let mut writer = Writer {
+                    dir,
+                    compressor,
+                    bytes: vec![],
+                };
                 for (name, header, body) in receiver {
-                    write(&dir, &name, &header, &body);
+                    writer.write(&name, &header, &body);
                 }
             });
             (sender, writing)
@@ -580,31 +671,43 @@ thread_local! {
     pub(crate) static HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Write the entry `name`: the length of its key `header`, the key, then `body` compressed,
-/// replacing any entry of that name whole so no reader sees part of it. A failure leaves the
-/// transcript to be read next time.
-fn write(dir: &std::path::Path, name: &str, header: &[u8], body: &[u8]) {
-    let Ok(compressed) = zstd::bulk::compress(body, LEVEL) else {
-        return;
-    };
-    let Ok(length) = u32::try_from(header.len()) else {
-        return;
-    };
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend_from_slice(&length.to_le_bytes());
-    bytes.extend_from_slice(header);
-    bytes.extend_from_slice(&compressed);
-    let sum = checksum(&bytes);
-    bytes.extend_from_slice(&sum.to_le_bytes());
-    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
-    let written = private_dir(dir)
-        .and_then(|()| private_file(&temporary))
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
-        .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+impl Writer {
+    /// Write the entry `name`: the length of its key `header`, the key, then `body`
+    /// compressed, replacing any entry of that name whole so no reader sees part of it. A
+    /// failure leaves the transcript to be read next time.
+    fn write(&mut self, name: &str, header: &[u8], body: &[u8]) {
+        let Ok(length) = u32::try_from(header.len()) else {
+            return;
+        };
+        let bytes = &mut self.bytes;
+        bytes.clear();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(header);
+        let start = bytes.len();
+        bytes.reserve(zstd::zstd_safe::compress_bound(body.len()) + 8);
+        let mut cursor = std::io::Cursor::new(&mut *bytes);
+        cursor.set_position(start as u64);
+        if self
+            .compressor
+            .compress_to_buffer(body, &mut cursor)
+            .is_err()
+        {
+            return;
+        }
+        let sum = checksum(bytes);
+        bytes.extend_from_slice(&sum.to_le_bytes());
+        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = &self.dir;
+        let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
+        let written = private_dir(dir)
+            .and_then(|()| private_file(&temporary))
+            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+            .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
     }
 }
 

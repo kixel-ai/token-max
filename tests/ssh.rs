@@ -48,13 +48,10 @@ impl Hosts {
         let path = std::env::var_os("PATH").unwrap();
         // Linux ships sha256sum and macOS shasum; either checks a copy.
         let optional = ["sha256sum", "shasum", "gzip"];
-        let mut required = vec![
+        let required = [
             "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "find",
-            "touch",
+            "touch", "ln", "rmdir",
         ];
-        if cfg!(target_os = "linux") {
-            required.push("flock");
-        }
         for tool in required.into_iter().chain(optional) {
             let Some(found) = std::env::split_paths(&path)
                 .map(|dir| dir.join(tool))
@@ -102,7 +99,14 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
         std::fs::create_dir_all(&cache).unwrap();
         script(
             &cache.join(copy_name()),
-            &format!("[ \"$1\" = --version ] && exit 0\n{body}"),
+            &format!(
+                r#"[ "$1" = --version ] && exit 0
+if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then
+    rm -f "$0" && rmdir "${{0%/*}}" || exit 1
+    unset TOKEN_MAX_SSH_PIN
+fi
+{body}"#
+            ),
         );
     }
 
@@ -1161,6 +1165,7 @@ fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
     assert!(!expired.exists());
     assert!(unrelated.is_file());
     assert!(cache.join("token-max-0000000000000000").is_file());
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 3);
     assert_eq!(
         std::fs::read(cache.join(copy_name())).unwrap(),
         std::fs::read(BIN).unwrap()
@@ -1606,7 +1611,6 @@ fn any_failed_destination_fails_the_whole_report() {
     let left: Vec<_> = std::fs::read_dir(hosts.cache("static"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| !name.starts_with('.'))
         .collect();
     assert!(left == [copy_name()], "{left:?}");
     let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);

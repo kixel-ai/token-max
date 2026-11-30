@@ -19,6 +19,7 @@
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -74,31 +75,6 @@ fn install() -> String {
 /// under whatever the login shell started in.
 const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; "#;
 
-/// Lock the given descriptor. macOS ships Perl, whose shared and exclusive locks use flock(2).
-/// GNU and BusyBox flock both use status 1 for a busy nonblocking lock. BusyBox also uses
-/// it for lock errors, in which case leaving the copy in place is safe.
-const LOCK: &str = r#"
-lock() {
-    case "$os:$1" in
-        linux:shared) flock -s "$2" ;;
-        linux:exclusive) flock -x "$2" ;;
-        linux:try) flock -xn "$2" ;;
-        *) /usr/bin/perl -e 'use Fcntl qw(:flock); use Errno qw(EWOULDBLOCK); my $mode = shift; my $flags = $mode eq "shared" ? LOCK_SH : $mode eq "try" ? LOCK_EX | LOCK_NB : LOCK_EX; exit(flock(STDIN, $flags) ? 0 : $! == EWOULDBLOCK ? 1 : 2)' "$1" <&"$2" ;;
-    esac;
-};
-"#;
-
-/// Opening a copy's lock and removing it must be serialized on a lock that stays in place.
-/// An audit releases this guard before probing the binary and inherits only its copy's lock.
-const GUARD: &str = r#"
-guard() {
-    if [ "$os" = linux ]; then command -v flock >/dev/null || exit 10; fi;
-    mkdir -p "$cache/.locks" || exit 1;
-    exec 8<>"$cache/.locks/guard" || exit 1;
-    lock exclusive 8 || exit 1;
-};
-"#;
-
 /// Finds this build on the destination and runs it, or says how to get it. Takes the
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
 /// token-max's arguments.
@@ -109,6 +85,8 @@ guard() {
 /// coordinator's platform its exact copy takes precedence, and asking for one is the first
 /// answer when none is cached; one that is cached is run with `--version` first, each run, so a
 /// cache shared between systems, or an upgrade there, decides by what runs where it is used.
+/// The probe and the exec use a private hard link so a prune of the digest name does not
+/// interrupt launch. The copy removes its link when it starts serving the audit.
 /// When no copy runs, or on another platform, an installed `token-max` stands in: the first that
 /// answers `--ssh-build` with this build's analyzer fingerprint. Next `crabx token-max@<version>`,
 /// then `npx -y @kixel/crabx token-max@<version>`, which fetch this version's release into their
@@ -176,22 +154,29 @@ via=;
 crab=;
 npx=;
 broken=0;
+unset TOKEN_MAX_SSH_PIN;
 if [ "$os $arch" = "$1 $2" ]; then
     own=$cache/$3;
     if [ ! -f "$own" ]; then echo copy; exit 0; fi;
-    guard;
-    if [ ! -f "$own" ]; then echo copy; exit 0; fi;
-    exec 9<>"$cache/.locks/$3" || exit 1;
-    lock shared 9 || exit 1;
-    touch -m "$own" || exit 1;
-    exec 8>&-;
-    if "$own" --version >/dev/null 2>&1 </dev/null; then
-        bin=$own;
-    else
-        exec 9>&-;
-        broken=1;
-        echo rejected;
+    dir=$(mktemp -d "$cache/.run.XXXXXX") || exit 1;
+    pin=$dir/token-max;
+    clean() { rm -f "$pin" && rmdir "$dir"; };
+    trap clean EXIT;
+    if ! ln "$own" "$pin"; then
+        if [ ! -f "$own" ]; then echo copy; exit 0; fi;
+        exit 1;
     fi;
+    touch -m "$pin" || exit 1;
+    if "$pin" --version >/dev/null 2>&1 </dev/null; then
+        shift 5;
+        printf "run %s" "$own";
+        echo;
+        TOKEN_MAX_SSH_PIN=1 exec "$pin" "$@";
+    fi;
+    clean || exit 1;
+    trap - EXIT;
+    broken=1;
+    echo rejected;
 fi;
 if [ -z "$bin" ]; then
     set -f;
@@ -230,8 +215,11 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 /// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2`, then exits 4 when it
 /// does not run there. A binary that does not run stays cached, so the run script finds it
 /// there rather than being sent it again, and decides by running it each time, wherever the
-/// cache is shared. Installation and pruning are serialized with readers opening their locks.
-/// A concurrent upload of this same build leaves the copy already installed in place.
+/// cache is shared. Concurrent uploads publish the same verified bytes with atomic renames.
+/// Probe before publishing: cancellation during macOS's first signature check can prevent
+/// another concurrent exec of that inode from starting.
+/// Check the age of digest names and abandoned launch links separately so a name disappearing
+/// during a scan is harmless, while errors on entries that are still there fail the prune.
 const COPY: &str = r#"
 tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1;
 clean() { rm -f "$tmp"; };
@@ -240,36 +228,25 @@ cat >"$tmp" || exit 1;
 actual=$($sum <"$tmp") || exit 1;
 [ "${actual%% *}" = "$2" ] || exit 6;
 chmod 700 "$tmp" || exit 1;
-guard;
-own=$cache/$1;
-if [ ! -f "$own" ]; then
-    [ ! -e "$own" ] && mv -f "$tmp" "$own" || exit 1;
-fi;
-touch -m "$own" || exit 1;
 status=0;
-"$own" --version >/dev/null 2>&1 </dev/null || status=4;
+"$tmp" --version >/dev/null 2>&1 </dev/null || status=4;
+own=$cache/$1;
+[ ! -d "$own" ] && mv -f "$tmp" "$own" || exit 1;
 hex="[0123456789abcdef]";
 hex=$hex$hex$hex$hex;
-find -H "$cache" -maxdepth 1 -type f -name "token-max-$hex$hex$hex$hex" -mtime +30 -exec sh -c "$3" sh "$os" "$cache/.locks" {} + || [ "$status" = 4 ] || exit 1;
+expire() {
+    path=$1;
+    shift;
+    find "$path" -maxdepth 0 -mtime +30 "$@" || [ ! -e "$path" ];
+};
+for candidate in "$cache"/token-max-$hex$hex$hex$hex "$cache"/.run.$3; do
+    [ -e "$candidate" ] || continue;
+    case ${candidate##*/} in
+        .run.*) expire "$candidate" -type d -exec sh -c "$4" sh {} + ;;
+        *) expire "$candidate" -type f -exec rm -f {} + ;;
+    esac || [ "$status" = 4 ] || exit 1;
+done;
 exit "$status""#;
-
-/// The copy script holds the guard through traversal, so no newly opened lock or refreshed
-/// timestamp can race removal. Older audits still holding a shared lock are skipped.
-const PRUNE: &str = r#"
-os=$1;
-locks=$2;
-shift 2;
-for path do
-    use=$locks/${path##*/};
-    exec 9<>"$use" || exit 1;
-    lock try 9;
-    case $? in
-        0) rm -f "$path" "$use" || exit 1 ;;
-        1) ;;
-        *) exit 1 ;;
-    esac;
-    exec 9>&-;
-done"#;
 
 /// Installs `crabx` for the destination's user with its own installer. The installer is
 /// fetched whole before it runs, so a failed download runs nothing, and it installs only
@@ -287,7 +264,6 @@ const MISMATCH: i32 = 6;
 const NO_CURL: i32 = 7;
 const NOT_FETCHED: i32 = 8;
 const NOT_INSTALLED: i32 = 9;
-const NO_FLOCK: i32 = 10;
 const SSH_FAILED: i32 = 255;
 
 /// The most a script's own output may be before this host stops reading it: login scripts
@@ -323,7 +299,7 @@ fn remote(script: &str, args: &[&str]) -> String {
     // tcsh rejects quoted newlines and expands history even inside single quotes. Escape
     // each exclamation mark outside the surrounding quotes so every login shell passes it on.
     let escape = |text: &str| text.replace('\'', "'\\''").replace('!', "'\\!'");
-    let script = format!("{PLATFORM}{LOCK}{GUARD}{script}").replace('\n', " ");
+    let script = format!("{PLATFORM}{script}").replace('\n', " ");
     let mut command = format!("sh -c '{}' sh", escape(&script));
     for arg in args {
         command.push_str(&format!(" '{}'", escape(arg)));
@@ -332,9 +308,15 @@ fn remote(script: &str, args: &[&str]) -> String {
 }
 
 fn copy_command(name: &str, sha256: &str) -> String {
-    // The script passed to find must also fit on the login shell's single command line.
-    let prune = format!("{LOCK}{PRUNE}").replace('\n', " ");
-    remote(&format!("{SUM}{COPY}"), &[name, sha256, &prune])
+    // Give abandoned links a grace period based on the private directory's age. Its file
+    // shares a timestamp with the digest name, which can already be old when it is linked.
+    let suffix = "[0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ]".repeat(6);
+    let prune_pins =
+        r#"for dir do rm -f "$dir/token-max" && rmdir "$dir" || [ ! -d "$dir" ] || exit 1; done"#;
+    remote(
+        &format!("{SUM}{COPY}"),
+        &[name, sha256, &suffix, prune_pins],
+    )
 }
 
 /// What a destination scans for, which it must know before its job arrives.
@@ -710,7 +692,6 @@ fn copy(destination: &str) -> Result<Copied, ScanError> {
         Some(SSH_FAILED) => connection_failed(destination),
         Some(NO_CHECKSUM) => "needs sha256sum or shasum to check this token-max".to_string(),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
-        Some(NO_FLOCK) => "needs flock to use the token-max SSH cache".to_string(),
         status => format!("could not put this token-max there ({})", exit(status)),
     };
     Err(ScanError::new(format!("{destination}: {message}")))
@@ -851,7 +832,6 @@ pub fn connect(
             Err(empty) => {
                 return Err(session.fail(!empty, |status| match status {
                     Some(SSH_FAILED) => connection_failed(destination),
-                    Some(NO_FLOCK) => "needs flock to use the token-max SSH cache".into(),
                     Some(UNSUPPORTED) => {
                         "unsupported platform; SSH audits support Linux and macOS destinations on x86_64 or arm64".into()
                     }
@@ -1370,6 +1350,39 @@ impl Walked {
 /// short.
 static WRITES: AtomicUsize = AtomicUsize::new(0);
 
+/// Unlink only the executable the cache script launched, in its private cache directory.
+fn release_pin() -> io::Result<()> {
+    if std::env::var_os("TOKEN_MAX_SSH_PIN").as_deref() != Some("1".as_ref()) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")));
+    let dir = exe.parent().unwrap_or(Path::new(""));
+    let valid_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".run."))
+        .is_some_and(|suffix| {
+            suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    let cache = base.and_then(|base| base.join("token-max/ssh").canonicalize().ok());
+    if !valid_name
+        || cache.is_none()
+        || dir.parent() != cache.as_deref()
+        || !exe.ends_with("token-max")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected executable path",
+        ));
+    }
+    std::fs::remove_file(&exe)?;
+    std::fs::remove_dir(dir)
+}
+
 /// Run as an SSH audit destination: scan this host, stream what the coordinator's job asks for
 /// to stdout and return the exit code. For a walk, then answer the coordinator's reviews,
 /// write the changes it confirms, and go on to `vibes`' walk when it asks, until it is done.
@@ -1380,6 +1393,7 @@ static WRITES: AtomicUsize = AtomicUsize::new(0);
 /// while this host scans, and the audit stops when stdin closes, which happens when the
 /// coordinator or its connection ends, unless it already asked this host to write.
 pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
+    let pin = release_pin();
     let (sender, incoming) = mpsc::channel();
     std::thread::spawn(move || {
         let mut stdin = BufReader::new(io::stdin());
@@ -1429,6 +1443,11 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         return 2;
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        pin.map_err(|error| {
+            ScanError::new(format!(
+                "could not remove the SSH cache launch link: {error}"
+            ))
+        })?;
         let mut discovery = DiscoveryOptions::host()?;
         if scope == (Scope::Report { defaults: true }) {
             discovery.pretend_defaults();
@@ -1647,10 +1666,9 @@ fn walk_here(
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     use sha2::{Digest, Sha256};
 
@@ -1708,12 +1726,10 @@ mod tests {
             let path = std::env::var_os("PATH").unwrap();
             // Linux ships sha256sum and macOS shasum; either checks a binary.
             let sums = ["sha256sum", "shasum"];
-            let mut required = vec![
+            let required = [
                 "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "find", "touch",
+                "ln", "rmdir",
             ];
-            if cfg!(target_os = "linux") {
-                required.push("flock");
-            }
             for tool in required.into_iter().chain(["getconf"]).chain(sums) {
                 let Some(found) = std::env::split_paths(&path)
                     .map(|dir| dir.join(tool))
@@ -1774,7 +1790,6 @@ mod tests {
         let mut names: Vec<_> = std::fs::read_dir(cache(home))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| !name.starts_with('.'))
             .collect();
         names.sort();
         names
@@ -2216,7 +2231,10 @@ mod tests {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let binary = home.join("binary");
-        release(&binary, "0.0.1", BUILD);
+        script(
+            &binary,
+            r#"[ "$1" = --version ] && [ ! -e "$HOME/.cache/token-max/ssh/token-max-copy" ]"#,
+        );
         let bytes = std::fs::read(&binary).unwrap();
         let hash = crate::safe::hex(&Sha256::digest(&bytes));
         let copy = |name: &str, sha256: &str, binary: &Path| {
@@ -2260,7 +2278,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_preserves_a_recent_copy_and_an_expired_copy_still_in_use() {
+    fn pruning_keeps_recent_copies_and_does_not_interrupt_launch() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
@@ -2274,44 +2292,48 @@ mod tests {
                 .set_modified(std::time::UNIX_EPOCH)
                 .unwrap();
         };
-        release(&cache(home).join(recent), "0.0.1", BUILD);
+        let retire =
+            r#"if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then rm -f "$0" && rmdir "${0%/*}" || exit 1; fi"#;
+        script(
+            &cache(home).join(recent),
+            &format!(r#"[ "$1" = --version ] && exit 0; {retire}"#),
+        );
         age(recent);
         let run = |name| command(home, RUN, &[os, arch, name, "0.0.1", BUILD, "doctor"]);
         assert!(run(recent).output().unwrap().status.success());
 
-        script(
-            &cache(home).join(active),
-            r#"if [ "$1" = --version ]; then exit 0; fi; echo ready; read -r reply; echo "$reply""#,
-        );
-        let mut child = run(active)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-        assert!(stdout.next().unwrap().unwrap().starts_with("run "));
-        assert_eq!(stdout.next().unwrap().unwrap(), "ready");
-        // Simulate 30 days passing while the audit is open.
-        age(active);
         script(&cache(home).join(expired), "exit 2");
         age(expired);
+        let abandoned = ".run.000000";
+        script(&cache(home).join(abandoned).join("token-max"), "exit 2");
+        age(abandoned);
 
         let binary = home.join("binary");
         release(&binary, "0.0.1", BUILD);
         let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&binary).unwrap()));
-        let copy = || {
-            let output = login(home, &copy_command(installed, &hash))
-                .stdin(std::fs::File::open(&binary).unwrap())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-        };
-        copy();
-        assert_eq!(cached(home), [recent, active, installed]);
-        writeln!(child.stdin.take().unwrap(), "still running").unwrap();
-        assert_eq!(stdout.next().unwrap().unwrap(), "still running");
-        assert!(child.wait().unwrap().success());
-        copy();
+        // Force a prune after RUN has opened the copy for its probe and before the audit exec.
+        script(
+            &home.join("prune"),
+            &format!(
+                r#"touch -m -t 200001010000 "$HOME/.cache/token-max/ssh/{active}" || exit 1; {} <"$HOME/binary""#,
+                copy_command(installed, &hash)
+            ),
+        );
+        let active = cache(home).join(active);
+        script(
+            &active,
+            &format!(
+                r#"if [ "$1" = --version ]; then exec "$HOME/prune"; fi; {retire}; echo audited"#
+            ),
+        );
+        let output = run(active.file_name().unwrap().to_str().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("run {}\naudited\n", active.display())
+        );
         assert_eq!(cached(home), [recent, installed]);
     }
 

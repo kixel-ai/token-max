@@ -1208,7 +1208,7 @@ struct Walked {
     vibes: Vec<Item>,
     home: Option<String>,
     /// This host's spend every 30 days.
-    monthly: f64,
+    monthly: crate::totals::Rate,
     since: Option<Millis>,
     /// The report lines whose changes the walk wrote here, which can move what `vibes` advises.
     written: Vec<crate::report::Origin>,
@@ -1398,15 +1398,15 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         )?;
         // A walk of `vibes` alone reads only the files its own changes name.
         let owner = |home: Option<String>| match advice {
-            true => crate::vibes::owner(&vibes, home, totals.monthly),
-            false => Owner::new(fixes, turned_off, home, totals.monthly),
+            true => crate::vibes::owner(&vibes, home, totals.rate()),
+            false => Owner::new(fixes, turned_off, home, totals.rate()),
         };
         let walked = walk.then(|| Walked {
             owner: owner(home.clone()),
             style: format.style(home.clone()),
             vibes: vibes.clone(),
             home: home.clone(),
-            monthly: totals.monthly,
+            monthly: totals.rate(),
             since,
             written: vec![],
         });

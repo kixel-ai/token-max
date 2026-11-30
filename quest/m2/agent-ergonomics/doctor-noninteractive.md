@@ -30,7 +30,3 @@ Implementation details:
 - Add `--changes-only` (omit `EVERYTHING ELSE`) and `--check <name>` filtering
   on `doctor` to bound agent context usage.
 - Update `docs/reference.md` and `doctor --help`.
-
-## Required
-
-- [Security hardening](/quest/m1/security-hardening.md) - hardens diff secret masking reused by `--diff`

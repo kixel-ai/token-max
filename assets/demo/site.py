@@ -329,13 +329,17 @@ TOTAL_LINE = re.compile(
 # A whole spend, as doctor prints it without unpriced requests: an amount, perhaps with a margin.
 SPENT = re.compile(r"(~?)\$([\d,.]+)(?: ± <?\$[\d,.]+|, margin unknown)?")
 # One part of the sentence on what the changes save: its amount and its percent of the hosts'
-# spend.
-AMOUNT = re.compile(r"^(?:up to )?(?:about )?(~?)(<?)\$([\d,.]+)/mo.*?, (<?)(\d+)% of these hosts' spend")
+# spend, which doctor leaves out past 100%. A percent of a spend some profile priced none of,
+# marked ~, matches nothing, since the page has no way to say so.
+AMOUNT = re.compile(
+    r"^(?:up to )?(?:about )?(~?)(<?)\$([\d,.]+)/mo(?: ± <?\$[\d,.]+|, margin unknown)?"
+    r"(?:, (<?)(\d+)% of these hosts' spend)?(?=$|;|, (?:more where|from) )"
+)
 
 
-def offered(transcript: str) -> tuple[re.Match, dict[str, tuple[float, bool, int, bool]]]:
-    """The hosts' total, and what their changes offer as (usd, has a ~, percent, is a lower
-    bound) for "measured"
+def offered(transcript: str) -> tuple[re.Match, dict[str, tuple[float, bool, int | None, bool]]]:
+    """The hosts' total, and what their changes offer as (usd, has a ~, percent or None when
+    doctor printed none, is a lower bound) for "measured"
     and "up to"; a run with nothing to offer prints no sentence on what its changes save."""
     plain = " ".join(line.strip() for line in plain_lines(transcript))
     total = TOTAL_LINE.search(plain)
@@ -355,7 +359,7 @@ def offered(transcript: str) -> tuple[re.Match, dict[str, tuple[float, bool, int
             sys.exit(f"unparsed offer {part!r}")
         # "<$1" and "<1%" count as nothing.
         usd = 0.0 if m[2] else dollars(m[3])
-        pct = 0 if m[4] else int(m[5])
+        pct = None if m[5] is None else 0 if m[4] else int(m[5])
         # Changes "priced only in part" make the measured amount a lower bound.
         lower = ", more where " in part
         offer["up to" if part.startswith("up to ") else "measured"] = (usd, bool(m[1]), pct, lower)
@@ -367,6 +371,15 @@ def offered(transcript: str) -> tuple[re.Match, dict[str, tuple[float, bool, int
 
 def usd(value: float, about: bool, lower: bool = False) -> str:
     return f"{'≥' if lower else ''}{'~' if about else ''}${value:,.0f}"
+
+
+def saved(pct: int | None, amount: str, lower: bool, rest: str) -> str:
+    """A column's figures: its percent saved large and `amount`, the dollars a month, with
+    `rest` after; the dollars large instead when doctor printed no percent."""
+    if pct is None:
+        big = f'<p class="big">{amount}<small>/mo saved</small></p>'
+        return f"{big}\n      <p>{rest.strip()}</p>" if rest else big
+    return f'<p class="big">{"≥" if lower else ""}{pct}%<small> saved</small></p>\n      <p>{amount}/mo{rest}</p>'
 
 
 def billions(tokens: int) -> str:
@@ -404,7 +417,9 @@ def results(shown: str, plan: str, api: str, paid: set[str], since: date, now: d
     api_lower = api_offer["measured"][3]
     api_usd = api_offer["measured"][0] + api_offer["up to"][0]
     # Each percent is of the same spend, so they add; each was rounded, so the sum may be one off.
-    api_pct = api_offer["measured"][2] + api_offer["up to"][2]
+    # Doctor leaves out a percent past 100%, so a sum with one left out has none.
+    pcts = (api_offer["measured"][2], api_offer["up to"][2])
+    api_pct = None if None in pcts else sum(pcts)
     plan_rows, api_rows = changes(plan, paid, False), changes(api, set(), True)
     # The rows must add up to the totals, each rounded to at most a dollar's half.
     for rows_, offer in ((plan_rows, plan_offer), (api_rows, api_offer)):
@@ -481,13 +496,11 @@ def results(shown: str, plan: str, api: str, paid: set[str], since: date, now: d
   <div class="cols">
     <div class="col plan">
       <h3>On my subscription</h3>
-      <p class="big">{"≥" if plan_lower else ""}{plan_pct}%<small> saved</small></p>
-      <p>{usd(plan_usd, plan_about, plan_lower)}/mo at API rates</p>
+      {saved(plan_pct, usd(plan_usd, plan_about, plan_lower), plan_lower, " at API rates")}
     </div>
     <div class="col api">
       <h3>If I used the API</h3>
-      <p class="big">{"≥" if api_lower else ""}{api_pct}%<small> saved</small></p>
-      <p>{usd(api_usd, api_about, api_lower)}/mo</p>
+      {saved(api_pct, usd(api_usd, api_about, api_lower), api_lower, "")}
     </div>
   </div>
 {breakdown}  <p class="fine">Replayed at public API prices on {hosts} of my machines on {now.date().isoformat()}, each change

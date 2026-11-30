@@ -112,7 +112,8 @@ uses of a Claude or ChatGPT plan's limits, and what Claude's usage credits bill 
 line notes where a provider documents that a plan counts something differently, such as fast
 mode. Which plan a profile is signed in to is never read; on a terminal, doctor asks how
 each Claude profile pays, to price its main-agent cache TTL against the one default that
-applies. Never retains or prints prompt, reply or component text. Color is automatic on
+applies. Never retains or prints prompt or reply text; of a tool or skill it keeps only the
+first sentence of the description it ships, which is configuration. Color is automatic on
 terminals; NO_COLOR disables it. Progress goes to stderr only on interactive terminals,
 never with redirected output.
 SIGINT/SIGTERM cancel with exit 2 and no success report; settings are written only after
@@ -1468,7 +1469,7 @@ enum Side {
     Here {
         owner: Owner,
         /// Its spend every 30 days.
-        monthly: f64,
+        monthly: crate::totals::Rate,
         /// The report lines whose changes the walk wrote, which can move what `vibes` advises.
         written: Vec<Origin>,
     },
@@ -2585,7 +2586,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                     fixes,
                     turned_off,
                 } = *rendered;
-                let monthly = printed.totals.monthly;
+                let monthly = printed.totals.rate();
                 let side = walk.then(|| {
                     let (fixes, turned_off) = if advice {
                         (vibes::fixes(&printed.vibes), vec![])
@@ -2745,12 +2746,12 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             if let Some(sum) = &sum {
                 h.requests = sum.requests;
                 h.sessions = sum.sessions;
-                h.monthly_spend = sum.monthly;
+                h.monthly_spend = sum.rate();
                 h.spend_text = sum.spend.text();
                 h.credit = sum
                     .credit
                     .as_ref()
-                    .and_then(|c| c.short_text(sum.monthly));
+                    .and_then(|c| c.short_text(sum.rate()));
             }
             h
         });
@@ -3729,7 +3730,7 @@ mod tests {
             home: Some(w.home.to_string_lossy().into_owned()),
             host: None,
         };
-        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0);
+        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0.into());
         let mut selection = Selection::default();
         for offer in 0..2 {
             let yes = Event::Choose { offer, yes: true };
@@ -3739,7 +3740,7 @@ mod tests {
             label: None,
             side: Side::Here {
                 owner,
-                monthly: 100.0,
+                monthly: 100.0.into(),
                 written: vec![],
             },
             style: style.clone(),
@@ -3747,9 +3748,8 @@ mod tests {
             wrote: false,
         }];
         // Something already sits where the second file's new text is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
         std::fs::write(&blocker, "theirs").unwrap();
         let settling = Settle {
             listing: None,

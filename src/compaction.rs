@@ -392,13 +392,16 @@ impl SessionBoundaries {
         self.first_after(session, after).is_some_and(|t| t <= until)
     }
 
+    /// The first boundary in `session` after the request `after`, its time and ID.
+    fn after(&self, session: &str, after: (Millis, &str)) -> Option<&Place> {
+        let list = self.places.get(session)?;
+        list.get(list.partition_point(|p| reached(p, after.0, after.1)))
+    }
+
     /// Whether a boundary in `session` falls after the request `after` and at or before the
     /// request `until`, each its time and ID.
     fn passed(&self, session: &str, after: (Millis, &str), until: (Millis, &str)) -> bool {
-        let Some(list) = self.places.get(session) else {
-            return false;
-        };
-        list.get(list.partition_point(|p| reached(p, after.0, after.1)))
+        self.after(session, after)
             .is_some_and(|p| reached(p, until.0, until.1))
     }
 }
@@ -647,8 +650,9 @@ pub fn compaction_samples<'a>(
                         let at = |i: &usize| (requests[*i].time, &*requests[*i].id);
                         let start = list.partition_point(|i| at(i) <= (linked.time, &*linked.id));
                         let i = *list.get(start)?;
-                        next_boundary
-                            .is_none_or(|b| requests[i].time < b)
+                        // The next checkpoint, also by step, bounds it.
+                        let next = boundaries.after(alias, (linked.time, &linked.id));
+                        next.is_none_or(|p| !reached(p, requests[i].time, &requests[i].id))
                             .then_some(i)
                     }
                     _ => first_between(requests, list, *sorted, event.time, next_boundary),
@@ -839,24 +843,20 @@ fn fresh_survival(
     requests: &[&Request],
     calibration: &CompactionSamples,
 ) -> Vec<(Option<Text>, Millis)> {
-    // Each conversation's requests, by position, and its checkpoints, both in time order, so
-    // a sample finds its next request and any checkpoint between them without scanning the
-    // profile.
+    // Each conversation's requests, by position, so a sample finds its next request without
+    // scanning the profile. Antigravity's requests sort by time, then step, and a checkpoint is
+    // a request too, so the very next one is past no checkpoint, even within one second.
     let mut position: HashMap<&str, usize> = HashMap::default();
     let mut sessions: HashMap<&str, Vec<usize>> = HashMap::default();
-    let mut checkpoints: HashMap<&str, Vec<&Request>> = HashMap::default();
     for (i, r) in requests.iter().enumerate() {
         position.insert(&r.id, i);
         sessions.entry(&r.session).or_default().push(i);
-        if r.parts.iter().any(|p| p.kind == PartKind::Compaction) {
-            checkpoints.entry(&r.session).or_default().push(r);
-        }
     }
     let mut longest: IndexMap<Option<Text>, Millis> = IndexMap::default();
     let gaps = calibration.samples.iter().filter_map(|s| {
         let start = *position.get(&*s.request.id)?;
-        // The conversation's very next request, which must read the same model's cache:
-        // past another checkpoint or a model switch, its read is no evidence.
+        // The conversation's very next request, which must be a message reading the same
+        // model's cache: a checkpoint or a model switch is no evidence.
         let session = sessions.get(&*s.request.session)?;
         let at = session.binary_search(&start).ok()?;
         let next = requests[*session.get(at + 1)?];
@@ -867,17 +867,7 @@ fn fresh_survival(
             && p.model == s.p.model
             && next.provider == s.request.provider
             && next.agent == s.request.agent;
-        // A checkpoint sharing either request's time may have run between them, since
-        // requests in one instant are ordered only by ID.
-        let checkpoint = checkpoints.get(&*s.request.session).is_some_and(|c| {
-            let from = c.partition_point(|r| r.time < s.request.time);
-            c[from..]
-                .iter()
-                .take_while(|r| r.time <= next.time)
-                .any(|r| r.id != s.summary_request.id)
-        });
-        (same && !checkpoint && p.usage.read? >= s.prefix)
-            .then(|| (&s.p.model, next.time - s.request.time))
+        (same && p.usage.read? >= s.prefix).then(|| (&s.p.model, next.time - s.request.time))
     });
     for (model, gap) in gaps {
         let entry = longest.entry(model.clone()).or_insert(gap);
@@ -2222,6 +2212,12 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             checks.extend(unmeasured(&group, &installs, options.since));
             continue;
         };
+        // A selected summary pass alone, such as a checkpoint just inside `--since`, names no
+        // model to replay a window for.
+        if !selected.iter().any(|r| r.parts.iter().any(is_conversation)) {
+            checks.extend(unmeasured(&group, &installs, options.since));
+            continue;
+        }
         let ttl_results: Vec<&TtlCheck> = options
             .ttls
             .iter()
@@ -2861,8 +2857,14 @@ fn unmeasured(
             }
             // With nothing in the window to replay, the whole history still shows which
             // installs read the window, as the measured line's gate reads it. A profile with
-            // no recorded session has no version to say it waits on.
-            let gate = if installs.is_empty() {
+            // no recorded session has no version to say it waits on, unless, as agy's, its newest
+            // run logged one.
+            let logged = profile
+                .compaction
+                .antigravity
+                .as_ref()
+                .is_some_and(|a| a.newest.is_some());
+            let gate = if installs.is_empty() && !logged {
                 crate::version::Gate::default()
             } else {
                 window_gate(profile, control, installs)
@@ -7558,6 +7560,30 @@ mod tests {
                 "{:?}",
                 line.base.uncertainty
             );
+            // A selected checkpoint alone names no model to replay.
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let (checkpoint, earlier): (Vec<Request>, Vec<Request>) =
+                std::mem::take(&mut scan.requests)
+                    .into_iter()
+                    .partition(|r| r.parts.iter().any(|p| p.kind == PartKind::Compaction));
+            scan.requests = checkpoint;
+            scan.cache_context.requests = earlier;
+            let analyzed = report(&scan);
+            let [line] = &windows(&analyzed)[..] else {
+                panic!("expected the override's line");
+            };
+            assert_eq!((line.base.current, line.base.requests), (Some(25_000), 0));
+            // With no recorded request, the newest run's logged version still gates it.
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.14", "1.5.14");
+            scan.requests.clear();
+            let analyzed = report(&scan);
+            let [line] = &windows(&analyzed)[..] else {
+                panic!("expected the override's line");
+            };
+            let upgrade = line.base.upgrade.as_ref().unwrap();
+            assert_eq!(upgrade.ran.as_deref(), Some("1.5.14"));
         }
 
         #[test]

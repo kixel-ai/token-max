@@ -321,6 +321,8 @@ fn threshold(text: &str) -> Option<Threshold> {
     let (number, scale) = match (text.strip_suffix('K'), text.strip_suffix('M')) {
         (Some(number), _) => (number, 1e3),
         (_, Some(number)) => (number, 1e6),
+        // A bare count is whole: only a shorthand takes a fraction.
+        _ if text.contains('.') => return None,
         _ => (text, 1.0),
     };
     let tokens = (decimal(number)? * scale).floor();
@@ -405,12 +407,24 @@ pub(crate) fn window_control<'p>(
         .map(|provider| catalog.context(provider, model?))
         .collect();
     let mut contexts = contexts.into_iter();
-    match (contexts.next(), contexts.next()) {
-        (Some(Some(context)), None) => {
-            let window = (context as f64 * percent / 100.0).floor() as i64;
+    let context = match (contexts.next(), contexts.next()) {
+        (Some(Some(context)), None) => Some(context),
+        _ => None,
+    };
+    // A percentage that floors below one token names no window, as a count of zero doesn't.
+    let window = context.map(|context| (context as f64 * percent / 100.0).floor() as i64);
+    match (context, window) {
+        (Some(context), Some(window)) if window >= 1 => {
             control.value = Some(window);
             control.reason = format!(
                 "{}, so this {context}-token context compacts at {window} tokens",
+                control.reason
+            );
+        }
+        (Some(context), _) => {
+            control.applicable = false;
+            control.reason = format!(
+                "{}, which is under one token of this {context}-token context, so the trigger is unresolved",
                 control.reason
             );
         }
@@ -2205,6 +2219,13 @@ mod tests {
         let context = catalog.context(provider, &model).unwrap();
         let control = window_control(&controls, Some(&model), [provider], &catalog);
         assert_eq!(control.value, Some((context as f64 * 0.8).floor() as i64));
+        // A percentage under one token of the context names no window.
+        let tiny = compaction(Override {
+            owner: OVERRIDE.into(),
+            value: Some(Some("0.00001%")),
+        });
+        let control = window_control(&tiny, Some(&model), [provider], &catalog);
+        assert_eq!((control.value, control.applicable), (None, false));
     }
 
     #[test]
@@ -2215,7 +2236,8 @@ mod tests {
         assert_eq!(threshold("80%"), Some(Threshold::Percent(80.0)));
         assert_eq!(threshold("12.5%"), Some(Threshold::Percent(12.5)));
         for bad in [
-            "", "0", "800k", "0.5m", "-5", "101%", "0%", "80 %", " 80%", "1.2.3", "1e6", "K", ".5M",
+            "", "0", "800k", "0.5m", "-5", "101%", "0%", "80 %", " 80%", "1.2.3", "1e6", "K",
+            ".5M", "700000.9",
         ] {
             assert_eq!(threshold(bad), None, "{bad:?}");
         }

@@ -1434,10 +1434,10 @@ fn agy_window(profile: &Profile, window: i64) -> How {
     match &profile.t3 {
         Some(t3) => How::Manual {
             step: format!(
-                "set the {key} entry in {}.environment to {window}",
+                "set the {key} entry's value in {}.environment to the string \"{window}\"",
                 t3.idle_owner
             ),
-            reason: "T3 holds the instance's environment, and token-max does not edit T3 settings"
+            reason: "T3 holds the instance's environment, whose values are strings, and token-max does not edit T3 settings"
                 .into(),
         },
         None => How::Manual {

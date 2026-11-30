@@ -417,6 +417,8 @@ fn agy_environment(raw: &RawValue) -> Vec<Environment> {
     let entries: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
     entries
         .into_iter()
+        // Only an object names an entry: serde would also read an array as `Named`.
+        .filter(|e| e.get().starts_with('{'))
         .filter(|e| {
             serde_json::from_str::<Named>(e.get())
                 .ok()
@@ -5415,6 +5417,13 @@ mod tests {
             assert_eq!(parse(json!([entry])), [(key.to_string(), None)]);
         }
         assert!(parse(json!({"x": 1})).is_empty());
+        // Only an object names an entry, so an array holding the name shadows nothing.
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "{key}", "value": "300K"}}, [ "{key}" ]]"#
+            )),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
         // Another entry that doesn't decode leaves this one readable, and this one not
         // decoding leaves its threshold unresolved.
         assert_eq!(

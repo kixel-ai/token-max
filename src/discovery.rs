@@ -3240,9 +3240,12 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             Harness::OpenCode => {
                 crate::opencode::profile(options, canonical, root.path.clone(), &key)?
             }
-            Harness::Antigravity => {
-                crate::antigravity::profile(canonical, root.path.clone(), &key)?
-            }
+            Harness::Antigravity => crate::antigravity::profile(
+                canonical,
+                root.path.clone(),
+                &key,
+                crate::antigravity::Override::shell(env),
+            )?,
         };
         profiles.insert(key, profile);
     }

@@ -264,7 +264,10 @@ impl<'de> Deserialize<'de> for Instance {
             .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
             .unwrap_or_default();
         let (config_enabled, custom_models) = common_config(raw.config.as_deref());
-        if !matches!(driver.as_str(), "claudeAgent" | "codex" | "opencode") {
+        if !matches!(
+            driver.as_str(),
+            "claudeAgent" | "codex" | "opencode" | "antigravity"
+        ) {
             return Ok(Self {
                 enabled: raw.enabled.and_then(|v| serde_json::from_str(v.get()).ok()),
                 driver,
@@ -425,7 +428,8 @@ impl<'de> Deserialize<'de> for Environment {
             });
         }
         let allowed = (readable_variable(&entry.name)
-            || OPENCODE_LOCATIONS.contains(&entry.name.as_str()))
+            || OPENCODE_LOCATIONS.contains(&entry.name.as_str())
+            || entry.name == crate::antigravity::OVERRIDE)
             && readable;
         let value = if allowed {
             entry
@@ -740,7 +744,8 @@ pub(crate) fn discover(
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    match antigravity_instance(&state, &id, enabled, &file)? {
+                    let threshold = antigravity_override(&id, &instance, &options.env, &file);
+                    match antigravity_instance(&state, &id, enabled, &file, threshold)? {
                         Ok(profile) => profiles.push(profile),
                         Err(exclusion) => {
                             if exclusion.missing && named.contains(&id) {
@@ -1135,6 +1140,27 @@ fn opencode_instance(
     Ok(Ok(profile))
 }
 
+/// Where a T3 Antigravity instance's compaction threshold is set: its own environment's
+/// entry, else the environment T3 passes on, which token-max reads as its own.
+fn antigravity_override<'a>(
+    id: &str,
+    instance: &'a Instance,
+    env: &'a Env,
+    file: &Path,
+) -> crate::antigravity::Override<'a> {
+    let key = crate::antigravity::OVERRIDE;
+    match instance.environment.iter().rfind(|e| e.name == key) {
+        Some(entry) => crate::antigravity::Override {
+            owner: format!(
+                "{}:providerInstances.{id}.environment.{key}",
+                file.display()
+            ),
+            value: Some(entry.value.as_deref()),
+        },
+        None => crate::antigravity::Override::shell(env),
+    }
+}
+
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
 /// `GEMINI_HOME` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
@@ -1143,6 +1169,7 @@ fn antigravity_instance(
     id: &str,
     enabled: bool,
     file: &Path,
+    threshold: crate::antigravity::Override<'_>,
 ) -> Result<Result<Profile, Excluded>, ScanError> {
     // T3 names the directory by the ID's SHA-256, as `identity` spells it.
     let native_root = Path::new(&state.path)
@@ -1165,7 +1192,8 @@ fn antigravity_instance(
         Err(_) => return Err(fail("cannot inspect T3 provider home", &native_root)),
     };
     let key = profile_key(&state.path, id);
-    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key)?;
+    let own = threshold.owner != crate::antigravity::OVERRIDE;
+    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
     // T3's own path to the root names the GEMINI_HOME it gives the instance, which a
     // symlinked root's target would not.
     let native = native_root.to_string_lossy().into_owned();
@@ -1188,7 +1216,10 @@ fn antigravity_instance(
         },
         env: None,
         inherited_window: true,
-        environment: vec![],
+        environment: own
+            .then(|| crate::antigravity::OVERRIDE.to_string())
+            .into_iter()
+            .collect(),
         retained_since: None,
     });
     Ok(Ok(profile))

@@ -251,13 +251,22 @@ impl Harness {
         }
     }
 
-    /// Whether token-max replays its compaction and keepalive settings and audits its
-    /// transcripts: Claude Code's and Codex's are, Antigravity's not; of OpenCode's, only the
-    /// Anthropic cache TTL is replayed, by its own check.
+    /// Whether token-max replays its keepalive settings and audits its transcripts: Claude
+    /// Code's and Codex's are, Antigravity's not; of OpenCode's, only the Anthropic cache TTL
+    /// is replayed, by its own check.
     pub fn replayed(self) -> bool {
         match self {
             Harness::Claude | Harness::Codex => true,
             Harness::OpenCode | Harness::Antigravity => false,
+        }
+    }
+
+    /// Whether token-max replays its compaction window: Claude Code's, Codex's and
+    /// Antigravity's, not OpenCode's.
+    pub fn compaction_replayed(self) -> bool {
+        match self {
+            Harness::Claude | Harness::Codex | Harness::Antigravity => true,
+            Harness::OpenCode => false,
         }
     }
 
@@ -907,6 +916,19 @@ pub struct CompactionControls {
     pub percent: Option<PercentOverride>,
     /// The raw settings these controls resolve from, which a plan's changes re-resolve.
     pub layers: Option<Box<crate::controls::WindowLayers>>,
+    /// What Antigravity's threshold rests on beyond `default`; None for other harnesses.
+    pub antigravity: Option<AgyCompaction>,
+}
+
+/// What an Antigravity profile's compaction threshold rests on beyond its override's owner.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgyCompaction {
+    /// `AGY_CLI_AUTO_COMPACT_OVERRIDE` as a percentage of each model's context window, which
+    /// leaves `default` without a value.
+    pub percent: Option<f64>,
+    /// The version the profile's newest logged run logged, which the next run most likely
+    /// matches; None when no run logged one.
+    pub newest: Option<Text>,
 }
 
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, which lowers each model's trigger to a percentage of its

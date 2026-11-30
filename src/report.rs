@@ -4012,6 +4012,9 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
     }
+    if r.uncertainty.iter().any(|u| u == crate::antigravity::STALE) {
+        return capitalize(crate::antigravity::STALE) + ".";
+    }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
             "The replay favors the current value, but could not confirm it applies to your current sessions.".into()
@@ -4036,6 +4039,12 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
                     .any(|u| u.contains("default is not established"))
                 {
                     "No window is set for this model and neither a recorded compaction nor Claude Code's documented defaults establish its default."
+                } else if r
+                    .uncertainty
+                    .iter()
+                    .any(|u| u.contains(crate::antigravity::SERVER_DEFAULT))
+                {
+                    "No threshold is set, so agy compacts at a default its server sends, which no record shows."
                 } else {
                     "The current window setting could not be resolved."
                 }
@@ -6434,7 +6443,8 @@ enum Doctor {
 /// left after `doctor`'s change, what `doctor`'s replay priced the cap at, and how the card
 /// relates to that line's verdict. Its name and what it does are the caller's.
 fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out<'_>) -> Item {
-    let cap = crate::vibes::window_cap(profile.harness);
+    let cap =
+        crate::vibes::window_cap(profile.harness).expect("only a capped harness has a window card");
     let codex = profile.harness == Harness::Codex;
     let line = "doctor's auto-compact window line";
     let mut item = Item {
@@ -6629,7 +6639,10 @@ fn window_rescan(c: &CompactionCheck, profile: &Profile, out: &Out<'_>) -> Item 
         value: String::new(),
         text: format!(
             "doctor's walk just wrote a compaction window change that can move this window. Run token-max vibes again to compare the {} cap with the settings as they are now.",
-            tokens(crate::vibes::window_cap(profile.harness))
+            tokens(
+                crate::vibes::window_cap(profile.harness)
+                    .expect("only a capped harness has a window card")
+            )
         ),
         how: None,
         quiet: true,
@@ -8301,6 +8314,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     for (index, result, r) in &checks {
         if let CheckResult::Compaction(c) = result
             && let Some(profile) = out.profiles.get(r.profile).copied()
+            && crate::vibes::window_cap(profile.harness).is_some()
         {
             // The lines whose change the walk can write, by the window it moves to.
             let writable = |i: usize| {

@@ -1392,6 +1392,14 @@ pub(crate) fn window_by_hand(
     profile: &Profile,
     reason: &str,
 ) -> How {
+    if profile.harness == Harness::Antigravity
+        && let How::Manual { step, .. } = agy_window(profile, window)
+    {
+        return How::Manual {
+            step,
+            reason: reason.into(),
+        };
+    }
     if reowned.is_none() || c.base.current == Some(window) {
         return How::Manual {
             step: format!("set {} to {window}", c.base.owner),
@@ -1410,12 +1418,36 @@ pub(crate) fn window_by_hand(
     }
 }
 
+/// Antigravity's threshold moved to `window`, always by hand: only the environment holds it,
+/// a T3 instance's own or the shell's that starts agy, and token-max edits neither.
+fn agy_window(profile: &Profile, window: i64) -> How {
+    let key = crate::antigravity::OVERRIDE;
+    match &profile.t3 {
+        Some(t3) => How::Manual {
+            step: format!(
+                "set the {key} entry in {}.environment to {window}",
+                t3.idle_owner
+            ),
+            reason: "T3 holds the instance's environment, and token-max does not edit T3 settings"
+                .into(),
+        },
+        None => How::Manual {
+            step: format!("export {key}={window} in the shell that starts agy"),
+            reason: "only the environment sets Antigravity's threshold, and token-max does not edit a shell profile"
+                .into(),
+        },
+    }
+}
+
 /// The edit that sets a compaction window where its owner holds it.
 fn window_how(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
     let file = profile.settings_file.as_str();
     let owner = &c.base.owner;
 
     let step = format!("set {owner} to {window}");
+    if profile.harness == Harness::Antigravity {
+        return agy_window(profile, window);
+    }
     if profile.harness == Harness::Codex {
         let key = "model_auto_compact_token_limit";
         return owned(

@@ -1443,6 +1443,9 @@ impl Reader {
             for r in history.requests {
                 self.add(r);
             }
+            for e in history.events {
+                self.add_event(e);
+            }
             snapshots.extend(history.snapshots);
         }
         Ok(())
@@ -2864,7 +2867,10 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
     }
-    if events.iter().any(|e| e.kind == EventKind::Compaction) {
+    if events
+        .iter()
+        .any(|e| e.kind == EventKind::Compaction && e.harness != Harness::Antigravity)
+    {
         issues.insert(
             "only native informational idle notices attribute applied idle compaction; precomputed alone and final missing boundaries do not establish summary generation or absence"
                 .into(),

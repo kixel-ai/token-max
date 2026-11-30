@@ -173,6 +173,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
             main: None,
             subagent: None,
         },
+        fresh: Default::default(),
     };
 
     let inputs = history.lockstep_inputs(&selected, since, options.summaries);

@@ -107,12 +107,21 @@ impl Needs {
         }
     }
 
+    /// Antigravity's CLI 1.`minor`.`patch`.
+    pub const fn antigravity(minor: u64, patch: u64) -> Self {
+        Needs {
+            harness: Harness::Antigravity,
+            minor,
+            patch,
+        }
+    }
+
     fn major(self) -> u64 {
         match self.harness {
             Harness::Claude => 2,
             Harness::Codex => 0,
             Harness::OpenCode => 2,
-            Harness::Antigravity => unreachable!("no check needs an Antigravity version"),
+            Harness::Antigravity => 1,
         }
     }
 

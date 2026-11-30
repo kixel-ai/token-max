@@ -1331,8 +1331,42 @@ workspaces is one line. A rule file counts each window conversation whose
 workspace it applies to, taken from `conversation_summaries.db`; a workspace
 that no longer exists has no rule files to find. Gemini's implicit cache lifetime is
 undocumented and has no setting, so no cache check replays an Antigravity
-profile. Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is not
-replayed either.
+profile.
+
+Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is replayed as
+[compaction windows](#compaction-windows) are. Each `CHECKPOINT` step is a
+compaction event on its own request, sized by that request's input, and with
+the request after it is a calibration sample: summary output and resumed
+prefix. Antigravity's normalized input already counts cache reads, so the
+prefix is the resumed request's input, as for Codex. A Gemini request records
+no cache writes, so a shorter prefix writes nothing; a Claude request records
+none either, so its unknown writes leave its session unpriced under the
+candidate. Before 1.5.15 the variable applied to only some models, so each
+request needs its agy version. Transcripts record none, but each run's log in
+the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
+`acp-server-<start>-<pid>.log`, records the language server's version and
+each conversation the run opens, with a time of day; the start in its name
+supplies the date, rolling to the next year past December. A request takes the
+version of the run that most recently opened its conversation at or before it,
+an open's time floored to the second, its log's own precision. A subagent
+takes its parent's runs, since its conversation is opened by the parent's run.
+A request no logged open precedes has no version. The newest run, the one whose
+log's start is latest, is the agy that will read the variable. A percentage
+resolves against the catalog's context window for the model across every
+provider that priced its requests; providers that disagree, or none, leave it
+unresolved.
+
+Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
+cache is priced from the checkpoints the profile recorded. Every recorded
+first request after a checkpoint read its prefix uncached, so the first
+request after a modeled compaction does too. The longest gap after which a
+conversation's next request read that fresh prefix back from the cache bounds
+how long a recorded hit carries over to the shorter prefix: a later request
+within that gap of its conversation's previous one keeps its recorded hit, and
+any other recorded hit, such as one after a longer idle gap or on a prefix
+another conversation warmed, is priced both as a hit and as a miss. A window
+gets a price only where both runs are priced and agree on whether it saves,
+taking the smaller saving; otherwise the comparison is unpriced and says why.
 
 ## SSH hosts
 

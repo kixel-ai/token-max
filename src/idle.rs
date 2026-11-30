@@ -1347,6 +1347,7 @@ impl<'a> Profiled<'a> {
                     samples: &self.calibration,
                     since: self.since,
                     ttls: policy.clone(),
+                    fresh: Default::default(),
                 },
             );
             let extra = CacheBoundaries::new(&simulation.events);

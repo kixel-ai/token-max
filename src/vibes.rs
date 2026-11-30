@@ -106,14 +106,12 @@ pub struct After {
 }
 
 /// The window Kixel caps compaction at for `harness`, for output quality rather than
-/// cost.
-pub fn window_cap(harness: Harness) -> i64 {
+/// cost; None where `vibes` has no cap card.
+pub fn window_cap(harness: Harness) -> Option<i64> {
     match harness {
-        Harness::Claude => 400_000,
-        Harness::Codex => 240_000,
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode's and Antigravity's compaction is not replayed")
-        }
+        Harness::Claude => Some(400_000),
+        Harness::Codex => Some(240_000),
+        Harness::OpenCode | Harness::Antigravity => None,
     }
 }
 

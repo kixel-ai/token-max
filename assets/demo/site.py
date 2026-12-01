@@ -148,12 +148,7 @@ def steps(transcript: str) -> tuple[list[list[str]], int]:
         if rest.match(plain):
             line = f'<span class="rest">{line}</span>'
             rests += 1
-        if re.search(r"\[0m: [a-z]$", raw.rstrip()):
-            prompt, answer = line[:-1], line[-1]
-            lines.append(f'{prompt}<span class="ans">{answer}</span><span class="cur"></span>')
-            out.append(lines)
-            lines, questions = [], questions + 1
-        elif starts(plain):
+        if starts(plain):
             while lines and not lines[-1]:
                 lines.pop()
             # What precedes the first report title is the opening, which waits for a reader.

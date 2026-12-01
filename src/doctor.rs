@@ -4540,14 +4540,15 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
 
 /// Whether the OpenCode config value at `path` may hold a secret: anything under a key
 /// that holds variables, headers, OAuth settings or an API key, wherever it sits, such as
-/// an MCP server's, a provider's or an agent's request headers.
+/// an MCP server's, a provider's or an agent's request headers, and each part of an MCP
+/// server's command line, under `mcp` or OpenCode 2's `mcp.servers`.
 fn secret_opencode(path: &[Option<&str>]) -> bool {
     path.iter().any(|key| {
         matches!(
             key,
             Some("environment" | "env" | "headers" | "oauth" | "apiKey" | "api_key")
         )
-    }) || matches!(path, [.., Some("mcp"), Some(_), Some("command"), None])
+    }) || matches!(path, [.., Some("command"), None]) && path.contains(&Some("mcp"))
 }
 
 /// `text` with each scalar value that `secret` names by its path replaced by `mask` in
@@ -7964,11 +7965,11 @@ mod tests {
         // An OpenCode local server's command line may carry a credential, as an argument.
         assert_eq!(
             mask_json(
-                r#"{"mcp": {"l": {"command": ["npx", "--key", "k"]}}, "command": {"c": {"template": "t"}}}"#,
+                r#"{"mcp": {"l": {"command": ["npx", "--key", "k"]}, "servers": {"n": {"command": ["k2"]}}}, "command": {"c": {"template": "t"}}}"#,
                 "****",
                 secret_opencode
             ),
-            r#"{"mcp": {"l": {"command": ["****", "****", "****"]}}, "command": {"c": {"template": "t"}}}"#
+            r#"{"mcp": {"l": {"command": ["****", "****", "****"]}, "servers": {"n": {"command": ["****"]}}}, "command": {"c": {"template": "t"}}}"#
         );
         // OpenCode's remote servers take the same URL masking.
         let text =

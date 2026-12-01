@@ -692,9 +692,9 @@ pub fn compaction_samples<'a>(
         let mut parts = linked
             .into_iter()
             .flat_map(|r| r.parts.iter())
-            .filter(|p| p.kind == PartKind::Compaction);
+            .filter(|p| p.kind.is_compaction());
         let summary = match (parts.next(), parts.next()) {
-            (Some(only), None) => Some(only),
+            (Some(only), None) if !only.kind.is_unknown() => Some(only),
             _ => None,
         };
         // The resumed context can contain retained items and instructions. It is not
@@ -2271,7 +2271,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         replayer.recorded(requests.iter().copied(), options.estimates, |mut item| {
             let total = item.components.total();
             baseline_totals.add(&total);
-            if item.p.kind == PartKind::Compaction {
+            if item.p.kind.is_compaction() {
                 baseline_summaries.add(&total);
             }
             if is_conversation(&item.p) {
@@ -2596,6 +2596,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let conditional = scenarios.iter().any(|s| {
                 tier_sensitive(&s.baseline_comparison_cost) || tier_sensitive(&s.comparison_cost)
             });
+            let assumes_standard = |s: &WindowScenario| {
+                standard_assumed(&s.baseline_comparison_cost)
+                    || standard_assumed(&s.comparison_cost)
+            };
             // Priced at an assumed tier, a verdict holds only when no tier could reverse it.
             let settled = !conditional
                 || match winning {
@@ -2703,10 +2707,11 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             if !settled {
                 uncertainty.insert(TIER_SENSITIVITY.into());
             }
-            if scenarios.iter().chain(&capped_scenario).any(|s| {
-                standard_assumed(&s.baseline_comparison_cost)
-                    || standard_assumed(&s.comparison_cost)
-            }) {
+            if scenarios
+                .iter()
+                .chain(&capped_scenario)
+                .any(assumes_standard)
+            {
                 uncertainty.insert(STANDARD_ASSUMED.into());
             }
             if !control.applicable {
@@ -2798,6 +2803,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     ]
                     .into_iter()
                     .chain((conditional && recommended.is_some()).then(|| TIER_SIGNS.into()))
+                    .chain(
+                        (recommended.is_some() && winning.is_some_and(assumes_standard))
+                            .then(|| STANDARD_ASSUMED.into()),
+                    )
                     .chain(antigravity.then(|| fresh_assumption(&survives)))
                     .collect(),
                     uncertainty: uncertainty.into_iter().collect(),
@@ -3494,6 +3503,7 @@ mod tests {
                     profiles: e.profiles.clone(),
                     attempt: None,
                     server_tools: Some(crate::model::ServerTools::default()),
+                    reply_tier: None,
                     requested_speed: None,
                     issues: vec!["summary model/tier/provider assumed from preceding metadata in its own file; public API equivalent if endpoint is unrecorded".into()],
                 }
@@ -5581,6 +5591,15 @@ mod tests {
             ..unlinked
         };
         assert!(samples_of(&requests, &events, &[other]).samples.is_empty());
+    }
+
+    #[test]
+    fn an_incomplete_summary_does_not_calibrate_new_summaries() {
+        let (mut requests, events) = sample_scan();
+        let mut unknown = requests[0].parts[1].clone();
+        unknown.kind = PartKind::UnknownCompaction;
+        requests[0].parts.push(unknown);
+        assert!(samples_of(&requests, &events, &[]).samples.is_empty());
     }
 
     /// Two tierless summaries calibrate alike only when both take the standard fallback.

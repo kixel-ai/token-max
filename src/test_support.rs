@@ -103,6 +103,7 @@ pub fn make_request() -> Request {
             server_tools: Some(Default::default()),
             profiles: vec!["profile".into()].into(),
             attempt: None,
+            reply_tier: None,
             requested_speed: None,
             issues: vec![],
         }

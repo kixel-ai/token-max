@@ -240,7 +240,7 @@ fn check(
                 add(&mut estimated, zero_cost());
                 continue;
             }
-            if matches!(p.kind, PartKind::Advisor | PartKind::Unknown) {
+            if p.kind == PartKind::Advisor || p.kind.is_unknown() {
                 estimate_unknown += 1;
                 add(
                     &mut estimated,

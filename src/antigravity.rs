@@ -998,6 +998,7 @@ pub(crate) fn read(
             server_tools: None,
             profiles: profiles.clone(),
             attempt: None,
+            reply_tier: None,
             requested_speed: None,
             issues: vec![STANDARD_TIER.into()],
         };

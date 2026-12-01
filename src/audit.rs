@@ -589,7 +589,7 @@ fn message(r: &Request) -> Option<&BillingPart> {
 
 /// Whether the reader could not read `r`'s record, so what it cached is unknown.
 fn unreadable(r: &Request) -> bool {
-    r.evidence == RequestEvidence::Unknown && r.parts.iter().all(|p| p.kind == PartKind::Unknown)
+    r.evidence == RequestEvidence::Unknown && r.parts.iter().all(|p| p.kind.is_unknown())
 }
 
 /// A request with recorded prompt usage, which a chain can compare.

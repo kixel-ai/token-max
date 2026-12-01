@@ -1514,6 +1514,7 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
                 server_tools: None,
                 profiles: profiles.clone(),
                 attempt: None,
+                reply_tier: None,
                 requested_speed: None,
                 issues: vec![STANDARD_TIER.into(), WRITE_LIFETIME.into()],
             }),

@@ -1522,11 +1522,13 @@ models, effort, tool names, statuses, exit codes and numbers. From a tool
 call's input it keeps file paths, and each command's program, a known tool's
 subcommand such as `git commit`, and flags without their values, read only up
 to the command's first quote, escape, substitution, grouping, heredoc or
-comment, since `sh` and PowerShell delimit what follows differently. A shell's
-command string or script file shows as `?`, its options read as the shell
-reads them. Every other string becomes its length, every key that could be
-data, such as a tool result's or an MCP server's or one not shaped like a
-field name, its length and position, and a line that is not JSON, such as one
+comment, since `sh` and PowerShell delimit what follows differently. A shell
+given only a command string, as in `bash -lc 'make test'`, shows that script's
+shape; any other shell call shows as `[shell, "?"]`, since each shell reads its
+arguments its own way and any of them can be a script. Every other string
+becomes its length, every key that could be data, such as a tool result's or
+an MCP server's, or one at a record's own level that isn't a field slice keeps,
+its length and position, and a line that is not JSON, such as one
 torn mid-write, `{"unparsed": N}`, so later lines still read. Containers nested
 past 100 levels show as their length, and a line over 256 MiB as
 `{"oversized": N}`, its bytes; lines not asked for are never held.
@@ -1609,18 +1611,23 @@ home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
 `~/.claude`, and for Antigravity where its inventory resolves the user skill
 for each `GEMINI_HOME` that selected it, or T3 gave it: that home's `config`
 and plugins and the root, else `~/.agents`, since Antigravity loads its own
-copy first. Every home must load a current copy. An Antigravity config that
-doesn't parse leaves its install unknown, with no line on the card. An earlier stub, which pre-approves the `npx` fallback a checkout can
+copy first. Every home must load a current copy. Only `doctor` and `vibes`
+look, since Antigravity's lookup reads its settings, which `sessions` and
+`audit` never open. An Antigravity config that doesn't parse leaves its
+install unknown, with no line on the card. An earlier stub, which pre-approves the `npx` fallback a checkout can
 redirect or needs `jq`, counts as missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
 profiles missing it and, as a step by hand, `token-max skill install` with
 `--claude-dir` for each Claude Code home missing it, and for each directory
-whose earlier release's copy Antigravity loads first, quoted when its path needs
-it. Such a copy that is a link is named for removal first, since the install
-never writes through a link. A bare `token-max skill install` joins it only when Codex, OpenCode or
-Antigravity is missing the skill, since a bare install also writes `~/.agents` and refuses the whole run
+whose earlier release's copy Antigravity loads in a `skills/token-audit`
+directory, quoted when its path needs it. Such a copy that is a link is named
+for removal first, since the install never writes through a link. One a
+manifest names elsewhere is to be replaced where it is, or the manifest
+changed, since others may read it. A bare `token-max skill install` joins it
+only when Codex or OpenCode is missing the skill, or an Antigravity home loads
+none or loads `~/.agents/skills/token-audit/SKILL.md`'s earlier copy, since a bare install also writes `~/.agents` and refuses the whole run
 when the copy there differs; the shell's own Claude Code home then rides along
 with it rather than being named, but a T3 instance's never does. When no home
 needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's

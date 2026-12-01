@@ -252,6 +252,7 @@ fn analysis(
         managed_settings_file: native_path(w.home.join("managed-settings.json")),
         codex_system_config_file: native_path(w.home.join("system.toml")),
         codex_requirements_file: native_path(w.home.join("requirements.toml")),
+        skills: true,
         defaults: false,
         billing: Default::default(),
     };
@@ -1686,6 +1687,7 @@ fn explicit_windows_match_the_library_replay() {
                 managed_settings_file: native_path(w.home.join("managed-settings.json")),
                 codex_system_config_file: native_path(w.home.join("system.toml")),
                 codex_requirements_file: native_path(w.home.join("requirements.toml")),
+                skills: true,
                 defaults: false,
                 billing: Default::default(),
             },

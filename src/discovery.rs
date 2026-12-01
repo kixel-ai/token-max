@@ -68,6 +68,9 @@ pub struct DiscoveryOptions {
     /// Read every user, project and local settings file as unset, as `doctor --defaults`
     /// shows the report; managed and system policy still apply.
     pub defaults: bool,
+    /// Whether to look for the token-audit skill, which only `doctor`'s and `vibes`' card
+    /// reads; Antigravity's lookup reads its settings, which nothing else here may.
+    pub skills: bool,
     /// How each Claude profile pays, by its canonical root, as doctor asked.
     pub billing: IndexMap<String, Billing>,
 }
@@ -99,6 +102,7 @@ impl DiscoveryOptions {
             managed_settings_file: managed_settings_path(std::env::consts::OS).into(),
             codex_system_config_file: "/etc/codex/config.toml".into(),
             codex_requirements_file: "/etc/codex/requirements.toml".into(),
+            skills: false,
             defaults: false,
             billing: IndexMap::default(),
         })
@@ -2978,7 +2982,7 @@ pub(crate) fn profile(
         }
     });
     // `--defaults`, whose report has no cards, looks for no skill.
-    let skill = (!options.defaults).then(|| {
+    let skill = (options.skills && !options.defaults).then(|| {
         // The home `token-max skill install` selects, which reads an empty variable as unset.
         let installer = options.env.get(variable).filter(|v| !v.is_empty());
         let installer = resolve(installer.unwrap_or(&default_root));
@@ -3359,8 +3363,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let t3 = crate::t3::discover(options, &mut profiles)?;
     // OpenCode and Antigravity, native or T3's, read the token-audit skill from `~/.agents`,
     // which a bare install writes when it, the shell's Codex home or either's default
-    // directory exists; Antigravity reads its own copies first. `--defaults` looks for none.
-    if !options.defaults {
+    // directory exists; Antigravity reads its own copies first. Only the card looks.
+    if options.skills && !options.defaults {
         let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
         let codex = resolve(
             codex
@@ -3593,6 +3597,7 @@ mod tests {
             managed_settings_file: native_path(w.managed_settings_file()),
             codex_system_config_file: native_path(w.home.join("system.toml")),
             codex_requirements_file: native_path(w.home.join("requirements.toml")),
+            skills: true,
             defaults: false,
             billing: IndexMap::default(),
         }
@@ -4391,6 +4396,13 @@ mod tests {
         };
         assert!(!bare(""));
         assert!(bare(&native_path(&custom)));
+        // Only a report's card looks, so other commands read no skills directory.
+        let data = discover(&DiscoveryOptions {
+            skills: false,
+            ..options(&w)
+        })
+        .unwrap();
+        assert!(data.profiles.iter().all(|p| p.skill.is_none()));
     }
 
     // Codex legacy/named profiles and project selection stay advisory; local requirements can block premium.

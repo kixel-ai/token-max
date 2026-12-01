@@ -185,6 +185,7 @@ impl Workspace {
                 managed_settings_file: text(self.managed_settings_file()),
                 codex_system_config_file: text(self.home.join("system.toml")),
                 codex_requirements_file: text(self.home.join("requirements.toml")),
+                skills: true,
                 defaults: false,
                 billing: Default::default(),
             },

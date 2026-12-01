@@ -2568,6 +2568,8 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         Job::Sessions(_) => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
+    // Only a report's card asks whether the token-audit skill is installed.
+    discovery.skills = scope == (Scope::Report { defaults: false });
     let remote = !destinations.is_empty();
     // Each host's report is named once the run covers several.
     let labeled = |host: Option<&str>| match &job {

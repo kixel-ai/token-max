@@ -380,6 +380,7 @@ fn safe(value: Value, at: &[&str], source: Source, depth: usize) -> Value {
                 // Data can key itself by text, as AskUserQuestion keys answers by question,
                 // and a tool's schema can take any key, so only a record's keys and known
                 // parameter names stay.
+                let field = |k: &str| FIELDS.contains(&k) || RECORD.contains(&k);
                 let key = if (envelope && field(&key))
                     || (keep.is_some() && param(&key))
                     || (made && hidden_key(&key))
@@ -434,13 +435,110 @@ fn safe(value: Value, at: &[&str], source: Source, depth: usize) -> Value {
 /// around a record takes a few of them.
 const DEPTH: usize = 100;
 
-/// Whether an envelope's `key` is shaped like a field name, which Claude Code's and Codex's
-/// are; any other key could be text, so it shows as its length.
-fn field(key: &str) -> bool {
-    (1..=64).contains(&key.len())
-        && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
+/// The keys Claude Code and Codex write where a record's own fields sit that [`safe`] shows
+/// beside [`RECORD`]'s: its containers and the fields the audit's pointers lead to. Any other key there shows
+/// as its length, as one at a path of data does.
+const FIELDS: &[&str] = &[
+    // Claude Code's records.
+    "type",
+    "subtype",
+    "level",
+    "timestamp",
+    "sessionId",
+    "session_id",
+    "cwd",
+    "version",
+    "gitBranch",
+    "entrypoint",
+    "userType",
+    "isSidechain",
+    "isMeta",
+    "isCompactSummary",
+    "isApiErrorMessage",
+    "requestId",
+    "agentId",
+    "toolUseID",
+    "sourceToolUseID",
+    "toolUseResult",
+    "mcpMeta",
+    "compactMetadata",
+    "permissionMode",
+    "content",
+    "message",
+    "attachment",
+    "error",
+    // Its messages and their content blocks.
+    "id",
+    "role",
+    "model",
+    "usage",
+    "stop_reason",
+    "stop_sequence",
+    "container",
+    "context_management",
+    "name",
+    "input",
+    "text",
+    "thinking",
+    "tool_use_id",
+    "is_error",
+    "caller",
+    "source",
+    // Usage.
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation",
+    "service_tier",
+    "server_tool_use",
+    "speed",
+    "iterations",
+    // Attachments.
+    "hookName",
+    "hookEvent",
+    "exitCode",
+    "durationMs",
+    "command",
+    "stdout",
+    "stderr",
+    // Codex's records, their payloads and items.
+    "payload",
+    "item",
+    "invocation",
+    "arguments",
+    "call_id",
+    "output",
+    "status",
+    "summary",
+    "info",
+    "effort",
+    "phase",
+    "turn_id",
+    "thread_id",
+    "cli_version",
+    "originator",
+    "model_provider",
+    "approval_policy",
+    "collaboration_mode_kind",
+    "last_agent_message",
+    "turn_token_usage",
+    "thread_token_usage",
+    "started_at",
+    "completed_at",
+    "duration_ms",
+    "server",
+    "tool",
+    "result",
+    "exit_code",
+    "parsed_cmd",
+    "aggregated_output",
+    "process_id",
+    "duration",
+    "path",
+    "workdir",
+    "stop_details",
+];
 
 fn length(text: &str) -> Value {
     Value::String(format!("<{} chars>", text.chars().count()))
@@ -500,14 +598,16 @@ fn argv(items: Vec<Value>, source: Source) -> Value {
         return length(&Value::Array(items).to_string());
     }
     let words = words(Value::Array(items));
-    // A shell given only a command string shows that script's shape.
-    if let [program, rest @ ..] = words.as_slice()
+    // A shell given only a command string, as in `bash -lc 'make test'`, shows that
+    // script's shape.
+    if let [program, flag, text] = words.as_slice()
         && shell(program)
-        && let call = invocation(rest)
-        && call.command
-        && call.operand == Some(rest.len() - 1)
+        && flag.len() >= 2
+        && flag.starts_with('-')
+        && flag.ends_with('c')
+        && flag[1..].bytes().all(|b| b.is_ascii_lowercase())
     {
-        return script(&rest[rest.len() - 1]);
+        return script(text);
     }
     json!(simple(&words))
 }
@@ -518,75 +618,6 @@ fn shell(program: &str) -> bool {
         program.rsplit('/').next(),
         Some("sh" | "bash" | "zsh" | "dash")
     )
-}
-
-/// A shell's arguments, read as the shell reads them.
-struct Invocation {
-    /// Its options without their values, `?` for its command string or script file, then
-    /// the flags of what that is passed: a shape a second pass reads the same way.
-    shown: Vec<String>,
-    /// The command string's or script file's index, after the options.
-    operand: Option<usize>,
-    /// Whether an option cluster holds `c`, so the operand is a command string.
-    command: bool,
-}
-
-/// Read a shell's arguments `words` as `sh`, `bash`, `zsh` and `dash` do: long options come
-/// first, then clusters of one-letter options until `--`, `-` or a word that isn't one, which
-/// is the command string under `c` or else the script file. An `o` option's name, and
-/// `--rcfile`'s and `--init-file`'s file, take the next word.
-fn invocation(words: &[String]) -> Invocation {
-    let mut shown = vec![];
-    let mut command = false;
-    let mut clusters = false;
-    let mut i = 0;
-    while let Some(word) = words.get(i) {
-        if word == "--" || word == "-" {
-            shown.push(word.clone());
-            i += 1;
-            break;
-        }
-        let takes = if let Some(long) = word.strip_prefix("--").filter(|_| !clusters) {
-            shown.extend(flag(word));
-            matches!(long, "rcfile" | "init-file")
-        } else {
-            let Some(letters) = word.strip_prefix(['-', '+']) else {
-                break;
-            };
-            if letters.is_empty() || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
-                break;
-            }
-            clusters = true;
-            command |= letters.contains('c');
-            // A long cluster may be a value, so it keeps only the letters that change how
-            // later words read, or its first.
-            let kept: String = ['c', 'o', 'O']
-                .into_iter()
-                .filter(|&c| letters.contains(c))
-                .collect();
-            shown.push(match (letters.len() <= 3, kept.is_empty()) {
-                (true, _) => word.clone(),
-                (false, false) => format!("{}{kept}", &word[..1]),
-                (false, true) => word[..2].to_string(),
-            });
-            letters.contains(['o', 'O'])
-        };
-        i += 1;
-        if takes && i < words.len() {
-            shown.push("?".into());
-            i += 1;
-        }
-    }
-    let operand = (i < words.len()).then_some(i);
-    if operand.is_some() {
-        shown.push("?".into());
-        shown.extend(words[i + 1..].iter().filter_map(|w| flag(w)));
-    }
-    Invocation {
-        shown,
-        operand,
-        command,
-    }
 }
 
 /// A list's items as words, any that isn't text as its JSON.
@@ -692,9 +723,13 @@ fn simple(words: &[String]) -> Vec<String> {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     });
+    // Shells read their arguments each their own way, any of which can be a script, so
+    // none is shown.
     if shell(&program) {
         out.push(program);
-        out.extend(invocation(&rest[1..]).shown);
+        if rest.len() > 1 {
+            out.push("?".into());
+        }
         return out;
     }
     out.push(program);
@@ -823,12 +858,14 @@ mod tests {
         assert_eq!(again(json!([1, "+5 more"])), json!([1, "<7 chars>"]));
         let long: Vec<Value> = (0..22).map(Value::from).collect();
         assert_eq!(again(json!(long)).as_array().unwrap()[20], "+2 more");
-        // A transcript's own text shaped like a marker is measured, and a record's key not
-        // shaped like a field shows as its length.
+        // A transcript's own text shaped like a marker is measured, and a record's key that
+        // neither harness writes shows as its length, however it is spelled.
         let marked =
             shown(json!({"message": {"content": "<123456 chars>"}, "synthetic_private key": 1}));
         assert_eq!(marked["message"]["content"], "<14 chars>");
         assert_eq!(marked["<21 chars, #1>"], 1);
+        let unknown = shown(json!({"type": "user", "synthetic_private_identifier": 1}));
+        assert_eq!(unknown["<28 chars, #1>"], 1);
         // Containers past the depth limit show as their length, so the wire's envelope still
         // parses.
         let mut deep = json!("synthetic_private");
@@ -838,63 +875,36 @@ mod tests {
         let record = shown(json!({"toolUseResult": deep}));
         let sent = json!({"Slice": {"lines": [{"line": 1, "record": record}]}}).to_string();
         assert!(serde_json::from_str::<Value>(&sent).is_ok());
-        // A transcript's list of lists is data, not a script's shapes; a destination's flat
-        // shape is never read as a shell's arguments again.
+        // A transcript's list of lists is data, not a script's shapes.
         assert_eq!(
             shown(json!({"command": [["synthetic-private-slug", 1]]}))["command"],
             "<30 chars>"
         );
-        assert_eq!(
-            shown(json!({"command": ["bash", "-c", "make", "$0", "-v"]}))["command"],
-            json!(["bash", "-c", "?", "-v"])
-        );
-        // A shell's command string or script file is never a flag, in either pass, wherever
-        // its options end; what follows it is passed to it.
+        // A shell shows none of its arguments, in either pass, unless it is given only a
+        // command string, whose shape shows.
         let shell = |argv: Value| shown(json!({"command": argv}))["command"].clone();
+        for argv in [
+            json!(["bash", "-c", "make", "$0", "-v"]),
+            json!(["/bin/sh", "-eflc", "--synthetic-private", "x"]),
+            json!(["zsh", "-c", "+-", "--synthetic-private"]),
+            json!(["zsh", "-osynthetic_private", "run.zsh", "synthetic_private"]),
+            json!(["bash", "-s", "--", "--synthetic-private"]),
+            json!(["bash", "task.sh", "-c", "--verbose"]),
+        ] {
+            let program = if argv[0] == "zsh" {
+                "zsh"
+            } else if argv[0] == "bash" {
+                "bash"
+            } else {
+                "sh"
+            };
+            assert_eq!(shell(argv), json!([program, "?"]));
+        }
+        assert_eq!(shell(json!(["bash"])), json!(["bash"]));
+        assert_eq!(shell(json!(["bash", "-lc", "make x"])), json!([["make"]]));
         assert_eq!(
             again(json!({"command": ["bash", "-lc", "--synthetic-private"]})),
-            json!({"command": ["bash", "-lc", "?"]})
-        );
-        assert_eq!(
-            shell(json!(["/bin/sh", "-eflc", "--synthetic-private", "x"])),
-            json!(["sh", "-c", "?"])
-        );
-        assert_eq!(
-            again(json!({"command": ["bash", "-c", "--", "--synthetic-private"]})),
-            json!({"command": ["bash", "-c", "--", "?"]})
-        );
-        assert_eq!(
-            shell(json!(["bash", "-ceux", "make", "label", "-v"])),
-            json!(["bash", "-c", "?", "-v"])
-        );
-        assert_eq!(
-            shell(json!(["bash", "task.sh", "-c", "--verbose"])),
-            json!(["bash", "?", "-c", "--verbose"])
-        );
-        assert_eq!(
-            shell(json!([
-                "bash",
-                "--norc",
-                "-o",
-                "synthetic_private",
-                "-c",
-                "make x"
-            ])),
-            json!([["make"]])
-        );
-        assert_eq!(
-            shell(json!([
-                "zsh",
-                "--rcfile",
-                "synthetic-private",
-                "-x",
-                "run.sh"
-            ])),
-            json!(["zsh", "--rcfile", "?", "-x", "?"])
-        );
-        assert_eq!(
-            shell(json!(["bash", "-o", "synthetic_private", "run.sh", "-q"])),
-            json!(["bash", "-o", "?", "?", "-q"])
+            json!({"command": ["bash", "?"]})
         );
     }
 
@@ -967,15 +977,15 @@ mod tests {
         );
         // An attachment keeps only its type and time; dropped fields go whole; arrays keep 20.
         let attachment = shown(
-            json!({"attachment": {"type": "mcp", "name": "SYNTHETIC_PRIVATE", "timestamp": "t"}, "signature": "SYNTHETIC_PRIVATE", "list": (0..25).collect::<Vec<_>>()}),
+            json!({"attachment": {"type": "mcp", "name": "SYNTHETIC_PRIVATE", "timestamp": "t"}, "signature": "SYNTHETIC_PRIVATE", "toolUseResult": (0..25).collect::<Vec<_>>()}),
         );
         assert_eq!(
             attachment["attachment"],
             json!({"type": "mcp", "name": "<17 chars>", "timestamp": "t"})
         );
         assert!(attachment.get("signature").is_none());
-        assert_eq!(attachment["list"].as_array().unwrap().len(), 21);
-        assert_eq!(attachment["list"][20], "+5 more");
+        assert_eq!(attachment["toolUseResult"].as_array().unwrap().len(), 21);
+        assert_eq!(attachment["toolUseResult"][20], "+5 more");
         // A kept field keeps 200 characters.
         let long = shown(json!({"cwd": "x".repeat(300)}));
         assert_eq!(long["cwd"].as_str().unwrap().len(), 200);

@@ -1615,6 +1615,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         }
         // The transcript audit reads Claude Code and Codex alone.
         discovery.unreplayed = scope != Scope::Audit;
+        // Only a report's card asks whether the token-audit skill is installed.
+        discovery.skills = scope == (Scope::Report { defaults: false });
         let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
         if matches!(scope, Scope::Report { .. }) {
             let roots = discover(&discovery)?.billing_roots();

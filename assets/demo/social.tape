@@ -20,7 +20,8 @@ Hide
 # shows, and any setup failure ends the shell before the scripted answers run.
 Type `{ rm -rf .tmp/demo && python3 assets/demo/home.py .tmp/demo 1500 && exec env -i HOME="$PWD/.tmp/demo" PATH="$PWD/target/release:$PATH" TERM=xterm-256color LANG=C.UTF-8 PS1='$ ' bash --norc --noprofile; } || exit 1`
 Enter
-Sleep 1s
+# Writing 1500 sessions takes a few seconds.
+Sleep 5s
 Type "cd && clear"
 Enter
 Sleep 500ms
@@ -34,8 +35,10 @@ Sleep 2s
 Type "a"
 Sleep 300ms
 Enter
-# The scan's progress, then the checklist with the 1h cache already checked.
-Sleep 8s
+# The scan's progress, however long it takes here, then the checklist with the 1h cache
+# already checked.
+Wait+Screen@60s /Review diff/
+Sleep 3s
 Enter
 Sleep 3s
 Type "y"

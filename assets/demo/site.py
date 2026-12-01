@@ -60,8 +60,8 @@ TITLE = re.compile(r"^token-max[: ]")
 # The finished run scrolls back to the hosts' total under --ssh, else to the count of changes.
 TOTAL = re.compile(r"^token-max: total over ")
 SUMMARY = re.compile(r"^  \d[\d,]* changes? ")
-# A profile in the opening's listing: its mark, harness and path.
-PROFILE = re.compile(r"^  \S (?P<harness>\S.*?)\s{2,}(?P<path>~\S*)\s{2,}")
+# A profile in the opening's listing: its mark, harness and path, capturing the path.
+PROFILE = re.compile(r"^  \S \S.*?\s{2,}(?P<path>~\S*)\s{2,}")
 # The default profiles, the only ones the opening keeps: the rest are the maintainer's own.
 DEFAULTS = {"~/.claude", "~/.codex"}
 

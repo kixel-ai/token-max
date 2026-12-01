@@ -13,6 +13,8 @@ from pathlib import Path
 
 root = Path(sys.argv[1])
 sessions = int(sys.argv[2]) if len(sys.argv) > 2 else 24
+if sessions < 1:
+    sys.exit("SESSIONS must be at least 1")
 claude = root / ".claude"
 app = (root / "app").resolve()
 app.mkdir(parents=True, exist_ok=True)

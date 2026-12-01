@@ -621,6 +621,7 @@ fn value(chars: &mut Chars, line: &mut u64) -> Result<String, u64> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn checkout(cwd: &str) -> Result<Option<Vec<String>>, ScanError> {
         Ok(locate(cwd, false)?.and_then(|found| (!found.urls.is_empty()).then_some(found.urls)))
     }

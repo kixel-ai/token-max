@@ -26,13 +26,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::audit::{Audit, Filter};
+use crate::audit::Audit;
 use crate::collections::IndexMap;
 use crate::doctor::{Event, Failed, Offers, Style, Written};
-use crate::model::{Billing, Millis};
+use crate::model::{Billing, Harness, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
-use crate::sessions::{self, Session};
+use crate::sessions::Session;
 use crate::totals::Totals;
 use crate::vibes::Item;
 
@@ -86,17 +86,31 @@ pub enum Job {
         /// Answer with [`Outcome::Vibes`] instead of the report.
         vibes: bool,
     },
-    /// `token-max sessions`' first matching lines on the destination.
-    Sessions(sessions::Options),
+    /// `token-max sessions`' newest matching rows on the destination.
+    #[serde(rename_all = "camelCase")]
+    Sessions {
+        harness: Option<Harness>,
+        limit: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remotes: Option<Vec<String>>,
+    },
     /// `token-max audit`'s findings since `since` for the sessions `filter` selects, each
     /// ranking cut to `limit`. The destination scans with [`crate::reader::Reach::Replay`], so
     /// the first request in the window has its predecessor however old.
     #[serde(rename_all = "camelCase")]
     Audit {
-        filter: Filter,
+        filter: AuditFilter,
         limit: usize,
         since: Millis,
     },
+}
+
+/// The repository scope an audit can use on an SSH destination.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AuditFilter {
+    All,
+    Remotes(Vec<String>),
 }
 
 /// How a host's report is printed for this host's terminal, under the host's name when the

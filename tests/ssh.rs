@@ -2124,6 +2124,101 @@ fn sessions_from_every_host_interleave_by_first_request() {
 }
 
 #[test]
+fn sessions_filter_by_repository_on_each_host_before_limiting() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let here = hosts.root.join("homes/local/checkout");
+    let there = home.join("checkout");
+    for checkout in [&here, &there] {
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    }
+    std::fs::write(
+        here.join(".git/config"),
+        "[include] path = helpers
+         [remote \"helper\"] url = \"command SYNTHETIC_PRIVATE_HELPER@host:private/helper\"
+         [remote \"ext\"] url = \"ext::ssh -i SYNTHETIC_PRIVATE_EXT git@host %S /r\"
+         [remote \"alias\"] url = git+ssh://other/o/r
+         [remote \"other-alias\"] url = ssh+git://other/o/r
+         [remote \"origin\"] url = https://host/o/r.git
+",
+    )
+    .unwrap();
+    std::fs::write(
+        here.join(".git/helpers"),
+        "[remote \"helper\"] vcs = custom
+",
+    )
+    .unwrap();
+    std::fs::write(
+        there.join(".git/config"),
+        "[remote \"upstream\"] url = git@host:o/r.git
+",
+    )
+    .unwrap();
+    let codex = home.join(".codex/sessions");
+    std::fs::create_dir_all(&codex).unwrap();
+    let meta = json!({"type":"session_meta", "timestamp":"2026-10-31T00:00:00Z",
+        "payload":{"id":"codex-fork", "cwd":there, "source":"exec", "model_provider":"openai",
+            "git":{"repository_url":"git@host:fork/r.git"}}});
+    let usage = json!({"type":"token_usage_record", "timestamp":"2026-10-31T00:00:01Z",
+        "payload":{"response_id":"response", "turn_id":"turn", "usage":{
+            "input_tokens":1000, "cached_input_tokens":0, "output_tokens":100}}});
+    std::fs::write(
+        codex.join("rollout.jsonl"),
+        format!(
+            "{meta}
+{usage}
+"
+        ),
+    )
+    .unwrap();
+
+    let (status, stdout, stderr) = run(&mut hosts.invoke(
+        "sessions",
+        &[
+            "--repo",
+            here.to_str().unwrap(),
+            "--ssh",
+            "devbox",
+            "--limit",
+            "1",
+        ],
+    ));
+    assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
+    let found = lines(&stdout);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["host"], "devbox");
+    assert_eq!(found[0]["session"], "codex-fork");
+    assert_eq!(found[0]["repositories"], json!(["host:fork/r.git"]));
+    assert_eq!(found[0]["repositoriesSource"], "recorded");
+
+    let header = hosts.header();
+    hosts.fake(
+        "devbox",
+        &format!(
+            r#"echo '{header}'
+IFS= read -r request
+printf '%s\n' "$request" > "$TEST_ROOT/request"
+echo '{{"sessions":{{"since":null,"sessions":[]}}}}'"#
+        ),
+    );
+    let (status, stdout, stderr) = run(&mut hosts.invoke(
+        "sessions",
+        &["--repo", here.to_str().unwrap(), "--ssh", "devbox"],
+    ));
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "", ""));
+    let sent = std::fs::read_to_string(hosts.root.join("request")).unwrap();
+    assert_eq!(
+        lines(&sent)[0]["job"]["sessions"]["remotes"],
+        json!(["host/o/r"])
+    );
+    assert!(
+        !sent.contains("SYNTHETIC_PRIVATE"),
+        "helper arguments crossed SSH"
+    );
+}
+
+#[test]
 fn a_failed_host_fails_the_whole_session_export() {
     let hosts = Hosts::new();
     hosts.host("devbox");

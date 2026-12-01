@@ -2167,6 +2167,34 @@ fn server_of<'a>(
 /// Everything `at` offers: what each `GEMINI_HOME` and the root offer every conversation, and
 /// what each conversation's workspace offers its own.
 fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
+    let mut finder = global(at)?;
+    let mut workspaces: IndexSet<&str> = IndexSet::default();
+    for (session, _) in &history.sessions {
+        if let Some(cwd) = session.cwd.as_deref()
+            && workspaces.insert(cwd)
+            && crate::discovery::existing_directory(cwd)?
+        {
+            finder.workspace(cwd)?;
+        }
+    }
+    Ok(finder.found)
+}
+
+/// The `SKILL.md` files Antigravity loads for the user skill `name` in every conversation of
+/// `at`'s root: those its `GEMINI_HOME`s, their plugins and the root offer, else
+/// `~/.agents/skills`'.
+pub(crate) fn user_skill(at: &Inventory<'_>, name: &str) -> Result<Vec<String>, ScanError> {
+    let found = global(at)?.found;
+    Ok(found
+        .skills
+        .get(name)
+        .map(|skill| skill.files.iter().cloned().collect())
+        .unwrap_or_default())
+}
+
+/// What each of `at`'s `GEMINI_HOME`s and its root offer every conversation, with the user's
+/// cross-tool skills.
+fn global<'a>(at: &Inventory<'a>) -> Result<Finder<'a>, ScanError> {
     // Each home's plugin choices in its `config.json`, which holds credentials too; only
     // `plugins` is kept. `--defaults` reads none.
     let mut chosen: Vec<Map<String, Value>> = vec![];
@@ -2222,16 +2250,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
             finder.add(item, None, &mut vec![])?;
         }
     }
-    let mut workspaces: IndexSet<&str> = IndexSet::default();
-    for (session, _) in &history.sessions {
-        if let Some(cwd) = session.cwd.as_deref()
-            && workspaces.insert(cwd)
-            && crate::discovery::existing_directory(cwd)?
-        {
-            finder.workspace(cwd)?;
-        }
-    }
-    Ok(finder.found)
+    Ok(finder)
 }
 
 /// Each MCP server, skill and rule file `at` names offers, with the uses `history` records

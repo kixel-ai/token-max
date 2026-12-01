@@ -1358,6 +1358,9 @@ pub struct T3State {
     pub(crate) instances: HashSet<String>,
     /// The model T3 resolves for generated text; absent for a state that was not read.
     pub text_generation: Option<T3TextGeneration>,
+    /// The harnesses of enabled instances a transcript audit skipped, since it reads none of
+    /// their history.
+    pub unaudited: Vec<Harness>,
 }
 
 /// A T3 model selection: the instance or text generator it routes to, and its model.

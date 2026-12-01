@@ -71,6 +71,15 @@ pub fn unaudited(host: Option<&str>, skipped: &[Harness]) -> Option<String> {
     ))
 }
 
+/// The harnesses an audit of `scan` skipped: `native`'s default directories, which
+/// [`crate::discovery::unaudited`] found, and the enabled T3 instances it passed over.
+pub fn skipped(native: &[Harness], scan: &Scan) -> Vec<Harness> {
+    [Harness::OpenCode, Harness::Antigravity]
+        .into_iter()
+        .filter(|h| native.contains(h) || scan.t3.iter().any(|s| s.unaudited.contains(h)))
+        .collect()
+}
+
 /// Which sessions an audit covers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -2613,7 +2613,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 limit: *limit,
                             };
                             let mut audit = crate::audit::audit(&scan, catalog, &options)?;
-                            audit.unaudited = unaudited.clone();
+                            audit.unaudited = crate::audit::skipped(&unaudited, &scan);
                             Reply::Audit(Box::new(audit))
                         }
                     },

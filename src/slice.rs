@@ -10,7 +10,7 @@
 //! a redacted record as it is, so a destination's reply can show no more than a transcript.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -137,27 +137,31 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
     let mut buffer = vec![];
     let mut number = 0;
     while number < end {
-        buffer.clear();
-        if reader
-            .read_until(b'\n', &mut buffer)
-            .map_err(|_| unreadable())?
-            == 0
-        {
+        let wanted = request
+            .lines
+            .iter()
+            .any(|r| (r.first..=r.last).contains(&(number + 1)));
+        // A line not asked for is consumed without being held, as is one past the cap.
+        let max = if wanted { crate::reader::MAX_LINE } else { 0 };
+        let read =
+            crate::reader::read_line(&mut reader, &mut buffer, max).map_err(|_| unreadable())?;
+        if read.bytes == 0 {
             break;
         }
         number += 1;
-        if !request
-            .lines
-            .iter()
-            .any(|r| (r.first..=r.last).contains(&number))
-        {
+        if !wanted {
             continue;
         }
-        let text = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        let record = match read.oversized {
+            true => json!({"oversized": read.bytes}),
+            false => {
+                let text = buffer.strip_suffix(b"\r").unwrap_or(&buffer);
+                redact(&String::from_utf8_lossy(text))
+            }
+        };
         lines.push(Line {
             line: number,
-            record: redact(&String::from_utf8_lossy(text)),
+            record,
         });
     }
     if let Some(past) = request.lines.iter().find(|r| r.first > number) {
@@ -189,14 +193,14 @@ pub fn check(request: &Request, lines: &[Line]) -> Result<(), &'static str> {
 /// A destination's record redacted again, as hostile input: a record [`redact`] made comes
 /// back as it was, and anything else shows no more than a transcript line would.
 pub fn again(record: Value) -> Value {
-    safe(record, &[], Source::Destination)
+    safe(record, &[], Source::Destination, 0)
 }
 
 /// A transcript line's structure without its text. A line that is not JSON, such as one torn
 /// mid-write, becomes `{"unparsed": N}`, its length in characters.
 pub fn redact(text: &str) -> Value {
     match serde_json::from_str::<Value>(text) {
-        Ok(value) => safe(value, &[], Source::Transcript),
+        Ok(value) => safe(value, &[], Source::Transcript, 0),
         Err(_) => json!({"unparsed": text.chars().count()}),
     }
 }
@@ -357,8 +361,14 @@ enum Source {
 /// paths and command shape stay; a key that could be data shows as its length and position;
 /// arrays keep their first 20 items. What it makes it leaves as it is, so it can run again on
 /// a destination's records.
-fn safe(value: Value, at: &[&str], source: Source) -> Value {
+fn safe(value: Value, at: &[&str], source: Source, depth: usize) -> Value {
+    // Markers this made are left as they are only in a destination's record; a transcript's
+    // own text shaped like one is measured like any other.
+    let made = source == Source::Destination;
     match value {
+        // Deeper containers show as their length, leaving the wire's envelope room within
+        // serde_json's nesting limit.
+        Value::Object(_) | Value::Array(_) if depth >= DEPTH => length(&value.to_string()),
         Value::Object(map) => {
             let keep = kept(at);
             let envelope = ENVELOPE.contains(&at);
@@ -370,16 +380,21 @@ fn safe(value: Value, at: &[&str], source: Source) -> Value {
                 // Data can key itself by text, as AskUserQuestion keys answers by question,
                 // and a tool's schema can take any key, so only a record's keys and known
                 // parameter names stay.
-                let key = if envelope || (keep.is_some() && param(&key)) || hidden_key(&key) {
+                let key = if (envelope && field(&key))
+                    || (keep.is_some() && param(&key))
+                    || (made && hidden_key(&key))
+                {
                     key
                 } else {
                     format!("<{} chars, #{index}>", key.chars().count())
                 };
                 let value = match value {
-                    Value::String(text) if hidden(&text) => Value::String(text),
+                    Value::String(text) if made && hidden(&text) => Value::String(text),
                     Value::String(text) if key == "arguments" => {
                         match serde_json::from_str::<Value>(&text) {
-                            Ok(parsed) => safe(parsed, &[at, &["arguments"]].concat(), source),
+                            Ok(parsed) => {
+                                safe(parsed, &[at, &["arguments"]].concat(), source, depth + 1)
+                            }
                             Err(_) => length(&text),
                         }
                     }
@@ -388,7 +403,7 @@ fn safe(value: Value, at: &[&str], source: Source) -> Value {
                     Value::String(text) if keep.is_some_and(|k| k.contains(&key.as_str())) => {
                         Value::String(text.chars().take(200).collect())
                     }
-                    value => safe(value, &[at, &[key.as_str()]].concat(), source),
+                    value => safe(value, &[at, &[key.as_str()]].concat(), source, depth + 1),
                 };
                 out.insert(key, value);
             }
@@ -398,21 +413,33 @@ fn safe(value: Value, at: &[&str], source: Source) -> Value {
             let count = items.len();
             // A list this made already ends with what it cut.
             let cut = match items.get(20) {
-                Some(Value::String(text)) if count == 21 && more(text) => items.pop(),
+                Some(Value::String(text)) if made && count == 21 && more(text) => items.pop(),
                 _ => (count > 20).then(|| Value::String(format!("+{} more", count - 20))),
             };
             let mut out: Vec<Value> = items
                 .into_iter()
                 .take(20)
-                .map(|v| safe(v, at, source))
+                .map(|v| safe(v, at, source, depth + 1))
                 .collect();
             out.extend(cut);
             Value::Array(out)
         }
-        Value::String(text) if hidden(&text) => Value::String(text),
+        Value::String(text) if made && hidden(&text) => Value::String(text),
         Value::String(text) => length(&text),
         other => other,
     }
+}
+
+/// How deep [`safe`] keeps containers: serde_json reads 128 levels, and the wire's envelope
+/// around a record takes a few of them.
+const DEPTH: usize = 100;
+
+/// Whether an envelope's `key` is shaped like a field name, which Claude Code's and Codex's
+/// are; any other key could be text, so it shows as its length.
+fn field(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn length(text: &str) -> Value {
@@ -473,11 +500,14 @@ fn argv(items: Vec<Value>, source: Source) -> Value {
         return length(&Value::Array(items).to_string());
     }
     let words = words(Value::Array(items));
-    if let [program, flag, text] = words.as_slice()
+    // A shell given only a command string shows that script's shape.
+    if let [program, rest @ ..] = words.as_slice()
         && shell(program)
-        && runs(flag)
+        && let call = invocation(rest)
+        && call.command
+        && call.operand == Some(rest.len() - 1)
     {
-        return script(text);
+        return script(&rest[rest.len() - 1]);
     }
     json!(simple(&words))
 }
@@ -490,12 +520,73 @@ fn shell(program: &str) -> bool {
     )
 }
 
-/// Whether a shell's flag `word`, such as `-c` or `-lc`, makes its next word the script.
-fn runs(word: &str) -> bool {
-    word.len() >= 2
-        && word.starts_with('-')
-        && word.ends_with('c')
-        && word[1..].bytes().all(|b| b.is_ascii_lowercase())
+/// A shell's arguments, read as the shell reads them.
+struct Invocation {
+    /// Its options without their values, `?` for its command string or script file, then
+    /// the flags of what that is passed: a shape a second pass reads the same way.
+    shown: Vec<String>,
+    /// The command string's or script file's index, after the options.
+    operand: Option<usize>,
+    /// Whether an option cluster holds `c`, so the operand is a command string.
+    command: bool,
+}
+
+/// Read a shell's arguments `words` as `sh`, `bash`, `zsh` and `dash` do: long options come
+/// first, then clusters of one-letter options until `--`, `-` or a word that isn't one, which
+/// is the command string under `c` or else the script file. An `o` option's name, and
+/// `--rcfile`'s and `--init-file`'s file, take the next word.
+fn invocation(words: &[String]) -> Invocation {
+    let mut shown = vec![];
+    let mut command = false;
+    let mut clusters = false;
+    let mut i = 0;
+    while let Some(word) = words.get(i) {
+        if word == "--" || word == "-" {
+            shown.push(word.clone());
+            i += 1;
+            break;
+        }
+        let takes = if let Some(long) = word.strip_prefix("--").filter(|_| !clusters) {
+            shown.extend(flag(word));
+            matches!(long, "rcfile" | "init-file")
+        } else {
+            let Some(letters) = word.strip_prefix(['-', '+']) else {
+                break;
+            };
+            if letters.is_empty() || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+                break;
+            }
+            clusters = true;
+            command |= letters.contains('c');
+            // A long cluster may be a value, so it keeps only the letters that change how
+            // later words read, or its first.
+            let kept: String = ['c', 'o', 'O']
+                .into_iter()
+                .filter(|&c| letters.contains(c))
+                .collect();
+            shown.push(match (letters.len() <= 3, kept.is_empty()) {
+                (true, _) => word.clone(),
+                (false, false) => format!("{}{kept}", &word[..1]),
+                (false, true) => word[..2].to_string(),
+            });
+            letters.contains(['o', 'O'])
+        };
+        i += 1;
+        if takes && i < words.len() {
+            shown.push("?".into());
+            i += 1;
+        }
+    }
+    let operand = (i < words.len()).then_some(i);
+    if operand.is_some() {
+        shown.push("?".into());
+        shown.extend(words[i + 1..].iter().filter_map(|w| flag(w)));
+    }
+    Invocation {
+        shown,
+        operand,
+        command,
+    }
 }
 
 /// A list's items as words, any that isn't text as its JSON.
@@ -601,7 +692,11 @@ fn simple(words: &[String]) -> Vec<String> {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     });
-    let shell = shell(&program);
+    if shell(&program) {
+        out.push(program);
+        out.extend(invocation(&rest[1..]).shown);
+        return out;
+    }
     out.push(program);
     let flags = match subcommand {
         Some(subcommand) => {
@@ -610,23 +705,7 @@ fn simple(words: &[String]) -> Vec<String> {
         }
         None => &rest[1..],
     };
-    // A shell's script follows its `-c` and may look like a flag, so it shows as `?`; the
-    // flag stays whole, or as `-c` when long, so a second pass finds it again.
-    let mut script = false;
-    for word in flags {
-        if std::mem::take(&mut script) {
-            out.push("?".into());
-        } else if shell && runs(word) {
-            script = true;
-            out.push(if word.len() <= 4 {
-                word.clone()
-            } else {
-                "-c".into()
-            });
-        } else {
-            out.extend(flag(word));
-        }
-    }
+    out.extend(flags.iter().filter_map(|w| flag(w)));
     out
 }
 
@@ -744,6 +823,21 @@ mod tests {
         assert_eq!(again(json!([1, "+5 more"])), json!([1, "<7 chars>"]));
         let long: Vec<Value> = (0..22).map(Value::from).collect();
         assert_eq!(again(json!(long)).as_array().unwrap()[20], "+2 more");
+        // A transcript's own text shaped like a marker is measured, and a record's key not
+        // shaped like a field shows as its length.
+        let marked =
+            shown(json!({"message": {"content": "<123456 chars>"}, "synthetic_private key": 1}));
+        assert_eq!(marked["message"]["content"], "<14 chars>");
+        assert_eq!(marked["<21 chars, #1>"], 1);
+        // Containers past the depth limit show as their length, so the wire's envelope still
+        // parses.
+        let mut deep = json!("synthetic_private");
+        for _ in 0..120 {
+            deep = json!([deep]);
+        }
+        let record = shown(json!({"toolUseResult": deep}));
+        let sent = json!({"Slice": {"lines": [{"line": 1, "record": record}]}}).to_string();
+        assert!(serde_json::from_str::<Value>(&sent).is_ok());
         // A transcript's list of lists is data, not a script's shapes; a destination's flat
         // shape is never read as a shell's arguments again.
         assert_eq!(
@@ -754,14 +848,53 @@ mod tests {
             shown(json!({"command": ["bash", "-c", "make", "$0", "-v"]}))["command"],
             json!(["bash", "-c", "?", "-v"])
         );
-        // A script after a shell's `-c` is never a flag, in either pass.
+        // A shell's command string or script file is never a flag, in either pass, wherever
+        // its options end; what follows it is passed to it.
+        let shell = |argv: Value| shown(json!({"command": argv}))["command"].clone();
         assert_eq!(
             again(json!({"command": ["bash", "-lc", "--synthetic-private"]})),
             json!({"command": ["bash", "-lc", "?"]})
         );
         assert_eq!(
-            shown(json!({"command": ["/bin/sh", "-eflc", "--synthetic-private", "x"]}))["command"],
+            shell(json!(["/bin/sh", "-eflc", "--synthetic-private", "x"])),
             json!(["sh", "-c", "?"])
+        );
+        assert_eq!(
+            again(json!({"command": ["bash", "-c", "--", "--synthetic-private"]})),
+            json!({"command": ["bash", "-c", "--", "?"]})
+        );
+        assert_eq!(
+            shell(json!(["bash", "-ceux", "make", "label", "-v"])),
+            json!(["bash", "-c", "?", "-v"])
+        );
+        assert_eq!(
+            shell(json!(["bash", "task.sh", "-c", "--verbose"])),
+            json!(["bash", "?", "-c", "--verbose"])
+        );
+        assert_eq!(
+            shell(json!([
+                "bash",
+                "--norc",
+                "-o",
+                "synthetic_private",
+                "-c",
+                "make x"
+            ])),
+            json!([["make"]])
+        );
+        assert_eq!(
+            shell(json!([
+                "zsh",
+                "--rcfile",
+                "synthetic-private",
+                "-x",
+                "run.sh"
+            ])),
+            json!(["zsh", "--rcfile", "?", "-x", "?"])
+        );
+        assert_eq!(
+            shell(json!(["bash", "-o", "synthetic_private", "run.sh", "-q"])),
+            json!(["bash", "-o", "?", "?", "-q"])
         );
     }
 
@@ -814,7 +947,7 @@ mod tests {
         );
         assert_eq!(
             argv["payload"]["arguments"],
-            json!({"command": ["bash"], "cmd": ["KEY=", "upload", "--payload="]})
+            json!({"command": ["bash", "?"], "cmd": ["KEY=", "upload", "--payload="]})
         );
         // A tool's result and a server's data keep nothing but numbers, even under a field
         // the records use, and AskUserQuestion's answers are keyed by question.

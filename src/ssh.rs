@@ -1540,7 +1540,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                     limit: *limit,
                 };
                 let mut audit = Box::new(audit(&scan, &request.catalog, &options)?);
-                audit.unaudited = unaudited;
+                audit.unaudited = crate::audit::skipped(&unaudited, &scan);
                 return Ok((Outcome::Audit { since, audit }, None));
             }
         };

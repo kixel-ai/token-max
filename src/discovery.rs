@@ -2992,6 +2992,7 @@ pub(crate) fn profile(
         };
         crate::skill::found(harness, &canonical, &homes)
     });
+    let skill = skill.flatten();
     let claude_config = claude.then(|| claude_config(&options.home, &canonical, explicit));
     // Claude Code rewrites its state file while it runs, so one that doesn't parse now
     // leaves the install unknown, as a missing one does, rather than failing the scan.
@@ -3402,11 +3403,14 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 active: &codex,
                 gemini: &gemini,
             };
-            let mut found = crate::skill::found(profile.harness, &profile.root, &homes);
             // A bare install writes `~/.agents` for a profile in its default directory too.
             let key = format!("{}{}", profile.harness.as_str(), profile.root);
-            found.default |= profile.t3.is_none() && defaulted.contains(&key);
-            profile.skill = Some(found);
+            let default = profile.t3.is_none() && defaulted.contains(&key);
+            profile.skill =
+                crate::skill::found(profile.harness, &profile.root, &homes).map(|mut found| {
+                    found.default |= default;
+                    found
+                });
         }
     }
     let mut walk = Walk::default();

@@ -1425,10 +1425,11 @@ The object holds:
   sample how it started, and of its first failed tool results (`errorLines`).
 - `assumptions`: what the prices assume, which
   [the semantics](semantics.md#transcript-audit) explain, and for each host
-  with OpenCode or Antigravity profiles in their default directories, that
-  their sessions are not audited, since the audit reads only Claude Code and
-  Codex transcripts. Directory flags select this host's profiles, so with them
-  this host names none.
+  with OpenCode or Antigravity profiles in their default directories, or
+  enabled OpenCode or Antigravity instances in a selected T3 state, that their
+  sessions are not audited, since the audit reads only Claude Code and Codex
+  transcripts. Directory flags select this host's profiles, so with them this
+  host names only the T3 instances they select.
 
 Every list is ranked and keeps `--limit` entries, 10 by default, so the object
 fits an agent's context. A cost is a lower bound where `unpriced` counts
@@ -1464,11 +1465,14 @@ models, effort, tool names, statuses, exit codes and numbers. From a tool
 call's input it keeps file paths, and each command's program, a known tool's
 subcommand such as `git commit`, and flags without their values, read only up
 to the command's first quote, escape, substitution, grouping, heredoc or
-comment, since `sh` and PowerShell delimit what follows differently. Every
-other string becomes its length, every key that could be data, such as a
-tool result's or an MCP server's, its length and position, and a line that is
-not JSON, such as one torn mid-write, `{"unparsed": N}`, so later lines still
-read.
+comment, since `sh` and PowerShell delimit what follows differently. A shell's
+command string or script file shows as `?`, its options read as the shell
+reads them. Every other string becomes its length, every key that could be
+data, such as a tool result's or an MCP server's or one not shaped like a
+field name, its length and position, and a line that is not JSON, such as one
+torn mid-write, `{"unparsed": N}`, so later lines still read. Containers nested
+past 100 levels show as their length, and a line over 256 MiB as
+`{"oversized": N}`, its bytes; lines not asked for are never held.
 
 `FILE` must be a Claude Code or Codex transcript that discovery finds in a
 selected profile's history, as the audit read it: it is resolved, following
@@ -1545,9 +1549,11 @@ argument, read or write failure.
 Kixel's pick, since what the audit saves is not measured. It looks for
 `skills/token-audit/SKILL.md`, through any link, in each Claude Code
 home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
-`~/.claude`, and for Antigravity in the `config` of each `GEMINI_HOME` that
-selected it and its root, else `~/.agents`, since Antigravity loads its own copy
-first. An earlier stub, which pre-approves the `npx` fallback a checkout can
+`~/.claude`, and for Antigravity where its inventory resolves the user skill
+for each `GEMINI_HOME` that selected it, or T3 gave it: that home's `config`
+and plugins and the root, else `~/.agents`, since Antigravity loads its own
+copy first. Every home must load a current copy. An Antigravity config that
+doesn't parse leaves its install unknown, with no line on the card. An earlier stub, which pre-approves the `npx` fallback a checkout can
 redirect or needs `jq`, counts as missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card

@@ -681,6 +681,7 @@ pub(crate) fn discover(
                     missing: 0,
                     instances: HashSet::default(),
                     text_generation: None,
+                    unaudited: vec![],
                 });
                 continue;
             }
@@ -757,6 +758,7 @@ pub(crate) fn discover(
             missing: 0,
             instances: instances.keys().cloned().collect(),
             text_generation: Some(text_generation(&settings, &instances, &file)),
+            unaudited: vec![],
         };
         // Recorded before any home is probed: policy may have moved a missing home elsewhere.
         if managed_policy_unresolved() {
@@ -767,8 +769,18 @@ pub(crate) fn discover(
             let harness = match instance.driver.as_str() {
                 "claudeAgent" => Harness::Claude,
                 "codex" => Harness::Codex,
-                // The transcript audit reads no OpenCode history.
-                "opencode" if !options.unreplayed => continue,
+                // The transcript audit reads no OpenCode or Antigravity history, and names
+                // what it skipped.
+                "opencode" | "antigravity" if !options.unreplayed => {
+                    let harness = match instance.driver.as_str() {
+                        "opencode" => Harness::OpenCode,
+                        _ => Harness::Antigravity,
+                    };
+                    if enabled && !state.unaudited.contains(&harness) {
+                        state.unaudited.push(harness);
+                    }
+                    continue;
+                }
                 "opencode" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
@@ -788,7 +800,6 @@ pub(crate) fn discover(
                     }
                     continue;
                 }
-                "antigravity" if !options.unreplayed => continue,
                 "antigravity" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));

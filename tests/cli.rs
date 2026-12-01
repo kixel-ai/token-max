@@ -2958,6 +2958,22 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
             "OpenCode and Antigravity sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
         ]
     );
+    // So is a selected T3 state's enabled OpenCode instance, but not a disabled one's.
+    let state = w.home.join("t3-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let instances = |enabled: bool| {
+        json!({"providerInstances": {"oc": {"driver": "opencode", "enabled": enabled}}}).to_string()
+    };
+    let t3 = native_path(&state);
+    std::fs::write(state.join("settings.json"), instances(true)).unwrap();
+    assert_eq!(
+        skipped(&parse(invoke(&elsewhere, &["--all", "--t3-dir", &t3]))),
+        [
+            "OpenCode sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
+        ]
+    );
+    std::fs::write(state.join("settings.json"), instances(false)).unwrap();
+    assert!(skipped(&parse(invoke(&elsewhere, &["--all", "--t3-dir", &t3]))).is_empty());
 
     // Outside any checkout, it says how to choose.
     let outside = std::env::temp_dir();

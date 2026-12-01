@@ -2779,11 +2779,12 @@ fn a_destination_takes_answers_only_for_the_profiles_it_listed() {
     let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox"]);
     assert_eq!(status, 2, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(
-        stderr.starts_with(
-            "token-max: devbox: the coordinator answered how a profile pays that this host did not list"
-        ),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        concat!(
+            "token-max: devbox: token-max doctor failed there ",
+            "(remote error \"the coordinator answered how a profile pays that this host did not list\")\n"
+        )
     );
 }
 

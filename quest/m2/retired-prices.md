@@ -20,13 +20,16 @@ four. That PR's review suggested the general form, keeping every row an
 earlier snapshot priced, but the maintainer's decision there covered only the
 four.
 
-Generalize it. Compare the new fetch with the previous *fetched* snapshot,
-not with `src/prices/models.json`: that file already contains the
-`retired.json` rows, because the justfile merges them in. Each row that
-disappears goes into `retired.json` with its last published rates, forced to
-`deprecated`, and stamped with the previous snapshot's `src/prices/fetched`
-date (rows have no date of their own). A row already in `retired.json` keeps
-its original stamp.
+Generalize it. The repository keeps no raw copy of the previous fetch, and
+`src/prices/models.json` already contains the merged `retired.json` rows. But
+each row in `models.json` is that ID's last known rates: a fresh row if
+models.dev listed it last time, otherwise the retired copy. So for each ID in
+`models.json` that the new fetch lacks, carry its `models.json` row into
+`retired.json`, forced to `deprecated`:
+
+- If `retired.json` already holds identical rates, keep its stamp.
+- Otherwise write the row, stamped with the previous `src/prices/fetched` date
+  (rows have no date of their own).
 
 Fresh models.dev data wins whenever an ID comes back. When an ID that has
 returned is dropped again, its new carried row overwrites the stale

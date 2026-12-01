@@ -2047,6 +2047,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         ask: None,
     })?;
     let mut audits = vec![];
+    let mut assumptions: Vec<String> = crate::audit::ASSUMPTIONS.map(String::from).into();
     for (host, reply) in replies {
         let Reply::Audit(mut found) = reply else {
             unreachable!("an audit job gets audits");
@@ -2054,6 +2055,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         if let Some(host) = &host {
             found.on(host);
         }
+        assumptions.extend(crate::audit::unaudited(host.as_deref(), &found.unaudited));
         audits.push(*found);
     }
     #[derive(Serialize)]
@@ -2067,7 +2069,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         cache_misses: crate::audit::CacheMisses,
         tool_outputs: crate::audit::ToolOutputs,
         sessions: crate::audit::Ranked,
-        assumptions: &'a [&'a str],
+        assumptions: Vec<String>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -2098,7 +2100,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         cache_misses: audit.cache_misses,
         tool_outputs: audit.tool_outputs,
         sessions: audit.sessions.ranked(),
-        assumptions: &crate::audit::ASSUMPTIONS,
+        assumptions,
     };
     let mut text = vec![];
     write_json(&mut text, &printed)
@@ -2457,6 +2459,11 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     // A lone local scan runs on this thread, so the analysis reuses the memory the scan
     // frees rather than leaving it to another thread's allocator arena.
     let mut inline = None;
+    // The harnesses this host's audit skips, which the audit names.
+    let unaudited = match scope {
+        Scope::Audit => crate::discovery::unaudited(&discovery),
+        _ => vec![],
+    };
     {
         let options = ScanOptions {
             discovery,
@@ -2602,7 +2609,9 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 since: *since,
                                 limit: *limit,
                             };
-                            Reply::Audit(Box::new(crate::audit::audit(&scan, catalog, &options)?))
+                            let mut audit = crate::audit::audit(&scan, catalog, &options)?;
+                            audit.unaudited = unaudited.clone();
+                            Reply::Audit(Box::new(audit))
                         }
                     },
                     Scanned::Remote(reply) => reply,

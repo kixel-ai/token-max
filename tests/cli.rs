@@ -2927,6 +2927,37 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
     assert_eq!(all["totals"]["sessions"], 2);
     assert_eq!(all["scope"]["all"], true);
     assert_eq!(all["sessions"]["costliest"].as_array().unwrap().len(), 1);
+    // OpenCode's and Antigravity's sessions are not audited, which it says when they have
+    // profiles here, unless directory flags select the profiles, as `invoke`'s do.
+    let skipped = |found: &Value| -> Vec<String> {
+        found["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .filter(|a| a.contains("not audited"))
+            .collect()
+    };
+    std::fs::create_dir_all(w.home.join(".local/share/opencode")).unwrap();
+    std::fs::create_dir_all(w.home.join(".gemini/antigravity-cli")).unwrap();
+    assert!(skipped(&parse(invoke(&elsewhere, &["--all"]))).is_empty());
+    let prices = native_path(fixture("prices.json"));
+    let discovered = [
+        "audit",
+        "--since",
+        "2026-11-01",
+        "--all",
+        "--prices-file",
+        &prices,
+    ];
+    assert_eq!(
+        skipped(&parse(
+            run(command(&w, &discovered).current_dir(&elsewhere))
+        )),
+        [
+            "OpenCode and Antigravity sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
+        ]
+    );
 
     // Outside any checkout, it says how to choose.
     let outside = std::env::temp_dir();

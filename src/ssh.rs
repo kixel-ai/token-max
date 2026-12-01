@@ -1481,6 +1481,10 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             }
             discovery.billing = paid.profiles;
         }
+        let unaudited = match scope {
+            Scope::Audit => crate::discovery::unaudited(&discovery),
+            _ => vec![],
+        };
         let reach = scope.reach();
         let scan = scan(&ScanOptions {
             discovery,
@@ -1528,7 +1532,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                     since: *cutoff,
                     limit: *limit,
                 };
-                let audit = Box::new(audit(&scan, &request.catalog, &options)?);
+                let mut audit = Box::new(audit(&scan, &request.catalog, &options)?);
+                audit.unaudited = unaudited;
                 return Ok((Outcome::Audit { since, audit }, None));
             }
         };

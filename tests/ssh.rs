@@ -162,14 +162,17 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
 
     /// The coordinator running `name`, as [`Hosts::command`] runs `doctor`.
     fn invoke(&self, name: &str, args: &[&str]) -> Command {
+        let prices = fixture("prices.json");
+        let mut command = self.bare(&[name, "--prices-file", prices.to_str().unwrap()]);
+        command.args(args);
+        command
+    }
+
+    /// The coordinator running `args` alone, in [`Hosts::invoke`]'s environment.
+    fn bare(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         let path = std::env::var("PATH").unwrap();
         support::isolated(&mut command)
-            .args([
-                name,
-                "--prices-file",
-                fixture("prices.json").to_str().unwrap(),
-            ])
             .args(args)
             .env("HOME", self.root.join("homes/local"))
             .env(
@@ -2648,8 +2651,22 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
             })
             .collect()
     };
+    // OpenCode's sessions there are not audited, which it says naming the host.
+    std::fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
     // Every host's sessions, in one ranking, each pointer naming its host.
     let all = audit(&["--all"]);
+    let skipped: Vec<&Value> = all["assumptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a.as_str().unwrap().contains("not audited"))
+        .collect();
+    assert_eq!(
+        skipped,
+        [&json!(
+            "OpenCode sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
+        )]
+    );
     assert_eq!(all["hosts"], json!([null, "devbox"]));
     assert_eq!(all["totals"]["sessions"], 3);
     let mut found = hosted(&all);
@@ -2797,4 +2814,76 @@ fn an_earlier_end_of_input_skips_the_install_question_too() {
     assert!(!output.contains("Install crabx"), "{output}");
     assert!(stderr.contains("neither crabx nor npx"), "{stderr}");
     assert!(!hosts.root.join("curl.args").exists());
+}
+
+#[test]
+fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let file = home.join(".claude/projects/my project/main.jsonl");
+    let slice = |file: &Path, extra: &[&str]| {
+        let args = [
+            &["audit", "slice", file.to_str().unwrap(), "--lines", "2-3,1"][..],
+            extra,
+        ]
+        .concat();
+        let (status, stdout, stderr) = run(&mut hosts.bare(&args));
+        assert!(!stdout.contains("SYNTHETIC_PRIVATE"), "{stdout}");
+        (status, stdout, stderr)
+    };
+    // The destination's file, at a path with a space, as this host reads the same file here.
+    let (status, there, stderr) = slice(&file, &["--ssh", "devbox"]);
+    assert_eq!((status, &*stderr), (0, ""));
+    let numbers: Vec<u64> = lines(&there)
+        .iter()
+        .map(|l| l["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, [1, 2, 3]);
+    let local = hosts
+        .root
+        .join("homes/local/.claude/projects/my project/main.jsonl");
+    let (status, here, stderr) = slice(&local, &[]);
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(there, here);
+    // The destination confines it to its own transcripts.
+    let (status, stdout, stderr) = slice(&home.join(".claude/settings.json"), &["--ssh", "devbox"]);
+    assert_eq!((status, &*stdout), (2, ""));
+    assert!(
+        stderr.contains("devbox: ") && stderr.contains("is not a Claude Code or Codex transcript"),
+        "{stderr}"
+    );
+    // A destination's lines are redacted here whatever it sent, and must be lines requested.
+    let header = hosts.header();
+    let reply = hosts.root.join("reply");
+    hosts.host("hostile");
+    hosts.fake(
+        "hostile",
+        &format!(
+            "echo '{header}'; read -r request; cat '{}'",
+            reply.display()
+        ),
+    );
+    let send = |lines: Value| {
+        let outcome = json!({"slice": {"lines": lines}});
+        std::fs::write(&reply, format!("{outcome}\n")).unwrap();
+        slice(&file, &["--ssh", "hostile"])
+    };
+    let raw = json!({"type": "user", "message": {"content": "SYNTHETIC_PRIVATE"}}).to_string();
+    let (status, stdout, stderr) = send(json!([{"line": 2, "text": raw}]));
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(
+        lines(&stdout),
+        [json!({"line": 2, "record": {"type": "user", "message": {"content": "<17 chars>"}}})]
+    );
+    for sent in [
+        json!([{"line": 4, "text": raw}]),
+        json!([{"line": 2, "text": raw}, {"line": 2, "text": raw}]),
+    ] {
+        let (status, stdout, stderr) = send(sent);
+        assert_eq!((status, &*stdout), (2, ""));
+        assert_eq!(
+            stderr,
+            "{\"error\":\"hostile: token-max there sent lines outside the requested ranges\"}\n"
+        );
+    }
 }

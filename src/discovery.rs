@@ -3160,6 +3160,48 @@ fn allowlists(config: &Map<String, Value>) -> Vec<Control> {
         .collect()
 }
 
+/// The default roots of OpenCode and Antigravity, whose history is not replayed; a missing
+/// one is skipped.
+fn unreplayed_roots(home: &str, env: &Env) -> Vec<(Harness, String)> {
+    let empty = Env::default();
+    let mut roots = vec![
+        (Harness::OpenCode, crate::opencode::data_dir(home, &empty)),
+        (
+            Harness::Antigravity,
+            crate::antigravity::cli_root(home, &empty),
+        ),
+    ];
+    // Gemini's other tools read `GEMINI_HOME` too, so the CLI directory it implies is a
+    // default one.
+    if env.get("GEMINI_HOME").is_some_and(|d| !d.is_empty()) {
+        roots.push((
+            Harness::Antigravity,
+            crate::antigravity::cli_root(home, env),
+        ));
+    }
+    // `XDG_DATA_HOME` is set for every XDG program, not to select OpenCode, so the data
+    // directory it implies is a default one too.
+    if env.get("XDG_DATA_HOME").is_some_and(|d| !d.is_empty()) {
+        roots.push((Harness::OpenCode, crate::opencode::data_dir(home, env)));
+    }
+    roots
+}
+
+/// The harnesses whose sessions the transcript audit reads none of, OpenCode and Antigravity,
+/// that discovery would find a profile of here; none when directory flags select the profiles.
+pub fn unaudited(options: &DiscoveryOptions) -> Vec<Harness> {
+    let mut found = vec![];
+    if options.explicit() {
+        return found;
+    }
+    for (harness, root) in unreplayed_roots(&options.home, &options.env) {
+        if !found.contains(&harness) && std::path::Path::new(&root).is_dir() {
+            found.push(harness);
+        }
+    }
+    found
+}
+
 /// Discover configuration aliases and freeze every selected file's length before parsing.
 pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let home = options.home.as_str();
@@ -3180,27 +3222,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let empty = Env::default();
     if options.unreplayed {
-        add(
-            &mut candidates,
-            Harness::OpenCode,
-            &crate::opencode::data_dir(home, &empty),
-            RootOrigin::Default,
-        );
-        add(
-            &mut candidates,
-            Harness::Antigravity,
-            &crate::antigravity::cli_root(home, &empty),
-            RootOrigin::Default,
-        );
-        // Gemini's other tools read `GEMINI_HOME` too, so the CLI directory it implies is a
-        // default one: missing, it is skipped.
-        if env.get("GEMINI_HOME").is_some_and(|d| !d.is_empty()) {
-            add(
-                &mut candidates,
-                Harness::Antigravity,
-                &crate::antigravity::cli_root(home, env),
-                RootOrigin::Default,
-            );
+        for (harness, root) in unreplayed_roots(home, env) {
+            add(&mut candidates, harness, &root, RootOrigin::Default);
         }
     }
     for (harness, variable) in [
@@ -3210,17 +3233,6 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         if let Some(dir) = env.get(variable).filter(|d| !d.is_empty()) {
             add(&mut candidates, harness, dir, RootOrigin::Environment);
         }
-    }
-    // `XDG_DATA_HOME` is set for every XDG program, not to select OpenCode, so the data
-    // directory it implies is a default one: missing, it is skipped.
-    if options.unreplayed && env.get("XDG_DATA_HOME").is_some_and(|d| !d.is_empty()) {
-        let dir = crate::opencode::data_dir(home, env);
-        add(
-            &mut candidates,
-            Harness::OpenCode,
-            &dir,
-            RootOrigin::Default,
-        );
     }
     let unreadable = || error("cannot discover home directory", home, 0);
     let mut entries = Vec::new();

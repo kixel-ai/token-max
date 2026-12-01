@@ -50,6 +50,27 @@ pub const ASSUMPTIONS: [&str; 7] = [
     "A Codex session's tool errors are the commands, MCP calls and file edits Codex recorded as failed; it is null when Codex recorded none finishing.",
 ];
 
+/// The assumption naming what `host`'s audit skipped, None for this host; none when it
+/// skipped nothing. Only OpenCode and Antigravity count, whatever a destination sent.
+pub fn unaudited(host: Option<&str>, skipped: &[Harness]) -> Option<String> {
+    let names: Vec<String> = [
+        (Harness::OpenCode, "OpenCode"),
+        (Harness::Antigravity, "Antigravity"),
+    ]
+    .into_iter()
+    .filter(|(h, _)| skipped.contains(h))
+    .map(|(_, name)| name.to_string())
+    .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let host = host.map_or_else(|| "this host".to_string(), crate::safe::terminal_text);
+    Some(format!(
+        "{} sessions on {host} are not audited: the audit reads only Claude Code and Codex transcripts.",
+        crate::report::list(&names)
+    ))
+}
+
 /// Which sessions an audit covers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,6 +355,9 @@ pub struct Audit {
     pub cache_misses: CacheMisses,
     pub tool_outputs: ToolOutputs,
     pub sessions: Shapes,
+    /// The harnesses a host has profiles of whose sessions no audit reads, OpenCode and
+    /// Antigravity, as [`crate::discovery::unaudited`] finds them; a merge keeps none.
+    pub unaudited: Vec<Harness>,
 }
 
 /// Keep the `limit` entries with the largest `key`, comparing its first figure, then its
@@ -1365,6 +1389,28 @@ fn shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_skipped_harnesses_are_named_by_host_and_only_ones_the_audit_skips() {
+        assert_eq!(unaudited(None, &[]), None);
+        assert_eq!(
+            unaudited(Some("devbox"), &[Harness::Claude, Harness::Codex]),
+            None
+        );
+        assert_eq!(
+            unaudited(
+                Some("devbox"),
+                &[Harness::Antigravity, Harness::OpenCode, Harness::OpenCode]
+            )
+            .unwrap(),
+            "OpenCode and Antigravity sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
+        );
+        assert!(
+            unaudited(None, &[Harness::OpenCode])
+                .unwrap()
+                .starts_with("OpenCode sessions on this host ")
+        );
+    }
     use crate::reader::scan;
     use crate::test_support::{Workspace, prices};
     use serde_json::{Value, json};

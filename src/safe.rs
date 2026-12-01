@@ -146,6 +146,7 @@ pub enum FailureKind {
     PastEnd,
     Review,
     Write,
+    SettingsChanged,
     Advice,
     #[default]
     #[serde(other)]
@@ -178,6 +179,9 @@ impl FailureKind {
             Self::PastEnd => "a requested line is past the end of the transcript",
             Self::Review => "could not review the proposed changes",
             Self::Write => "could not write all confirmed changes",
+            Self::SettingsChanged => {
+                "settings changed while token-max was running; nothing was written on the destination, so run it again"
+            }
             Self::Advice => "could not prepare advice",
             Self::Unknown => return None,
         })

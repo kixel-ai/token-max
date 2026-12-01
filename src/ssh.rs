@@ -1872,7 +1872,9 @@ fn walk_here(
             Ok(None) => return 0,
             Ok(Some(outcome)) => outcome,
             Err(mut error) => {
-                error.error.kind = kind;
+                if error.error.kind == FailureKind::Unknown {
+                    error.error.kind = kind;
+                }
                 Outcome::Error(error.into())
             }
         };

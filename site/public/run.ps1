@@ -4,9 +4,10 @@
 # Run through iex, `exit` would close the user's window, so it throws instead.
 
 throw @'
-token-max: run.ps1 is retired. Run token-max through crabx, which checks the release's attestation:
+token-max: run.ps1 is retired. Run token-max through crabx, which checks the release's attestation,
+from your home directory, since npx in a checkout can run that checkout's own packages:
 
-  npx @kixel/crabx token-max doctor
+  cd ~; npx.cmd @kixel/crabx token-max doctor
 
 Or install it:
 

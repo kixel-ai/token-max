@@ -13,7 +13,9 @@ which ones to change. Run this:
 npx @kixel/crabx token-max doctor
 ```
 
-It changes nothing without a yes. Without Node, [install it](#install).
+Run it from your home directory, since npx in a checkout can run that
+checkout's own packages. It changes nothing without a yes. Without Node,
+[install it](#install).
 
 ## What it found
 
@@ -83,8 +85,9 @@ Each GitHub release has prebuilt binaries, built and attested by
 arm64, glibc and statically linked musl), macOS (Apple silicon and Intel) and
 Windows (x86_64 and arm64). `install.sh` and `install.ps1` run crabx's
 installers, which install `crabx` and then `token-max`, checking the release's
-attestation, in `~/.local/bin` by default. `install.ps1` adds that directory
-to your `Path`; on macOS and Linux, add it to your `PATH` yourself if it's
+attestation, in `~/.local/bin` by default. On Windows that directory joins
+your `Path` (in the running window too with `install.ps1`, in new terminals
+otherwise); on macOS and Linux, add it to your `PATH` yourself if it's
 missing. With Node, `npx @kixel/crabx install token-max` does the same, and
 `npx @kixel/crabx token-max doctor` runs it without installing either; with
 crabx installed, that's `crabx install token-max` and

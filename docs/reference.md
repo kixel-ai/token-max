@@ -25,17 +25,23 @@ directory. Reports go to stdout; diagnostics go to stderr; exit codes are as
 described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.
 
-`npx @kixel/crabx token-max doctor` runs `token-max doctor` from the latest
+`npx @kixel/crabx token-max doctor` runs `token-max doctor` from the newest
 release without installing it, and `crabx token-max doctor` does the same
-where [crabx](https://crabx.kixel.me) is installed: crabx downloads the
+where [crabx](https://crabx.kixel.me) 0.2.0 or later is installed: crabx downloads the
 release archive for this platform, checks its attestation, caches it, and
-runs it with the terminal, so the changes are still offered. Options follow
+runs it with the terminal, so the changes are still offered. Unpinned, crabx
+skips releases less than a day old (its `--minimum-release-age`, default
+`24h`); `token-max@0.1.1` pins one. Run npx from the home directory or another
+directory you trust, since in a checkout it can run that checkout's own
+packages and registry; in PowerShell where scripts are disabled, type
+`npx.cmd`. Options follow
 `doctor`, as in `npx @kixel/crabx token-max doctor --since 2026-11-01`.
 `npx @kixel/crabx install token-max` (or `crabx install token-max`) installs
 `crabx` and a `token-max` launcher in `~/.local/bin` (or `CRABX_INSTALL_DIR`),
 and `install.sh` and `install.ps1` from max.kixel.me run crabx's installers to
 do the same without Node. On Windows crabx adds that directory to the user's
-`Path`; on macOS and Linux it only says when `PATH` lacks it, so add it there
+`Path`, which terminals opened afterwards pick up (`install.ps1` also adds it to
+the running one); on macOS and Linux it only says when `PATH` lacks it, so add it there
 before running `token-max` by name. crabx won't replace a `token-max` there
 that it didn't install, such as 0.0.1's installer put there; delete that one
 first. crabx installs only on glibc Linux, so on musl, such as Alpine, use
@@ -47,7 +53,8 @@ print these commands and fail.
 
 token-max never checks for a newer release, so upgrade it the way it was
 installed: an unpinned `crabx token-max`, and the launcher
-`crabx install token-max` puts on `PATH`, pick up each release on its own,
+`crabx install token-max` puts in `~/.local/bin`, pick up each release a day
+after it is published,
 and Cargo and Nix upgrade it with their own commands. Supported harnesses change fast enough that an
 older build's advice, and the [prices](#prices) it bundles, can be out of date;
 the report dates its prices.

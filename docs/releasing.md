@@ -204,11 +204,12 @@ branch with `dry-run` and the branch's `Cargo.toml` version (0.0.0 is
 allowed). It runs `check` on the branch's commit; the jobs that publish only
 run on `main` without `dry-run`.
 
-After publication, run both installers through max.kixel.me, and both run
-scripts, from a clean home without a Rust
-toolchain, `npx @kixel/crabx token-max --version`, and `cargo binstall
-token-max` and `cargo install --locked token-max` from a clean `CARGO_HOME`;
-verify help, version and a synthetic priced analysis for each. A failed publish is a release failure, never permission to
+After publication, run both installers through max.kixel.me from a clean home
+without a Rust toolchain, `npx @kixel/crabx token-max@<version> --version`
+(pinned, since unpinned crabx waits a day for a new release), and `cargo
+binstall token-max` and `cargo install --locked token-max` from a clean
+`CARGO_HOME`; verify help, version and a synthetic priced analysis for each.
+Check that `/run.sh` and `/run.ps1` still serve the retirement stubs. A failed publish is a release failure, never permission to
 publish an incomplete placeholder.
 
 Sources checked 2026-11-08: [crates.io trusted publishing RFC 3691](https://rust-lang.github.io/rfcs/3691-trusted-publishing-cratesio.html),

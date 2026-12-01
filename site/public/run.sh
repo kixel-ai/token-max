@@ -5,9 +5,10 @@
 # Everything is in a function, so a truncated download runs nothing.
 main() {
 	cat >&2 <<'MSG'
-token-max: run.sh is retired. Run token-max through crabx, which checks the release's attestation:
+token-max: run.sh is retired. Run token-max through crabx, which checks the release's attestation,
+from your home directory, since npx in a checkout can run that checkout's own packages:
 
-  npx @kixel/crabx token-max doctor
+  cd ~ && npx @kixel/crabx token-max doctor
 
 Or install it:
 

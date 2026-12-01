@@ -63,9 +63,10 @@
       <button class="copy" type="button" hidden>Copy</button>
     </div>
     <!-- Where crabx puts token-max: ~/.local/bin, or CRABX_INSTALL_DIR; on Windows it also adds that to the user's Path. -->
-    <p class="also node crabx">Or install it in <code>~/.local/bin</code> (Windows adds that to your <code>Path</code>; on macOS and Linux, add it to your <code>PATH</code> yourself if it's missing), then audit your other machines over SSH too:</p>
+    <p class="also node">Run npx from your home directory, since in a checkout it can run that checkout's own packages; in PowerShell with scripts disabled, type <code>npx.cmd</code>. Or install it in <code>~/.local/bin</code> (on Windows that joins your <code>Path</code> in new terminals; on macOS and Linux, add it to your <code>PATH</code> yourself if it's missing), then audit your other machines over SSH too:</p>
+    <p class="also crabx">With crabx 0.2.0 or later, install it in <code>~/.local/bin</code> (on Windows that joins your <code>Path</code> in new terminals; on macOS and Linux, add it to your <code>PATH</code> yourself if it's missing), then audit your other machines over SSH too:</p>
     <p class="also unix">That installs crabx and token-max in <code>~/.local/bin</code>; add it to your <code>PATH</code> if it's missing, then run it, and audit your other machines over SSH too:</p>
-    <p class="also windows">That installs crabx and token-max in <code>~\.local\bin</code> and adds it to your <code>Path</code>. Then run it, and audit your other machines over SSH too:</p>
+    <p class="also windows">That installs crabx and token-max in <code>~\.local\bin</code> and adds it to your <code>Path</code>, in this window too. Then run it, and audit your other machines over SSH too:</p>
     <div class="run more">
       <pre class="cmd node"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">npx</span> @kixel/crabx install token-max</span>
 <span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">token-max</span> doctor <span class="tk-flag">--ssh</span> devbox</span></code></pre>

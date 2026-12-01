@@ -283,11 +283,12 @@ fn locate(cwd: &str, local: bool) -> Result<Option<Checkout>, ScanError> {
 
 /// Decode local file URLs as Git's file transport interprets them.
 fn git_file_path(address: &str) -> Option<String> {
-    let rest = address.strip_prefix("file://")?;
-    if cfg!(unix) && !rest.starts_with('/') {
-        // The Unix file transport takes the path after the authority.
-        let (_, path) = rest.split_once('/')?;
-        return crate::safe::file_path(&format!("file:///{path}"));
+    if cfg!(unix) {
+        // Git finds the Unix path after decoding, so the first slash may be escaped.
+        let mut path = crate::safe::percent_decode(address.strip_prefix("file://")?)?;
+        let start = path.find('/')?;
+        path.drain(..start);
+        return Some(path);
     }
     crate::safe::file_path(address)
 }
@@ -809,14 +810,19 @@ url = {}
                 .unwrap()
         );
 
-        let encoded = w
-            .home
-            .join("actual/project mirror.git")
-            .display()
-            .to_string()
-            .replace(' ', "%20");
-        for authority in ["", "localhost"] {
-            let file_url = format!("file://{authority}{encoded}");
+        let mirror = w.home.join("actual/project mirror.git");
+        let path = mirror.to_str().unwrap();
+        let encoded = path.replace(' ', "%20");
+        for file_url in [
+            format!("file://{encoded}"),
+            format!("file://localhost{encoded}"),
+            format!("file://{}", encoded.replacen('/', "%2F", 1)),
+        ] {
+            assert_eq!(
+                git_file_path(&file_url).as_deref(),
+                Some(path),
+                "{file_url}"
+            );
             assert!(
                 scope
                     .covers(None, Address::parse(&file_url).as_ref())

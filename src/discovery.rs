@@ -25,7 +25,6 @@ use crate::safe::{ScanError, identity, label};
 pub(crate) const VARIABLES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
-    "GEMINI_HOME",
     "OPENCODE_DB",
     "T3CODE_HOME",
     "XDG_CONFIG_HOME",
@@ -118,7 +117,6 @@ impl DiscoveryOptions {
                     | "XDG_DATA_HOME"
                     | "XDG_CONFIG_HOME"
                     | "OPENCODE_DB"
-                    | "GEMINI_HOME"
             ) || CLAUDE_PROVIDERS.iter().any(|p| p.variable == k)
         });
     }
@@ -3168,19 +3166,8 @@ fn unreplayed_roots(home: &str, env: &Env) -> Vec<(Harness, String)> {
     let empty = Env::default();
     let mut roots = vec![
         (Harness::OpenCode, crate::opencode::data_dir(home, &empty)),
-        (
-            Harness::Antigravity,
-            crate::antigravity::cli_root(home, &empty),
-        ),
+        (Harness::Antigravity, crate::antigravity::cli_root(home)),
     ];
-    // Gemini's other tools read `GEMINI_HOME` too, so the CLI directory it implies is a
-    // default one.
-    if env.get("GEMINI_HOME").is_some_and(|d| !d.is_empty()) {
-        roots.push((
-            Harness::Antigravity,
-            crate::antigravity::cli_root(home, env),
-        ));
-    }
     // `XDG_DATA_HOME` is set for every XDG program, not to select OpenCode, so the data
     // directory it implies is a default one too.
     if env.get("XDG_DATA_HOME").is_some_and(|d| !d.is_empty()) {
@@ -3295,8 +3282,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         );
     }
     let mut roots: Vec<RootStatus> = candidates.into_values().collect();
-    // The shell's override reaches the agy it starts, which reads the root `GEMINI_HOME` selects.
-    let active_agy = realpath(&crate::antigravity::cli_root(home, env)).unwrap_or_default();
+    // The shell's override reaches the agy it starts, which reads only `~/.gemini`.
+    let active_agy = realpath(&crate::antigravity::cli_root(home)).unwrap_or_default();
     roots.sort_by(|a, b| locale_compare(&a.path, &b.path));
     let mut profiles: IndexMap<String, Profile> = IndexMap::default();
     // The profiles a root in its harness's default directory selected.

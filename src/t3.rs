@@ -1267,7 +1267,7 @@ pub(crate) fn antigravity_home(state: &str, id: &str) -> PathBuf {
 }
 
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
-/// `GEMINI_HOME` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
+/// `--gemini-dir` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
 fn antigravity_instance(
     state: &T3State,
@@ -1294,7 +1294,7 @@ fn antigravity_instance(
     let key = profile_key(&state.path, id);
     let own = threshold.owner != crate::antigravity::OVERRIDE;
     let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
-    // T3's own path to the root names the GEMINI_HOME it gives the instance, which a
+    // T3's own path to the root names the `--gemini-dir` it gives the instance, which a
     // symlinked root's target would not.
     let native = native_root.to_string_lossy().into_owned();
     if native != root {
@@ -2673,11 +2673,7 @@ pub(crate) fn enrich(
             if let Some((_, joined)) = unique {
                 r.t3 = Some(joined.evidence.clone());
                 if joined.evidence.idle_mode.is_some() {
-                    for part in &mut r.parts {
-                        if part.kind == PartKind::Message {
-                            part.kind = PartKind::Compaction;
-                        }
-                    }
+                    r.mark_compaction(true);
                 }
                 if let Some(requested) = &joined.requested {
                     let native = r.requested_speed.get_or_insert_with(|| requested.clone());

@@ -5,7 +5,7 @@ the accounting underneath.
 
 - [Running it](#running-it) · [Applying changes](#applying-changes) · [Profiles](#profiles) · [Other hosts over SSH](#other-hosts-over-ssh)
 - [Prices](#prices) · [Plans and API prices](#plans-and-api-prices) · [Window](#window) · [Exit codes](#exit-codes-and-unreadable-lines)
-- [Reading the report](#reading-the-report) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
+- [Reading the report](#reading-the-report) · [Without questions](#without-questions) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
 - [Session export](#session-export) · [Transcript audit](#transcript-audit) · [Token audit skill](#token-audit-skill)
 
 ## Running it
@@ -59,8 +59,9 @@ the report dates its prices.
 
 On a terminal at least 48 columns by 20 rows, `doctor` shows its changes as an
 inline [checklist](#the-checklist) below the prompt. With `--plain` or
-`--details`, under `TERM=dumb`, or on a smaller terminal, it walks through them
-line by line, as the rest of this section says.
+`--details`, or on a smaller terminal, it walks through them line by line, as
+the rest of this section says. `--no-interactive`, `TERM=dumb` and a set `CI`
+print the report instead, as [Without questions](#without-questions) says.
 
 After the scan, the line-by-line walk opens with one header line naming what it read: the
 requests, the sessions they ran in (each subagent counted with the session
@@ -492,11 +493,13 @@ See [Replay semantics](semantics.md#opencode) for what each piece assumes.
 
 ### Antigravity
 
-An Antigravity profile is the CLI's directory, `antigravity-cli` under
-`$GEMINI_HOME` or `~/.gemini`, or the `antigravity-acp` directory of a T3
-`antigravity` instance (see [T3](t3.md)); `--antigravity-dir` takes such a
-directory. A `GEMINI_HOME` without an `antigravity-cli` directory is skipped,
-since Gemini's other tools read it too. Its history is each conversation's
+An Antigravity profile is the CLI's directory, `~/.gemini/antigravity-cli`, or
+the `antigravity-acp` directory of a T3 `antigravity` instance (see
+[T3](t3.md)); `--antigravity-dir` takes such a directory. `agy` ignores the
+`GEMINI_HOME` variable: 1.5.17 and 1.5.20, checked 2026-11-30, keep the CLI's
+state in `~/.gemini` with it set, 1.5.20's `agy changelog` never names it, and
+only `agy acp`'s `--gemini-dir` flag moves the directory, so token-max reads
+`~/.gemini` whatever `GEMINI_HOME` says. Its history is each conversation's
 transcript, `brain/<id>/.system_generated/logs/transcript.jsonl`, and
 `conversation_summaries.db` beside them names each conversation's workspace,
 which is its `cwd`, and for a subagent the conversation that started it and its
@@ -515,7 +518,9 @@ Its model, such as `gemini-4-neon-high`, is split into the model,
 split as Claude Code's are. For the CLI, the
 [`Main-session effort`](#main-session-effort) line names `model` in the
 profile's `settings.json`, which `/model` and `/effort` save, and for an
-Orchestrator model `orchestrator` beside it; a T3 instance's line is unknown,
+Orchestrator model `orchestrator` beside it, or once `/model` sets its roles,
+`orchestrator.planner` and `orchestrator.executor`, which then name the model
+too; a T3 instance's line is unknown,
 since T3 picks each thread's model. A [subagent model](#subagent-models) line
 names the custom agent file whose `model:` tier chose it.
 
@@ -531,10 +536,11 @@ root holds `skills/`, `rules/`, `agents/` and `plugins/` folders and the
 `skills.json`, `rules.json`, `agents.json` and `plugins.json` manifests beside
 them:
 
-- `GEMINI_HOME`: `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
+- The Gemini directory, `~/.gemini` or a T3 instance's `--gemini-dir`:
+  `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
   is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
   the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
-  the user's cross-tool skills, unless `GEMINI_HOME` or the profile offers a
+  the user's cross-tool skills, unless the Gemini directory or the profile offers a
   skill of that name, wherever its manifest lists it from.
 - Each directory from a conversation's workspace up to its repository's root:
   `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
@@ -555,7 +561,7 @@ holding its customization root, else the repository's root. A workspace's
 manifests and plugins load nothing that resolves, through `../`, an absolute
 path or a symlink, outside its repository's root, or its workspace outside a
 repository, and one that doesn't parse loads nothing, as Antigravity ignores
-it, while a malformed file in `GEMINI_HOME` fails the scan. Rule files are
+it, while a malformed file in the Gemini directory fails the scan. Rule files are
 `GEMINI.md`, `AGENTS.md` and each other Markdown file whose frontmatter
 `trigger` is `always_on`, `model_decision`, `glob` or `manual`; a file reached
 through two paths, such as a symlink, is one rule. Custom agents, Markdown
@@ -570,13 +576,13 @@ A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
 Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
 Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
 `always_on` rule file's uses are the window's conversations it applies to now,
-every one for `GEMINI_HOME`'s and a `GEMINI_HOME` plugin's and those in the
+every one for the Gemini directory's and its plugins' and those in the
 workspace for a workspace's, with no date, since the file's history is not
 kept; a `model_decision` rule file's are `read_file` calls on it; and a `glob`
 or `manual` rule file's are unrecorded, since no transcript records when one
 loads. A plugin is enabled unless `plugins.<dir>.enabled` in
 `config/config.json` turns it off or, with no entry there, its manifest ships
-it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is the
+it `disabled`; `--defaults` reads no `config.json`. The Gemini directory here is the
 parent of each path the directory was selected by, before any symlink to it is
 resolved, and a skill or rule file read through either spelling of its path
 counts. Only names, paths, manifest entries and frontmatter `trigger`, `name` and
@@ -692,6 +698,17 @@ question, or a run without a terminal keeps naming both defaults. Nothing is
 stored: the next run asks again, so a profile that changes how it pays is
 never priced from a stale answer.
 
+`--billing` answers instead, on a terminal or off one, for `doctor` and
+`vibes`, and then no billing question is asked. `--billing plan` or
+`--billing api` answers for every profile; `--billing PROFILE=plan` or
+`PROFILE=api` answers for one, and is repeatable. `PROFILE` names it as the
+question would, such as `~/.claude` or `devbox:~/.claude`, by its full path
+after a destination's name, or on this host by any path that resolves to it.
+A named answer wins over the one for every profile, and a profile neither
+covers is left unknown, as a skip leaves it. A `PROFILE` that names no
+profile the question would be asked about, on any host, fails the run with
+exit `2` before any report.
+
 An answer holds only where every recorded project of the profile resolves the
 same default. A project whose settings send its requests to a cloud provider defaults to 5m under the same unset setting, so under a plan answer the
 profile's main default goes back to unknown: the line names both defaults and
@@ -725,7 +742,8 @@ diagnostic. A `doctor` report that recommends a change still exits `1`.
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
 When `doctor` walks through the changes on a terminal, it exits `0`, or
 `2` for a failure or cancellation. Otherwise its exit codes are `0` for no applicable
-change, `1` for a recommended setting or feature change, and `2`
+change, `1` for a recommended setting or feature change (with
+[`--check`](#without-questions), one among the lines shown), and `2`
 for a failed scan, unreadable or invalid `--prices-file`, invalid argument, or cancellation. A failed run emits no
 success report or partial recommendations. Invalid selected usage fails with only
 a file and line. Complete lines that are not JSON objects, which harnesses leave
@@ -1181,6 +1199,44 @@ printed; skills synced from claude.ai share one line and one sentence. A
 feature with neither says it has no recorded description, and an MCP server
 without one names its tools instead.
 
+## Without questions
+
+`--no-interactive` makes `doctor` and `vibes` print as they do without a
+terminal, even when stdin and stdout are one: no billing question, no walk or
+checklist, no install question for an SSH destination, and no progress. A set
+`CI`, other than `0` or `false`, and `TERM=dumb` do the same, since a CI job's
+or an agent's pseudo-terminal has nobody to answer. Color still follows the
+terminal and `NO_COLOR`. [`--billing`](#how-a-profile-pays) answers how each
+Claude profile pays without a question. Progress that redraws more than its
+own row, the panel, also needs stdin to be a terminal, so a run whose input is
+piped, such as `< /dev/null`, shows at most the one progress line.
+
+Three more `doctor` options narrow or extend the report for a script or an
+agent, and print the report rather than walking through the changes, even on
+a terminal, where they still ask how a profile pays unless `--billing`
+answers:
+
+- `--diff` ends the report with a `DIFF` section for each file, showing it as
+  accepting every change listed would edit it, as the walk's confirm shows it:
+  the changed lines with one line of context, and values that may hold a
+  secret, such as an `env` variable no edit sets or an MCP server's headers,
+  masked as `****`, as are an MCP server's launch arguments. It leaves out
+  removing a never-used MCP server's configuration or adding it to
+  `deniedMcpServers`, further questions the walk asks after a yes. An SSH
+  destination makes its own diffs from its own files, masked there. Nothing is
+  written. It conflicts with `--defaults`, whose settings files are pretended
+  away.
+- `--changes-only` leaves out EVERYTHING ELSE, every line that is no change.
+- `--check NAME`, repeatable, prints only the lines whose name, section, such
+  as never-used skills, or kind, such as Skills, contains `NAME`, ignoring
+  case, and only the edits, steps and diffs of the changes on those lines. One
+  that matches no line fails the run
+  with exit `2`. The headline, total and comparison with the defaults still
+  cover every line, and a dim line under them says what was left out. The exit
+  code follows the lines shown, so `doctor --check "main-agent prompt cache"`
+  exits `1` only when that setting should change. `--details`' evidence cards
+  after the list still cover every check.
+
 ## Details and terminal layout
 
 Use `--details` for each line's What sentence and evidence under it, the sources, then evidence
@@ -1209,10 +1265,11 @@ the verdict in its color, the saving green, and labels dim. `NO_COLOR`
 disables color, and `--plain` also disables decorative Unicode, and either
 puts the verdict word back in place of the dot. Evidence cards keep their
 verdict words and only add color, and each names its claim. Redirected output
-is plain, and progress appears only on interactive stderr.
+is plain, and progress appears only on interactive stderr, never under
+[`--no-interactive`](#without-questions).
 Unicode decorations require a UTF-8 locale. Progress is one line that shows each
 phase in turn and clears itself before the report. With Unicode on a stderr at
-least 65 columns by 14 rows, it is instead a ten-row panel beside an animated
+least 65 columns by 14 rows, and stdin a terminal too, it is instead a ten-row panel beside an animated
 piggy bank: the phase, a bar of the bytes read or the checks done, the
 sessions, requests and spend, and what the changes found so far save, with a
 saving that depends on how usage is paid on a row of its own, written short,
@@ -1701,8 +1758,8 @@ assumed service tier decide only as
 [Tier-sensitive verdicts](#tier-sensitive-verdicts) describes.
 
 An [Antigravity](#antigravity) profile's window is `AGY_CLI_AUTO_COMPACT_OVERRIDE`,
-read from the shell that runs token-max for the CLI root that shell's
-`GEMINI_HOME` selects, and unset for any other root, or, for a T3 instance, from
+read from the shell that runs token-max for `~/.gemini/antigravity-cli`, and
+unset for any other root, or, for a T3 instance, from
 the instance's `environment` entry, else the shell. `agy changelog`
 (1.5.15, checked
 2026-11-29) documents a token count, `K` and `M` suffixes, and a percentage of
@@ -1725,7 +1782,7 @@ on counts; see [Replay semantics](semantics.md#antigravity).
 
 The line weighs cost alone. A smaller window for output quality is a
 [`vibes`](#auto-compact-window-cap) card beside it, which never changes the
-line's verdict. Antigravity gets no such card.
+line's verdict.
 
 ## Turn-end compaction
 
@@ -1993,8 +2050,15 @@ seconds, or that stops answering keepalives for a minute.
 Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
 when that is an absolute path; a relative one is ignored, as the XDG
 specification says), named by their digest and readable by their user only.
-Later runs reuse them. Nothing there is removed, since another audit may be
-running a cached copy.
+Later runs refresh their last-used time. Each new upload attempts to prune
+digest-named copies, partial uploads, and abandoned launch links older than
+30 whole days. Older coordinators do not refresh timestamps, so they may
+need to upload their copies again after pruning. If `find` is unavailable or
+pruning fails, the audit continues with a warning on stderr. The `sessions`
+and `audit` commands write each warning as a JSON line with a `warning` string.
+The cache directory must be writable and support hard links. A temporary
+hard link keeps a copy available through launch, and an audit already
+underway can finish even if its cache entry is pruned.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 
@@ -2166,10 +2230,10 @@ an exit code.
 | --- | --- |
 | [Bash timeout cap](#bash-timeout-cap) | Every Claude settings file: the cap beside the long waits measured under it. |
 | [Transcript retention](#transcript-retention) | A Claude profile whose `cleanupPeriodDays` is under 365, the default of 30 included: the disk its transcripts take, and the change to 365. |
-| [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and 240K for Codex, beside `doctor`'s replay of it. |
+| [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and Antigravity and 240K for Codex, beside `doctor`'s replay of it. |
 | [Main-session default](#main-session-default) | Every resolved Claude Code and Codex main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
 | [Subagent default](#subagent-default) | A profile that sets `CLAUDE_CODE_SUBAGENT_EFFORT` or Codex's `agents.default_subagent_reasoning_effort`: past `high` the provider's guidance and the change to `high`, and an upgrade when the latest Claude Code ignores the variable. |
-| An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. |
+| An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. An [Antigravity rule file](#antigravity-rule-file-size) past the 24,000 bytes Google documents. |
 | Explore subagent | Claude's built-in Explore ran off Haiku: what it cost, the same tokens on the cheapest model, the model guide's tip, and the agent file that follows it as a step by hand. |
 | Fable weekly use | Any Fable request in the window: what they cost, and Anthropic's [plan rule](https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan). |
 | [Advisor model](#advisor-model) | Every Claude settings file: with no `advisorModel`, the advisor one rank above the main-session default, citing Claude Code's [advisor page](https://code.claude.com/docs/en/advisor). |
@@ -2183,8 +2247,8 @@ their costs are measured; only the advice about them is here.
 
 On a terminal, the cards are a [checklist](#the-checklist), each unchecked:
 Space checks a card that names the settings to change, Enter shows the checked
-edits as a diff of each file and `y` writes them. With `--plain`, under
-`TERM=dumb`, or on a terminal too small for the checklist, such a card ends with `Change`, the edit and its file, and asks
+edits as a diff of each file and `y` writes them. With `--plain`, or on a
+terminal too small for the checklist, such a card ends with `Change`, the edit and its file, and asks
 `Accept?` with `y`, `n` or `q` to stop, and the accepted edits are shown as a
 diff and written after a final yes. Every other card is shown with no question.
 Either way the write uses the checks, lock and [backups](#backups) `doctor`
@@ -2268,18 +2332,22 @@ lists no setting that deletes old `sessions/`.
 ### Auto-compact window cap
 
 Every [compaction window](#compaction-window) line gets a card capping the
-window at 400K tokens for Claude Code and 240K for Codex. The cap is for output
-quality, not cost, and it is Kixel's pick. For Claude the card also
+window at 400K tokens for Claude Code and Antigravity and 240K for Codex. The
+cap is for output quality, not cost, and it is Kixel's pick. For Claude the card also
 cites Anthropic's [context windows](https://platform.claude.com/docs/en/build-with-claude/context-windows)
 page, which says accuracy and recall degrade as a context grows. No OpenAI page
-says how Codex's output changes with the window, so its card rests on
-Kixel's pick alone and says so.
+says how Codex's output changes with the window, and Google's
+[long-context guide](https://aistudio.google.com/docs/long-context) (checked
+2026-11-30) speaks only of retrieving several facts at once, so those cards rest
+on Kixel's pick alone and say so. Gemini 4's 1M window matches Claude's
+native-1M models, hence the same cap.
 
 The card advises the cap when the window is above it, including an unset
 window on a native-1M Claude model, which compacts near 967K. A window at or
 under the cap, such as a 200K model's, gets a card that advises nothing, and
-so does one token-max can't resolve, such as an unset Codex limit: setting the
-cap there could raise a smaller default.
+so does one token-max can't resolve, such as an unset Codex limit or an unset
+`AGY_CLI_AUTO_COMPACT_OVERRIDE`, whose default Google's server sends and no
+record shows: setting the cap there could raise a smaller default.
 
 The card names the line's verdict, which weighs cost alone, and stays apart
 from it. Where the window is above the cap, the line's replay prices the cap
@@ -2297,7 +2365,12 @@ owner holds it, as a model's `modelSettings` row, or, under
 other model's trigger. A change the line would leave by hand is left by hand
 here too, and so is one that would move another model's trigger. So is a
 window the line can't rely on its owner to set, such as a Codex limit under
-named profiles or a `body_after_prefix` scope.
+named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
+step by hand, exporting the variable or setting a T3 instance's entry, after
+any agy upgrade the line names. When the cap's replay changes a request that
+ran agy before 1.5.15 or on a version its logs don't show, the card says what
+the cap costs is not measured and its step gives that reason, and the cap's
+row in `--details` shows the reason in place of its prices.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one
@@ -2307,6 +2380,23 @@ a written change on another window line of the same harness, leaves edits the
 scan can't check, so the card advises nothing and asks for a fresh
 `token-max vibes`. A change declined, or never confirmed, leaves the card as
 the scan read it.
+
+### Antigravity rule file size
+
+Google's [rules page](https://antigravity.google/docs/rules) (checked
+2026-11-30) says Antigravity truncates any rule file past 24,000 bytes, counted
+after its `@[label](path)` includes expand, and `agy changelog` says the end was
+cut off silently on every turn. Each [rule file](#antigravity)
+larger than that on disk gets a card naming its size and how far past the
+limit it is; it never quotes the file. token-max doesn't expand includes, so
+the card says the end is cut off unless the includes expand to less than they
+take on disk, and a file under the limit whose includes take it over gets no
+card. What the
+cut-off rules cost or would have changed is not measured, so the card has no
+change to offer.
+
+Skills get no card: Google publishes no size limit for a `SKILL.md`, though
+`agy plugin validate` warns past 24 KB.
 
 ### Main-session default
 

@@ -162,14 +162,17 @@ tier, as through some gateways, is priced at standard, with that assumption on
 its line, only when its request is priced as Anthropic's API (a custom
 `ANTHROPIC_BASE_URL` included) and no iteration of it records another tier;
 otherwise it stays unpriced, never silently assigned a price. A compaction
-boundary with no linked summary takes the tier of the reply before it, from any
-iteration that records one when the reply's usage records none at the top level,
-Priority before standard, or from an earlier snapshot of the same reply when a
-later one records none. The keepalive card, its idle-compaction alternative
-included, the auto-compact window card, and
-`vibes`' window cap, state the assumption when a charge they replay is priced at
-standard this way, and compaction calibration keeps a summary priced so apart
-from one that records no tier and stays unpriced.
+boundary with no linked summary borrows pricing metadata from the preceding
+reply's merged billing iterations, including tier and fast speed recorded only
+on an iteration. A nonstandard executor tier takes precedence over Standard,
+and a tier with no supported rate leaves the proxy unpriced. Unknown iterations
+attributed to a summary stay unpriced, claim the summary's boundary when they
+are the only candidate, and do not count as conversation turns. Doctor's
+auto-compact window and keepalive evidence disclose when the recommended
+comparison assumes Standard rates, including the idle-compaction alternative
+for keepalive. The replay details and `vibes`' window cap also state the
+assumption when they price a charge this way. Compaction calibration keeps a
+summary priced this way apart from one whose tier leaves it unpriced.
 
 The Claude TTL check independently replays main and outside-main requests at 5m
 and 1h. In 5-to-60-minute gaps, a 1h prefix would need rewriting at 5m; a 5m rewrite
@@ -1803,11 +1806,16 @@ default for that model, and with no saved `model` Antigravity runs the default
 model and effort the account's plan gives; neither is in any local file, so
 those lines are unknown. A Gemini label Antigravity offers is named by its
 catalog ID, `gemini-4-neon`, as the recorded pairs are. An Orchestrator model,
-such as `Orchestrator (Neon)`, plans and executes on two models whose efforts
+such as `Orchestrator (Neon)`, plans and executes on two models that
 `orchestrator` in the same file sets; both default to `high` from agy 1.5.15,
 so the line names `orchestrator` and runs at `high` until it is set, when the
-newest run the root's logs show is 1.5.15 or later, and is unknown otherwise or
-once `orchestrator` is set, since Antigravity doesn't document its keys. A
+newest run the root's logs show is 1.5.15 or later, and is unknown otherwise.
+Once set, `/model` saves each role's label under `orchestrator.planner` and
+`orchestrator.executor` (agy 1.5.20, checked 2026-11-30), split as `model`'s
+is, and the line names both roles' models and their efforts, as one level when
+they share it; `model` keeps a label such as `Orchestrator (Neon)` whatever
+planner is picked, so the roles name the models. A role missing, not a string,
+or with no effort leaves the line unknown. A
 `settings.json` saved with a byte order mark is read, as agy reads it; one that
 doesn't parse, or a `model` that isn't a string, leaves only this line
 unknown. Kixel picks no Antigravity default, so these lines get no

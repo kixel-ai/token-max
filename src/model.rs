@@ -124,6 +124,7 @@ impl Interner {
         meta.session = self.text(&meta.session);
         for slot in [
             &mut meta.model,
+            &mut meta.reply_tier,
             &mut meta.provider,
             &mut meta.source,
             &mut meta.trigger,
@@ -430,6 +431,19 @@ pub enum PartKind {
     Compaction,
     Advisor,
     Unknown,
+    UnknownCompaction,
+}
+
+impl PartKind {
+    /// Whether this part belongs to a compaction summary, regardless of billing semantics.
+    pub fn is_compaction(self) -> bool {
+        matches!(self, Self::Compaction | Self::UnknownCompaction)
+    }
+
+    /// Whether this iteration has unsupported billing semantics.
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::UnknownCompaction)
+    }
 }
 
 /// One non-overlapping billed sampling iteration.
@@ -500,6 +514,19 @@ pub struct Request {
     pub meta: std::sync::Arc<RequestMeta>,
 }
 
+impl Request {
+    /// Attribute the executor's iterations to a summary while keeping unknown kinds unpriced.
+    pub fn mark_compaction(&mut self, message_is_summary: bool) {
+        for p in &mut self.parts {
+            p.kind = match p.kind {
+                PartKind::Message if message_is_summary => PartKind::Compaction,
+                PartKind::Unknown => PartKind::UnknownCompaction,
+                kind => kind,
+            };
+        }
+    }
+}
+
 /// What requests recorded alike share: everything but their identity, time, usage and location.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RequestMeta {
@@ -523,6 +550,8 @@ pub struct RequestMeta {
     pub profiles: Profiles,
     pub attempt: Option<Attempt>,
     pub requested_speed: Option<RequestedSpeed>,
+    /// A Claude reply's usage-level tier, even if no executor iteration inherits it.
+    pub reply_tier: Option<Text>,
     pub issues: Vec<Text>,
 }
 
@@ -2047,6 +2076,9 @@ pub struct CompactionCheck {
     /// Why no edit is known to set this line's window where its sessions read it, such as a
     /// Codex limit under a named profile; None when the owner's edit does.
     pub unsettable: Option<String>,
+    /// Whether the replay of `vibes`' cap, or of the current window, changed an Antigravity
+    /// request that ran before the override applied to every model or on an unlogged version.
+    pub cap_stale: bool,
 }
 
 /// A model's usable context window, as Codex last recorded it.

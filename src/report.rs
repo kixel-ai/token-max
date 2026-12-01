@@ -21,7 +21,7 @@ use crate::model::{
     RequestEvidence, RetentionControl, ReturnTiming, Scalar, Scan, Share, SubagentCost,
     T3IdleCheck, T3TextGeneration, Ttl, UsageEstimate, Verdict,
 };
-use crate::prices::{TIER_SENSITIVITY, TIER_SIGNS, add_costs};
+use crate::prices::{STANDARD_ASSUMED, TIER_SENSITIVITY, TIER_SIGNS, add_costs};
 use crate::safe::{display, iso, parse_instant, terminal_text};
 use crate::terminal::{
     BOLD, DIM, GREEN, RED, WrapOptions, YELLOW, cells, wrap_escaped, wrap_spans,
@@ -1579,7 +1579,7 @@ pub fn format_report<'a>(
             .filter(|h| h.name != "this host")
             .map(|h| h.name.to_string()),
     };
-    let remaining = crate::doctor::Remaining::of(fixes, &style);
+    let remaining = crate::doctor::Remaining::each(fixes, &style);
     Listing {
         title,
         notes,
@@ -1596,9 +1596,63 @@ pub fn format_report<'a>(
         home: out.home,
         spend: out.spend,
         credit,
-        remaining: vec![remaining],
+        remaining: vec![(None, remaining)],
+        select: Select::default(),
         hosts: vec![],
     }
+}
+
+/// Which lines of a report print, for `doctor --check` and `--changes-only`.
+#[derive(Clone, Debug, Default)]
+pub struct Select {
+    /// Print only the lines whose name, section or kind contains one of these, ignoring case.
+    pub checks: Vec<String>,
+    /// Leave out EVERYTHING ELSE: every line that is no change.
+    pub changes_only: bool,
+}
+
+impl Select {
+    /// Whether every line prints.
+    pub fn is_all(&self) -> bool {
+        self.checks.is_empty() && !self.changes_only
+    }
+
+    /// Whether the checks keep a line or change known by `names`.
+    pub fn keeps<S: AsRef<str>>(&self, names: &[S]) -> bool {
+        self.checks.is_empty() || self.checks.iter().any(|check| matches(check, names))
+    }
+
+    /// What the report leaves out, which it says under the headline that counts every line.
+    fn note(&self) -> String {
+        let what = if self.changes_only {
+            "changes"
+        } else {
+            "lines"
+        };
+        let checks: Vec<String> = self
+            .checks
+            .iter()
+            .map(|check| format!("--check {}", terminal_text(check)))
+            .collect();
+        let matching = match checks.as_slice() {
+            [] => String::new(),
+            _ => format!(" matching {}", checks.join(" or ")),
+        };
+        format!("Showing only the {what}{matching}; the headline counts every line.")
+    }
+
+    /// Whether `row` prints.
+    fn row(&self, row: &Row) -> bool {
+        (!self.changes_only || row.offered()) && self.keeps(&row.names())
+    }
+}
+
+/// Whether `check` is part of one of `names`, ignoring case.
+fn matches<S: AsRef<str>>(check: &str, names: &[S]) -> bool {
+    let check = check.to_lowercase();
+    names
+        .iter()
+        .any(|name| name.as_ref().to_lowercase().contains(&check))
 }
 
 /// The edits and steps left to make, after the rest of a report or walk: a section titled
@@ -1681,9 +1735,12 @@ pub struct Listing {
     spend: Spend,
     /// What the settings its lines name save against the defaults; None under `--defaults`.
     credit: Option<crate::defaults::Credit>,
-    /// The edits and steps its changes name, by host, which the report without a terminal
-    /// ends with.
-    remaining: Vec<crate::doctor::Remaining>,
+    /// The edits and steps its changes name, by host (None for this one) and then by change
+    /// with the lines it comes from, which the report without a terminal ends with.
+    remaining: Vec<(Option<String>, Changes)>,
+    /// The lines it prints, all unless `doctor --check` or `--changes-only` narrowed them.
+    #[serde(skip)]
+    select: Select,
     /// Each host's own title, notes, guidance and evidence, in a report of several hosts.
     #[serde(skip)]
     hosts: Vec<Notes>,
@@ -1697,6 +1754,9 @@ struct Notes {
     guidance: String,
     evidence: String,
 }
+
+/// Each change's edits and steps apart, with the report lines it comes from.
+type Changes = Vec<(Vec<Origin>, crate::doctor::Remaining)>;
 
 /// A change's answer in `doctor`'s walk, by the host whose line it is (None for this host's)
 /// and its line there.
@@ -1807,12 +1867,50 @@ impl Listing {
         (items, other_features)
     }
 
+    /// Print only the lines `select` keeps, and only the edits and steps of those changes;
+    /// the headline still counts every line. Returns a check that names no line.
+    pub fn select(&mut self, select: Select) -> Option<String> {
+        let unmatched = select
+            .checks
+            .iter()
+            .find(|check| !self.rows.iter().any(|row| matches(check, &row.names())))
+            .cloned();
+        self.select = select;
+        unmatched
+    }
+
+    /// Whether it prints a line of `host`'s (None for this one) that is one of `origins`,
+    /// which selects a change's edits and steps; every change prints when every line does.
+    pub fn shows(&self, host: Option<&str>, origins: &[Origin]) -> bool {
+        self.select.is_all()
+            || self.rows.iter().any(|row| {
+                row.host.as_deref() == host
+                    && row.origin.is_some_and(|o| origins.contains(&o))
+                    && self.select.row(row)
+            })
+    }
+
+    /// Whether a line it prints is a recommended change, which exits 1.
+    pub fn change(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.mark == Mark::Change && self.select.row(row))
+    }
+
     /// The report as printed without a terminal, ending with the edits its changes name.
     pub fn text(&self) -> String {
         let closing: String = self
             .remaining
             .iter()
-            .map(|r| closing(r, "EDITS", self.options))
+            .map(|(host, changes)| {
+                let mut kept = crate::doctor::Remaining::default();
+                for (origins, remaining) in changes {
+                    if self.shows(host.as_deref(), origins) {
+                        kept.merge(remaining);
+                    }
+                }
+                closing(&kept, "EDITS", self.options)
+            })
             .collect();
         format!("{}{}{closing}", self.title, self.with_list(None))
     }
@@ -1860,6 +1958,7 @@ impl Listing {
             spend: Spend::joined(totals),
             credit: totals.credit.clone(),
             remaining: vec![],
+            select: Select::default(),
             hosts: vec![],
         };
         // A change's own index, apart across hosts, so two hosts' changes never read as one.
@@ -1884,7 +1983,12 @@ impl Listing {
                 hosted(&mut row, host.as_deref());
                 joined.rows.push(row);
             }
-            joined.remaining.extend(listing.remaining);
+            joined.remaining.extend(
+                listing
+                    .remaining
+                    .into_iter()
+                    .map(|(_, changes)| (host.clone(), changes)),
+            );
             joined.hosts.push(Notes {
                 title: escape(listing.title),
                 notes: escape(listing.notes),
@@ -1908,7 +2012,16 @@ impl Listing {
             out.blank();
         }
         self.head(&mut out);
-        rows_section(&self.rows, review, &mut out);
+        if !self.select.is_all() {
+            out.line(&self.select.note(), 0, DIM);
+        }
+        let rows: Vec<Row> = self
+            .rows
+            .iter()
+            .filter(|row| self.select.row(row))
+            .cloned()
+            .collect();
+        rows_section(&rows, review, &mut out);
         out.text.push_str(&self.guidance);
         self.footer(&mut out);
         out.text.push_str(&self.evidence);
@@ -3619,11 +3732,16 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             out.cost("Existing summaries", &c.observed_summary_cost);
             for scenario in c.scenarios.iter().chain(&c.cap) {
                 // `vibes`' cap is listed for its card's figure, never weighed for the verdict.
-                let cap = if c.cap.as_ref().is_some_and(|k| k.window == scenario.window) {
+                let listed = c.cap.as_ref().is_some_and(|k| k.window == scenario.window);
+                let cap = if listed {
                     "; vibes' cap, priced for its card and never recommended"
                 } else {
                     ""
                 };
+                // A replay of the cap's window that may not have honored the override prices
+                // nothing, whether it is listed for the card or is an ordinary candidate.
+                let stale = c.cap_stale
+                    && Some(scenario.window) == crate::vibes::window_cap(Harness::Antigravity);
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3633,6 +3751,14 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                         scenario.added.len()
                     ),
                 );
+                if stale {
+                    out.field(
+                        "Candidate prices",
+                        &format!("unknown: {}", crate::antigravity::STALE),
+                    );
+                    out.witnesses(&scenario.cache_evidence);
+                    continue;
+                }
                 out.cost("Candidate full cost", &scenario.cost);
                 out.cost(
                     "Candidate baseline comparison",
@@ -4788,6 +4914,8 @@ fn coverage_note(r: &Common<'_>, items: &str) -> String {
 fn assumed_tier(r: &Common<'_>) -> &'static str {
     if r.assumptions.iter().any(|s| s == TIER_SIGNS) {
         " Its dollars are at an assumed service tier, since none was recorded, but every session moved the same way, so no tier could reverse this unless one changed within a session."
+    } else if r.assumptions.iter().any(|s| s == STANDARD_ASSUMED) {
+        " Some Claude charges in this comparison assume Standard rates because their service tier was unrecorded."
     } else {
         ""
     }
@@ -5018,6 +5146,15 @@ impl Row {
     /// A change the report recommends or suggests, which leads the list.
     fn offered(&self) -> bool {
         matches!(self.mark, Mark::Change | Mark::Consider)
+    }
+
+    /// What `--check` selects it by: its name, its section's and its kind's.
+    fn names(&self) -> Vec<&str> {
+        let section = self.section.as_ref().map(|m| m.section.label.as_str());
+        std::iter::once(self.name.as_str())
+            .chain(section)
+            .chain(self.group.as_deref())
+            .collect()
     }
 
     /// What it cost over the window, extrapolated over unpriced requests with a ~ and its
@@ -5969,6 +6106,31 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
     row
 }
 
+/// The size past which Antigravity truncates a rule file, counted after its includes expand.
+const AGY_RULE_BYTES: u64 = 24_000;
+/// Google's page documenting [`AGY_RULE_BYTES`].
+const AGY_RULES_DOCS: &str = "https://antigravity.google/docs/rules (checked 2026-11-30)";
+
+/// A card for an Antigravity rule file past the per-file limit Google documents, which agy
+/// enforces by cutting off the file's end every time it loads it. It names the file's size,
+/// never its contents.
+fn rule_warning(f: &crate::antigravity::Feature, profile: &str, out: &Out<'_>) -> Option<Item> {
+    let bytes = f
+        .bytes
+        .filter(|&b| f.kind == ContextKind::Instructions && b > AGY_RULE_BYTES)?;
+    Some(guidance(
+        out.home(&f.name),
+        profile,
+        format!(
+            "{} bytes on disk, {} past the {} bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured.",
+            count(bytes),
+            count(bytes - AGY_RULE_BYTES),
+            count(AGY_RULE_BYTES)
+        ),
+        &[AGY_RULES_DOCS],
+    ))
+}
+
 /// What an average 100 lines of an instruction file cost every 30 days, each line taking an
 /// even share of its revision, so about what shortening it by that much saves; for a file
 /// now under 100 lines, what the whole file cost, which removing it saves. Neither exceeds
@@ -6552,20 +6714,21 @@ enum Doctor {
 fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out<'_>) -> Item {
     let cap =
         crate::vibes::window_cap(profile.harness).expect("only a capped harness has a window card");
-    let codex = profile.harness == Harness::Codex;
+    // Only Anthropic says how output changes as a context grows.
+    let claude = profile.harness == Harness::Claude;
     let line = "doctor's auto-compact window line";
     let mut item = Item {
         name: String::new(),
         value: String::new(),
         what: String::new(),
         text: String::new(),
-        sources: if codex {
-            vec![WINDOW_PICK.to_string()]
-        } else {
+        sources: if claude {
             vec![
                 format!("{WINDOW_PICK} Anthropic's docs on context rot:"),
                 CONTEXT_ROT.into(),
             ]
+        } else {
+            vec![WINDOW_PICK.to_string()]
         },
         how: None,
         quiet: true,
@@ -6613,11 +6776,22 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         },
         // A smaller default would rise to the cap, so an unknown window is not advised down.
         (_, None) => {
-            item.text = format!(
-                "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
-                tokens(cap),
-                out.home(&c.base.owner)
-            );
+            item.text = if profile.harness == Harness::Antigravity
+                && profile.compaction.default.unset
+            {
+                format!(
+                    "{} is unset, {}, so token-max cannot tell whether it is above the {} window Kixel caps it at.",
+                    crate::antigravity::OVERRIDE,
+                    crate::antigravity::SERVER_DEFAULT,
+                    tokens(cap)
+                )
+            } else {
+                format!(
+                    "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
+                    tokens(cap),
+                    out.home(&c.base.owner)
+                )
+            };
             return item;
         }
     };
@@ -6628,10 +6802,14 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         );
         return item;
     }
-    let why = if codex {
-        "No OpenAI page says how output changes with the window, so this rests on Kixel's pick alone."
-    } else {
-        "Anthropic's docs say accuracy and recall degrade as a context grows."
+    let why = match profile.harness {
+        Harness::Claude => "Anthropic's docs say accuracy and recall degrade as a context grows.",
+        Harness::Antigravity => {
+            "No Google page says how output changes with the window, so this rests on Kixel's pick alone."
+        }
+        _ => {
+            "No OpenAI page says how output changes with the window, so this rests on Kixel's pick alone."
+        }
     };
     // The line's own replay of the cap, against the window it compared every candidate with.
     // A cap priced at an assumed service tier is unmeasured even when the line's winner is
@@ -6659,6 +6837,12 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         (_, None) => "the recorded requests".into(),
     };
     let cost = match priced {
+        // A replay over requests that may not have honored the override prices nothing.
+        _ if c.cap_stale => format!(
+            "Its replay of a {} window changes a request that ran agy before 1.5.15, when {} applied only to some models, or on a version its logs don't show, so what the cap costs is not measured.",
+            tokens(cap),
+            crate::antigravity::OVERRIDE
+        ),
         // Every recorded context stayed under the cap, so its replay is the window's own.
         Some((_, _, true)) => format!(
             "Against {against}, its replay of a {} window changes no recorded request, so it costs the same at API prices.",
@@ -6729,7 +6913,8 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
     item.quiet = false;
-    item.how = Some(match &c.unsettable {
+    let stale = c.cap_stale.then_some(crate::antigravity::STALE);
+    item.how = Some(match c.unsettable.as_deref().or(stale) {
         // As the line would, the change goes by hand where no edit is known to hold, after
         // any upgrade the window control needs.
         Some(reason) => match (
@@ -8897,6 +9082,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     for feature in &report.scan.exposure.antigravity {
         let mut row = antigravity_row(feature, out);
         row.profile = tag(&feature.profiles, &|_| String::new(), out);
+        vibes.extend(rule_warning(feature, &row.profile, out));
         rows.push(row);
     }
     let loading = mcp_guidance(report.context.iter().filter(|c| c.current));
@@ -9807,6 +9993,7 @@ pub(crate) mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
+            cap_stale: false,
         })
     }
 
@@ -10367,6 +10554,7 @@ pub(crate) mod tests {
             last_used,
             trigger: None,
             eager: vec![],
+            bytes: None,
             read_only: false,
         };
         let rule = |name: &str, sources: &[&str], uses, trigger| Feature {
@@ -10497,6 +10685,32 @@ pub(crate) mod tests {
                 "No transcript records when it loads, so its uses are unrecorded. {unmeasured}"
             )
         );
+        // `vibes` cites Google's per-file limit for a rule file past it, naming its size alone.
+        let sized = |bytes| Feature {
+            bytes: Some(bytes),
+            ..rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn)
+        };
+        let cards = |report: &Report| -> Vec<Item> {
+            advice(report, ReportOptions::default())
+                .into_iter()
+                .filter(|i| i.name.ends_with("AGENTS.md"))
+                .collect()
+        };
+        report.scan.exposure.antigravity = vec![sized(24_000)];
+        assert!(cards(&report).is_empty());
+        report.scan.exposure.antigravity = vec![sized(30_500)];
+        let cards = cards(&report);
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0].name, "/work/repo/AGENTS.md");
+        assert_eq!(
+            cards[0].text,
+            "30,500 bytes on disk, 6,500 past the 24,000 bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured."
+        );
+        assert_eq!(
+            cards[0].sources,
+            ["https://antigravity.google/docs/rules (checked 2026-11-30)"]
+        );
+        assert_eq!(cards[0].how, None);
     }
 
     /// A section's lines on one host can price the same requests, so their margins add; hosts'
@@ -10996,6 +11210,7 @@ pub(crate) mod tests {
         base.owner =
             format!("{ROOT}/settings.json:modelSettings.claude-opus-5-5.autoCompactWindow");
         base.savings_usd = Some(1.0);
+        base.assumptions.push(STANDARD_ASSUMED.into());
         let mut check = compaction_check(base);
         if let CheckResult::Compaction(c) = &mut check {
             c.setting = Some(400_000);
@@ -11003,6 +11218,7 @@ pub(crate) mod tests {
         report.checks = vec![check];
         let line = report_line(&text(&report, None, true), "Auto-compact window");
         assert!(line.head.contains("200k -> 100k"), "{line:?}");
+        assert!(crate::doctor::why(&line.evidence).contains("assume Standard rates"));
         assert!(
             line.evidence.starts_with(
                 "Set to 400,000 tokens, which the model's context window caps at 200k. "

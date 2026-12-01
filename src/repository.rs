@@ -66,6 +66,8 @@ impl Address {
         let printed = url(value)?;
         let key = if let Some(key) = canonical(value) {
             Key::Plain(key)
+        } else if let Some(path) = crate::safe::file_path(value) {
+            Key::Path(path.into())
         } else if let Some(path) = local_path(value) {
             Key::Path(path.into())
         } else {
@@ -301,6 +303,16 @@ fn path_key(path: &Path, root: Option<&str>) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
+    // Probing a UNC share can start SMB authentication, even for an unrelated session.
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && !matches!(
+            prefix.kind(),
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+        )
+    {
+        return Some(crate::discovery::lexical(&path).into());
+    }
     Some(match path.to_str().and_then(|p| realpath(p).ok()) {
         Some(resolved) => resolved.into(),
         None => path,
@@ -338,10 +350,13 @@ fn canonical(address: &str) -> Option<String> {
         let (host, rest) = host(rest)?;
         let path = rest.strip_prefix(':')?;
         // `transport::` selects a Git helper. An explicit user or IPv6 literal disambiguates
-        // a colon at the start of the SSH path. A bare drive prefix is ambiguous with a path.
+        // a colon at the start of the SSH path. On Windows, a bare drive prefix denotes a path.
         if path.is_empty()
             || (!user && !host.starts_with('[') && path.starts_with(':'))
-            || (!user && host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic())
+            || (cfg!(windows)
+                && !user
+                && host.len() == 1
+                && host.as_bytes()[0].is_ascii_alphabetic())
         {
             return None;
         }
@@ -685,6 +700,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn single_letter_scp_hosts_are_drive_prefixes_only_on_windows() {
+        assert_eq!(
+            canonical("g:team/project.git").as_deref(),
+            if cfg!(windows) {
+                None
+            } else {
+                Some("g/team/project")
+            }
+        );
+        assert_eq!(
+            canonical("git@g:team/project.git").as_deref(),
+            Some("g/team/project")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_share_keys_normalize_spelling_without_resolving_the_target() {
+        let expected = PathBuf::from(r"\\localhost\share\mirror.git");
+        for path in [
+            r"\\localhost\share\scratch\..\mirror.git",
+            "//localhost/share/mirror.git",
+        ] {
+            assert_eq!(path_key(Path::new(path), None), Some(expected.clone()));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_matching_uses_checkout_roots_resolved_paths_and_explicit_helpers() {
@@ -743,6 +786,30 @@ url = {}
         assert!(
             !scope
                 .covers(None, Some(&record(&here.join("project mirror.git"))))
+                .unwrap()
+        );
+
+        let file_url = format!(
+            "file://{}",
+            w.home
+                .join("actual/project mirror.git")
+                .display()
+                .to_string()
+                .replace(' ', "%20"),
+        );
+        assert!(
+            scope
+                .covers(None, Address::parse(&file_url).as_ref())
+                .unwrap()
+        );
+        let url_checkout = config("url", &format!("[remote \"origin\"]\nurl = {file_url}\n"));
+        let selected = Checkout::select(url_checkout.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(selected.plain().is_empty());
+        assert!(
+            Scope::new(Filter::Local(&selected))
+                .covers(relative.to_str(), None)
                 .unwrap()
         );
 

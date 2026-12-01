@@ -1450,8 +1450,9 @@ remote. Plain HTTPS, SSH, Git and scp-style remotes without whitespace compare
 without scheme, user, port, `.git` or trailing slash, so
 `git@host:o/r.git` matches `https://host/o/r`.
 
-On the coordinator, filesystem paths used as remotes are compared as paths. Relative
-paths are based at the checkout root, and symlinks are resolved when possible.
+On the coordinator, filesystem paths and local `file://` URLs compare as paths.
+Relative paths are based at the checkout root. Symlinks are resolved when
+possible, while Windows UNC remotes are compared without opening the share.
 Other remotes, including helper arguments and `git+ssh://` and `ssh+git://`
 addresses, compare as sanitized text. The matcher uses the checkout's own
 Git config, without following includes or applying `insteadOf` rewrites.

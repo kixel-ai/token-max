@@ -292,6 +292,31 @@ pub fn is_absolute(path: &str) -> bool {
     }
 }
 
+/// The local path a `file://` URI names, when it is absolute and UTF-8.
+pub(crate) fn file_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    let bytes = rest.as_bytes();
+    let mut path = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            path.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            path.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(path).ok()?;
+    // `file:///C:/work` names `C:/work` on Windows.
+    let path = match path.strip_prefix('/') {
+        Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive.into(),
+        _ => path,
+    };
+    is_absolute(&path).then_some(path)
+}
+
 /// Print file paths without allowing terminal control sequences.
 pub fn display(value: &str) -> String {
     terminal_text(&serde_json::to_string(value).expect("strings serialize"))

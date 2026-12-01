@@ -841,7 +841,7 @@ mod tests {
         assert!(look(Harness::Antigravity, &agy, &gone).default);
         // Antigravity reads the GEMINI_HOME that selected it before ~/.agents, even when its
         // root links elsewhere, so an earlier release's copy there is the one it loads.
-        let config = w.home.join(".gemini/config");
+        let config = w.home.join(".gemini").join("config");
         put(&config);
         fs::write(config.join("skills/token-audit/SKILL.md"), RELEASED[0]).unwrap();
         let linked = look(Harness::Antigravity, &w.home.join("elsewhere/cli"), &gone);
@@ -851,7 +851,7 @@ mod tests {
         // A linked earlier copy is named, since the install won't write through it.
         #[cfg(unix)]
         {
-            let file = config.join("skills/token-audit/SKILL.md");
+            let file = config.join("skills").join("token-audit").join("SKILL.md");
             let target = w.home.join("old.md");
             fs::rename(&file, &target).unwrap();
             std::os::unix::fs::symlink(&target, &file).unwrap();
@@ -863,7 +863,12 @@ mod tests {
         // A stub a manifest or a renamed directory supplies is updated where it is; ~/.agents'
         // own copy is the bare install's to replace.
         fs::remove_dir_all(config.join("skills")).unwrap();
-        let renamed = w.home.join(".agents/skills/old-token-audit");
+        // Native separators, as the inventory joins them.
+        let renamed = w
+            .home
+            .join(".agents")
+            .join("skills")
+            .join("old-token-audit");
         fs::create_dir_all(&renamed).unwrap();
         fs::write(renamed.join("SKILL.md"), RELEASED[0]).unwrap();
         fs::remove_dir_all(w.home.join(".agents/skills/token-audit")).unwrap();

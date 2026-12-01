@@ -12,7 +12,9 @@ replaces what sits between index.html's <!-- doctor --> and <!-- /doctor --> mar
 opening listing what doctor read becomes a .step the page reveals first, then each section of
 the report; the run's timing goes between style.css's run markers, since the page's CSP allows
 no inline styles. Two more runs on a terminal too wide to wrap a row repeat it and answer
-every profile as API. The hosts'
+every profile as API. The page types the command without its --billing answers, which a
+reader's own run asks instead, and its opening lists only each harness's default profile on
+this host, as it lists none on a destination. The hosts'
 totals, which --ssh prints, and their changes fill the results section between index.html's
 <!-- results --> markers: the shown run's usage and saving on the subscription, the API run's
 saving at API rates, and both wide runs' changes ranked by setting, each skill or MCP server
@@ -58,6 +60,10 @@ TITLE = re.compile(r"^token-max[: ]")
 # The finished run scrolls back to the hosts' total under --ssh, else to the count of changes.
 TOTAL = re.compile(r"^token-max: total over ")
 SUMMARY = re.compile(r"^  \d[\d,]* changes? ")
+# A profile in the opening's listing: its mark, harness and path.
+PROFILE = re.compile(r"^  \S (?P<harness>\S.*?)\s{2,}(?P<path>~\S*)\s{2,}")
+# The default profiles, the only ones the opening keeps: the rest are the maintainer's own.
+DEFAULTS = {"~/.claude", "~/.codex"}
 
 
 def run(command: list[str], columns: int) -> str:
@@ -175,7 +181,7 @@ def steps(transcript: str) -> tuple[list[list[str]], int]:
                     lines.append("")
                 i = j
                 continue
-        else:
+        elif out or not extra(plain):
             lines.append(line)
         i += 1
     while lines and not lines[-1]:
@@ -195,6 +201,13 @@ def steps(transcript: str) -> tuple[list[list[str]], int]:
     if rests != 1:
         sys.exit(f"expected one line for the run to rest on, matching {rest.pattern!r}, found {rests}")
     return tidy, questions
+
+
+def extra(plain: str) -> bool:
+    """Whether an opening line lists a Claude Code or Codex profile other than its default."""
+    m = PROFILE.match(plain)
+    path = m and m.group("path")
+    return bool(path) and path not in DEFAULTS and path.startswith(("~/.claude", "~/.codex"))
 
 
 def art(step: list[str]) -> list[str]:
@@ -555,8 +568,8 @@ def main() -> None:
         sys.exit("pass one --since YYYY-MM-DD, so the usage boxes can name their window")
     since = date.fromisoformat(starts[0])
     billing = [f"--billing={profile}={answer}" for profile, answer in answers.items()]
-    # The page shows the command as run, answers included, wrapped to fit the terminal.
-    typed = wrap(command + billing)
+    # The page shows the command as run but for its answers, wrapped to fit the terminal.
+    typed = wrap(command)
     # Doctor dates its window in UTC, ending when it runs.
     now = datetime.now(timezone.utc)
     transcript = run(command + billing, COLUMNS)

@@ -107,7 +107,8 @@ python3 assets/demo/site.py site/public ~/.claude=plan ~/.claude-api-credits=api
   --since "$(date -u -d '29 days ago' +%F)" --ssh desktop --ssh fedora
 ```
 
-It writes the run and the results into `index.html`, and the run's timing and the breakdown's bars into `style.css`. Read the
+The page types the command without its `--billing` answers and lists only
+this host's default `~/.claude` and `~/.codex` profiles. It writes the run and the results into `index.html`, and the run's timing and the breakdown's bars into `style.css`. Read the
 result before committing it: it is public, so it must name no private
 repository, customer or project. The README's recording, `assets/demo/walk.gif`,
 runs on synthetic transcripts instead, and `assets/demo/walk.tape`

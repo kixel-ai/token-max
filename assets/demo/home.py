@@ -1,6 +1,8 @@
 """Write a synthetic Claude Code home for the README recording: no real sessions.
 
-Usage: python3 home.py DIR. Timestamps end now, so the walk's monthly figures stay put.
+Usage: python3 home.py DIR [SESSIONS]. Timestamps end now, so the recording's monthly figures
+stay put. SESSIONS, 24 by default, spreads more sessions over the same two weeks, so a recording can
+show the scan's progress.
 """
 
 import json
@@ -10,6 +12,9 @@ import time
 from pathlib import Path
 
 root = Path(sys.argv[1])
+sessions = int(sys.argv[2]) if len(sys.argv) > 2 else 24
+if sessions < 1:
+    sys.exit("SESSIONS must be at least 1")
 claude = root / ".claude"
 app = (root / "app").resolve()
 app.mkdir(parents=True, exist_ok=True)
@@ -93,9 +98,9 @@ def transcript(session, s, t, turns, pauses, rng, ttl, speed, context, agent=Non
     return "".join(json.dumps(l) + "\n" for l in lines)
 
 
-for s in range(24):
+for s in range(sessions):
     session = f"00000000-0000-4000-8000-{s:012d}"
-    t = start + s * 13 * 3600 + rng.uniform(0, 3600)
+    t = start + s * (24 * 13 * 3600 / sessions) + rng.uniform(0, 3600)
     speed = "fast" if s % 12 == 0 else "standard"
     # Mostly quick turns, with pauses past five minutes that a 1h cache would survive.
     pauses = [20, 40, 60, 90, 120, 420, 900, 1500]

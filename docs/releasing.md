@@ -79,7 +79,7 @@ the last 29 days across their hosts, run from `nixos` with `--ssh` for the
 others, as HTML, with each host's EVERYTHING ELSE section cut to one line,
 since that section is long and names project files that can belong to private
 repositories, and each EDITS section cut the same way, since it names every
-skill and tool an edit turns off, a project's own among them. The results section below it comes from the same run's total and
+skill and tool an edit turns off, a project's own among them. The results section above it comes from the same run's total and
 two more runs on a terminal too wide to wrap a change's row, since a wrapped row
 can't be parsed reliably: the same answers again, for each setting's saving on
 the subscription, and every profile answered as API. The shown run gives the usage boxes
@@ -107,11 +107,14 @@ python3 assets/demo/site.py site/public ~/.claude=plan ~/.claude-api-credits=api
   --since "$(date -u -d '29 days ago' +%F)" --ssh desktop --ssh fedora
 ```
 
-It writes the run and the results into `index.html`, and the run's timing and the breakdown's bars into `style.css`. Read the
+The page types the command without its `--billing` answers and lists only
+this host's default `~/.claude` and `~/.codex` profiles. It writes the run and the results into `index.html`, and the run's timing and the breakdown's bars into `style.css`. Read the
 result before committing it: it is public, so it must name no private
-repository, customer or project. The README's recording, `assets/demo/walk.gif`,
-runs on synthetic transcripts instead, and `assets/demo/walk.tape`
-regenerates it. `og.png`, the link preview, is a 1200x630 screenshot of the
+repository, customer or project. The README's recording, `assets/demo/social.gif`,
+runs on synthetic transcripts instead, and `assets/demo/social.tape`
+regenerates it, along with `.tmp/social.mp4` for posting, on enough synthetic
+sessions that the scan's progress shows. `assets/demo/walk.tape` records a
+longer walk through `vibes` into `assets/demo/walk.gif`, which nothing embeds. `og.png`, the link preview, is a 1200x630 screenshot of the
 page's top, from the logo through the run box; retake it after changing that
 part. The run box ends below 630 pixels at a 1200-pixel width, so take it at a
 1280x672 viewport with a device scale factor of 0.9375 (`agent-browser set

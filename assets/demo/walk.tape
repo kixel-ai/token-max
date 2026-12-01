@@ -1,5 +1,5 @@
-# The README's recording of `token-max doctor`, and the `vibes` it hands off to, on synthetic
-# transcripts.
+# A longer recording of `token-max doctor`, through the `vibes` it hands off to, on synthetic
+# transcripts; social.tape records the README's.
 # Regenerate from the repository root after `cargo build --release`:
 #   nix shell nixpkgs#vhs nixpkgs#python3 -c vhs assets/demo/walk.tape
 

@@ -62,11 +62,8 @@
       <pre class="cmd windows"><code><span class="tk-prompt">PS&gt; </span><span class="sel"><span class="tk-bin">irm</span> <span class="tk-url">https://max.kixel.me/install.ps1</span> <span class="tk-op">|</span> <span class="tk-bin">iex</span></span></code></pre>
       <button class="copy" type="button" hidden>Copy</button>
     </div>
-    <!-- Where crabx puts token-max: ~/.local/bin, or CRABX_INSTALL_DIR; on Windows it also adds that to the user's Path. -->
-    <p class="also node">Run npx from your home directory, since in a checkout it can run that checkout's own packages; in PowerShell with scripts disabled, type <code>npx.cmd</code>. Or install it in <code>~/.local/bin</code> (on Windows that joins your <code>Path</code> in new terminals; on macOS and Linux, add it to your <code>PATH</code> yourself if it's missing), then audit your other machines over SSH too:</p>
-    <p class="also crabx">With crabx 0.2.0 or later (the macOS / Linux and Windows tabs install it), install it in <code>~/.local/bin</code> (on Windows that joins your <code>Path</code> in new terminals; on macOS and Linux, add it to your <code>PATH</code> yourself if it's missing), then audit your other machines over SSH too:</p>
-    <p class="also unix">That installs crabx and token-max in <code>~/.local/bin</code>; add it to your <code>PATH</code> if it's missing, then run it, and audit your other machines over SSH too:</p>
-    <p class="also windows">That installs crabx and token-max in <code>~\.local\bin</code> and adds it to your <code>Path</code>, in this window too. Then run it, and audit your other machines over SSH too:</p>
+    <p class="also node crabx">Or install it, then audit your other machines over SSH:</p>
+    <p class="also unix windows">Then run it, and audit your other machines over SSH:</p>
     <div class="run more">
       <pre class="cmd node"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">npx</span> @kixel/crabx install token-max</span>
 <span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">token-max</span> doctor <span class="tk-flag">--ssh</span> devbox</span></code></pre>
@@ -81,6 +78,71 @@
   <p class="note">It changes nothing without a yes.</p>
 </section>
 
+<!-- assets/demo/site.py fills the figures from the terminal's run below and a second run with every profile on API rates. -->
+<section class="findings" aria-labelledby="found">
+  <h2 id="found">My usage:</h2>
+  <!-- results -->
+  <div class="stats">
+    <div class="stat"><h3>Tokens</h3><p>200.9B</p></div>
+    <div class="stat"><h3>Requests</h3><p>1,480,968</p></div>
+    <div class="stat"><h3>API price, 30 days</h3><p>~$78,645</p></div>
+  </div>
+  <h3 class="where">What token-max saves</h3>
+  <div class="cols">
+    <div class="col plan">
+      <h3>On my subscription</h3>
+      <p class="big">9%<small> saved</small></p>
+      <p>~$7,026/mo at API rates</p>
+    </div>
+    <div class="col api">
+      <h3>If I used the API</h3>
+      <p class="big">31%<small> saved</small></p>
+      <p>~$24,588/mo</p>
+    </div>
+  </div>
+  <h3 class="where">Where it comes from, at API rates</h3>
+  <ol class="breakdown">
+    <li><span class="name">Main-agent prompt cache TTL <span class="tag">API only</span></span><span class="amt">~$17,570<small>/mo</small></span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Subagent prompt cache TTL</span><span class="amt">~$5,772<small>/mo</small></span><span class="sr">, ~$5,770/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Skills (56)</span><span class="amt">~$523<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Auto memory</span><span class="amt">~$360<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Workflow tool</span><span class="amt">~$135<small>/mo</small></span><span class="sr">, ~$134/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Everything else (22 settings)</span><span class="amt">~$230<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+  </ol>
+  <p class="key"><span class="k-plan">saves on my subscription too</span><span class="k-api">saves only at API rates</span></p>
+  <p class="fine">Replayed at public API prices on 4 of my machines on 2026-12-01, each change
+  priced alone, so together they may save less. ~ marks figures extrapolated over unpriced requests,
+  assuming they resemble the priced ones.</p>
+<!-- /results -->
+</section>
+
+<section class="how" aria-labelledby="how">
+  <h2 id="how">How it knows</h2>
+  <ol class="steps">
+    <li>
+      <span class="num">01</span>
+      <h3>Read</h3>
+      <p>Reads all of your Claude Code and Codex transcripts, including timestamps
+      and token counts, on this machine and any you name over SSH. It
+      <strong>never keeps a prompt or a reply</strong>.</p>
+    </li>
+    <li>
+      <span class="num">02</span>
+      <h3>Estimate</h3>
+      <p>Estimates what is loaded into the context window, such as tools, skills and
+      MCP servers, and <strong>what causes an expensive cache miss</strong>, such as
+      a pause longer than the cache lasts.</p>
+    </li>
+    <li>
+      <span class="num">03</span>
+      <h3>Replay</h3>
+      <p>Replays your sessions with different settings, such as the cache TTL or which
+      tools load, and prices each at public API prices to <strong>predict which would
+      save money</strong>.</p>
+    </li>
+  </ol>
+</section>
+
 <section class="demo" aria-labelledby="demo-title">
   <div class="term">
     <div class="bar">
@@ -89,11 +151,7 @@
       <button class="replay" type="button" hidden>Replay</button>
     </div>
     <!-- assets/demo/site.py writes the run between these markers, and its timing into style.css; rerun it when doctor's output changes. -->
-    <div class="body" tabindex="0" role="region" aria-labelledby="demo-title"><!-- doctor --><pre class="screen"><code><span class="cmdline">$ <span class="typed">token-max doctor --defaults --since 2026-11-02 --ssh desktop --ssh fedora --ssh kixtop \</span>
-  <span class="typed">--billing=~/.claude=plan --billing=~/.claude-api-credits=api \</span>
-  <span class="typed">--billing=~/.claude-personal.merged-20261106=api --billing=desktop:~/.claude=plan \</span>
-  <span class="typed">--billing=desktop:~/.claude-api-credits=api --billing=fedora:~/.claude=plan \</span>
-  <span class="typed">--billing=kixtop:~/.claude=plan</span>
+    <div class="body" tabindex="0" role="region" aria-labelledby="demo-title"><!-- doctor --><pre class="screen"><code><span class="cmdline">$ <span class="typed">token-max doctor --defaults --since 2026-11-02 --ssh desktop --ssh fedora --ssh kixtop</span>
 </span><span class="step"><span class="art">  <span class="b">▀█▀ █▀█ █▄▀ █▀▀ █▄ █</span> <span class="p">▄▄ █▀▄▀█ ▄▀█ ▀▄▀</span>  <span class="g">●</span>
    <span class="b">█  █▄█ █ █ ██▄ █ ▀█</span>    <span class="p">█ ▀ █ █▀█ █ █</span>  <span class="d">0.1.1</span></span>
 
@@ -101,8 +159,6 @@
   <span class="d">Replays them at public API prices; prints no prompt or reply text.</span>
 
   <span class="g">✓</span> Claude Code  ~/.claude                           <span class="b">4,439 transcripts  3.8 GB</span>
-  <span class="g">✓</span> Claude Code  ~/.claude-api-credits                  <span class="b">66 transcripts   62 MB</span>
-  <span class="g">✓</span> Claude Code  ~/.claude-personal.merged-20261106     <span class="b">11 transcripts  601 kB</span>
   <span class="g">✓</span> Codex        ~/.codex                            <span class="b">3,618 transcripts  3.3 GB</span>
   <span class="d">+</span> desktop <span class="d">over SSH</span>
   <span class="d">+</span> fedora <span class="d">over SSH</span>
@@ -201,71 +257,6 @@
 <span class="elided">  … 8 lines naming each edit, cut from this page</span>
 </span></code></pre><!-- /doctor --></div>
   </div>
-</section>
-
-<!-- assets/demo/site.py fills the figures from the terminal's run above and a second run with every profile on API rates. -->
-<section class="findings" aria-labelledby="found">
-  <h2 id="found">My usage:</h2>
-  <!-- results -->
-  <div class="stats">
-    <div class="stat"><h3>Tokens</h3><p>200.9B</p></div>
-    <div class="stat"><h3>Requests</h3><p>1,480,968</p></div>
-    <div class="stat"><h3>API price, 30 days</h3><p>~$78,645</p></div>
-  </div>
-  <h3 class="where">What token-max saves</h3>
-  <div class="cols">
-    <div class="col plan">
-      <h3>On my subscription</h3>
-      <p class="big">9%<small> saved</small></p>
-      <p>~$7,026/mo at API rates</p>
-    </div>
-    <div class="col api">
-      <h3>If I used the API</h3>
-      <p class="big">31%<small> saved</small></p>
-      <p>~$24,588/mo</p>
-    </div>
-  </div>
-  <h3 class="where">Where it comes from, at API rates</h3>
-  <ol class="breakdown">
-    <li><span class="name">Main-agent prompt cache TTL <span class="tag">API only</span></span><span class="amt">~$17,570<small>/mo</small></span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Subagent prompt cache TTL</span><span class="amt">~$5,772<small>/mo</small></span><span class="sr">, ~$5,770/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Skills (56)</span><span class="amt">~$523<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Auto memory</span><span class="amt">~$360<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Workflow tool</span><span class="amt">~$135<small>/mo</small></span><span class="sr">, ~$134/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Everything else (22 settings)</span><span class="amt">~$230<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-  </ol>
-  <p class="key"><span class="k-plan">saves on my subscription too</span><span class="k-api">saves only at API rates</span></p>
-  <p class="fine">Replayed at public API prices on 4 of my machines on 2026-12-01, each change
-  priced alone, so together they may save less. ~ marks figures extrapolated over unpriced requests,
-  assuming they resemble the priced ones.</p>
-<!-- /results -->
-</section>
-
-<section class="how" aria-labelledby="how">
-  <h2 id="how">How it knows</h2>
-  <ol class="steps">
-    <li>
-      <span class="num">01</span>
-      <h3>Read</h3>
-      <p>Reads all of your Claude Code and Codex transcripts, including timestamps
-      and token counts, on this machine and any you name over SSH. It
-      <strong>never keeps a prompt or a reply</strong>.</p>
-    </li>
-    <li>
-      <span class="num">02</span>
-      <h3>Estimate</h3>
-      <p>Estimates what is loaded into the context window, such as tools, skills and
-      MCP servers, and <strong>what causes an expensive cache miss</strong>, such as
-      a pause longer than the cache lasts.</p>
-    </li>
-    <li>
-      <span class="num">03</span>
-      <h3>Replay</h3>
-      <p>Replays your sessions with different settings, such as the cache TTL or which
-      tools load, and prices each at public API prices to <strong>predict which would
-      save money</strong>.</p>
-    </li>
-  </ol>
 </section>
 
 <!-- Stub for the maintainer's own copy (quest/m2/promote-site.md); notes only, nothing here renders.

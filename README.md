@@ -43,7 +43,7 @@ cache on usage credits, auto memory and unused or costly skills and tools.
 have each machine, the margins and how this compares with T3 Code's own
 count. Your sessions differ: run it to see yours.
 
-![token-max doctor checking off two measured changes, showing the cache replay behind one, writing them, then checking off vibes' advice, on synthetic transcripts](https://raw.githubusercontent.com/kixel-ai/token-max/main/assets/demo/walk.gif)
+![token-max doctor scanning synthetic transcripts, showing its checklist of measured changes, and writing the 1h prompt cache to settings.json](https://raw.githubusercontent.com/kixel-ai/token-max/main/assets/demo/social.gif)
 
 <sub>The recording runs on [synthetic transcripts](https://github.com/kixel-ai/token-max/blob/main/assets/demo/home.py), not a real host.</sub>
 

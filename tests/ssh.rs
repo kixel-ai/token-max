@@ -1744,6 +1744,73 @@ fn any_failed_destination_fails_the_whole_report() {
 }
 
 #[test]
+fn remote_errors_are_quoted_and_bounded_for_each_command() {
+    let hosts = Hosts::new();
+    let header = hosts.header();
+    let reply = hosts.root.join("error-outcome");
+    let message = format!("bad\"\n\u{1b}[31m{}hidden suffix", "🦀".repeat(400));
+    let file = format!("hostile\u{202e}\r{}hidden suffix", "é".repeat(700));
+    let outcome = json!({
+        "error": {
+            "error": {"message": message, "location": {"file": file, "line": 42}},
+            "written": [],
+            "targets": []
+        }
+    });
+    std::fs::write(&reply, format!("{outcome}\n")).unwrap();
+    for (command, mut run_command) in [
+        ("doctor", hosts.invoke("doctor", &[])),
+        ("vibes", hosts.invoke("vibes", &[])),
+        ("sessions", hosts.invoke("sessions", &[])),
+        ("audit", hosts.invoke("audit", &["--all"])),
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", "sample.jsonl", "--lines", "1"]),
+        ),
+    ] {
+        // Doctor fails before profiles arrive, vibes after answering for its profiles.
+        let profiles = if command == "vibes" {
+            r#"echo '{"profiles":{"home":null,"roots":[]}}'; read -r paid;"#
+        } else {
+            ""
+        };
+        hosts.fake(
+            "hostile",
+            &format!(
+                "echo '{header}'; {profiles} cat '{}'; exit 2",
+                reply.display()
+            ),
+        );
+        let (status, _, stderr) = run(run_command.args(["--ssh", "hostile"]));
+        assert_eq!(status, 2, "{command}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{command}");
+        assert!(!stderr.contains("hidden suffix"), "{command}");
+        let (message, location) = match command {
+            "doctor" | "vibes" => (stderr.clone(), stderr.clone()),
+            _ => {
+                let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
+                assert_eq!(diagnostic["location"]["line"], 42);
+                (
+                    diagnostic["error"].as_str().unwrap().to_owned(),
+                    diagnostic["location"]["file"].as_str().unwrap().to_owned(),
+                )
+            }
+        };
+        assert!(
+            message.contains(&format!("hostile: token-max {command} failed there")),
+            "{command}: {message}"
+        );
+        assert!(
+            message.contains(r#""bad\"\n\u001b[31m"#),
+            "{command}: {message}"
+        );
+        assert!(location.contains(r"\u202e"), "{command}: {location}");
+        assert!(!message.contains('\u{1b}'));
+        assert!(!location.contains(['\r', '\u{202e}']));
+    }
+}
+
+#[test]
 fn a_destination_that_strays_from_the_protocol_fails_the_report() {
     let hosts = Hosts::new();
     // Destinations have no sed, so the shell replaces the report line with `action`'s.

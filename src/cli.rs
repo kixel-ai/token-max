@@ -2576,12 +2576,18 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         Arc::new(shown)
     });
     let scope = match job {
-        Job::Report { .. } => Scope::Report { defaults },
+        Job::Report { vibes, .. } => Scope::Report { defaults, vibes },
         Job::Sessions(_) => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
     // Only a report's card asks whether the token-audit skill is installed.
-    discovery.skills = scope == (Scope::Report { defaults: false });
+    discovery.skills = matches!(
+        scope,
+        Scope::Report {
+            defaults: false,
+            ..
+        }
+    );
     let remote = !destinations.is_empty();
     // Each host's report is named once the run covers several.
     let labeled = |host: Option<&str>| match &job {
@@ -2911,6 +2917,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                 since,
                 Scope::Report {
                     defaults: values.defaults,
+                    vibes: advice,
                 },
             ),
         ));

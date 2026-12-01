@@ -1996,6 +1996,9 @@ findings, 256 MiB of its session lines, 1 MiB of its profiles or of the files it
 header. A destination that sends more fails the run, naming the limit it
 passed. For scale, a report from a host with ten gigabytes of transcripts is
 about 170 KB, and all of that host's session lines about 12 MB.
+When a destination reports an error, this host names the destination and
+command. It quotes the remote message and escapes control characters in the
+message and any source path, cutting each field to at most 1 KiB before escaping.
 
 Destinations connect while this host's profiles are asked about. For a report,
 each first sends the roots of the Claude profiles it asks about, waits for the

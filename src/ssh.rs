@@ -37,7 +37,7 @@ use crate::doctor::{
 };
 use crate::model::Millis;
 use crate::reader::{Reach, ScanOptions, scan};
-use crate::safe::{ScanError, iso, terminal_text};
+use crate::safe::{ScanError, display, iso, terminal_text};
 use crate::sessions::{self, export};
 use crate::slice::{Line, Request as SliceRequest};
 use crate::vibes::Item;
@@ -340,8 +340,8 @@ fn copy_command(name: &str, sha256: &str) -> String {
 /// What a destination scans for, which it must know before its job arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// A report, with every settings file pretended away for `--defaults`.
-    Report { defaults: bool },
+    /// A report or advice, with every settings file pretended away for `--defaults`.
+    Report { defaults: bool, vibes: bool },
     /// Session lines.
     Sessions,
     /// An audit's findings.
@@ -351,6 +351,16 @@ pub enum Scope {
 }
 
 impl Scope {
+    fn command(self) -> &'static str {
+        match self {
+            Scope::Report { vibes: false, .. } => "doctor",
+            Scope::Report { vibes: true, .. } => "vibes",
+            Scope::Sessions => "sessions",
+            Scope::Audit => "audit",
+            Scope::Slice => "audit slice",
+        }
+    }
+
     /// The transcripts the scan reads.
     pub fn reach(self) -> Reach {
         match self {
@@ -403,7 +413,7 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     if let Some(since) = &since {
         args.extend(["--since", since]);
     }
-    if scope == (Scope::Report { defaults: true }) {
+    if matches!(scope, Scope::Report { defaults: true, .. }) {
         args.push("--defaults");
     }
     remote(RUN, &args)
@@ -486,13 +496,20 @@ impl Session {
         ScanError::new(format!("{}: {}", self.destination, message(status)))
     }
 
-    /// The destination's own diagnostic, which it sent in place of a result.
-    fn remote_error(&mut self, error: ScanError) -> ScanError {
-        self.stop(true);
-        ScanError {
-            message: format!("{}: {}", self.destination, terminal_text(&error.message)),
-            location: error.location,
-        }
+    /// Attribute a failed command locally and quote the destination's bounded diagnostic.
+    fn remote_error(&mut self, scope: Scope, error: ScanError) -> ScanError {
+        let mut local = self.fail(true, |_| {
+            format!(
+                "token-max {} failed there (remote error {})",
+                scope.command(),
+                display(&error_detail(&error.message))
+            )
+        });
+        local.location = error.location.map(|mut location| {
+            location.file = terminal_text(&error_detail(&location.file)).into();
+            location
+        });
+        local
     }
 
     /// The destination sent a result other than the one requested, which `doing` cut short
@@ -502,6 +519,16 @@ impl Session {
             Some(doing) => format!("token-max sent a different result than requested {doing}"),
             None => "token-max sent a different result than requested".into(),
         })
+    }
+}
+
+/// Cut each remote field before escaping it, so even the escaped diagnostic stays small.
+fn error_detail(text: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_BYTES: usize = 1024;
+    if text.len() <= MAX_BYTES {
+        text.into()
+    } else {
+        format!("{}…", &text[..text.floor_char_boundary(MAX_BYTES)]).into()
     }
 }
 
@@ -978,7 +1005,7 @@ pub fn connect(
     let profiles = match scope {
         Scope::Report { .. } => match stream.value::<Outcome>(Limit::PROFILES) {
             Ok(Outcome::Profiles { home, roots }) => Some(Profiles { home, roots }),
-            Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
+            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, failed.error)),
             Ok(_) => return Err(session.wrong_result(None)),
             Err(error) => {
                 return Err(session.fail(true, |status| match status {
@@ -1110,7 +1137,7 @@ impl Connected {
             ) => {
                 return Err(session.wrong_result(None));
             }
-            Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
+            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, failed.error)),
             Err(error) => return Err(invalid(&mut session, error)),
         };
         if scanned != since {
@@ -1138,6 +1165,7 @@ impl Connected {
                 }
                 let remote = Remote {
                     since,
+                    scope,
                     wrote: false,
                     session,
                     stream,
@@ -1224,7 +1252,7 @@ pub fn slice(
     };
     let lines = match stream.value::<Outcome>(Limit::SLICE) {
         Ok(Outcome::Slice { lines }) => lines,
-        Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
+        Ok(Outcome::Error(failed)) => return Err(session.remote_error(Scope::Slice, failed.error)),
         Ok(_) => return Err(session.wrong_result(None)),
         Err(error) => return Err(invalid(&mut session, error)),
     };
@@ -1296,6 +1324,7 @@ pub fn serve_slice() -> u8 {
 pub struct Remote {
     /// The window the audit was asked for, which every result of its scan names.
     since: Option<Millis>,
+    scope: Scope,
     /// Whether it was asked to write, so a later failure doesn't say nothing changed there.
     wrote: bool,
     session: Session,
@@ -1312,7 +1341,7 @@ impl Remote {
         doing: &str,
     ) -> Result<Outcome, ScanError> {
         match self.reply(answer, limit, doing)? {
-            Outcome::Error(failed) => Err(self.session.remote_error(failed.error)),
+            Outcome::Error(failed) => Err(self.session.remote_error(self.scope, failed.error)),
             outcome => Ok(outcome),
         }
     }
@@ -1383,7 +1412,7 @@ impl Remote {
         match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
             Ok(Outcome::Wrote { written }) => Ok(written),
             Ok(Outcome::Error(failed)) => Err(Failed {
-                error: self.session.remote_error(failed.error),
+                error: self.session.remote_error(self.scope, failed.error),
                 ..failed
             }),
             Ok(_) => Err(Failed::unknown(self.session.wrong_result(Some(WRITING)))),
@@ -1620,13 +1649,19 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             ))
         })?;
         let mut discovery = DiscoveryOptions::host()?;
-        if scope == (Scope::Report { defaults: true }) {
+        if matches!(scope, Scope::Report { defaults: true, .. }) {
             discovery.pretend_defaults();
         }
         // The transcript audit reads Claude Code and Codex alone.
         discovery.unreplayed = scope != Scope::Audit;
         // Only a report's card asks whether the token-audit skill is installed.
-        discovery.skills = scope == (Scope::Report { defaults: false });
+        discovery.skills = matches!(
+            scope,
+            Scope::Report {
+                defaults: false,
+                ..
+            }
+        );
         let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
         if matches!(scope, Scope::Report { .. }) {
             let roots = discover(&discovery)?.billing_roots();

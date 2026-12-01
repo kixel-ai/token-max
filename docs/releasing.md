@@ -112,7 +112,9 @@ this host's default `~/.claude` and `~/.codex` profiles. It writes the run and t
 result before committing it: it is public, so it must name no private
 repository, customer or project. The README's recording, `assets/demo/walk.gif`,
 runs on synthetic transcripts instead, and `assets/demo/walk.tape`
-regenerates it. `og.png`, the link preview, is a 1200x630 screenshot of the
+regenerates it. `assets/demo/social.tape` writes a 16:9 cut of it for posting,
+`.tmp/social.mp4` and `.tmp/social.gif`, on enough synthetic sessions that
+the scan's progress shows. `og.png`, the link preview, is a 1200x630 screenshot of the
 page's top, from the logo through the run box; retake it after changing that
 part. The run box ends below 630 pixels at a 1200-pixel width, so take it at a
 1280x672 viewport with a device scale factor of 0.9375 (`agent-browser set

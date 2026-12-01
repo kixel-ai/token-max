@@ -2016,6 +2016,12 @@ findings, 256 MiB of its session lines, 1 MiB of its profiles or of the files it
 header. A destination that sends more fails the run, naming the limit it
 passed. For scale, a report from a host with ten gigabytes of transcripts is
 about 170 KB, and all of that host's session lines about 12 MB.
+When a destination reports an error, this host names the destination and the
+command you invoked. The message comes from a failure category, with a generic
+message for an unknown category. A slice failure the destination reports about
+the requested file includes that path if it is at most 1 KiB, escaped for
+output and intact when decoded from JSON, and identifies the file with line
+zero. Errors omit paths known only to the destination.
 
 Destinations connect while this host's profiles are asked about. For a report,
 each first sends the roots of the Claude profiles it asks about, waits for the

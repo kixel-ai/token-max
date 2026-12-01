@@ -1704,7 +1704,10 @@ fn any_failed_destination_fails_the_whole_report() {
         ("other", other.as_str()),
         ("corrupt", "corrupt: invalid SSH audit stream at line "),
         ("silent", "silent: invalid SSH audit stream at line 2"),
-        ("broken", "broken: "),
+        (
+            "broken",
+            "broken: token-max doctor failed there: could not scan the profiles\n",
+        ),
     ] {
         let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox", "--ssh", host]);
         assert_eq!(status, 2, "{host}: {stderr}");
@@ -1730,9 +1733,6 @@ fn any_failed_destination_fails_the_whole_report() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert!(left == [copy_name()], "{left:?}");
-    let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);
-    assert_eq!(status, 2);
-    assert!(stderr.ends_with(":1\n"), "{stderr}");
     // A mismatched destination is stopped, not left scanning.
     let pid: i32 = std::fs::read_to_string(hosts.root.join("other.pid"))
         .unwrap()
@@ -1741,6 +1741,102 @@ fn any_failed_destination_fails_the_whole_report() {
         .unwrap();
     // SAFETY: signal 0 only checks whether the process exists.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+#[test]
+fn remote_errors_print_only_local_messages_and_paths() {
+    let hosts = Hosts::new();
+    let header = hosts.header();
+    let reply = hosts.root.join("error-outcome");
+    let mut file = String::from("/shared/\u{202e}\n");
+    file.push_str(&"é".repeat((1024 - file.len()) / 2));
+    if file.len() < 1024 {
+        file.push('a');
+    }
+    let overlong = format!("{file}a");
+    let scan = ("scan", ": could not scan the profiles");
+    let unknown = ("unrecognized category with remote prose", "");
+    let unreadable = (
+        "unreadableTranscript",
+        ": could not read the requested transcript",
+    );
+    let discovery = ("discovery", ": could not discover profiles");
+    for (command, mut run_command, show_path, (kind, detail)) in [
+        ("doctor", hosts.invoke("doctor", &[]), false, scan),
+        ("vibes", hosts.invoke("vibes", &[]), false, unknown),
+        ("sessions", hosts.invoke("sessions", &[]), false, unknown),
+        ("audit", hosts.invoke("audit", &["--all"]), false, scan),
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
+            true,
+            unreadable,
+        ),
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &overlong, "--lines", "1"]),
+            false,
+            unreadable,
+        ),
+        // A failure that isn't about the requested file doesn't name it.
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
+            false,
+            discovery,
+        ),
+    ] {
+        let mut outcome = json!({
+            "error": {
+                "message": "untrusted message from destination\n\u{1b}[31m",
+                "error": {"message": "untrusted message from legacy destination", "location": null},
+                "kind": kind,
+                "location": {"file": "untrusted path from destination", "line": 42},
+                "written": [],
+                "targets": []
+            }
+        });
+        if command == "vibes" {
+            outcome["error"].as_object_mut().unwrap().remove("kind");
+        }
+        std::fs::write(&reply, format!("{outcome}\n")).unwrap();
+        // Doctor fails before profiles arrive, vibes after answering for its profiles.
+        let profiles = if command == "vibes" {
+            r#"echo '{"profiles":{"home":null,"roots":[]}}'; read -r paid;"#
+        } else {
+            ""
+        };
+        hosts.fake(
+            "hostile",
+            &format!(
+                "echo '{header}'; {profiles} cat '{}'; exit 2",
+                reply.display()
+            ),
+        );
+        let (status, stdout, stderr) = run(run_command.args(["--ssh", "hostile"]));
+        assert_eq!((status, stdout.as_str()), (2, ""), "{command}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{command}: {stderr}");
+        assert!(!stderr.contains("remote prose"), "{stderr}");
+        assert!(!stderr.contains("untrusted message"), "{stderr}");
+        assert!(!stderr.contains("untrusted path"), "{stderr}");
+        assert!(!stderr.contains(['\u{1b}', '\u{202e}']), "{stderr}");
+        let message = format!("hostile: token-max {command} failed there{detail}");
+        match command {
+            "doctor" | "vibes" => assert_eq!(stderr, format!("token-max: {message}\n")),
+            _ => {
+                let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
+                if show_path {
+                    assert!(stderr.contains(r"\u202e\n"), "{stderr}");
+                    assert_eq!(
+                        diagnostic,
+                        json!({"error": message, "location": {"file": file, "line": 0}})
+                    );
+                } else {
+                    assert_eq!(diagnostic, json!({"error": message}));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2807,11 +2903,12 @@ fn a_destination_takes_answers_only_for_the_profiles_it_listed() {
     let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox"]);
     assert_eq!(status, 2, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(
-        stderr.starts_with(
-            "token-max: devbox: the coordinator answered how a profile pays that this host did not list"
-        ),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        concat!(
+            "token-max: devbox: token-max doctor failed there: ",
+            "the coordinator answered how a profile pays that this host did not list\n"
+        )
     );
 }
 

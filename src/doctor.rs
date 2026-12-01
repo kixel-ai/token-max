@@ -24,7 +24,7 @@ use crate::report::{
     AT_LEAST, Choice, Listing, Origin, Recommendation, Source, UP_TO, about, approx, capitalize,
     list, plural, recommendations, share_text,
 };
-use crate::safe::{ScanError, terminal_text};
+use crate::safe::{FailureKind, ScanError, terminal_text};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, RED, WrapOptions, YELLOW, paint, wrap_escaped};
 use crate::totals::{Portion, Rate};
 use crate::version::Needs;
@@ -4905,9 +4905,8 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
     Ok(written)
 }
 
-/// A write that failed, after the files it names were written: what a destination's failure
-/// replies with too.
-#[derive(Debug, Serialize, Deserialize)]
+/// A write that failed after writing the files it names.
+#[derive(Debug)]
 pub struct Failed {
     pub error: ScanError,
     /// Each file written before the failure, which stays written.
@@ -4958,7 +4957,8 @@ fn prepare(plan: &Plan) -> Result<Vec<Step<'_>>, ScanError> {
             Ok(false) => {
                 return Err(ScanError::new(format!(
                     "{shown} changed while token-max was running; nothing was written, so run it again"
-                )));
+                ))
+                .with_kind(FailureKind::SettingsChanged));
             }
             Err(e) => {
                 return Err(ScanError::new(format!(
@@ -4984,7 +4984,8 @@ fn prepare(plan: &Plan) -> Result<Vec<Step<'_>>, ScanError> {
             if !removals_unchanged(&pending.target, &target, &pending.removals) {
                 return Err(ScanError::new(format!(
                     "{shown} changed while token-max was running; nothing was written, so run it again"
-                )));
+                ))
+                .with_kind(FailureKind::SettingsChanged));
             }
             text = apply(&target, &pending.edits, &pending.removals)
                 .map_err(|e| ScanError::new(format!("{e}; nothing was written")))?;

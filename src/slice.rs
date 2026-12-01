@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::discovery::{Discovery, realpath};
-use crate::safe::{ScanError, display};
+use crate::safe::{FailureKind, ScanError, display};
 
 /// The most lines one slice reads, enough for every window an audit points at.
 pub const MAX_LINES: u64 = 1000;
@@ -102,13 +102,15 @@ fn well_formed(ranges: &[Range]) -> bool {
 /// file.
 pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanError> {
     if !well_formed(&request.lines) {
-        return Err(ScanError::new("the line ranges are not ones --lines makes"));
+        return Err(ScanError::new("the line ranges are not ones --lines makes")
+            .with_kind(FailureKind::InvalidRanges));
     }
     let shown = display(&request.file);
     let refused = || {
         ScanError::new(format!(
             "{shown} is not a Claude Code or Codex transcript token-max found on this host; audit slice reads only those"
         ))
+        .with_kind(FailureKind::NotTranscript)
     };
     // Every link and `..` resolved before the check, so the path read is the one checked.
     let canonical = realpath(&request.file).map_err(|_| refused())?;
@@ -123,13 +125,16 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         .find(|s| s.file == canonical)
         .filter(|_| inside)
         .ok_or_else(refused)?;
-    let unreadable = || ScanError::new(format!("cannot read {shown}"));
+    let unreadable = || {
+        ScanError::new(format!("cannot read {shown}")).with_kind(FailureKind::UnreadableTranscript)
+    };
     let file = File::open(&snapshot.file).map_err(|_| unreadable())?;
     // The file opened must be the one discovery found, not one swapped in since.
     if crate::discovery::opened(&file, &snapshot.file) != Some((snapshot.device, snapshot.inode)) {
         return Err(ScanError::new(format!(
             "{shown} changed while it was read; run audit slice again"
-        )));
+        ))
+        .with_kind(FailureKind::ChangedTranscript));
     }
     let end = request.lines.last().map_or(0, |r| r.last);
     let mut reader = BufReader::new(file);
@@ -168,7 +173,8 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         return Err(ScanError::new(format!(
             "{shown} has {number} lines, so line {} is past its end",
             past.first
-        )));
+        ))
+        .with_kind(FailureKind::PastEnd));
     }
     Ok(lines)
 }

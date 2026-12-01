@@ -1530,7 +1530,7 @@ width, color and Unicode settings, `--details` and the host's label); for
 `sessions` it is the session export; for `audit` it is the audit, with the
 repository's remotes and the list limit. The destination then writes its printed
 report and whether it recommends a change, its session lines, or its ranked
-findings, each with its window, or its safe diagnostic, then ends the stream.
+findings, each with its window, or a failure category, then ends the stream.
 An audit with a ranked list longer than the limit fails the run. Each host
 sends every tool's total, since totals add across hosts, and the coordinator
 cuts them to the limit only after merging.
@@ -1546,7 +1546,8 @@ destination replays them, rejecting an index it never offered, and replies with
 its report marked with the answers and the masked diff of each file it would
 write. After the confirm, the coordinator sends the write; the destination
 writes its files as a local write does, finishing even if its stdin closes
-meanwhile, and replies with each file written or its diagnostic. It then keeps
+meanwhile, and replies with each file written, or a failure category with the
+files it wrote before failing. It then keeps
 reading: when `doctor` hands off to `vibes`, the coordinator asks for its
 cards, which the destination sends with their changes checked against its
 files as they are now, and the review, confirm and write repeat for them. Off

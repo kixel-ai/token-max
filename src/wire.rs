@@ -32,6 +32,7 @@ use crate::doctor::{Event, Failed, Offers, Style, Written};
 use crate::model::{Billing, Harness, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
+use crate::safe::{FailureKind, ScanError};
 use crate::sessions::Session;
 use crate::totals::Totals;
 use crate::vibes::Item;
@@ -149,8 +150,8 @@ impl Format {
     }
 }
 
-/// What the destination writes after its header: what its job made, or a diagnostic as safe as
-/// a local one, and for a report first the profiles it asks about.
+/// What the destination writes after its header: what its job made, or a failure for the
+/// coordinator to render, and for a report first the profiles it asks about.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Outcome {
@@ -213,7 +214,32 @@ pub enum Outcome {
     #[serde(rename_all = "camelCase")]
     Slice { lines: Vec<crate::slice::Line> },
     /// The job or answer failed; a failed [`Answer::Write`] names what it wrote first.
-    Error(Failed),
+    Error(Failure),
+}
+
+/// An error category and any partial write receipts.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Failure {
+    #[serde(default)]
+    pub kind: FailureKind,
+    pub written: Vec<Written>,
+    pub targets: Option<Vec<usize>>,
+}
+
+impl From<Failed> for Failure {
+    fn from(failed: Failed) -> Self {
+        Self {
+            kind: failed.error.kind,
+            written: failed.written,
+            targets: failed.targets,
+        }
+    }
+}
+
+impl From<ScanError> for Failure {
+    fn from(error: ScanError) -> Self {
+        Failed::from(error).into()
+    }
 }
 
 /// A destination's review of the walk's answers: each file's text as the accepted changes
@@ -424,7 +450,6 @@ impl<R: Read> Stream<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safe::ScanError;
     use crate::test_support::prices;
 
     fn request() -> Request {
@@ -465,15 +490,16 @@ mod tests {
     }
 
     #[test]
-    fn errors_keep_their_location_and_the_format_its_settings() {
+    fn errors_keep_only_the_category_and_write_receipts() {
         let mut bytes = vec![];
         let error = ScanError::at(
-            "bad line",
+            "local-only diagnostic",
             crate::model::Location {
-                file: "a.jsonl".into(),
+                file: "local-only-path.jsonl".into(),
                 line: 7,
             },
-        );
+        )
+        .with_kind(FailureKind::Write);
         // A failed write names the file it wrote first and its target.
         let failed = Failed {
             error: error.clone(),
@@ -485,20 +511,26 @@ mod tests {
             }],
             targets: Some(vec![1]),
         };
-        write(&mut bytes, &Outcome::Error(failed)).unwrap();
+        write(&mut bytes, &Outcome::Error(failed.into())).unwrap();
+        let json = std::str::from_utf8(&bytes).unwrap();
+        assert!(!json.contains(&error.message));
+        assert!(!json.contains("local-only-path.jsonl"));
         let outcome: Outcome = Stream::new(&bytes[..], Limit::NONE)
             .value(Limit::NONE)
             .unwrap();
         let Outcome::Error(sent) = outcome else {
             panic!("{outcome:?}")
         };
-        assert_eq!(sent.error, error);
+        assert_eq!(sent.kind, FailureKind::Write);
         assert_eq!(sent.targets, Some(vec![1]));
         assert_eq!(
             (sent.written[0].file.as_str(), sent.written[0].edits),
             ("settings.json", 2)
         );
+    }
 
+    #[test]
+    fn report_format_keeps_its_settings() {
         let Job::Report { format, .. } = request().job else {
             unreachable!()
         };

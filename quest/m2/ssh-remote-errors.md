@@ -15,6 +15,10 @@ Decided 2026-12-01 (maintainer, on
 remote-error finding there and fix it for every SSH scope here (rejected:
 render only slice's errors locally in #355).
 
+Kept 2026-12-01 (maintainer, /quest-run, at the pick of
+[#355](https://github.com/kixel-ai/token-max/pull/355)): ✅ keep this follow-up in m2
+(rejected: drop it).
+
 Today, `Session::remote_error` in `src/ssh.rs` forwards the destination's
 message and location as given. An honest destination's errors are
 token-max's own fixed wording plus the paths and numbers this host sent, so

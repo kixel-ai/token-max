@@ -196,15 +196,15 @@ h1 { margin: 0; text-wrap: balance; }
 .step:nth-child(11) { --t: 20.5s; --gap: 0.0s; }
 .breakdown li:nth-child(1) .plan { width: 0.0%; }
 .breakdown li:nth-child(1) .api { width: 100.0%; }
-.breakdown li:nth-child(2) .plan { width: 33.3%; }
+.breakdown li:nth-child(2) .plan { width: 32.8%; }
 .breakdown li:nth-child(2) .api { width: 0.0%; }
 .breakdown li:nth-child(3) .plan { width: 3.0%; }
 .breakdown li:nth-child(3) .api { width: 0.3%; }
 .breakdown li:nth-child(4) .plan { width: 2.0%; }
 .breakdown li:nth-child(4) .api { width: 0.3%; }
-.breakdown li:nth-child(5) .plan { width: 1.3%; }
+.breakdown li:nth-child(5) .plan { width: 0.8%; }
 .breakdown li:nth-child(5) .api { width: 0.3%; }
-.breakdown li:nth-child(6) .plan { width: 2.1%; }
+.breakdown li:nth-child(6) .plan { width: 1.3%; }
 .breakdown li:nth-child(6) .api { width: 0.3%; }
 /* /run */
 @keyframes blink { 50% { opacity: 0; } }

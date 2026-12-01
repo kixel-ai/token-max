@@ -1,9 +1,9 @@
 {
   "source": "https://models.dev/api.json",
-  "fetched_at": "2026-11-30T19:02:48.000Z",
   "models": {
     "anthropic": {
       "claude-sonnet-4-5": {
+        "fetched_at": "2026-11-30T19:02:48.000Z",
         "family": "claude-sonnet",
         "release_date": "2025-09-29",
         "tool_call": true,
@@ -24,6 +24,7 @@
         }
       },
       "claude-sonnet-4-5-20250929": {
+        "fetched_at": "2026-11-30T19:02:48.000Z",
         "family": "claude-sonnet",
         "release_date": "2025-09-29",
         "tool_call": true,
@@ -46,6 +47,7 @@
     },
     "opencode": {
       "kimi-k2.7-code": {
+        "fetched_at": "2026-11-30T19:02:48.000Z",
         "family": "kimi-code",
         "release_date": "2026-06-12",
         "tool_call": true,
@@ -67,6 +69,7 @@
     },
     "opencode-go": {
       "kimi-k2.7-code": {
+        "fetched_at": "2026-11-30T19:02:48.000Z",
         "family": "kimi-code",
         "release_date": "2026-06-12",
         "tool_call": true,

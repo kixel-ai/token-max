@@ -66,7 +66,7 @@ impl Address {
         let printed = url(value)?;
         let key = if let Some(key) = canonical(value) {
             Key::Plain(key)
-        } else if let Some(path) = crate::safe::file_path(value) {
+        } else if let Some(path) = git_file_path(value) {
             Key::Path(path.into())
         } else if let Some(path) = local_path(value) {
             Key::Path(path.into())
@@ -281,6 +281,17 @@ fn locate(cwd: &str, local: bool) -> Result<Option<Checkout>, ScanError> {
     }))
 }
 
+/// Decode local file URLs as Git's file transport interprets them.
+fn git_file_path(address: &str) -> Option<String> {
+    let rest = address.strip_prefix("file://")?;
+    if cfg!(unix) && !rest.starts_with('/') {
+        // The Unix file transport takes the path after the authority.
+        let (_, path) = rest.split_once('/')?;
+        return crate::safe::file_path(&format!("file:///{path}"));
+    }
+    crate::safe::file_path(address)
+}
+
 /// Identify paths before considering exact text, so checkout-relative spellings have a base.
 fn local_path(address: &str) -> Option<&Path> {
     let path = Path::new(address);
@@ -305,13 +316,21 @@ fn path_key(path: &Path, root: Option<&str>) -> Option<PathBuf> {
     }
     // Probing a UNC share can start SMB authentication, even for an unrelated session.
     #[cfg(windows)]
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && !matches!(
-            prefix.kind(),
-            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
-        )
-    {
-        return Some(crate::discovery::lexical(&path).into());
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix;
+        match prefix.kind() {
+            Prefix::VerbatimUNC(server, share) => {
+                let mut ordinary = PathBuf::from(format!(
+                    r"\\{}\{}",
+                    server.to_string_lossy(),
+                    share.to_string_lossy(),
+                ));
+                ordinary.extend(path.components().skip(1));
+                return Some(crate::discovery::lexical(&ordinary).into());
+            }
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+            _ => return Some(crate::discovery::lexical(&path).into()),
+        }
     }
     Some(match path.to_str().and_then(|p| realpath(p).ok()) {
         Some(resolved) => resolved.into(),
@@ -723,6 +742,7 @@ mod tests {
         for path in [
             r"\\localhost\share\scratch\..\mirror.git",
             "//localhost/share/mirror.git",
+            r"\\?\UNC\localhost\share\mirror.git",
         ] {
             assert_eq!(path_key(Path::new(path), None), Some(expected.clone()));
         }
@@ -789,29 +809,30 @@ url = {}
                 .unwrap()
         );
 
-        let file_url = format!(
-            "file://{}",
-            w.home
-                .join("actual/project mirror.git")
-                .display()
-                .to_string()
-                .replace(' ', "%20"),
-        );
-        assert!(
-            scope
-                .covers(None, Address::parse(&file_url).as_ref())
+        let encoded = w
+            .home
+            .join("actual/project mirror.git")
+            .display()
+            .to_string()
+            .replace(' ', "%20");
+        for authority in ["", "localhost"] {
+            let file_url = format!("file://{authority}{encoded}");
+            assert!(
+                scope
+                    .covers(None, Address::parse(&file_url).as_ref())
+                    .unwrap()
+            );
+            let url_checkout = config("url", &format!("[remote \"origin\"]\nurl = {file_url}\n"));
+            let selected = Checkout::select(url_checkout.to_str().unwrap())
                 .unwrap()
-        );
-        let url_checkout = config("url", &format!("[remote \"origin\"]\nurl = {file_url}\n"));
-        let selected = Checkout::select(url_checkout.to_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(selected.plain().is_empty());
-        assert!(
-            Scope::new(Filter::Local(&selected))
-                .covers(relative.to_str(), None)
-                .unwrap()
-        );
+                .unwrap();
+            assert!(selected.plain().is_empty());
+            assert!(
+                Scope::new(Filter::Local(&selected))
+                    .covers(relative.to_str(), None)
+                    .unwrap()
+            );
+        }
 
         let helper_cmd = "command --option remote mirror";
         let helper_path = "gone/relative mirror";

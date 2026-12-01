@@ -24,26 +24,30 @@ Decided 2026-11-30 (maintainer, /quest-run): ✅ 0.1.1 also waits for
 #339 beyond those already queued; also [#317](https://github.com/kixel-ai/token-max/pull/317),
 the repeat-run cache, which has open measurement work and ships in a later release).
 
-The preparation (version bump, price refresh with the four retired rates the
-maintainer kept in [#369](https://github.com/kixel-ai/token-max/pull/369#issuecomment-7320526515),
-and the re-recorded page) landed in
-[#369](https://github.com/kixel-ai/token-max/pull/369).
+0.1.1 is out: [#369](https://github.com/kixel-ai/token-max/pull/369) prepared it
+(version bump, price refresh with the four retired rates the
+[maintainer kept](https://github.com/kixel-ai/token-max/pull/369#issuecomment-7320526515),
+and the re-recorded page), and the
+[Release run](https://github.com/kixel-ai/token-max/actions/runs/46733139421)
+published it to crates.io (`pubtime` 2026-12-01T20:07:52Z) and to the
+[v0.1.1 release](https://github.com/kixel-ai/token-max/releases/tag/v0.1.1), now
+latest, whose eight archives verify against crabx's signer workflow. Pinned
+`npx @kixel/crabx token-max@0.1.1` passed `--version`, `--help` and an
+interactive `doctor` on the synthetic demo home. `site/` was deployed from
+`main` (e04d0176): the page opens on `node` with no visible placeholder copy,
+every served file matches `main`, and `/run.sh` and `/run.ps1` serve the
+retirement stubs. `install.sh` (macOS),
+`install.ps1` (Windows), `cargo binstall` and `cargo install --locked` each
+passed version, help and a synthetic priced analysis from a clean home, the
+installers with `CRABX_MINIMUM_RELEASE_AGE=0s`.
 
-Steps:
+What remains is the unpinned crabx check under `## Waiting`; once it passes,
+delete this quest and its links.
 
-1. Dispatch the **Release** workflow on `main` with `version=0.1.1` and
-   `authentication=trusted` (`docs/releasing.md`), and verify all eight
-   archives carry crabx attestations.
-2. Immediately after publication, verify pinned `crabx token-max@0.1.1 --version`
-   and an interactive `npx @kixel/crabx token-max@0.1.1 doctor` run on the
-   zero-network binary. Wait 24 hours after 0.1.1's crates.io `pubtime` for
-   unpinned `crabx` to select 0.1.1 (record the exact `pubtime` + 24h
-   timestamp under `## Waiting` and `## Scheduled` once published).
-3. Quest's `SETUP.md` no longer runs `run.sh`/`run.ps1` since
-   [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) merged on 2026-12-01, so
-   the deployed stubs can't break its command. Deploy `site/` from `main` with
-   `nix shell nixpkgs#wrangler -c wrangler deploy`, verify `https://max.kixel.me`
-   opens on `node` with no visible placeholder copy and that `/run.sh` and
-   `/run.ps1` serve the retirement stubs, and run clean-home checks for
-   `npx @kixel/crabx token-max --version` (printing `0.1.1`), `install.sh`,
-   `install.ps1`, `cargo binstall`, and `cargo install --locked`.
+## Scheduled
+
+- 2026-12-03 - the first local date (Pacific) after the wait below ends
+
+## Waiting
+
+- crabx: unpinned `crabx` skips releases younger than its default one-day minimum release age, so it selects 0.1.1 only after 2026-12-02T20:07:52Z (crates.io `pubtime` 2026-12-01T20:07:52Z + 24h); after that, from a clean home without `CRABX_MINIMUM_RELEASE_AGE`, `npx @kixel/crabx token-max --version` should print `0.1.1`

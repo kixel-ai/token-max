@@ -37,7 +37,7 @@ Sleep 300ms
 Enter
 # The scan's progress, however long it takes here, then the checklist with the 1h cache
 # already checked.
-Wait+Screen@60s /Review diff/
+Wait+Screen@60s /Measured/
 Sleep 3s
 Enter
 Sleep 3s

@@ -30,3 +30,4 @@ Steps:
 ## Required
 
 - [Release 0.1.1](/quest/m1/release-0.1.1.md) - previous release
+- [Keep every price row a refresh drops](/quest/m2/retired-prices.md) - the 0.1.2 price refresh must not drop retired models

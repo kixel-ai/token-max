@@ -3217,6 +3217,13 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
         parse(invoke(&elsewhere, &["--repo", &native_path(&checkout)])),
         here
     );
+    let mut args = vec!["sessions", "--since", "2026-11-01", "--repo", ".."];
+    args.extend(base.iter().map(String::as_str));
+    let (status, stdout, stderr) = run(command(&w, &args).current_dir(checkout.join("sub")));
+    let exported = parse((status, stdout, stderr));
+    assert_eq!(exported["session"], "in");
+    assert_eq!(exported["repositories"], json!(["https://Host/o/r.git"]));
+    assert_eq!(exported["repositoriesSource"], "checkout");
     let all = parse(invoke(&elsewhere, &["--all", "--limit", "1"]));
     assert_eq!(all["totals"]["sessions"], 2);
     assert_eq!(all["scope"]["all"], true);

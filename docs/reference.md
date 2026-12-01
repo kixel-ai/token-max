@@ -1353,11 +1353,15 @@ options, and `--ssh` as `doctor` does;
 
 ```sh
 token-max sessions --since 2026-11-01
-token-max sessions --ssh devbox
+token-max sessions --repo ~/src/project --ssh devbox
 token-max sessions --since 7d --harness codex --limit 20
 ```
 
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
+`--repo DIR` selects sessions for the Git checkout containing `DIR`, with the
+same [repository matching](#transcript-audit) as `audit`. If a session matches
+through its checkout, the export still shows the recorded repository when it has
+one. Omitting `--repo` leaves repository selection unrestricted.
 `--limit N` keeps the newest N matching sessions across all hosts, measured by
 their first request in the selected window. Each host scans its selected history
 and sends at most its newest N matching rows. The coordinator merges those rows,
@@ -1439,19 +1443,29 @@ token-max audit --repo ~/src/other --ssh devbox --limit 20
 
 It covers the sessions of the Git repository containing the current directory,
 or the checkout `--repo` names, or every session with `--all`; outside a
-checkout, it fails and says to pick one. A session belongs to the repository
-when Codex recorded one of its remotes, or when the checkout now containing the
-session's directory has one, compared without scheme, user, port, `.git` or
-trailing slash, so `git@host:o/r.git` matches `https://host/o/r`. A repository
-with no remote matches the sessions whose checkout shares its Git directory,
-any linked worktree included; that names a directory on this host alone, so it
-cannot be combined with `--ssh`. A session whose directory is gone or in no
+checkout, it fails and says to pick one. A session matches when its current
+checkout shares the selected Git directory (including linked worktrees), or
+when a remote from the transcript or current checkout matches a selected
+remote. Plain HTTPS, SSH, Git and scp-style remotes without whitespace compare
+without scheme, user, port, `.git` or trailing slash, so
+`git@host:o/r.git` matches `https://host/o/r`.
+
+On the coordinator, filesystem paths used as remotes are compared as paths. Relative
+paths are based at the checkout root, and symlinks are resolved when possible.
+Other remotes, including helper arguments and `git+ssh://` and `ssh+git://`
+addresses, compare as sanitized text. The matcher uses the checkout's own
+Git config, without following includes or applying `insteadOf` rewrites.
+SSH destinations receive only the canonical plain remote keys. A repository
+selection combined with `--ssh` requires at least one such remote.
+
+A session whose directory is gone or in no
 checkout, and that Codex recorded no remote for, is left out. Without `--since`
 the window is the last 14 days, and the object names the window it used.
 
 The object holds:
 
-- `since`, `scope` (`all`, the `remotes` matched, or the `gitDir` matched),
+- `since`, `scope` (`all`, the plain `remotes`, or the `gitDir` when there
+  are no plain remotes),
   `hosts` (null for this host, then each `--ssh` destination) and `limit`.
 - `totals`: the sessions, requests and cost in scope, and the sessions whose
   cost is a lower bound (`incomplete`).

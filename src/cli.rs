@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::ser::Formatter;
 
-use crate::audit::{Audit, Filter};
+use crate::audit::Audit;
 use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
@@ -27,6 +27,7 @@ use crate::replay::{AnalyzeOptions, analyze};
 use crate::report::{
     Listing, Origin, ReportOptions, Select, format_report, opening_note, totals_section,
 };
+use crate::repository::{Checkout, Filter};
 use crate::safe::{ScanError, display};
 use crate::sessions::{Options as SessionOptions, Session, export};
 use crate::ssh::{self, Reply, Scope};
@@ -34,7 +35,7 @@ use crate::terminal::{BOLD, BRAND, DIM, GREEN, Look, WrapOptions, paint, wrap_te
 use crate::totals::{Counts, Totals};
 use crate::tui::{self, Bridge, DiffPreview, ExitKind, Hero, Tab, VibeRow, WriteResult};
 use crate::vibes::{self, Item};
-use crate::wire::{Format, Job, Paid, Request};
+use crate::wire::{AuditFilter, Format, Job, Paid, Request};
 
 const HELP: &str =
     "token-max: agent settings that use less of a Claude or ChatGPT plan, measured at API prices
@@ -194,6 +195,7 @@ Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --harness NAME          Select claude, codex, opencode or antigravity
+  --repo DIR              Select sessions for the Git checkout at DIR
   --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
@@ -222,7 +224,10 @@ skippedLines, the unreadable lines in its files; files. A cost is a lower bound 
 complete is false: a request could not be priced, or a file had unreadable or unfinished
 lines.
 
-This host's sessions are always exported, and directory flags select its profiles only.
+With --repo, recorded repositories and current checkouts can both match, as in audit.
+SSH destinations can match only plain network remotes.
+
+This host is always included, and directory flags select its profiles only.
 Each SSH destination exports its own sessions with this host's prices, and only its session
 lines cross SSH. A session found on several hosts is printed once per host. Any failed host
 fails the whole run.
@@ -253,7 +258,7 @@ Prints one JSON object of where Claude Code and Codex sessions spent tokens they
 have, priced at public API prices, for an agent such as the token-audit skill to inspect.
 Each finding points at its transcript as host, file and line, so the agent reads only those
 slices. By default it covers sessions in the current directory's Git repository, matched by
-remote URL, or by Git directory when the repository has no remote; --repo picks another
+remote URL or shared Git directory; --repo picks another
 checkout, and --all every session.
 
 cacheMisses lists requests that lost cache reuse against the one before them, by cause:
@@ -1238,7 +1243,8 @@ impl Options {
             "plain" | "no-interactive" | "billing" => {
                 (matches!(self, Doctor | Vibes), "doctor or vibes")
             }
-            "all" | "repo" => (matches!(self, Audit), "audit"),
+            "all" => (matches!(self, Audit), "audit"),
+            "repo" => (matches!(self, Sessions | Audit), "sessions or audit"),
             "harness" => (matches!(self, Sessions), "sessions"),
             "details" | "defaults" | "max-cost-per-use" | "diff" | "changes-only" | "check" => {
                 (matches!(self, Doctor), "doctor")
@@ -1904,6 +1910,12 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
             })
         })
         .transpose()?;
+    let checkout = values
+        .repo
+        .take()
+        .map(|dir| repo_checkout(Some(dir), &values.ssh, "omit --repo"))
+        .transpose()?;
+    let remotes = checkout.as_ref().map(|found| found.plain().to_vec());
     let (discovery, destinations) = hosts(&mut values)?;
     let replies = gather(Gather {
         since,
@@ -1911,7 +1923,12 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
-        job: Job::Sessions(SessionOptions { harness, limit }),
+        checkout: checkout.as_ref(),
+        job: Job::Sessions {
+            harness,
+            limit,
+            remotes,
+        },
         home: None,
         progress: None,
         panel: false,
@@ -2044,6 +2061,38 @@ fn slice(args: &[String]) -> Result<(Output, u8), ScanError> {
     ))
 }
 
+/// Resolve the selected checkout on this host before starting any scans.
+fn repo_checkout(repo: Option<String>, ssh: &[String], hint: &str) -> Result<Checkout, ScanError> {
+    let (dir, named) = match repo {
+        Some(dir) => (PathBuf::from(dir), true),
+        None => (
+            std::env::current_dir()
+                .map_err(|_| ScanError::new("cannot read the current directory"))?,
+            false,
+        ),
+    };
+    let absolute =
+        std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
+    let checkout = Checkout::select(&absolute.to_string_lossy())?.ok_or_else(|| {
+        if named {
+            ScanError::new(format!(
+                "--repo {} is not in a Git checkout",
+                display(&dir.to_string_lossy())
+            ))
+        } else {
+            ScanError::new(
+                "the current directory is not in a Git checkout; use --all or --repo DIR",
+            )
+        }
+    })?;
+    if !ssh.is_empty() && checkout.plain().is_empty() {
+        return Err(ScanError::new(format!(
+            "the repository has no remote that SSH hosts can match; {hint}"
+        )));
+    }
+    Ok(checkout)
+}
+
 /// `token-max audit`: rank the selected sessions' hotspots on every host.
 fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
     if args.first().is_some_and(|a| a == "slice") {
@@ -2058,39 +2107,11 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         return Ok((Output::Written, ssh::serve(window(&values)?, Scope::Audit)));
     }
     let since = window(&values)?.unwrap_or_else(|| crate::reader::now() - 14 * 24 * 60 * 60 * 1000);
-    let filter = if values.all {
-        Filter::All
+    let checkout = if values.all {
+        None
     } else {
-        let (dir, named) = match values.repo.take() {
-            Some(dir) => (PathBuf::from(dir), true),
-            None => (
-                std::env::current_dir()
-                    .map_err(|_| ScanError::new("cannot read the current directory"))?,
-                false,
-            ),
-        };
-        let absolute =
-            std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
-        match Filter::of(&absolute.to_string_lossy())? {
-            Some(filter) => filter,
-            None if named => {
-                return Err(ScanError::new(format!(
-                    "--repo {} is not in a Git checkout",
-                    display(&dir.to_string_lossy())
-                )));
-            }
-            None => {
-                return Err(ScanError::new(
-                    "the current directory is not in a Git checkout; use --all or --repo DIR",
-                ));
-            }
-        }
+        Some(repo_checkout(values.repo.take(), &values.ssh, "use --all")?)
     };
-    if matches!(filter, Filter::Common(_)) && !values.ssh.is_empty() {
-        return Err(ScanError::new(
-            "the repository has no remote, so SSH hosts cannot match it; use --all",
-        ));
-    }
     let (mut discovery, destinations) = hosts(&mut values)?;
     discovery.unreplayed = false;
     let hosts_named: Vec<Option<String>> = std::iter::once(None)
@@ -2102,8 +2123,11 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
+        checkout: checkout.as_ref(),
         job: Job::Audit {
-            filter: filter.clone(),
+            filter: checkout.as_ref().map_or(AuditFilter::All, |found| {
+                AuditFilter::Remotes(found.plain().to_vec())
+            }),
             limit,
             since,
         },
@@ -2142,24 +2166,24 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
     #[serde(rename_all = "camelCase")]
     struct Selected<'a> {
         all: bool,
-        /// The remotes sessions were matched by, without scheme or user.
+        /// Plain remote keys, without scheme or user.
         remotes: Option<&'a [String]>,
-        /// The Git directory sessions were matched by, for a repository with no remote.
+        /// The Git directory, when there are no plain remote keys.
         git_dir: Option<&'a str>,
     }
     let audit = Audit::merge(audits, limit);
     let printed = Printed {
         since: crate::safe::iso(since),
         scope: Selected {
-            all: filter == Filter::All,
-            remotes: match &filter {
-                Filter::Remotes(remotes) => Some(remotes),
-                _ => None,
-            },
-            git_dir: match &filter {
-                Filter::Common(dir) => Some(dir),
-                _ => None,
-            },
+            all: checkout.is_none(),
+            remotes: checkout
+                .as_ref()
+                .map(Checkout::plain)
+                .filter(|keys| !keys.is_empty()),
+            git_dir: checkout
+                .as_ref()
+                .filter(|found| found.plain().is_empty())
+                .map(|found| found.common.as_str()),
         },
         hosts: hosts_named,
         limit,
@@ -2223,7 +2247,7 @@ fn hosts(values: &mut Values) -> Result<(DiscoveryOptions, Vec<String>), ScanErr
 }
 
 /// A run across the selected hosts.
-struct Gather {
+struct Gather<'a> {
     since: Option<Millis>,
     /// Pretend the settings files away on every host, for `doctor --defaults`.
     defaults: bool,
@@ -2232,6 +2256,8 @@ struct Gather {
     destinations: Vec<String>,
     /// The `--prices-file` catalog, or None for the prices this build bundles.
     prices: Option<PathBuf>,
+    /// The full repository selection, kept on this host.
+    checkout: Option<&'a Checkout>,
     /// What every host makes of its scan; a report's host label is set per host.
     job: Job,
     /// This host's home directory, which its report shows as `~`.
@@ -2551,13 +2577,14 @@ fn confirm_install(
 /// Destinations connect first, so their profiles arrive while this host's are asked about;
 /// each host scans once its own are answered. Destinations run the job on their own scans, so
 /// this host only ever holds its own.
-fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
+fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let Gather {
         since,
         defaults,
         mut discovery,
         destinations,
         prices,
+        checkout,
         job,
         home,
         progress,
@@ -2565,6 +2592,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         ask,
         mut pay,
     } = run;
+    let filter = checkout.map_or(Filter::All, Filter::Local);
     let reading = Arc::new(Reading::default());
     // A destination's `vibes` sends no usage, so the line counts only this host's.
     let whose = (!destinations.is_empty() && matches!(job, Job::Report { vibes: true, .. }))
@@ -2577,7 +2605,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     });
     let scope = match job {
         Job::Report { .. } => Scope::Report { defaults },
-        Job::Sessions(_) => Scope::Sessions,
+        Job::Sessions { .. } => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
     // Only a report's card asks whether the token-audit skill is installed.
@@ -2599,7 +2627,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             walk: *walk,
             vibes: *vibes,
         },
-        Job::Sessions(_) | Job::Audit { .. } => job.clone(),
+        Job::Sessions { .. } | Job::Audit { .. } => job.clone(),
     };
     let (sender, results) = mpsc::channel();
     {
@@ -2794,7 +2822,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     phase(match job {
                         Job::Report { .. } => "Checking settings",
-                        Job::Sessions(_) => "Pricing sessions",
+                        Job::Sessions { .. } => "Pricing sessions",
                         Job::Audit { .. } => "Auditing sessions",
                     });
                     catalog = Some(loaded);
@@ -2832,12 +2860,15 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 },
                             )?))
                         }
-                        Job::Sessions(options) => Reply::Sessions(export(&scan, catalog, options)?),
-                        Job::Audit {
-                            filter,
-                            limit,
-                            since,
-                        } => {
+                        Job::Sessions { harness, limit, .. } => {
+                            let options = SessionOptions {
+                                filter,
+                                harness: *harness,
+                                limit: *limit,
+                            };
+                            Reply::Sessions(export(&scan, catalog, &options)?)
+                        }
+                        Job::Audit { limit, since, .. } => {
                             let options = crate::audit::Options {
                                 filter,
                                 since: *since,
@@ -2986,6 +3017,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         discovery,
         destinations,
         prices: price_file(values.prices_file),
+        checkout: None,
         job: Job::Report {
             max_cost_per_use_usd,
             format,

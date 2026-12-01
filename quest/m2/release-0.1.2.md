@@ -30,4 +30,3 @@ Steps:
 ## Required
 
 - [Release 0.1.1](/quest/m1/release-0.1.1.md) - previous release
-- [Agent ergonomics](/quest/m2/agent-ergonomics/README.md) - ships native `token-max audit slice` (without `jq`), non-interactive `doctor`, and CLI ergonomics improvements

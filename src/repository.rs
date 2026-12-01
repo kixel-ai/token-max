@@ -3,9 +3,11 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::collections::{HashMap, HashSet};
 use crate::discovery::{absent, error, git_dir, join, project_directories, realpath};
 use crate::safe::{MAX_CONFIG_BYTES, ScanError, read_regular_capped};
 
@@ -22,7 +24,7 @@ pub enum Source {
 /// A remote URL as it may be printed: without userinfo, query or fragment, any of which can
 /// hold a credential that must not leave the host, and None when it is empty, holds control
 /// characters, or can't be split safely (see [`crate::safe::url_parts`]).
-pub fn url(value: &str) -> Option<String> {
+fn url(value: &str) -> Option<String> {
     if value.is_empty() || value.chars().any(char::is_control) {
         return None;
     }
@@ -44,33 +46,188 @@ pub fn url(value: &str) -> Option<String> {
     }
 }
 
-/// The remote URLs of the Git checkout containing `cwd`, in the order its config lists them.
-///
-/// None when `cwd` no longer exists or cannot be read, is in no checkout, or the checkout has
-/// no remote or an unreadable config. Fails only on Git metadata Git itself would reject.
-pub fn checkout(cwd: &str) -> Result<Option<Vec<String>>, ScanError> {
-    Ok(locate(cwd)?.and_then(|found| (!found.urls.is_empty()).then_some(found.urls)))
+/// A sanitized export value with its matching kind, classified before sanitizing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Address {
+    pub(crate) printed: String,
+    key: Key,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Key {
+    Plain(String),
+    Path(PathBuf),
+    Opaque,
+}
+
+impl Address {
+    /// Classify a recorded address without assuming the checkout still exists.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let printed = url(value)?;
+        let key = if let Some(key) = canonical(value) {
+            Key::Plain(key)
+        } else if let Some(path) = local_path(value) {
+            Key::Path(path.into())
+        } else {
+            Key::Opaque
+        };
+        Some(Self { printed, key })
+    }
+}
+
+/// The evidence used to match a checkout's remotes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Keys {
+    plain: Vec<String>,
+    paths: HashSet<PathBuf>,
+    opaque: HashSet<String>,
+    helpers: HashSet<String>,
+}
+
+impl Keys {
+    fn add(&mut self, address: &Address, root: &str, helper: bool) {
+        if helper {
+            self.helpers.insert(address.printed.clone());
+            return;
+        }
+        match &address.key {
+            Key::Plain(key) if !self.plain.contains(key) => self.plain.push(key.clone()),
+            Key::Plain(_) => {}
+            Key::Path(path) => {
+                if let Some(path) = path_key(path, Some(root)) {
+                    self.paths.insert(path);
+                }
+            }
+            Key::Opaque => {
+                self.opaque.insert(address.printed.clone());
+            }
+        }
+    }
+
+    fn contains(&self, address: &Address, root: Option<&str>) -> bool {
+        // A transcript has just the URL. The selected config identifies helper arguments
+        // even when the session's checkout is gone or the argument resembles a path.
+        self.helpers.contains(&address.printed)
+            || match &address.key {
+                Key::Plain(key) => self.plain.contains(key),
+                Key::Path(path) => {
+                    !self.paths.is_empty()
+                        && path_key(path, root).is_some_and(|p| self.paths.contains(&p))
+                }
+                Key::Opaque => self.opaque.contains(&address.printed),
+            }
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        self.plain.iter().any(|key| other.plain.contains(key))
+            || !self.paths.is_disjoint(&other.paths)
+            || !self.opaque.is_disjoint(&other.opaque)
+            || !self.helpers.is_disjoint(&other.helpers)
+    }
+}
+
+/// The repository evidence available on the host running a scan.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Filter<'a> {
+    /// Every session.
+    #[default]
+    All,
+    /// The selected checkout and its remotes, on the coordinator only.
+    Local(&'a Checkout),
+    /// Canonical keys of plain network remotes, sent to an SSH destination.
+    Plain(&'a [String]),
+}
+
+/// Share checkout lookups while selecting and exporting sessions on one host.
+pub(crate) struct Scope<'a> {
+    filter: Filter<'a>,
+    checkouts: HashMap<String, Option<Checkout>>,
+}
+
+impl<'a> Scope<'a> {
+    /// Create a matcher for one host's scan.
+    pub(crate) fn new(filter: Filter<'a>) -> Self {
+        Self {
+            filter,
+            checkouts: HashMap::default(),
+        }
+    }
+
+    /// Read each checkout at most once per recorded directory.
+    pub(crate) fn checkout(&mut self, cwd: &str) -> Result<Option<&Checkout>, ScanError> {
+        if !self.checkouts.contains_key(cwd) {
+            let local = matches!(self.filter, Filter::Local(_));
+            self.checkouts.insert(cwd.to_string(), locate(cwd, local)?);
+        }
+        Ok(self.checkouts[cwd].as_ref())
+    }
+
+    /// Match either recorded evidence or the checkout on this host.
+    pub(crate) fn covers(
+        &mut self,
+        cwd: Option<&str>,
+        recorded: Option<&Address>,
+    ) -> Result<bool, ScanError> {
+        let filter = self.filter;
+        let matches_recorded = |address: &Address, root| match filter {
+            Filter::All => true,
+            Filter::Local(selected) => selected.keys.contains(address, root),
+            Filter::Plain(keys) => matches!(&address.key, Key::Plain(key) if keys.contains(key)),
+        };
+        if matches!(filter, Filter::All)
+            || recorded.is_some_and(|address| matches_recorded(address, None))
+        {
+            return Ok(true);
+        }
+        let Some(cwd) = cwd else { return Ok(false) };
+        let Some(found) = self.checkout(cwd)? else {
+            return Ok(false);
+        };
+        Ok(match filter {
+            Filter::All => true,
+            Filter::Local(selected) => {
+                found.common == selected.common
+                    || found.keys.intersects(&selected.keys)
+                    || recorded.is_some_and(|address| matches_recorded(address, Some(&found.root)))
+            }
+            Filter::Plain(keys) => found.keys.plain.iter().any(|key| keys.contains(key)),
+        })
+    }
 }
 
 /// A Git checkout found from a directory in it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Checkout {
+pub(crate) struct Checkout {
     /// The resolved directory holding the repository's shared config, which every worktree
     /// of one repository shares.
     pub common: String,
     /// Remote URLs without userinfo, in the order its config lists them; empty for none.
     pub urls: Vec<String>,
+    root: String,
+    keys: Keys,
+}
+
+impl Checkout {
+    /// Select the repository containing a local directory.
+    pub(crate) fn select(dir: &str) -> Result<Option<Self>, ScanError> {
+        locate(dir, true)
+    }
+
+    /// The only keys that can be printed in audit scope or sent over SSH.
+    pub(crate) fn plain(&self) -> &[String] {
+        &self.keys.plain
+    }
 }
 
 /// The Git checkout containing `cwd`.
 ///
 /// None when `cwd` no longer exists or cannot be read, is in no checkout, or has an
 /// unreadable config. Fails only on Git metadata Git itself would reject.
-pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
+fn locate(cwd: &str, local: bool) -> Result<Option<Checkout>, ScanError> {
     // The repository is evidence beside the session's cost, so a directory this host cannot
     // read, such as another user's or a dropped network mount, leaves it unknown rather than
     // failing the export. Git finds the checkout from the resolved path, past any symlink.
-    if !std::path::Path::new(cwd).is_absolute() {
+    if !Path::new(cwd).is_absolute() {
         return Ok(None);
     }
     let Ok(cwd) = realpath(cwd) else {
@@ -99,44 +256,122 @@ pub fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
         Err(_) => return Err(error("cannot read git config", &file, 0)),
     };
     let text = String::from_utf8_lossy(&text);
-    let urls = remotes(&text).map_err(|line| error("invalid git config", &file, line))?;
-    let mut unique: Vec<String> = vec![];
-    for found in urls.iter().filter_map(|u| url(u)) {
-        if !unique.contains(&found) {
-            unique.push(found);
+    let remotes = remotes(&text).map_err(|line| error("invalid git config", &file, line))?;
+    let mut urls = vec![];
+    let mut keys = Keys::default();
+    for (remote, address) in remotes
+        .iter()
+        .filter_map(|remote| Some((remote, Address::parse(&remote.url)?)))
+    {
+        if local || (!remote.helper && matches!(address.key, Key::Plain(_))) {
+            keys.add(&address, root, remote.helper);
+        }
+        if !urls.contains(&address.printed) {
+            urls.push(address.printed);
         }
     }
     let common = realpath(&git.common).unwrap_or(git.common);
     Ok(Some(Checkout {
         common,
-        urls: unique,
+        urls,
+        root: root.clone(),
+        keys,
     }))
 }
 
-/// A remote URL reduced to what names the repository, so the HTTPS and SSH forms of one
-/// remote compare equal: no scheme, user, `.git` suffix or trailing slash, with the host in
-/// lowercase and an scp-style `host:path` read as `host/path`.
-pub fn canonical(url: &str) -> String {
-    let (rest, scp) = match url.find("://") {
-        Some(at) => (&url[at + 3..], false),
-        None => (url, true),
+/// Identify paths before considering exact text, so checkout-relative spellings have a base.
+fn local_path(address: &str) -> Option<&Path> {
+    let path = Path::new(address);
+    match path.components().next()? {
+        Component::Prefix(_) | Component::RootDir | Component::CurDir | Component::ParentDir => {
+            Some(path)
+        }
+        Component::Normal(first) if !first.to_string_lossy().contains(':') => Some(path),
+        _ => None,
+    }
+}
+
+/// Resolve symlinks before interpreting `..`; preserve the rooted spelling if unreadable.
+fn path_key(path: &Path, root: Option<&str>) -> Option<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(root?).join(path)
     };
-    // A URL's query or fragment may hold a token, and never names the repository.
-    let rest = match scp {
-        false => rest.split(['?', '#']).next().unwrap_or(rest),
-        true => rest,
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(match path.to_str().and_then(|p| realpath(p).ok()) {
+        Some(resolved) => resolved.into(),
+        None => path,
+    })
+}
+
+/// Reduce a plain network address to a shared repository key. Classify the whole original
+/// spelling, since sanitizing its userinfo could hide a non-address prefix.
+fn canonical(address: &str) -> Option<String> {
+    if address.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
+        return None;
+    }
+    let (host, path) = if let Some((scheme, rest)) = address.split_once("://") {
+        if !matches!(scheme, "https" | "ssh" | "git") {
+            return None;
+        }
+        let (host, rest) = host(crate::safe::url_parts(rest)?.path)?;
+        let (port, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !port.is_empty() {
+            let port = port.strip_prefix(':')?;
+            if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        (host, path)
+    } else {
+        let authority = &address[..address.find([':', '/'])?];
+        let (user, rest) = match authority.rsplit_once('@') {
+            Some((user, _)) if !user.is_empty() && !user.contains('@') => {
+                (true, &address[user.len() + 1..])
+            }
+            Some(_) => return None,
+            None => (false, address),
+        };
+        let (host, rest) = host(rest)?;
+        let path = rest.strip_prefix(':')?;
+        // `transport::` selects a Git helper. An explicit user or IPv6 literal disambiguates
+        // a colon at the start of the SSH path. A bare drive prefix is ambiguous with a path.
+        if path.is_empty()
+            || (!user && !host.starts_with('[') && path.starts_with(':'))
+            || (!user && host.len() == 1 && host.as_bytes()[0].is_ascii_alphabetic())
+        {
+            return None;
+        }
+        (host, path)
     };
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
-    let split = rest.find(|c| c == '/' || (scp && c == ':'));
-    let (host, path) = match split {
-        Some(at) => (&rest[..at], &rest[at + 1..]),
-        None => (rest, ""),
-    };
-    // A port names the same repository on its host.
-    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
-    format!("{host}/{path}")
+    Some(format!("{host}/{path}"))
+}
+
+/// Split a hostname, SSH alias, or bracketed IPv6 address from its port or path.
+fn host(address: &str) -> Option<(&str, &str)> {
+    let end = if let Some(ip) = address.strip_prefix('[') {
+        let (ip, _) = ip.split_once(']')?;
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+        ip.len() + 2
+    } else {
+        let end = address.find([':', '/']).unwrap_or(address.len());
+        let host = &address[..end];
+        if !host.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return None;
+        }
+        end
+    };
+    Some(address.split_at(end))
 }
 
 /// Whether this host lacks permission to read the `.git` pointer file at `root` or the
@@ -158,12 +393,19 @@ fn unreadable_pointer(root: &str) -> bool {
     read_regular_capped(common, MAX_CONFIG_BYTES).is_err_and(denied)
 }
 
-/// Every `remote.<name>.url` in one Git config file, or the 1-based line Git would reject.
+#[derive(Debug, PartialEq, Eq)]
+struct Remote {
+    url: String,
+    helper: bool,
+}
+
+/// Each `remote.<name>.url` and whether `vcs` selects its helper, or the invalid line number.
 ///
 /// Includes are not followed, and `url.<base>.insteadOf` rewrites are not applied.
-fn remotes(text: &str) -> Result<Vec<String>, u64> {
+fn remotes(text: &str) -> Result<Vec<Remote>, u64> {
     let mut urls = vec![];
-    let mut remote = false;
+    let mut helpers = HashSet::default();
+    let mut remote = None;
     let mut line = 1;
     // Git skips a leading UTF-8 byte order mark, as some Windows editors write.
     let mut chars = text
@@ -191,33 +433,38 @@ fn remotes(text: &str) -> Result<Vec<String>, u64> {
                     name.push(c);
                     chars.next();
                 }
-                let mut subsection = false;
+                let mut subsection = None;
                 if chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
                     while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
                     if chars.next() != Some('"') {
                         return Err(line);
                     }
+                    let mut sub = String::new();
                     loop {
                         match chars.next() {
                             Some('"') => break,
                             Some('\\') => {
-                                chars.next().filter(|c| *c != '\n').ok_or(line)?;
+                                sub.push(chars.next().filter(|c| *c != '\n').ok_or(line)?);
                             }
                             Some('\n') | None => return Err(line),
-                            Some(_) => {}
+                            Some(c) => sub.push(c),
                         }
                     }
-                    subsection = true;
+                    subsection = Some(sub);
                 }
                 if chars.next() != Some(']') || name.is_empty() {
                     return Err(line);
                 }
                 // `[remote "origin"]`, or the deprecated `[remote.origin]`.
-                let (section, dotted) = match name.split_once('.') {
-                    Some((section, sub)) => (section, !sub.is_empty()),
-                    None => (&*name, false),
+                let (section, dotted) = name.split_once('.').unwrap_or((&name, ""));
+                remote = match (section.eq_ignore_ascii_case("remote"), dotted, subsection) {
+                    (true, "", sub) => sub,
+                    (true, dotted, Some(sub)) => {
+                        Some(format!("{}.{sub}", dotted.to_ascii_lowercase()))
+                    }
+                    (true, dotted, None) => Some(dotted.to_ascii_lowercase()),
+                    (false, _, _) => None,
                 };
-                remote = section.eq_ignore_ascii_case("remote") && (subsection || dotted);
             }
             c if c.is_ascii_alphabetic() => {
                 let mut key = String::new();
@@ -237,17 +484,26 @@ fn remotes(text: &str) -> Result<Vec<String>, u64> {
                     }
                     Some(_) => return Err(line),
                 };
-                if remote
-                    && key.eq_ignore_ascii_case("url")
-                    && let Some(value) = value
-                {
-                    urls.push(value);
+                if let Some(remote) = &remote {
+                    if key.eq_ignore_ascii_case("vcs") {
+                        helpers.insert(remote.clone());
+                    } else if key.eq_ignore_ascii_case("url")
+                        && let Some(value) = value
+                    {
+                        urls.push((remote.clone(), value));
+                    }
                 }
             }
             _ => return Err(line),
         }
     }
-    Ok(urls)
+    Ok(urls
+        .into_iter()
+        .map(|(name, url)| Remote {
+            url,
+            helper: helpers.contains(&name),
+        })
+        .collect())
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
@@ -323,6 +579,10 @@ fn value(chars: &mut Chars, line: &mut u64) -> Result<String, u64> {
 mod tests {
     use super::*;
 
+    fn checkout(cwd: &str) -> Result<Option<Vec<String>>, ScanError> {
+        Ok(locate(cwd, false)?.and_then(|found| (!found.urls.is_empty()).then_some(found.urls)))
+    }
+
     #[test]
     fn urls_lose_their_userinfo_query_and_fragment_and_keep_everything_else() {
         for (given, printed) in [
@@ -374,7 +634,7 @@ mod tests {
             [branch \"main\"]\n\tremote = origin\n\turl = not-a-remote\n\
             [remote \"bool\"]\n\turl\n";
         assert_eq!(
-            remotes(config),
+            remotes(config).map(|urls| urls.into_iter().map(|r| r.url).collect::<Vec<_>>()),
             Ok(vec![
                 "https://github.com/o/r.git".into(),
                 "git@host:o/r.git".into(),
@@ -382,7 +642,8 @@ mod tests {
             ])
         );
         assert_eq!(
-            remotes("\u{feff}[remote \"o\"]\nurl = x\n"),
+            remotes("\u{feff}[remote \"o\"]\nurl = x\n")
+                .map(|urls| urls.into_iter().map(|r| r.url).collect::<Vec<_>>()),
             Ok(vec!["x".into()])
         );
         for (config, line) in [
@@ -395,8 +656,127 @@ mod tests {
             ("[remote \"o\"]\nurl = bad\\escape\n", 2),
             ("[remote \"o\"]\nurl x\n", 2),
         ] {
-            assert_eq!(remotes(config), Err(line), "{config:?}");
+            assert_eq!(
+                remotes(config).map(|urls| urls.into_iter().map(|r| r.url).collect::<Vec<_>>()),
+                Err(line),
+                "{config:?}"
+            );
         }
+    }
+
+    #[test]
+    fn repository_keys_preserve_at_in_paths_and_keep_helpers_local() {
+        for address in [
+            "https://user:token@HOST:443/o/r@mirror.git?token=secret",
+            "ssh://git@host:22/o/r@mirror",
+            "git://host/o/r@mirror",
+            "git@host:o/r@mirror.git",
+        ] {
+            assert_eq!(canonical(address).as_deref(), Some("host/o/r@mirror"));
+        }
+        for address in [
+            "git+ssh://host/o/r",
+            "ssh+git://host/o/r",
+            "ext::ssh -i PRIVATE git@host %S /r",
+            "command -o option@host:o/r",
+            "file:///tmp/r.git",
+        ] {
+            assert_eq!(canonical(address), None, "{address}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_matching_uses_checkout_roots_resolved_paths_and_explicit_helpers() {
+        let w = crate::test_support::Workspace::new();
+        let config = |dir: &str, config: &str| {
+            let dir = w.home.join(dir);
+            fs::create_dir_all(dir.join(".git")).unwrap();
+            fs::write(dir.join(".git/config"), config).unwrap();
+            dir
+        };
+        let relative = "[remote \"origin\"]
+url = project mirror.git
+";
+        let here = config("here", relative);
+        let elsewhere = config("elsewhere", relative);
+        let selected = Checkout::select(here.to_str().unwrap()).unwrap().unwrap();
+        let mut scope = Scope::new(Filter::Local(&selected));
+        let recorded = Address::parse("project mirror.git").unwrap();
+        assert!(scope.covers(here.to_str(), Some(&recorded)).unwrap());
+        assert!(!scope.covers(elsewhere.to_str(), Some(&recorded)).unwrap());
+        assert!(!scope.covers(Some("/gone"), Some(&recorded)).unwrap());
+
+        fs::create_dir_all(w.home.join("actual/deep")).unwrap();
+        fs::create_dir_all(w.home.join("actual/project mirror.git")).unwrap();
+        fs::create_dir_all(here.join("project mirror.git")).unwrap();
+        std::os::unix::fs::symlink(w.home.join("actual/deep"), here.join("via")).unwrap();
+        let relative = config(
+            "here",
+            "[remote \"origin\"]
+url = via/../project mirror.git
+",
+        );
+        let absolute = config(
+            "elsewhere",
+            &format!(
+                "[remote \"origin\"]
+url = {}
+",
+                here.join("via/../project mirror.git").display()
+            ),
+        );
+        let selected = Checkout::select(relative.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut scope = Scope::new(Filter::Local(&selected));
+        let record = |path: &Path| Address::parse(path.to_str().unwrap()).unwrap();
+        assert!(scope.covers(absolute.to_str(), None).unwrap());
+        assert!(
+            scope
+                .covers(
+                    None,
+                    Some(&record(&w.home.join("actual/project mirror.git")))
+                )
+                .unwrap()
+        );
+        assert!(
+            !scope
+                .covers(None, Some(&record(&here.join("project mirror.git"))))
+                .unwrap()
+        );
+
+        let helper_cmd = "command --option remote mirror";
+        let helper_path = "gone/relative mirror";
+        let here = config(
+            "here",
+            &format!(
+                "[remote \"helper\"]
+url = {helper_cmd}
+url = {helper_path}
+url = https://host/helper
+             [remote \"helper\"]
+vcs = custom
+[remote \"plain\"]
+url = git@host:o/r.git
+"
+            ),
+        );
+        let selected = Checkout::select(here.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(selected.plain(), ["host/o/r"]);
+        let mut scope = Scope::new(Filter::Local(&selected));
+        for address in [helper_cmd, helper_path, "https://host/helper"] {
+            let recorded = Address::parse(address).unwrap();
+            assert!(
+                scope.covers(Some("/gone"), Some(&recorded)).unwrap(),
+                "{address}"
+            );
+        }
+        assert!(
+            !scope
+                .covers(Some("/gone"), Address::parse("ssh://host/helper").as_ref())
+                .unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -432,6 +812,19 @@ mod tests {
         for cwd in [&main, &main.join("src/deep"), &work.join("sub"), &alias] {
             assert_eq!(checkout(&text(cwd)).unwrap(), expected, "{cwd:?}");
         }
+        let selected = Checkout::select(&text(&main)).unwrap().unwrap();
+        let mut scope = Scope::new(Filter::Local(&selected));
+        assert!(scope.covers(work.to_str(), None).unwrap());
+        let mut scope = Scope::new(Filter::Plain(selected.plain()));
+        assert!(
+            scope
+                .covers(
+                    Some("/gone"),
+                    Address::parse("ssh://git@host:22/o/r.git").as_ref()
+                )
+                .unwrap()
+        );
+
         // A directory this user cannot enter, as under another user's home.
         let locked = w.home.join("locked");
         std::fs::create_dir_all(locked.join("inside")).unwrap();

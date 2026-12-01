@@ -1803,11 +1803,16 @@ default for that model, and with no saved `model` Antigravity runs the default
 model and effort the account's plan gives; neither is in any local file, so
 those lines are unknown. A Gemini label Antigravity offers is named by its
 catalog ID, `gemini-4-neon`, as the recorded pairs are. An Orchestrator model,
-such as `Orchestrator (Neon)`, plans and executes on two models whose efforts
+such as `Orchestrator (Neon)`, plans and executes on two models that
 `orchestrator` in the same file sets; both default to `high` from agy 1.5.15,
 so the line names `orchestrator` and runs at `high` until it is set, when the
-newest run the root's logs show is 1.5.15 or later, and is unknown otherwise or
-once `orchestrator` is set, since Antigravity doesn't document its keys. A
+newest run the root's logs show is 1.5.15 or later, and is unknown otherwise.
+Once set, `/model` saves each role's label under `orchestrator.planner` and
+`orchestrator.executor` (agy 1.5.20, checked 2026-11-30), split as `model`'s
+is, and the line names both roles' models and their efforts, as one level when
+they share it; `model` keeps a label such as `Orchestrator (Neon)` whatever
+planner is picked, so the roles name the models. A role missing, not a string,
+or with no effort leaves the line unknown. A
 `settings.json` saved with a byte order mark is read, as agy reads it; one that
 doesn't parse, or a `model` that isn't a string, leaves only this line
 unknown. Kixel picks no Antigravity default, so these lines get no

@@ -357,7 +357,7 @@ fn canonical(address: &str) -> Option<String> {
                 return None;
             }
         }
-        (host, path)
+        (host, path.trim_start_matches('/'))
     } else {
         let authority = &address[..address.find([':', '/'])?];
         let (user, rest) = match authority.rsplit_once('@') {
@@ -383,9 +383,16 @@ fn canonical(address: &str) -> Option<String> {
         (host, path)
     };
     let host = host.to_ascii_lowercase();
+    // The first slash of an scp-style path distinguishes a root from a home directory.
+    let (root, path) = path
+        .strip_prefix('/')
+        .map_or(("", path), |path| ("/", path));
     let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
-    Some(format!("{host}/{path}"))
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    Some(format!("{host}/{root}{path}"))
 }
 
 /// Split a hostname, SSH alias, or bracketed IPv6 address from its port or path.
@@ -717,6 +724,18 @@ mod tests {
             "file:///tmp/r.git",
         ] {
             assert_eq!(canonical(address), None, "{address}");
+        }
+    }
+
+    #[test]
+    fn scp_keys_distinguish_absolute_from_home_relative_paths() {
+        for (address, key) in [
+            ("git@host:/team/r.git/", "host//team/r"),
+            ("git@host:team/r.git", "host/team/r"),
+            ("ssh://git@host/team/r.git", "host/team/r"),
+            ("git@host:/", "host//"),
+        ] {
+            assert_eq!(canonical(address).as_deref(), Some(key), "{address}");
         }
     }
 

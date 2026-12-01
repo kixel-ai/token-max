@@ -1448,7 +1448,8 @@ checkout shares the selected Git directory (including linked worktrees), or
 when a remote from the transcript or current checkout matches a selected
 remote. Plain HTTPS, SSH, Git and scp-style remotes without whitespace compare
 without scheme, user, port, `.git` or trailing slash, so
-`git@host:o/r.git` matches `https://host/o/r`.
+`git@host:o/r.git` matches `https://host/o/r`. An absolute scp-style path
+keeps its leading slash in the key, so `git@host:/o/r.git` uses `host//o/r`.
 
 On the coordinator, filesystem paths and local `file://` URLs compare as paths.
 Relative paths are based at the checkout root. Symlinks are resolved when

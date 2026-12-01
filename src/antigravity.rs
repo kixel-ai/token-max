@@ -26,7 +26,7 @@ use crate::model::{
     Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot,
     StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
 };
-use crate::safe::{ScanError, count, digest, identity, label, parse_instant};
+use crate::safe::{ScanError, count, digest, file_path, identity, label, parse_instant};
 use crate::sessions::Native;
 use crate::version::Needs;
 
@@ -554,31 +554,6 @@ struct Summary {
     cwd: Option<Text>,
     parent: Option<String>,
     agent: Option<String>,
-}
-
-/// The local path a `file://` URI names, when it is absolute and UTF-8.
-fn file_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let bytes = rest.as_bytes();
-    let mut path = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            path.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            path.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let path = String::from_utf8(path).ok()?;
-    // `file:///C:/work` names `C:/work` on Windows.
-    let path = match path.strip_prefix('/') {
-        Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive.into(),
-        _ => path,
-    };
-    crate::safe::is_absolute(&path).then_some(path)
 }
 
 /// Why the summaries could not be read, without their contents.

@@ -96,11 +96,10 @@ Audit skill and privacy:
   Claude Code home, so it refuses the whole run instead of installing
   Codex's copy (`skill.rs` `item`). Decided 2026-11-29 (maintainer,
   /quest-run): ✅ track it here (rejected: its own S quest in m1; drop).
-- [#273](https://github.com/kixel-ai/token-max/pull/273):
-  `repository::canonical` cuts at the last `@` across the path. An `ext::`
-  remote keeps its helper text, which is printed in `scope.remotes` and sent
-  to `--ssh` destinations. (`repository::url` already strips `?query` and
-  `#fragment`.)
+The [repository filter PR](https://github.com/kixel-ai/token-max/pull/367)
+fixes the review findings from
+[#273](https://github.com/kixel-ai/token-max/pull/273). The matcher preserves
+`@` in remote paths and keeps helper values out of audit scope and SSH jobs.
 
 Other:
 

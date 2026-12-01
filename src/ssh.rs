@@ -37,11 +37,14 @@ use crate::doctor::{
 };
 use crate::model::{Location, Millis};
 use crate::reader::{Reach, ScanOptions, scan};
+use crate::repository::Filter;
 use crate::safe::{FailureKind, ScanError, iso, terminal_text};
 use crate::sessions::{self, export};
 use crate::slice::{Line, Request as SliceRequest};
 use crate::vibes::Item;
-use crate::wire::{self, Answer, Header, Job, Limit, Outcome, Paid, Request, Reviewed, Stream};
+use crate::wire::{
+    self, Answer, AuditFilter, Header, Job, Limit, Outcome, Paid, Request, Reviewed, Stream,
+};
 
 /// Reject a destination OpenSSH would read as an option or that cannot be printed whole.
 pub fn destination(value: &str) -> Result<(), ScanError> {
@@ -1169,10 +1172,9 @@ impl Connected {
                     _ => unreachable!("matched a report or advice"),
                 });
             }
-            (Some(Job::Sessions(options)), Reply::Sessions(sessions), None) => {
-                if options.limit.is_some_and(|limit| sessions.len() > limit)
-                    || options
-                        .harness
+            (Some(Job::Sessions { limit, harness, .. }), Reply::Sessions(sessions), None) => {
+                if limit.is_some_and(|limit| sessions.len() > limit)
+                    || harness
                         .is_some_and(|harness| sessions.iter().any(|row| row.harness != harness))
                 {
                     return Err(session.fail(true, |_| {
@@ -1694,7 +1696,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         let asked = match request.job {
             Job::Report { .. } => matches!(scope, Scope::Report { .. }),
-            Job::Sessions(_) => scope == Scope::Sessions,
+            Job::Sessions { .. } => scope == Scope::Sessions,
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
@@ -1707,8 +1709,17 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 walk,
                 vibes,
             } => (*max_cost_per_use_usd, format, *walk, *vibes),
-            Job::Sessions(options) => {
-                let sessions = export(&scan, &request.catalog, options)
+            Job::Sessions {
+                harness,
+                limit,
+                remotes,
+            } => {
+                let options = sessions::Options {
+                    filter: remotes.as_deref().map_or(Filter::All, Filter::Plain),
+                    harness: *harness,
+                    limit: *limit,
+                };
+                let sessions = export(&scan, &request.catalog, &options)
                     .map_err(|error| error.with_kind(FailureKind::Analysis))?;
                 return Ok((Outcome::Sessions { since, sessions }, None));
             }
@@ -1721,7 +1732,10 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                     return Err(ssh_error(FailureKind::InvalidWindow));
                 }
                 let options = Options {
-                    filter,
+                    filter: match filter {
+                        AuditFilter::All => Filter::All,
+                        AuditFilter::Remotes(keys) => Filter::Plain(keys),
+                    },
                     since: *cutoff,
                     limit: *limit,
                 };

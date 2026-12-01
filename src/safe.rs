@@ -361,6 +361,35 @@ pub fn is_absolute(path: &str) -> bool {
     }
 }
 
+/// The local path a `file://` URI names, when it is absolute and UTF-8.
+pub(crate) fn file_path(uri: &str) -> Option<String> {
+    let path = percent_decode(uri.strip_prefix("file://")?)?;
+    // `file:///C:/work` names `C:/work` on Windows.
+    let path = match path.strip_prefix('/') {
+        Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive.into(),
+        _ => path,
+    };
+    is_absolute(&path).then_some(path)
+}
+
+/// Decode percent escapes, requiring valid escapes and UTF-8.
+pub(crate) fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Print file paths without allowing terminal control sequences.
 pub fn display(value: &str) -> String {
     terminal_text(&serde_json::to_string(value).expect("strings serialize"))

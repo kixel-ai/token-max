@@ -482,7 +482,7 @@ pub(crate) fn join(parts: &[&str]) -> String {
 
 /// Collapse `.` and `..` without touching the file system, as Node's win32 `path.normalize` does.
 #[cfg(windows)]
-fn lexical(path: &std::path::Path) -> String {
+pub(crate) fn lexical(path: &std::path::Path) -> String {
     use std::path::Component;
     let mut out: Vec<Component> = Vec::new();
     for component in path.components() {

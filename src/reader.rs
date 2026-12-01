@@ -3009,15 +3009,19 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
     }
-    let unreadable_projects: IndexSet<&str> = profiles
+    let unreadable_projects: IndexMap<&str, Harness> = profiles
         .iter()
-        .flat_map(|p| &p.unreadable_project_files)
-        .map(String::as_str)
+        .flat_map(|p| {
+            p.unreadable_project_files
+                .iter()
+                .map(|f| (f.as_str(), p.harness))
+        })
         .collect();
-    for file in &unreadable_projects {
+    for (file, harness) in &unreadable_projects {
         issues.insert(
             format!(
-                "project settings {file} could not be read or parsed, so it is left out: its project's requests are priced from their transcripts, and what its settings decide there is unresolved"
+                "{} project settings {file} could not be read or parsed, so it is left out: its project's requests are priced from their transcripts, and what its settings decide there is unresolved",
+                harness.product()
             )
             .into(),
         );

@@ -3030,7 +3030,7 @@ fn a_broken_project_settings_file_is_left_out_and_the_scan_carries_on() {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let left_out = "Left out or assumed: 1 unreadable project settings file.";
     let limit = format!(
-        "Coverage limit: project settings {} could not be read or parsed",
+        "Coverage limit: Claude Code project settings {} could not be read or parsed",
         native_path(&file)
     );
 
@@ -3052,6 +3052,9 @@ fn a_broken_project_settings_file_is_left_out_and_the_scan_carries_on() {
     let report = analysis(&w, |d| d.claude_dirs = vec![native_path(&w.claude)], 1.0);
     assert_eq!(report.scan.coverage.unreadable_project_files, 1);
     assert_eq!(report.scan.requests.len(), 3);
+    // The broken project's cache lifetime is unknown, so the user file's 1h holds for no
+    // one value across the profile.
+    assert!(report.scan.profiles[0].ttl.main.varies);
 
     let (status, stdout, stderr) = run(&mut command(&w, &args(&base, &["--defaults"])));
     assert_eq!(status, 1, "{stderr}{stdout}");

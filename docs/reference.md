@@ -782,7 +782,8 @@ defaults](#savings-against-the-defaults). One dim line then counts what was left
 out or assumed: T3 states whose machine policy couldn't be read, which may move
 history homes outside the scan (always so on Windows), unsupported T3 instances, T3 instances its settings name whose
 history home doesn't exist, such as one on an unmounted volume, unattributed or removed T3 requests,
-requests with no recorded usage, unreadable lines, and requests priced at an
+requests with no recorded usage, unreadable lines, Claude Code or Codex project
+settings files that couldn't be read or parsed, and requests priced at an
 assumed service tier, such as "Left out or assumed: 2 unsupported T3 instances,
 12 unreadable lines. --details says why." It is left out when there is nothing
 to count. When a figure carries a `~`, one more line says what it assumes, and

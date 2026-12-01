@@ -871,15 +871,16 @@ fn directory_ttls(
         if !existing_directory(cwd)? {
             continue;
         }
-        let Ok(
-            [
-                (project_file, project),
-                (legacy_file, legacy),
-                (local_file, local),
-            ],
-        ) = claude_project_settings(cwd, options, &mut profile.unreadable_project_files)?
-        else {
-            continue;
+        let [
+            (project_file, project),
+            (legacy_file, legacy),
+            (local_file, local),
+        ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)? {
+            Ok(read) => read,
+            Err(broken) => {
+                result.insert(cwd.to_string(), unknown_ttls(&broken));
+                continue;
+            }
         };
         let scopes = [
             SettingsScope {
@@ -1212,10 +1213,25 @@ pub(crate) fn existing_directory(cwd: &str) -> Result<bool, ScanError> {
     }
 }
 
-/// Record a project-level settings file that can't be read, once.
+/// Record a project-level settings file that can't be read, once, however its path is spelled.
 fn leave_out(left_out: &mut Vec<String>, file: &str) {
-    if !left_out.iter().any(|f| f == file) {
+    if !left_out.iter().any(|f| same_file(f, file)) {
         left_out.push(file.into());
+    }
+}
+
+/// A directory's cache TTLs when its project settings `files` can't be read: unknown, owned
+/// by those files, so the profile's TTL varies across its projects.
+fn unknown_ttls(files: &[String]) -> PerBucket<TtlControl> {
+    let control = TtlControl {
+        value: None,
+        owner: files.join(", "),
+        reason: unreadable_project(files),
+        varies: false,
+    };
+    PerBucket {
+        main: control.clone(),
+        subagent: control,
     }
 }
 
@@ -1228,25 +1244,25 @@ pub(crate) fn unreadable_project(files: &[String]) -> String {
 }
 
 /// The project, legacy local and local settings Claude reads at an existing `cwd`, each with
-/// its file; or, when one can't be read, why that project's values are unresolved, with each
-/// such file recorded in `left_out`.
+/// its file; or, when one can't be read, each such file, also recorded in `left_out`.
 pub(crate) fn claude_project_settings(
     cwd: &str,
     options: &DiscoveryOptions,
     left_out: &mut Vec<String>,
-) -> Result<Result<[SettingsFile; 3], String>, ScanError> {
+) -> Result<Result<[SettingsFile; 3], Vec<String>>, ScanError> {
     let files = claude_project_files(cwd, options)?;
-    let mut broken = vec![];
+    let mut broken: Vec<String> = vec![];
     let read = files.map(|file| {
         let config = options.project_settings(&file, Harness::Claude, left_out);
-        if config.is_none() {
+        // At a checkout's root the two local files are one.
+        if config.is_none() && !broken.contains(&file) {
             broken.push(file.clone());
         }
         (file, config.unwrap_or_default())
     });
     Ok(match broken.is_empty() {
         true => Ok(read),
-        false => Err(unreadable_project(&broken)),
+        false => Err(broken),
     })
 }
 
@@ -1416,6 +1432,8 @@ fn claude_project_configs(
                 &mut profile.unreadable_project_files,
             ) {
                 Some(config) => configs.push((file, config)),
+                // At a checkout's root the two local files are one.
+                None if broken.contains(&file) => {}
                 None => broken.push(file),
             }
         }
@@ -1669,8 +1687,14 @@ pub fn discover_claude_controls(
             ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)?
             {
                 Ok(read) => read,
-                Err(why) => {
+                Err(broken) => {
+                    let why = unreadable_project(&broken);
                     unresolved(profile, "project settings unreadable", [&why; 3]);
+                    // Its TTLs and window are unknown, which the TTL pass records.
+                    if let Some(idle) = idle_directories.get_mut(cwd) {
+                        idle.ttl = None;
+                        idle.compaction = None;
+                    }
                     continue;
                 }
             };
@@ -1879,13 +1903,14 @@ pub fn discover_claude_controls(
             ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)?
             {
                 Ok(read) => read,
-                Err(why) => {
+                Err(broken) => {
                     directories_controls.insert(
                         cwd.to_string(),
                         IdleControl {
                             resolved: false,
-                            reason: why,
-                            ttl: ttls.get(cwd).cloned().or_else(|| base.ttl.clone()),
+                            reason: unreadable_project(&broken),
+                            ttl: Some(unknown_ttls(&broken)),
+                            compaction: None,
                             ..base.clone()
                         },
                     );

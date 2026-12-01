@@ -543,9 +543,9 @@ pub fn discover(
                         &mut profile.unreadable_project_files,
                     )? {
                         Ok(read) => read,
-                        Err(why) => {
+                        Err(broken) => {
                             let unresolved = AgentControls {
-                                unresolved: Some(why),
+                                unresolved: Some(crate::discovery::unreadable_project(&broken)),
                                 ..agents.clone()
                             };
                             scoped_dirs.insert(cwd, unresolved);

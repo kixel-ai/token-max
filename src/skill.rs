@@ -2,7 +2,7 @@
 //! `vibes`' card for the profiles that lack it.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::doctor::How;
@@ -284,8 +284,15 @@ pub struct Homes<'a> {
 /// doesn't parse.
 pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Option<Found> {
     let agents = Path::new(homes.user).join(".agents");
-    let released =
-        |path: &Path| fs::read(path).is_ok_and(|b| RELEASED.iter().any(|r| b == r.as_bytes()));
+    // Read no more than the longest release, so a huge file can't exhaust memory.
+    let longest = RELEASED.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
+    let released = |path: &Path| {
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|f| f.take(longest + 1).read_to_end(&mut bytes))
+            .is_ok()
+            && RELEASED.iter().any(|r| bytes == r.as_bytes())
+    };
     let at = |dir: &Path| {
         let path = dir.join("skills").join("token-audit").join("SKILL.md");
         path.is_file() && !released(&path)

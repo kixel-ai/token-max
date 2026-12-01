@@ -1524,7 +1524,8 @@ subcommand such as `git commit`, and flags without their values, read only up
 to the command's first quote, escape, substitution, grouping, heredoc or
 comment, since `sh` and PowerShell delimit what follows differently. A shell
 given only a command string, as in `bash -lc 'make test'`, shows that script's
-shape; any other shell call shows as `[shell, "?"]`, since each shell reads its
+shape; any other call to a shell, Windows' `cmd`, `powershell` and `pwsh`
+included, shows as `[shell, "?"]`, since each shell reads its
 arguments its own way and any of them can be a script. Every other string
 becomes its length, every key that could be data, such as a tool result's or
 an MCP server's, or one at a record's own level that isn't a field slice keeps,

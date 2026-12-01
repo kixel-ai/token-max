@@ -173,19 +173,18 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
     Ok(lines)
 }
 
-/// Check a destination's lines against what was asked: each one requested, in order, once.
+/// Check a destination's lines against what was asked: every requested line up to the file's
+/// end, in order, once.
 pub fn check(request: &Request, lines: &[Line]) -> Result<(), &'static str> {
-    let mut previous = 0;
-    for line in lines {
-        if line.line <= previous
-            || !request
-                .lines
-                .iter()
-                .any(|r| (r.first..=r.last).contains(&line.line))
-        {
-            return Err("sent lines outside the requested ranges");
-        }
-        previous = line.line;
+    // A local read returns every requested line up to the file's end, and fails when a range
+    // starts past it, so the reply is the requested lines up to its last, each range begun.
+    let end = lines.last().map_or(0, |l| l.line);
+    let expected = request.lines.iter().flat_map(|r| r.first..=r.last.min(end));
+    if !lines.iter().map(|l| l.line).eq(expected) {
+        return Err("sent lines other than the requested ones up to the file's end");
+    }
+    if request.lines.iter().any(|r| r.first > end) {
+        return Err("sent no line of a requested range");
     }
     Ok(())
 }
@@ -382,7 +381,7 @@ fn safe(value: Value, at: &[&str], source: Source, depth: usize) -> Value {
                 // parameter names stay.
                 let field = |k: &str| FIELDS.contains(&k) || RECORD.contains(&k);
                 let key = if (envelope && field(&key))
-                    || (keep.is_some() && param(&key))
+                    || (INPUTS.contains(&at) && param(&key))
                     || (made && hidden_key(&key))
                 {
                     key
@@ -624,6 +623,17 @@ fn shell(program: &str) -> bool {
     )
 }
 
+/// The name of `program` when it is any shell, Windows' included, by any path or case.
+fn any_shell(program: &str) -> Option<String> {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    (shell(name) || matches!(name, "cmd" | "powershell" | "pwsh")).then(|| name.into())
+}
+
 /// A list's items as words, any that isn't text as its JSON.
 fn words(list: Value) -> Vec<String> {
     let Value::Array(items) = list else {
@@ -729,8 +739,8 @@ fn simple(words: &[String]) -> Vec<String> {
     });
     // Shells read their arguments each their own way, any of which can be a script, so
     // none is shown.
-    if shell(&program) {
-        out.push(program);
+    if let Some(name) = any_shell(first) {
+        out.push(name);
         if rest.len() > 1 {
             out.push("?".into());
         }
@@ -817,10 +827,20 @@ mod tests {
             record: Value::Null,
         };
         assert!(check(&request, &[line(2), line(3), line(9)]).is_ok());
-        assert!(check(&request, &[line(3)]).is_ok());
+        // A file ending inside a range ends the reply there; one ending before a range fails.
+        assert!(check(&request, &[line(2)]).is_err());
+        let open = Request {
+            file: "/t.jsonl".into(),
+            lines: ranges("2-3,9-12").unwrap(),
+        };
+        assert!(check(&open, &[line(2), line(3), line(9), line(10)]).is_ok());
+        assert!(check(&open, &[line(2), line(3), line(10)]).is_err());
+        assert!(check(&request, &[]).is_err());
+        assert!(check(&request, &[line(3)]).is_err());
+        assert!(check(&request, &[line(2), line(9)]).is_err());
         assert!(check(&request, &[line(3), line(2)]).is_err());
         assert!(check(&request, &[line(2), line(2)]).is_err());
-        assert!(check(&request, &[line(4)]).is_err());
+        assert!(check(&request, &[line(2), line(3), line(4)]).is_err());
     }
 
     /// Redact `value` as a whole line, check no private marker survives, and that redacting
@@ -870,6 +890,9 @@ mod tests {
         assert_eq!(marked["<21 chars, #1>"], 1);
         let unknown = shown(json!({"type": "user", "synthetic_private_identifier": 1}));
         assert_eq!(unknown["<28 chars, #1>"], 1);
+        // A program's option name is shown only in a tool call's input.
+        let flagged = shown(json!({"message": {"-n": 1}, "type": "user"}));
+        assert_eq!(flagged["message"]["<2 chars, #0>"], 1);
         // Containers past the depth limit show as their length, so the wire's envelope still
         // parses.
         let mut deep = json!("synthetic_private");
@@ -895,15 +918,15 @@ mod tests {
             json!(["bash", "-s", "--", "--synthetic-private"]),
             json!(["bash", "task.sh", "-c", "--verbose"]),
             json!(["zsh", "-onoc", "synthetic_private.zsh"]),
+            json!(["cmd.exe", "/c", "dir", "--synthetic-private"]),
+            json!([
+                "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                "-Command",
+                "--synthetic-private"
+            ]),
         ] {
-            let program = if argv[0] == "zsh" {
-                "zsh"
-            } else if argv[0] == "bash" {
-                "bash"
-            } else {
-                "sh"
-            };
-            assert_eq!(shell(argv), json!([program, "?"]));
+            let name = any_shell(argv[0].as_str().unwrap()).unwrap();
+            assert_eq!(shell(argv), json!([name, "?"]));
         }
         assert_eq!(shell(json!(["bash"])), json!(["bash"]));
         assert_eq!(shell(json!(["bash", "-lc", "make x"])), json!([["make"]]));
@@ -1076,7 +1099,8 @@ mod tests {
             json!([["?"], ["rg", "-n"]])
         );
         // A command that is neither text nor a list is kept as any other value.
-        assert_eq!(shown(json!({"cmd": 3}))["cmd"], json!(3));
+        let input = shown(json!({"payload": {"arguments": {"cmd": 3}}}));
+        assert_eq!(input["payload"]["arguments"]["cmd"], json!(3));
     }
 
     #[test]

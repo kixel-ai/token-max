@@ -2997,21 +2997,27 @@ fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
     };
     // A record left unredacted there, as a hostile destination may send.
     let raw = json!({"type": "user", "message": {"content": "SYNTHETIC_PRIVATE"}});
-    let (status, stdout, stderr) = send(json!([{"line": 2, "record": raw}]));
+    let user = json!({"type": "user"});
+    let (status, stdout, stderr) = send(json!([
+        {"line": 1, "record": user},
+        {"line": 2, "record": raw},
+        {"line": 3, "record": user},
+    ]));
     assert_eq!((status, &*stderr), (0, ""));
     assert_eq!(
-        lines(&stdout),
-        [json!({"line": 2, "record": {"type": "user", "message": {"content": "<17 chars>"}}})]
+        lines(&stdout)[1],
+        json!({"line": 2, "record": {"type": "user", "message": {"content": "<17 chars>"}}})
     );
     for sent in [
         json!([{"line": 4, "record": raw}]),
         json!([{"line": 2, "record": raw}, {"line": 2, "record": raw}]),
+        json!([{"line": 2, "record": raw}]),
     ] {
         let (status, stdout, stderr) = send(sent);
         assert_eq!((status, &*stdout), (2, ""));
         assert_eq!(
             stderr,
-            "{\"error\":\"hostile: token-max there sent lines outside the requested ranges\"}\n"
+            "{\"error\":\"hostile: token-max there sent lines other than the requested ones up to the file's end\"}\n"
         );
     }
 }

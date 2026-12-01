@@ -1220,7 +1220,7 @@ impl Options {
             "help" | "version" => return Ok(()),
             "ssh" | "codex-dir" | "t3-dir" => (
                 matches!(self, Doctor | Vibes | Sessions | Audit | Slice),
-                "doctor, vibes, sessions or audit",
+                "doctor, vibes, sessions, audit or audit slice",
             ),
             "since" | "prices-file" => (
                 matches!(self, Doctor | Vibes | Sessions | Audit),
@@ -1228,7 +1228,7 @@ impl Options {
             ),
             "claude-dir" => (
                 matches!(self, Doctor | Vibes | Sessions | Audit | Slice | Install),
-                "doctor, vibes, sessions, audit or skill install",
+                "doctor, vibes, sessions, audit, audit slice or skill install",
             ),
             "opencode-dir" | "antigravity-dir" => (
                 matches!(self, Doctor | Vibes | Sessions),
@@ -1306,11 +1306,12 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
             if name == "json" {
-                let message = if matches!(options, Options::Sessions | Options::Audit) {
-                    "--json is unnecessary here because this command already writes JSON"
-                } else {
-                    "--json is unavailable. Use token-max sessions or token-max audit for JSON"
-                };
+                let message =
+                    if matches!(options, Options::Sessions | Options::Audit | Options::Slice) {
+                        "--json is unnecessary here because this command already writes JSON"
+                    } else {
+                        "--json is unavailable. Use token-max sessions or token-max audit for JSON"
+                    };
                 return Err(options.error(message));
             }
             let target = values.option(name).ok_or_else(|| {

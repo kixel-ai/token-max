@@ -49,7 +49,3 @@ Steps:
    `/run.ps1` serve the retirement stubs, and run clean-home checks for
    `npx @kixel/crabx token-max --version` (printing `0.1.1`), `install.sh`,
    `install.ps1`, `cargo binstall`, and `cargo install --locked`.
-
-## Required
-
-- [crabx tabs and retiring run scripts](/quest/m1/crabx.md) - updates `site/` tabs, retires `run.sh`/`run.ps1`, and adds the zero-network stub

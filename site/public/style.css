@@ -166,35 +166,37 @@ h1 { margin: 0; text-wrap: balance; }
 	animation: blink 1s step-end infinite;
 }
 /* run: assets/demo/site.py writes the run's timing and the breakdown's bars here */
-.term.play .typed { animation: type 2.6s steps(86) 0.3s both; }
-@keyframes type { from { width: 0; } to { width: 86ch; } }
-.step:nth-child(2) { --t: 3.3s; --gap: 1.4s; }
-.step:nth-child(3) { --t: 5.3s; --gap: 1.4s; }
-.step:nth-child(4) { --t: 7.3s; --gap: 1.4s; }
-.step:nth-child(5) { --t: 9.3s; --gap: 1.4s; }
-.step:nth-child(6) { --t: 11.3s; --gap: 1.4s; }
-.step:nth-child(7) { --t: 13.3s; --gap: 1.4s; }
-.step:nth-child(8) { --t: 15.3s; --gap: 1.4s; }
-.step:nth-child(9) { --t: 18.2s; --gap: 0.0s; }
-.step:nth-child(10) { --t: 20.7s; --gap: 0.0s; }
-.step:nth-child(11) { --t: 21.3s; --gap: 0.0s; }
-.step:nth-child(12) { --t: 21.9s; --gap: 0.0s; }
-.step:nth-child(13) { --t: 22.5s; --gap: 0.0s; }
-.step:nth-child(14) { --t: 23.1s; --gap: 0.0s; }
-.step:nth-child(15) { --t: 23.7s; --gap: 0.0s; }
-.step:nth-child(16) { --t: 24.3s; --gap: 0.0s; }
-.step:nth-child(17) { --t: 24.9s; --gap: 0.0s; }
+.term.play .typed:nth-of-type(1) { animation: type1 2.6s steps(88) 0.3s both; }
+@keyframes type1 { from { width: 0; } to { width: 88ch; } }
+.term.play .typed:nth-of-type(2) { animation: type2 1.9s steps(62) 2.9s both; }
+@keyframes type2 { from { width: 0; } to { width: 62ch; } }
+.term.play .typed:nth-of-type(3) { animation: type3 2.5s steps(83) 4.8s both; }
+@keyframes type3 { from { width: 0; } to { width: 83ch; } }
+.term.play .typed:nth-of-type(4) { animation: type4 2.3s steps(77) 7.3s both; }
+@keyframes type4 { from { width: 0; } to { width: 77ch; } }
+.term.play .typed:nth-of-type(5) { animation: type5 0.9s steps(31) 9.6s both; }
+@keyframes type5 { from { width: 0; } to { width: 31ch; } }
+.step:nth-child(2) { --t: 10.9s; --gap: 1.4s; }
+.step:nth-child(3) { --t: 13.8s; --gap: 0.0s; }
+.step:nth-child(4) { --t: 16.3s; --gap: 0.0s; }
+.step:nth-child(5) { --t: 16.9s; --gap: 0.0s; }
+.step:nth-child(6) { --t: 17.5s; --gap: 0.0s; }
+.step:nth-child(7) { --t: 18.1s; --gap: 0.0s; }
+.step:nth-child(8) { --t: 18.7s; --gap: 0.0s; }
+.step:nth-child(9) { --t: 19.3s; --gap: 0.0s; }
+.step:nth-child(10) { --t: 19.9s; --gap: 0.0s; }
+.step:nth-child(11) { --t: 20.5s; --gap: 0.0s; }
 .breakdown li:nth-child(1) .plan { width: 0.0%; }
 .breakdown li:nth-child(1) .api { width: 100.0%; }
-.breakdown li:nth-child(2) .plan { width: 32.9%; }
+.breakdown li:nth-child(2) .plan { width: 33.3%; }
 .breakdown li:nth-child(2) .api { width: 0.0%; }
-.breakdown li:nth-child(3) .plan { width: 2.9%; }
+.breakdown li:nth-child(3) .plan { width: 3.0%; }
 .breakdown li:nth-child(3) .api { width: 0.3%; }
-.breakdown li:nth-child(4) .plan { width: 1.9%; }
-.breakdown li:nth-child(4) .api { width: 0.0%; }
-.breakdown li:nth-child(5) .plan { width: 1.2%; }
+.breakdown li:nth-child(4) .plan { width: 2.0%; }
+.breakdown li:nth-child(4) .api { width: 0.3%; }
+.breakdown li:nth-child(5) .plan { width: 1.3%; }
 .breakdown li:nth-child(5) .api { width: 0.3%; }
-.breakdown li:nth-child(6) .plan { width: 1.9%; }
+.breakdown li:nth-child(6) .plan { width: 2.1%; }
 .breakdown li:nth-child(6) .api { width: 0.3%; }
 /* /run */
 @keyframes blink { 50% { opacity: 0; } }

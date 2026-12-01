@@ -10,11 +10,10 @@ Code and Codex transcripts under other settings, at API prices, and shows
 which ones to change. Run this:
 
 ```sh
-curl -LsSf https://max.kixel.me/run.sh | sh
+npx @kixel/crabx token-max doctor
 ```
 
-On Windows, `irm https://max.kixel.me/run.ps1 | iex`. It changes nothing
-without a yes.
+It changes nothing without a yes. Without Node, [install it](#install).
 
 ## What it found
 
@@ -84,12 +83,12 @@ Each GitHub release has prebuilt binaries, built and attested by
 arm64, glibc and statically linked musl), macOS (Apple silicon and Intel) and
 Windows (x86_64 and arm64). `install.sh` and `install.ps1` run crabx's
 installers, which install `crabx` and then `token-max`, checking the release's
-attestation, in `~/.local/bin` by default; crabx needs glibc, so on Alpine
-use `run.sh` or Cargo. `npx @kixel/crabx token-max doctor`
-runs it without installing either. `run.sh` and `run.ps1` download the binary
-to a cache instead and run `token-max doctor`; the
-[reference](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#running-it)
-says how to pass it options.
+attestation, in `~/.local/bin` by default. `install.ps1` adds that directory
+to your `Path`; on macOS and Linux, add it to your `PATH` yourself if it's
+missing. With Node, `npx @kixel/crabx install token-max` does the same, and
+`npx @kixel/crabx token-max doctor` runs it without installing either; with
+crabx installed, that's `crabx install token-max` and
+`crabx token-max doctor`. crabx needs glibc, so on Alpine use Cargo.
 
 `cargo binstall token-max` downloads the same binary, and
 `cargo install --locked token-max` builds it. On Linux and Apple silicon,

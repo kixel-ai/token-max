@@ -1704,7 +1704,10 @@ fn any_failed_destination_fails_the_whole_report() {
         ("other", other.as_str()),
         ("corrupt", "corrupt: invalid SSH audit stream at line "),
         ("silent", "silent: invalid SSH audit stream at line 2"),
-        ("broken", "broken: "),
+        (
+            "broken",
+            "broken: token-max doctor failed there: could not scan the profiles\n",
+        ),
     ] {
         let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox", "--ssh", host]);
         assert_eq!(status, 2, "{host}: {stderr}");
@@ -1730,9 +1733,6 @@ fn any_failed_destination_fails_the_whole_report() {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     assert!(left == [copy_name()], "{left:?}");
-    let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);
-    assert_eq!(status, 2);
-    assert!(stderr.ends_with(":1\n"), "{stderr}");
     // A mismatched destination is stopped, not left scanning.
     let pid: i32 = std::fs::read_to_string(hosts.root.join("other.pid"))
         .unwrap()

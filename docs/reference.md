@@ -25,33 +25,37 @@ directory. Reports go to stdout; diagnostics go to stderr; exit codes are as
 described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.
 
-`curl -LsSf https://max.kixel.me/run.sh | sh` and, on Windows,
-`irm https://max.kixel.me/run.ps1 | iex` run `token-max doctor` from the
-latest release without installing it. Each downloads the release archive for
-this platform (on Linux, the statically linked musl one), unpacks the binary
-with `tar` (Windows' own `tar.exe` there), and keeps it in `token-max/run`
-under `$XDG_CACHE_HOME` or `~/.cache`. Neither checks
-the release's attestation, which `crabx` does; both trust GitHub's HTTPS, as a
-piped install does. Later runs reuse it while it is still the latest
-release; a newer one is downloaded beside it, and deleting the directory
-reclaims the space. `run.sh` hands `doctor` the
-terminal from `/dev/tty`, since its stdin is the piped script, so the changes
-are still offered. Options go after `sh -s --`, as in
-`curl -LsSf https://max.kixel.me/run.sh | sh -s -- --since 2026-11-01`, or
-in PowerShell,
-`& ([scriptblock]::Create((irm https://max.kixel.me/run.ps1))) --since 2026-11-01`.
-`install.sh` and `install.ps1` run [crabx](https://crabx.kixel.me)'s installers
-for `token-max`: they install `crabx` and then `crabx install token-max`, which
-checks each release's attestation and puts a `token-max` launcher in
-`~/.local/bin` (or `CRABX_INSTALL_DIR`). crabx won't replace a `token-max`
-there that it didn't install, such as 0.0.1's installer put there; delete
-that one first. crabx installs only on glibc Linux, so on musl, such as
-Alpine, use `run.sh` or `cargo install`.
+`npx @kixel/crabx token-max doctor` runs `token-max doctor` from the newest
+release at least a day old without installing it, and `crabx token-max doctor` does the same
+where [crabx](https://crabx.kixel.me) 0.2.0 or later is installed: crabx downloads the
+release archive for this platform, checks its attestation, caches it, and
+runs it with the terminal, so the changes are still offered. Unpinned, crabx
+skips releases less than a day old (its `--minimum-release-age`, default
+`24h`); `token-max@0.1.1` pins one. Run npx from the home directory or another
+directory you trust, since in a checkout it can run that checkout's own
+packages and registry; in PowerShell where scripts are disabled, type
+`npx.cmd`. Options follow
+`doctor`, as in `npx @kixel/crabx token-max doctor --since 2026-11-01`.
+`npx @kixel/crabx install token-max` (or `crabx install token-max`) installs
+`crabx` and a `token-max` launcher in `~/.local/bin` (or `CRABX_INSTALL_DIR`),
+and `install.sh` and `install.ps1` from max.kixel.me run crabx's installers to
+do the same without Node. On Windows crabx adds that directory to the user's
+`Path`, which terminals opened afterwards pick up (`install.ps1` also adds it to
+the running one); on macOS and Linux it only says when `PATH` lacks it, so add it there
+before running `token-max` by name. crabx won't replace a `token-max` there
+that it didn't install, such as 0.0.1's installer put there; delete that one
+first. crabx installs only on glibc Linux, so on musl, such as Alpine, use
+`cargo install`. `cargo binstall token-max` downloads the same release binary,
+`cargo install --locked token-max` builds it, and
+`nix run github:kixel-ai/token-max -- doctor` builds it from source on Linux
+and Apple silicon. 0.1.0's `run.sh` and `run.ps1` are retired: they now only
+print these commands and fail.
 
 token-max never checks for a newer release, so upgrade it the way it was
-installed: an unpinned `crabx token-max` picks up each release on its own,
-`run.sh` and `run.ps1` always run the latest one, and Cargo and Nix upgrade
-it with their own commands. Supported harnesses change fast enough that an
+installed: an unpinned `crabx token-max`, and the launcher
+`crabx install token-max` puts in `~/.local/bin`, pick up each release a day
+after it is published,
+and Cargo and Nix upgrade it with their own commands. Supported harnesses change fast enough that an
 older build's advice, and the [prices](#prices) it bundles, can be out of date;
 the report dates its prices.
 

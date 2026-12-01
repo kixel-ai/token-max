@@ -69,12 +69,20 @@ h1 { margin: 0; text-wrap: balance; }
 .install input { position: absolute; opacity: 0; pointer-events: none; }
 .tabs { display: flex; gap: 0.25rem; }
 .tabs label { cursor: pointer; padding: 0.45rem 0.95rem; font: 600 0.85rem/1.2 var(--mono); user-select: none; }
-#os-unix:checked ~ .tabs label[for="os-unix"],
-#os-windows:checked ~ .tabs label[for="os-windows"] { background: var(--term-bg); color: var(--term-ink); }
-#os-unix:focus-visible ~ .tabs label[for="os-unix"],
-#os-windows:focus-visible ~ .tabs label[for="os-windows"] { outline: 2px solid var(--link); outline-offset: 2px; }
-#os-unix:checked ~ .run .windows,
-#os-windows:checked ~ .run .unix { display: none; }
+#tab-node:checked ~ .tabs label[for="tab-node"],
+#tab-crabx:checked ~ .tabs label[for="tab-crabx"],
+#tab-unix:checked ~ .tabs label[for="tab-unix"],
+#tab-windows:checked ~ .tabs label[for="tab-windows"] { background: var(--term-bg); color: var(--term-ink); }
+#tab-node:focus-visible ~ .tabs label[for="tab-node"],
+#tab-crabx:focus-visible ~ .tabs label[for="tab-crabx"],
+#tab-unix:focus-visible ~ .tabs label[for="tab-unix"],
+#tab-windows:focus-visible ~ .tabs label[for="tab-windows"] { outline: 2px solid var(--link); outline-offset: 2px; }
+/* Each tab shows only the commands and notes with its class. */
+.install :is(.node, .crabx, .unix, .windows) { display: none; }
+#tab-node:checked ~ .node, #tab-node:checked ~ * .node,
+#tab-crabx:checked ~ .crabx, #tab-crabx:checked ~ * .crabx,
+#tab-unix:checked ~ .unix, #tab-unix:checked ~ * .unix,
+#tab-windows:checked ~ .windows, #tab-windows:checked ~ * .windows { display: block; }
 
 .run {
 	position: relative;

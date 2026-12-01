@@ -32,7 +32,7 @@ page demos flags only an unreleased binary has, so the release quest deploys
 the page that matches what the installers serve.
 
 Decided 2026-11-24 (maintainer, /quest-plan): ✅ promotion also waits for
-[the crabx tabs](/quest/m1/crabx.md) (rejected: promoting without them).
+the crabx tabs (rejected: promoting without them).
 
 Decided 2026-11-29 (maintainer, /quest-plan after pre-release audit): ✅
 promotion also waits for [Release 0.1.1](/quest/m1/release-0.1.1.md) (zero-network
@@ -49,5 +49,4 @@ deploy keeps the zero-network stub hidden in an HTML comment in
 
 ## Required
 
-- [crabx tabs](/quest/m1/crabx.md) - the page's `node` and `crabx` tabs, retiring `run.sh`/`run.ps1`, and the zero-network HTML comment stub
 - [Release 0.1.1](/quest/m1/release-0.1.1.md) - ships the zero-network binary, `crabx`-only flow, and security fixes, and deploys the page whose demo shows that binary

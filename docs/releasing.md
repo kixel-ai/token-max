@@ -31,8 +31,7 @@ It builds every target on GitHub's runners: `x86_64` and `aarch64` Linux,
 glibc (2.28) and static musl, both macOS, and `x86_64` and `aarch64`
 Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
 holding only the binary in a `token-max-<target>-v<version>/` directory, which
-is also `cargo binstall`'s default layout. `run.sh` takes the musl archive on
-Linux, so it runs on any distribution; `doctor --ssh` fetches releases with
+is also `cargo binstall`'s default layout. `doctor --ssh` fetches releases with
 `crabx`, which needs glibc 2.28 or later. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max
 --signer-workflow kixel-ai/crabx/.github/workflows/crabx.yml` checks. There
@@ -59,11 +58,15 @@ its two OFL fonts subset to Latin, and `install.sh`, `install.ps1`, `run.sh`
 and `run.ps1` are served as they are, so a release needs no deploy unless the
 page changes. `install.sh` and `install.ps1` run crabx's installers
 (`https://crabx.kixel.me/install.sh` and `.ps1`) for the `token-max` crate.
+`run.sh` and `run.ps1` are retired stubs that only name the crabx and install
+commands and fail, so links to 0.1.0's run scripts still explain where to go:
+`run.sh` exits 1, and `run.ps1` throws rather than calling `exit`, which under
+`irm ... | iex` would close the reader's PowerShell window.
 `_headers` allows scripts, styles and fonts from the page's own origin only.
-`site.js` picks the Windows command on Windows, adds the copy button and plays
-the terminal; without it the page still works and the terminal shows the whole
-run. `tests/run_script.rs` runs the run script for the host (`run.ps1` on the
-Windows CI job) against fixture releases on a local server.
+The page opens on the `node` tab, the same line on every OS; `site.js` adds
+the copy button and plays the terminal; without it the tabs still switch and
+the terminal shows the whole run. An HTML comment after "How it knows" holds
+notes for the zero-network section, for the maintainer's own copy.
 
 The page is the maintainer's personal project: its header holds their avatar,
 `avatar.webp` (their GitHub avatar at 96 pixels) linking to kixel.me, and
@@ -126,7 +129,7 @@ nix shell nixpkgs#wrangler -c wrangler deploy
 
 max.kixel.ai, the page's first host, answers every path with a 301 to the same
 path and query on max.kixel.me, so shared `/install.sh` and `/run.sh` links keep
-working. `site/redirect/` is that Worker, named `max-kixel-ai` like the
+resolving (`/run.sh` to its retirement stub). `site/redirect/` is that Worker, named `max-kixel-ai` like the
 assets-only Worker it replaced; deploy it the same way from its directory, only
 when it changes.
 
@@ -201,11 +204,15 @@ branch with `dry-run` and the branch's `Cargo.toml` version (0.0.0 is
 allowed). It runs `check` on the branch's commit; the jobs that publish only
 run on `main` without `dry-run`.
 
-After publication, run both installers through max.kixel.me, and both run
-scripts, from a clean home without a Rust
-toolchain, `npx @kixel/crabx token-max --version`, and `cargo binstall
-token-max` and `cargo install --locked token-max` from a clean `CARGO_HOME`;
-verify help, version and a synthetic priced analysis for each. A failed publish is a release failure, never permission to
+After publication, run both installers through max.kixel.me from a clean home
+without a Rust toolchain, with `CRABX_MINIMUM_RELEASE_AGE=0s` set for the
+installers and for every check of the `token-max` they install, since the
+unpinned launcher would otherwise wait a day for the new release and doesn't
+keep the installer's environment, and check that each reports the new version;
+`npx @kixel/crabx token-max@<version> --version`; and `cargo
+binstall token-max` and `cargo install --locked token-max` from a clean
+`CARGO_HOME`; verify help, version and a synthetic priced analysis for each.
+Check that `/run.sh` and `/run.ps1` still serve the retirement stubs. A failed publish is a release failure, never permission to
 publish an incomplete placeholder.
 
 Sources checked 2026-11-08: [crates.io trusted publishing RFC 3691](https://rust-lang.github.io/rfcs/3691-trusted-publishing-cratesio.html),

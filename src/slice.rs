@@ -5,8 +5,9 @@
 //! The file must be a Claude Code or Codex transcript that discovery finds under one of its
 //! history directories, with every link resolved first, so neither a path nor a link planted
 //! in a transcript directory reads any other file. Over `--ssh`, the destination checks the
-//! file against its own discovery and sends the raw lines back; this host redacts them, so a
-//! destination's reply is only ever input to [`redact`].
+//! file against its own discovery and sends the lines redacted, so no raw line leaves it even
+//! to whoever runs its side by hand; this host redacts them again with [`again`], which leaves
+//! a redacted record as it is, so a destination's reply can show no more than a transcript.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -35,11 +36,11 @@ pub struct Request {
     pub lines: Vec<Range>,
 }
 
-/// One line as read, before redaction; it never leaves the process but to this host.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One line as printed: its number and its record, redacted.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub line: u64,
-    pub text: String,
+    pub record: Value,
 }
 
 /// Parse `--lines`, such as `120-140,300-310` or `42`, into sorted, merged ranges.
@@ -97,7 +98,8 @@ fn well_formed(ranges: &[Range]) -> bool {
             .all(|w| w[1].first > w[0].last.saturating_add(1))
 }
 
-/// Read `request`'s lines from a transcript `discovery` found, refusing any other file.
+/// Read and redact `request`'s lines from a transcript `discovery` found, refusing any other
+/// file.
 pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanError> {
     if !well_formed(&request.lines) {
         return Err(ScanError::new("the line ranges are not ones --lines makes"));
@@ -155,7 +157,7 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         let text = text.strip_suffix(b"\r").unwrap_or(text);
         lines.push(Line {
             line: number,
-            text: String::from_utf8_lossy(text).into_owned(),
+            record: redact(&String::from_utf8_lossy(text)),
         });
     }
     if let Some(past) = request.lines.iter().find(|r| r.first > number) {
@@ -184,9 +186,10 @@ pub fn check(request: &Request, lines: &[Line]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// One line as the agent reads it: its number and its record, redacted.
-pub fn print(line: &Line) -> Value {
-    json!({"line": line.line, "record": redact(&line.text)})
+/// A destination's record redacted again, as hostile input: a record [`redact`] made comes
+/// back as it was, and anything else shows no more than a transcript line would.
+pub fn again(record: Value) -> Value {
+    safe(record, &[])
 }
 
 /// A transcript line's structure without its text. A line that is not JSON, such as one torn
@@ -344,7 +347,8 @@ fn kept(at: &[&str]) -> Option<&'static [&'static str]> {
 
 /// `value` at `at` with its text replaced by lengths: a record's own fields and a tool call's
 /// paths and command shape stay; a key that could be data shows as its length and position;
-/// arrays keep their first 20 items.
+/// arrays keep their first 20 items. What it makes it leaves as it is, so it can run again on
+/// a destination's records.
 fn safe(value: Value, at: &[&str]) -> Value {
     match value {
         Value::Object(map) => {
@@ -358,12 +362,13 @@ fn safe(value: Value, at: &[&str]) -> Value {
                 // Data can key itself by text, as AskUserQuestion keys answers by question,
                 // and a tool's schema can take any key, so only a record's keys and known
                 // parameter names stay.
-                let key = if envelope || (keep.is_some() && param(&key)) {
+                let key = if envelope || (keep.is_some() && param(&key)) || hidden_key(&key) {
                     key
                 } else {
                     format!("<{} chars, #{index}>", key.chars().count())
                 };
                 let value = match value {
+                    Value::String(text) if hidden(&text) => Value::String(text),
                     Value::String(text) if key == "arguments" => {
                         match serde_json::from_str::<Value>(&text) {
                             Ok(parsed) => safe(parsed, &[at, &["arguments"]].concat()),
@@ -381,14 +386,18 @@ fn safe(value: Value, at: &[&str]) -> Value {
             }
             Value::Object(out)
         }
-        Value::Array(items) => {
+        Value::Array(mut items) => {
             let count = items.len();
+            // A list this made already ends with what it cut.
+            let cut = match items.get(20) {
+                Some(Value::String(text)) if count == 21 && more(text) => items.pop(),
+                _ => (count > 20).then(|| Value::String(format!("+{} more", count - 20))),
+            };
             let mut out: Vec<Value> = items.into_iter().take(20).map(|v| safe(v, at)).collect();
-            if count > 20 {
-                out.push(Value::String(format!("+{} more", count - 20)));
-            }
+            out.extend(cut);
             Value::Array(out)
         }
+        Value::String(text) if hidden(&text) => Value::String(text),
         Value::String(text) => length(&text),
         other => other,
     }
@@ -398,20 +407,52 @@ fn length(text: &str) -> Value {
     Value::String(format!("<{} chars>", text.chars().count()))
 }
 
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `text` is `prefix`, digits, then `suffix`.
+fn shaped(text: &str, prefix: &str, suffix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(digits)
+}
+
+/// A string [`length`] made, such as `<12 chars>`.
+fn hidden(text: &str) -> bool {
+    shaped(text, "<", " chars>")
+}
+
+/// A key [`safe`] made from data, such as `<4 chars, #2>`.
+fn hidden_key(key: &str) -> bool {
+    key.strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .and_then(|rest| rest.split_once(" chars, #"))
+        .is_some_and(|(count, index)| digits(count) && digits(index))
+}
+
+/// The note [`safe`] ends a cut list with, such as `+5 more`.
+fn more(text: &str) -> bool {
+    shaped(text, "+", " more")
+}
+
 fn command(key: &str) -> bool {
     key == "command" || key == "cmd"
 }
 
 /// An argument list's shape: its program, a known tool's subcommand and flags without values,
-/// or for `sh -c` and its kin, its script's.
+/// or for `sh -c` and its kin, its script's. A list of lists is a script's shape [`script`]
+/// made, each shaped again.
 fn argv(items: Vec<Value>) -> Value {
-    let words: Vec<String> = items
-        .into_iter()
-        .map(|v| match v {
-            Value::String(text) => text,
-            other => other.to_string(),
-        })
-        .collect();
+    if !items.is_empty() && items.iter().all(Value::is_array) {
+        let shapes: Vec<Vec<String>> = items
+            .into_iter()
+            .take(4)
+            .map(|shape| simple(&words(shape)))
+            .collect();
+        return json!(shapes);
+    }
+    let words = words(Value::Array(items));
     if let [shell, flag, text] = words.as_slice()
         && matches!(
             shell.rsplit('/').next(),
@@ -427,6 +468,20 @@ fn argv(items: Vec<Value>) -> Value {
     json!(simple(&words))
 }
 
+/// A list's items as words, any that isn't text as its JSON.
+fn words(list: Value) -> Vec<String> {
+    let Value::Array(items) = list else {
+        return vec![list.to_string()];
+    };
+    items
+        .into_iter()
+        .map(|v| match v {
+            Value::String(text) => text,
+            other => other.to_string(),
+        })
+        .collect()
+}
+
 /// Whether `c` reads the same in `sh`, PowerShell and `cmd` and starts nothing that can hold
 /// data: no quote of any kind, escape, substitution, expansion, grouping, redirection from a
 /// heredoc or here-string, or comment. Any other character ends what a script shows.
@@ -439,7 +494,9 @@ fn plain(c: char) -> bool {
 /// PowerShell delimit differently, such as PowerShell's `"C:\dir\"` or its curly quotes, so
 /// nothing past it is read as commands.
 fn script(text: &str) -> Value {
+    // PowerShell passes everything after `--%` to the program as it is, `&` and `;` included.
     let end = text.find(|c: char| !plain(c)).unwrap_or(text.len());
+    let end = text[..end].find("--%").unwrap_or(end);
     let code = &text[..end];
     let bytes = code.as_bytes();
     let mut commands = vec![];
@@ -592,7 +649,7 @@ mod tests {
         };
         let line = |line| Line {
             line,
-            text: String::new(),
+            record: Value::Null,
         };
         assert!(check(&request, &[line(2), line(3), line(9)]).is_ok());
         assert!(check(&request, &[line(3)]).is_ok());
@@ -601,7 +658,8 @@ mod tests {
         assert!(check(&request, &[line(4)]).is_err());
     }
 
-    /// Redact `value` as a whole line and check no private marker survives.
+    /// Redact `value` as a whole line, check no private marker survives, and that redacting
+    /// the result again, as a destination's record is, leaves it as it is.
     fn shown(value: Value) -> Value {
         let out = redact(&value.to_string());
         let text = out.to_string().to_lowercase();
@@ -609,7 +667,36 @@ mod tests {
             !text.contains("synthetic_private") && !text.contains("synthetic-private"),
             "{out}"
         );
+        assert_eq!(again(out.clone()), out);
         out
+    }
+
+    #[test]
+    fn a_destinations_record_shows_no_more_than_a_transcript_line() {
+        // Text anywhere is a length again; only what redaction makes passes as it is.
+        let sent = json!({
+            "type": "user",
+            "message": {"content": "SYNTHETIC_PRIVATE", "<4 chars, #0>": "<3 chars>"},
+            "toolUseResult": {"<9 chars, #0>": "SYNTHETIC_PRIVATE", "SYNTHETIC_PRIVATE": 1, "<x chars, #0>": 2},
+            "command": [["SYNTHETIC_PRIVATE words"], ["git", "status", "SYNTHETIC_PRIVATE"]],
+            "list": ["SYNTHETIC_PRIVATE", "+1 more", "+SYNTHETIC_PRIVATE more"],
+        });
+        let out = again(sent).to_string();
+        assert!(!out.contains("SYNTHETIC_PRIVATE"), "{out}");
+        assert_eq!(
+            again(json!({"toolUseResult": {"<9 chars, #0>": "x", "<x chars, #0>": 2}})),
+            json!({"toolUseResult": {"<9 chars, #0>": "<1 chars>", "<13 chars, #1>": 2}})
+        );
+        assert_eq!(
+            again(json!({"command": [["git", "status", "x"], ["Words"]]})),
+            json!({"command": [["git", "status"], ["?"]]})
+        );
+        // A cut list keeps its note only where redaction puts one.
+        let cut: Vec<Value> = (0..20).map(Value::from).chain([json!("+5 more")]).collect();
+        assert_eq!(again(json!(cut)), json!(cut));
+        assert_eq!(again(json!([1, "+5 more"])), json!([1, "<7 chars>"]));
+        let long: Vec<Value> = (0..22).map(Value::from).collect();
+        assert_eq!(again(json!(long)).as_array().unwrap()[20], "+2 more");
     }
 
     fn commands(text: &str) -> Value {
@@ -755,6 +842,11 @@ mod tests {
             assert!(!shape.contains("synthetic"), "{text:?}: {shape}");
         }
         assert_eq!(c("KEY=$(x) cargo build"), json!([["KEY="]]));
+        // PowerShell passes what follows `--%` as it is, `&` included.
+        assert_eq!(
+            c("icacls x --% /grant a & synthetic-private"),
+            json!([["icacls"]])
+        );
         // A short option's attached value is no flag, and a fifth command is dropped.
         assert_eq!(
             c("mysql -psyntheticprivate -u; a; b; c; d"),

@@ -3382,6 +3382,25 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let mut profiles: Vec<Profile> = profiles.into_values().collect();
     let t3 = crate::t3::discover(options, &mut profiles)?;
+    // T3's OpenCode and Antigravity instances read the skill as the native ones do.
+    for profile in &mut profiles {
+        if matches!(profile.harness, Harness::OpenCode | Harness::Antigravity)
+            && profile.skill.is_none()
+            && !options.defaults
+        {
+            let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
+            let codex = resolve(
+                codex
+                    .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
+                    .as_str(),
+            );
+            let homes = crate::skill::Homes {
+                user: home,
+                active: &codex,
+            };
+            profile.skill = Some(crate::skill::found(profile.harness, &profile.root, &homes));
+        }
+    }
     let mut walk = Walk::default();
     // OpenCode's database and Antigravity's transcripts are read by their own modules.
     for (index, profile) in profiles.iter().enumerate() {

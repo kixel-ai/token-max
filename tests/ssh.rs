@@ -2852,7 +2852,8 @@ fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
         stderr.contains("devbox: ") && stderr.contains("is not a Claude Code or Codex transcript"),
         "{stderr}"
     );
-    // A destination's lines are redacted here whatever it sent, and must be lines requested.
+    // A destination's records are redacted again here whatever it sent, and must be lines
+    // requested.
     let header = hosts.header();
     let reply = hosts.root.join("reply");
     hosts.host("hostile");
@@ -2868,16 +2869,17 @@ fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
         std::fs::write(&reply, format!("{outcome}\n")).unwrap();
         slice(&file, &["--ssh", "hostile"])
     };
-    let raw = json!({"type": "user", "message": {"content": "SYNTHETIC_PRIVATE"}}).to_string();
-    let (status, stdout, stderr) = send(json!([{"line": 2, "text": raw}]));
+    // A record left unredacted there, as a hostile destination may send.
+    let raw = json!({"type": "user", "message": {"content": "SYNTHETIC_PRIVATE"}});
+    let (status, stdout, stderr) = send(json!([{"line": 2, "record": raw}]));
     assert_eq!((status, &*stderr), (0, ""));
     assert_eq!(
         lines(&stdout),
         [json!({"line": 2, "record": {"type": "user", "message": {"content": "<17 chars>"}}})]
     );
     for sent in [
-        json!([{"line": 4, "text": raw}]),
-        json!([{"line": 2, "text": raw}, {"line": 2, "text": raw}]),
+        json!([{"line": 4, "record": raw}]),
+        json!([{"line": 2, "record": raw}, {"line": 2, "record": raw}]),
     ] {
         let (status, stdout, stderr) = send(sent);
         assert_eq!((status, &*stdout), (2, ""));

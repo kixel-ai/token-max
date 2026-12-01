@@ -1105,8 +1105,8 @@ impl Connected {
 }
 
 /// Read `request`'s lines on `destination`, which its own discovery confines as this host's
-/// does, checking that each is one requested. The lines come unredacted, so the caller
-/// redacts them whatever the destination sent.
+/// does and redacts, checking that each is one requested and redacting it again, whatever
+/// the destination sent.
 pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, ScanError> {
     let Connected {
         mut session,
@@ -1132,6 +1132,13 @@ pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, Sca
     if let Err(problem) = crate::slice::check(request, &lines) {
         return Err(session.fail(true, |_| format!("token-max there {problem}")));
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| Line {
+            line: line.line,
+            record: crate::slice::again(line.record),
+        })
+        .collect();
     if let Err(error) = stream.end() {
         return Err(invalid(&mut session, error));
     }
@@ -1147,7 +1154,7 @@ pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, Sca
 }
 
 /// Run as a slice's SSH destination: read the coordinator's request, then send the lines this
-/// host's discovery allows, unredacted, or why not, returning the exit code.
+/// host's discovery allows, redacted, or why not, returning the exit code.
 pub fn serve_slice() -> u8 {
     let mut stdout = BufWriter::new(io::stdout().lock());
     let header = Header {

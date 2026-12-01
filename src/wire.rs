@@ -17,8 +17,8 @@
 //! the same stream carries `vibes`' walk, from the same scan, until [`Answer::Done`].
 //!
 //! A slice scans nothing: after the header, this host sends a [`crate::slice::Request`], and
-//! the destination answers with [`Outcome::Slice`], the raw lines its own discovery allows,
-//! which this host redacts.
+//! the destination answers with [`Outcome::Slice`], the lines its own discovery allows,
+//! redacted there, which this host redacts again.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -195,7 +195,7 @@ pub enum Outcome {
         /// Its findings, each list ranked and cut to the job's limit, each pointer without a host.
         audit: Box<Audit>,
     },
-    /// The lines a slice asked for, unredacted, which this host redacts.
+    /// The lines a slice asked for, redacted, which this host redacts again.
     #[serde(rename_all = "camelCase")]
     Slice { lines: Vec<crate::slice::Line> },
     /// The job or answer failed; a failed [`Answer::Write`] names what it wrote first.
@@ -260,8 +260,8 @@ impl Limit {
     /// An audit's ranked lists, each cut to the limit this host asked for: well under 1 MB
     /// at the default of 10 entries, so this leaves room for a limit in the hundreds.
     pub const AUDIT: Self = Self::new(64 << 20, "for its audit");
-    /// A slice's lines: at most [`crate::slice::MAX_LINES`], each as long as a transcript
-    /// line, which a large tool result or image can make megabytes.
+    /// A slice's redacted lines: at most [`crate::slice::MAX_LINES`], each a record's
+    /// structure, which a deeply nested line can still make large.
     pub const SLICE: Self = Self::new(256 << 20, "for its lines");
     /// The changed lines of the files a walk would write, with their context.
     pub const PREVIEW: Self = Self::new(16 << 20, "for its preview");

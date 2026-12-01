@@ -240,7 +240,8 @@ the cache's lifetime with none of those, from a changed prefix or an early evict
 toolOutputs lists tool results by tool and the ones later requests carried the most, with
 what carrying them cost. sessions lists the sessions that stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
 tool errors and repeated calls to one tool, each once with the lines of its first
-requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume.
+requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume,
+and each host whose OpenCode or Antigravity sessions the audit did not read.
 Each ranking keeps --limit entries.
 
 This host is always audited, and directory flags select its profiles only. Each SSH
@@ -275,8 +276,8 @@ position, and a line that is not JSON {\"unparsed\": N}.
 
 FILE must be a Claude Code or Codex transcript that discovery finds in a selected profile's
 history, with its links resolved first, so no other file is read. With --ssh, the destination
-checks FILE against its own transcripts and sends the raw lines, which this host redacts;
-directory flags select this host's profiles, so they conflict with --ssh.
+checks FILE against its own transcripts and sends the lines redacted, and this host redacts
+them again; directory flags select this host's profiles, so they conflict with --ssh.
 
 Never prints or keeps prompt, reply, tool input or tool output text. Errors go to stderr as
 JSON. Exit 0: printed. Exit 2: argument, read or SSH failure.
@@ -1973,8 +1974,7 @@ fn slice(args: &[String]) -> Result<(Output, u8), ScanError> {
     };
     let mut text = vec![];
     for line in &read {
-        write_json(&mut text, &crate::slice::print(line))
-            .map_err(|_| ScanError::new("cannot print the lines"))?;
+        write_json(&mut text, line).map_err(|_| ScanError::new("cannot print the lines"))?;
     }
     Ok((
         Output::Text(String::from_utf8(text).expect("JSON is UTF-8")),

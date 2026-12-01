@@ -19,7 +19,11 @@ const SOURCE: &str = "https://github.com/kixel-ai/token-max/blob/main/skills/tok
 /// Stubs earlier releases installed, which hold no edits of the person's, so an install
 /// replaces them without --force. A change to `skills/token-audit/SKILL.md` adds the latest
 /// release's copy here when it isn't yet.
-const RELEASED: &[&str] = &[include_str!("skill/released/0.1.0.md")];
+const RELEASED: &[&str] = &[
+    include_str!("skill/released/0.1.0.md"),
+    // What `npx skills add` installed from `main` after #329, which still named `jq`.
+    include_str!("skill/released/main-329.md"),
+];
 
 /// What `token-max skill audit` prints: the audit's instructions.
 pub const PROMPT: &str = include_str!("skill/audit.md");
@@ -259,8 +263,8 @@ pub struct Homes<'a> {
 
 /// Whether the profile rooted at `root` finds the skill: Claude Code in its home's `skills`,
 /// Codex in `~/.agents/skills` or its deprecated `$CODEX_HOME/skills`, OpenCode in
-/// `~/.agents/skills` or `~/.claude/skills`, and Antigravity in `~/.agents/skills` or its
-/// root's `skills`, through any link. An earlier release's copy, which pre-approves an `npx`
+/// `~/.agents/skills` or `~/.claude/skills`, and Antigravity in `~/.agents/skills`, its
+/// root's `skills` or `$GEMINI_HOME/config/skills`, through any link. An earlier release's copy, which pre-approves an `npx`
 /// that a checkout can redirect, doesn't count; nothing else is read past its metadata.
 pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Found {
     let agents = Path::new(homes.user).join(".agents");
@@ -275,8 +279,17 @@ pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Found {
             installed: at(Path::new(root)),
             default: homes.active == root,
         },
-        Harness::Codex | Harness::Antigravity => Found {
+        Harness::Codex => Found {
             installed: at(&agents) || at(Path::new(root)),
+            default: agents.is_dir() || Path::new(homes.active).is_dir(),
+        },
+        // Its root is `$GEMINI_HOME/antigravity-cli`, beside `$GEMINI_HOME/config`.
+        Harness::Antigravity => Found {
+            installed: at(&agents)
+                || at(Path::new(root))
+                || Path::new(root)
+                    .parent()
+                    .is_some_and(|gemini| at(&gemini.join("config"))),
             default: agents.is_dir() || Path::new(homes.active).is_dir(),
         },
         // OpenCode reads Claude Code's user skills from `~/.claude` whatever Claude Code's home.
@@ -302,7 +315,8 @@ fn asked(harness: Harness) -> (&'static str, &'static str) {
 const PICK: &str = "Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill";
 
 /// `vibes`' card for the skill on one host: quiet when every profile finds it, else the
-/// install step for those that don't. None when no profile was looked at.
+/// install step for those that don't. None when no profile was looked at, or no Claude Code
+/// or Codex profile was, since the audit reads only their transcripts.
 pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
     let shown = |path: &str| crate::report::home_path(home, path);
     let mut seen: Vec<(&Profile, Found)> = vec![];
@@ -318,7 +332,10 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
             seen.push((p, found));
         }
     }
-    if seen.is_empty() {
+    if !seen
+        .iter()
+        .any(|(p, _)| matches!(p.harness, Harness::Claude | Harness::Codex))
+    {
         return None;
     }
     let missing: Vec<&(&Profile, Found)> = seen.iter().filter(|(_, f)| !f.installed).collect();
@@ -654,7 +671,11 @@ mod tests {
         let installed = |h, root: &Path| look(h, root, &gone).installed;
         assert!(!installed(Harness::OpenCode, &opencode));
         assert!(!installed(Harness::Antigravity, &agy));
-        // Antigravity reads its root's skills, OpenCode Claude Code's in ~/.claude.
+        // Antigravity reads its root's skills and $GEMINI_HOME/config's, OpenCode Claude
+        // Code's in ~/.claude.
+        put(&w.home.join(".gemini/config"));
+        assert!(installed(Harness::Antigravity, &agy));
+        fs::remove_dir_all(w.home.join(".gemini/config")).unwrap();
         put(&agy);
         assert!(installed(Harness::Antigravity, &agy));
         assert!(!installed(Harness::OpenCode, &opencode));
@@ -688,6 +709,15 @@ mod tests {
             true,
             true,
         );
+        // With no Claude Code or Codex profile, the audit has nothing to read: no card.
+        let alone = Profile {
+            skill: Some(Found {
+                installed: false,
+                default: true,
+            }),
+            ..opencode.clone()
+        };
+        assert_eq!(item(&[alone], home), None);
         let card = item(&[claude.clone(), opencode.clone()], home).unwrap();
         assert!(card.quiet);
         assert_eq!(

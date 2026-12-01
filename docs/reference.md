@@ -1452,7 +1452,7 @@ cancellation failure.
 text, for the skill to read:
 
 ```sh
-token-max audit slice 'FILE' --lines 120-140,300-310
+token-max audit slice 'FILE' --lines '120-140,300-310'
 token-max audit slice 'FILE' --lines 120-140 --ssh devbox
 ```
 
@@ -1476,9 +1476,9 @@ every link and `..`, before the check, so neither a path nor a link planted in a
 history directory reads any other file, and the file opened must be the one
 discovery found. The directory flags select profiles as `audit`'s do. With
 `--ssh`, the destination checks the file against its own discovery and sends
-the raw lines over the SSH connection, and this host checks each is one it
-asked for and redacts them, so what a destination sends never reaches the
-output unredacted. Errors go to stderr as JSON. Exit 0: printed. Exit 2:
+the lines redacted, so no raw line leaves it, and this host checks each is
+one it asked for and redacts it again, which leaves a redacted record as it
+is, so what a destination sends shows no more than a transcript line would. Errors go to stderr as JSON. Exit 0: printed. Exit 2:
 argument, read or SSH failure.
 
 ## Token audit skill
@@ -1503,14 +1503,15 @@ transcripts.
 The installed `SKILL.md` only runs `token-max skill audit`, which prints the
 instructions from the installed `token-max`, so updating `token-max` updates
 the skill. When `token-max` is not on `PATH`, or is a release without
-`token-max skill`, the skill runs it through `npx @kixel/crabx` from the home
+`token-max audit slice`, the skill runs it through `npx @kixel/crabx` from the home
 directory, giving `token-max audit` the checkout with `--repo` unless it
 audits the whole host, since npx in a checkout resolves packages through that
 checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
 command: the skill pre-approves only an installed `token-max skill audit` and
 `token-max audit`, with or without arguments, `token-max audit slice` included.
-When that fails too, it says it needs token-max 0.1.0 or newer, the first
-release with `token-max skill` and the first crabx runs. An earlier release's
+It first checks that `token-max audit slice --help` runs, since an older
+token-max's instructions need `jq`. When neither runs it, it says it needs
+token-max 0.1.2 or newer, the first release with `token-max audit slice`. An earlier release's
 `SKILL.md` pre-approved the npx fallback, so `vibes` counts it as missing and
 `token-max skill install` replaces it.
 
@@ -1542,7 +1543,8 @@ argument, read or write failure.
 Kixel's pick, since what the audit saves is not measured. It looks for
 `skills/token-audit/SKILL.md`, through any link, in each Claude Code
 home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
-`~/.claude`, and for Antigravity in `~/.agents` or its root. An earlier release's copy,
+`~/.claude`, and for Antigravity in `~/.agents`, its root or
+`$GEMINI_HOME/config`. An earlier release's copy,
 which pre-approves the `npx` fallback a checkout can redirect, counts as
 missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
@@ -1555,9 +1557,10 @@ Antigravity is missing the skill, since a bare install also writes `~/.agents` a
 when the copy there differs; the shell's own Claude Code home then rides along
 with it rather than being named, but a T3 instance's never does. When no home
 needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, nor, for an OpenCode or
-Antigravity profile a directory flag selected, that harness's default
-directory, the step first creates `~/.agents`, which a bare install then writes.
+Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's or
+one a directory flag selected, the step first creates `~/.agents`, which a
+bare install then writes. A host with no Claude Code or Codex profile gets no
+card, since the audit reads only their transcripts.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
 step also names `npx @kixel/crabx token-max` for a host where token-max isn't
 on the `PATH`, such as an `--ssh` destination holding only the cached copy
@@ -2162,7 +2165,7 @@ an exit code.
 | [Auto memory](#auto-memory-in-vibes) | Every auto memory or Codex memories line: off is advised when most main sessions ran in a repository with a CLAUDE.md or AGENTS.md. |
 | [Code intelligence](#code-intelligence) | Claude sessions read or edited files of a typed language whose official language server plugin a new session wouldn't load: Anthropic's [costs page](https://code.claude.com/docs/en/costs#install-code-intelligence-plugins-for-typed-languages). |
 | OpenCode upgrade | An OpenCode profile whose latest session, by the creation time OpenCode recorded, was created by a version before 2.3.2 and sent a request to gpt-6.2-sol or gpt-6.2-astra, which never cache a Responses request's top-level instructions but do cache a leading developer message ([openai/codex#62312](https://github.com/openai/codex/issues/62312)); a [user's report](https://x.com/TekonBurns/status/2123525121168314876) says 2.3.2 moved OpenCode's system prompt there. A resumed older session is not the latest, since a session records the version that created it. It names the version alone, as for Codex, prices nothing, and a version that isn't plain digits gets no card. |
-| [Token audit skill](#token-audit-skill) | Every Claude Code and Codex profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
+| [Token audit skill](#token-audit-skill) | Every Claude Code, Codex, OpenCode and Antigravity profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
 
 The effort, instruction-file, subagent, Fable and advisor lines stay in `doctor`, where
 their costs are measured; only the advice about them is here.

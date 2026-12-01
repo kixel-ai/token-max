@@ -2994,7 +2994,7 @@ fn skill_audit_prints_the_instructions() {
     let (status, prompt, stderr) = run(&mut command(&w, &["skill", "audit"]));
     assert_eq!((status, &*stderr), (0, ""));
     assert!(prompt.starts_with("# Token audit\n"));
-    assert!(prompt.contains("token-max audit slice 'FILE' --lines 120-140,300-310"));
+    assert!(prompt.contains("token-max audit slice 'FILE' --lines '120-140,300-310'"));
     for args in [
         &["skill", "audit", "--all"][..],
         &["skill", "filter"],
@@ -3075,6 +3075,24 @@ fn audit_slice_prints_the_selected_lines_without_their_text() {
         assert_eq!((status, lines.len()), (2, 0), "{args:?}");
         assert!(stderr.starts_with("{\"error\":"), "{args:?}: {stderr}");
     }
+    // Run by hand as an SSH destination, which the skill's `token-max audit *` allows, it
+    // prints only redacted lines too.
+    let mut destination = command(&w, &["audit", "slice", "--ssh-scan"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"file": path, "lines": [{"first": 1, "last": 2}]});
+    std::io::Write::write_all(
+        &mut destination.stdin.take().unwrap(),
+        format!("{request}\n").as_bytes(),
+    )
+    .unwrap();
+    let out = destination.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains("SYNTHETIC_PRIVATE"), "{stdout}");
+    assert!(stdout.contains("\"<24 chars>\""), "{stdout}");
     let (status, help, _) = run(&mut command(&w, &["audit", "slice", "--help"]));
     assert!(status == 0 && help.starts_with("token-max audit slice:"));
     // Only audit slice takes --lines.

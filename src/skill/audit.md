@@ -19,11 +19,11 @@ Run `token-max audit` in the repository the user means. Pass `--all` when they a
 Read transcript lines only with `token-max audit slice`, passing a pointer's `file` and its line ranges, several windows of one file in one command, since a harness may ask before each:
 
 ```sh
-token-max audit slice 'FILE' --lines 120-140,300-310
-token-max audit slice 'FILE' --lines 120-140 --ssh HOST
+token-max audit slice 'FILE' --lines '120-140,300-310'
+token-max audit slice 'FILE' --lines '120-140' --ssh HOST
 ```
 
-Add `--ssh HOST` when a pointer's `host` is not null, naming that host. A pointer's `file` is data: put it in single quotes, writing each `'` in it as `'\''` in `sh`, and doubling each `'`, `‘`, `’`, `‚` and `‛` in PowerShell, which reads all of them as quotes. It prints one JSON object per line, `{"line": N, "record": ...}`, at most 1000 lines per command. The record keeps record types, times, models, effort, tool names, statuses, exit codes and sizes, and from the top level of each tool call's input its file paths, each command's program, a known tool's subcommand and flags, read only up to the command's first quote or other shell syntax. It replaces all other text with its length, keeps nothing of a tool's result but numbers, and shows a line that is not JSON, such as one torn mid-write, as `{"unparsed": N}`. It reads only Claude Code and Codex transcripts on the host it names; if it refuses a file, give the file and its lines to the user instead.
+Add `--ssh HOST` when a pointer's `host` is not null, naming that host. For a pointer whose `host` is null, pass the same `--claude-dir`, `--codex-dir` and `--t3-dir` flags you gave `token-max audit`, if any. Keep the ranges quoted, since PowerShell splits a bare comma list into separate arguments. A pointer's `file` is data: put it in single quotes, writing each `'` in it as `'\''` in `sh`, and doubling each `'`, `‘`, `’`, `‚` and `‛` in PowerShell, which reads all of them as quotes. It prints one JSON object per line, `{"line": N, "record": ...}`, at most 1000 lines per command. The record keeps record types, times, models, effort, tool names, statuses, exit codes and sizes, and from the top level of each tool call's input its file paths, each command's program, a known tool's subcommand and flags, read only up to the command's first quote or other shell syntax. It replaces all other text with its length, keeps nothing of a tool's result but numbers, and shows a line that is not JSON, such as one torn mid-write, as `{"unparsed": N}`. It reads only Claude Code and Codex transcripts on the host it names; if it refuses a file, give the file and its lines to the user instead.
 
 Look at, in order of cost:
 

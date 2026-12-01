@@ -100,22 +100,22 @@
   About to scan this host's Claude Code and Codex transcripts for cost savings.
   <span class="d">Replays them at public API prices; prints no prompt or reply text.</span>
 
-  <span class="g">✓</span> Claude Code  ~/.claude                           <span class="b">4,400 transcripts  3.8 GB</span>
+  <span class="g">✓</span> Claude Code  ~/.claude                           <span class="b">4,439 transcripts  3.8 GB</span>
   <span class="g">✓</span> Claude Code  ~/.claude-api-credits                  <span class="b">66 transcripts   62 MB</span>
   <span class="g">✓</span> Claude Code  ~/.claude-personal.merged-20261106     <span class="b">11 transcripts  601 kB</span>
-  <span class="g">✓</span> Codex        ~/.codex                            <span class="b">3,597 transcripts  3.3 GB</span>
+  <span class="g">✓</span> Codex        ~/.codex                            <span class="b">3,618 transcripts  3.3 GB</span>
   <span class="d">+</span> desktop <span class="d">over SSH</span>
   <span class="d">+</span> fedora <span class="d">over SSH</span>
   <span class="d">+</span> kixtop <span class="d">over SSH</span>
 </span><span class="step">
-<span class="rest"><span class="b">token-max: total over 4 hosts</span>  <span class="d">1,476,413 requests and 200,308,737,553 tokens in 46,324 sessions,</span></span>
-                               <span class="d">~$78,262 ± $19 at API prices</span>
-  <span class="b r">123 changes recommended</span> <span class="b">and</span> <span class="b y">77 worth considering</span><span class="b">.</span>
-  From the defaults, these changes save ~$7,024/mo ± $13, 9% of these hosts' spend; overlapping
+<span class="rest"><span class="b">token-max: total over 4 hosts</span>  <span class="d">1,480,968 requests and 200,934,045,586 tokens in 46,441 sessions,</span></span>
+                               <span class="d">~$78,645 ± $19 at API prices</span>
+  <span class="b r">123 changes recommended</span> <span class="b">and</span> <span class="b y">75 worth considering</span><span class="b">.</span>
+  From the defaults, these changes save ~$7,026/mo ± $13, 9% of these hosts' spend; overlapping
   changes may save less.
 
   <span class="d">Left out or assumed: 3 unsupported T3 instances, 623 unattributed T3 requests, 197,847 removed T3</span>
-  <span class="d">requests, 4,697 requests with no usage, 65 unreadable lines, 208,202 requests at an assumed</span>
+  <span class="d">requests, 4,692 requests with no usage, 65 unreadable lines, 209,768 requests at an assumed</span>
   <span class="d">service tier. --details says why.</span>
   <span class="d">A ~ figure extrapolates from the priced requests to the unpriced ones, assuming they resemble each</span>
   <span class="d">other; ± is its 95% margin of error.</span>
@@ -125,7 +125,7 @@
   <span class="r">●</span> Prompt cache TTL                         subagent (fedora:~/.claude/settings.json) 5m → 1h,
     subagent (desktop:~/.claude/settings.json) 5m → 1h, subagent (kixtop:~/.claude/settings.json) 5m
     → 1h, subagent (~/.claude/settings.json) 5m → 1h, main
-    (desktop:~/.claude-api-credits/settings.json) 5m (default) → 1h  <span class="g">saves ~$5,780/mo ± $9.97</span>   <span class="d">7%</span>
+    (desktop:~/.claude-api-credits/settings.json) 5m (default) → 1h  <span class="g">saves ~$5,781/mo ± $9.94</span>   <span class="d">7%</span>
     <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json,</span>
     <span class="d">kixtop:~/.claude/settings.json, ~/.claude/settings.json,</span>
     <span class="d">desktop:~/.claude-api-credits/settings.json]</span>
@@ -134,7 +134,7 @@
     <span class="d">kixtop:~/.claude/settings.json:subagentPromptCacheTtl;</span>
     <span class="d">~/.claude/settings.json:subagentPromptCacheTtl;</span>
     <span class="d">desktop:~/.claude-api-credits/settings.json:promptCacheTtl</span>
-  <span class="y">●</span> Auto memory                              3 → off             <span class="g">saves ~$359/mo ± $2.50</span>  <span class="d">&lt;1%</span>
+  <span class="y">●</span> Auto memory                              3 → off             <span class="g">saves ~$360/mo ± $2.51</span>  <span class="d">&lt;1%</span>
     <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json, ~/.claude/settings.json]</span>
     <span class="d">desktop:~/.claude/settings.json:autoMemoryEnabled;</span>
     <span class="d">fedora:~/.claude/settings.json:autoMemoryEnabled; ~/.claude/settings.json:autoMemoryEnabled</span>
@@ -142,12 +142,10 @@
     <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json, ~/.claude/settings.json]</span>
     <span class="d">fedora:~/.claude/settings.json:skillOverrides.*;</span>
     <span class="d">desktop:~/.claude/settings.json:skillOverrides.*; ~/.claude/settings.json:skillOverrides.*</span>
-  <span class="y">●</span> Skills with no recorded use              36 → typed only     <span class="g">saves ~$175/mo ± $1.16</span>  <span class="d">&lt;1%</span>
+  <span class="y">●</span> Skills with no recorded use              34 → typed only     <span class="g">saves ~$174/mo ± $1.16</span>  <span class="d">&lt;1%</span>
     <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json,</span>
-    <span class="d">kixtop:~/.claude/settings.json, ~/.claude/settings.json]</span>
-    <span class="d">desktop:~/.claude/settings.json:skillOverrides.*;</span>
-    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*;</span>
-    <span class="d">kixtop:~/.claude/settings.json:skillOverrides.*; ~/.claude/settings.json:skillOverrides.*</span>
+    <span class="d">kixtop:~/.claude/settings.json]  desktop:~/.claude/settings.json:skillOverrides.*;</span>
+    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*; kixtop:~/.claude/settings.json:skillOverrides.*</span>
   <span class="r">●</span> Skills the model never used              47 → typed only     <span class="g">saves ~$156/mo ± $0.16</span>  <span class="d">&lt;1%</span>
     <span class="d">[fedora:~/.claude/settings.json, ~/.claude/settings.json,</span>
     <span class="d">desktop:~/.claude-api-credits/settings.json]  fedora:~/.claude/settings.json:skillOverrides.*;</span>
@@ -157,14 +155,14 @@
     <span class="d">[desktop:~/.claude/settings.json, kixtop:~/.claude/settings.json]</span>
     <span class="d">desktop:~/.claude/settings.json:permissions.deny;</span>
     <span class="d">kixtop:~/.claude/settings.json:enableWorkflows, permissions.deny</span>
-  <span class="y">●</span> Tools over $1 per use                    2 → off             <span class="g">saves ~$126/mo ± $0.03</span>  <span class="d">&lt;1%</span>
+  <span class="y">●</span> Tools over $1 per use                    2 → off             <span class="g">saves ~$127/mo ± $0.03</span>  <span class="d">&lt;1%</span>
     <span class="d">[desktop:~/.claude/settings.json, ~/.claude/settings.json]</span>
     <span class="d">desktop:~/.claude/settings.json:enableWorkflows; ~/.claude/settings.json:permissions.deny</span>
   <span class="y">●</span> MCP tools over $1 per use                2 → off             <span class="g">saves ~$50/mo ± &lt;$0.01</span>  <span class="d">&lt;1%</span>
     <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json]</span>
     <span class="d">fedora:~/.claude/settings.json:permissions.deny;</span>
     <span class="d">desktop:~/.claude/settings.json:permissions.deny</span>
-  <span class="r">●</span> Never-used tools                         35 → off            <span class="g">saves ~$48/mo ± $0.02</span>  <span class="d">&lt;1%</span>
+  <span class="r">●</span> Never-used tools                         35 → off            <span class="g">saves ~$49/mo ± $0.02</span>  <span class="d">&lt;1%</span>
     <span class="d">[~/.claude/settings.json, fedora:~/.claude/settings.json,</span>
     <span class="d">desktop:~/.claude-api-credits/settings.json]  ~/.claude/settings.json:enableWorkflows,</span>
     <span class="d">permissions.deny; fedora:~/.claude/settings.json:permissions.deny;</span>
@@ -188,7 +186,7 @@
 <span class="elided">  … 8 lines naming each edit, cut from this page</span>
 </span><span class="step">
   <span class="b">EDITS</span>  <span class="d">desktop:~/.claude/settings.json ───────────────────────────────────────────────────────────</span>
-<span class="elided">  … 9 lines naming each edit, cut from this page</span>
+<span class="elided">  … 8 lines naming each edit, cut from this page</span>
 </span><span class="step">
   <span class="b">EDITS</span>  <span class="d">desktop:~/.claude-api-credits/settings.json ───────────────────────────────────────────────</span>
 <span class="elided">  … 12 lines naming each edit, cut from this page</span>
@@ -210,31 +208,31 @@
   <h2 id="found">My usage:</h2>
   <!-- results -->
   <div class="stats">
-    <div class="stat"><h3>Tokens</h3><p>200.3B</p></div>
-    <div class="stat"><h3>Requests</h3><p>1,476,413</p></div>
-    <div class="stat"><h3>API price, 30 days</h3><p>~$78,262</p></div>
+    <div class="stat"><h3>Tokens</h3><p>200.9B</p></div>
+    <div class="stat"><h3>Requests</h3><p>1,480,968</p></div>
+    <div class="stat"><h3>API price, 30 days</h3><p>~$78,645</p></div>
   </div>
   <h3 class="where">What token-max saves</h3>
   <div class="cols">
     <div class="col plan">
       <h3>On my subscription</h3>
       <p class="big">9%<small> saved</small></p>
-      <p>~$7,024/mo at API rates</p>
+      <p>~$7,026/mo at API rates</p>
     </div>
     <div class="col api">
       <h3>If I used the API</h3>
       <p class="big">31%<small> saved</small></p>
-      <p>~$24,595/mo</p>
+      <p>~$24,588/mo</p>
     </div>
   </div>
   <h3 class="where">Where it comes from, at API rates</h3>
   <ol class="breakdown">
-    <li><span class="name">Main-agent prompt cache TTL <span class="tag">API only</span></span><span class="amt">~$17,586<small>/mo</small></span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Subagent prompt cache TTL</span><span class="amt">~$5,764<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Skills (57)</span><span class="amt">~$523<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Auto memory</span><span class="amt">~$359<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Main-agent prompt cache TTL <span class="tag">API only</span></span><span class="amt">~$17,570<small>/mo</small></span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Subagent prompt cache TTL</span><span class="amt">~$5,772<small>/mo</small></span><span class="sr">, ~$5,770/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Skills (56)</span><span class="amt">~$523<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Auto memory</span><span class="amt">~$360<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
     <li><span class="name">Workflow tool</span><span class="amt">~$135<small>/mo</small></span><span class="sr">, ~$134/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Everything else (23 settings)</span><span class="amt">~$229<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Everything else (22 settings)</span><span class="amt">~$230<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
   </ol>
   <p class="key"><span class="k-plan">saves on my subscription too</span><span class="k-api">saves only at API rates</span></p>
   <p class="fine">Replayed at public API prices on 4 of my machines on 2026-12-01, each change

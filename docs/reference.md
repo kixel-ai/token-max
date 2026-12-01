@@ -611,6 +611,10 @@ models.dev catalog of your own instead, such as a newer download of
 `api.json`, and the footer names the file and its modification date. A file
 that can't be read or isn't a valid catalog fails the run. `just prices`
 refreshes the snapshot, which the release checklist runs before each release.
+When models.dev omits a model listed in `src/prices/retired.json`, the refresh
+uses its last published rate for that exact provider and model. The file
+records the source snapshot date. These entries remain available for replay
+and are excluded from model recommendations.
 
 A Claude request that records no provider is priced at the catalog of the
 provider its profile sends requests to: Amazon Bedrock's for Bedrock or its

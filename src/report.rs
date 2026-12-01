@@ -7745,6 +7745,8 @@ struct LeftOut {
     removed: u64,
     no_usage: u64,
     unreadable: u64,
+    /// Project-level settings files that couldn't be read or parsed.
+    projects: u64,
     /// Requests priced at an assumed service tier.
     conditional: u64,
 }
@@ -7766,6 +7768,7 @@ impl LeftOut {
             removed: coverage.t3_removed,
             no_usage: coverage.missing_usage,
             unreadable: coverage.skipped_lines,
+            projects: coverage.unreadable_project_files,
             conditional,
         }
     }
@@ -7779,6 +7782,7 @@ impl LeftOut {
         self.removed += other.removed;
         self.no_usage += other.no_usage;
         self.unreadable += other.unreadable;
+        self.projects += other.projects;
         self.conditional += other.conditional;
     }
 
@@ -7793,6 +7797,7 @@ impl LeftOut {
             (self.removed, "removed T3 request", ""),
             (self.no_usage, "request", " with no usage"),
             (self.unreadable, "unreadable line", ""),
+            (self.projects, "unreadable project settings file", ""),
             (self.conditional, "request", " at an assumed service tier"),
         ];
         let parts: Vec<String> = counts

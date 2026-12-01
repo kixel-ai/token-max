@@ -533,11 +533,25 @@ pub fn discover(
                     profile.t3.as_ref(),
                 );
                 for cwd in existing {
-                    let [project_file, legacy_file, local_file] =
-                        crate::discovery::claude_project_files(&cwd, options)?;
-                    let project = options.settings(&project_file, Harness::Claude)?;
-                    let legacy = options.settings(&legacy_file, Harness::Claude)?;
-                    let local = options.settings(&local_file, Harness::Claude)?;
+                    let [
+                        (project_file, project),
+                        (legacy_file, legacy),
+                        (local_file, local),
+                    ] = match crate::discovery::claude_project_settings(
+                        &cwd,
+                        options,
+                        &mut profile.unreadable_project_files,
+                    )? {
+                        Ok(read) => read,
+                        Err(broken) => {
+                            let unresolved = AgentControls {
+                                unresolved: Some(crate::discovery::unreadable_project(&broken)),
+                                ..agents.clone()
+                            };
+                            scoped_dirs.insert(cwd, unresolved);
+                            continue;
+                        }
+                    };
                     let scopes = [
                         user_scope,
                         SettingsScope {
@@ -634,12 +648,33 @@ pub fn discover(
                     }
                     let mut scoped = agents.clone();
                     let mut scoped_roles = roles.clone();
+                    let mut broken = vec![];
                     // The project root's layer first, the working directory's last.
                     for path in paths.iter().rev() {
                         let folder = join(&[path, ".codex"]);
                         let file = join(&[&folder, "config.toml"]);
-                        let config = options.settings(&file, Harness::Codex)?;
-                        codex_layer(&mut scoped, &mut scoped_roles, &config, &file, &folder)?;
+                        match options.project_settings(
+                            &file,
+                            Harness::Codex,
+                            &mut profile.unreadable_project_files,
+                        ) {
+                            Some(config) => codex_layer(
+                                &mut scoped,
+                                &mut scoped_roles,
+                                &config,
+                                &file,
+                                &folder,
+                            )?,
+                            None => broken.push(file),
+                        }
+                    }
+                    if !broken.is_empty() {
+                        let unresolved = AgentControls {
+                            unresolved: Some(crate::discovery::unreadable_project(&broken)),
+                            ..agents.clone()
+                        };
+                        scoped_dirs.insert(cwd, unresolved);
+                        continue;
                     }
                     if scoped == agents {
                         continue;

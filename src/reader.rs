@@ -3009,6 +3009,23 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
     }
+    let unreadable_projects: IndexMap<&str, Harness> = profiles
+        .iter()
+        .flat_map(|p| {
+            p.unreadable_project_files
+                .iter()
+                .map(|f| (f.as_str(), p.harness))
+        })
+        .collect();
+    for (file, harness) in &unreadable_projects {
+        issues.insert(
+            format!(
+                "{} project settings {file} could not be read or parsed, so it is left out: its project's requests are priced from their transcripts, and what its settings decide there is unresolved",
+                harness.product()
+            )
+            .into(),
+        );
+    }
     if events
         .iter()
         .any(|e| e.kind == EventKind::Compaction && e.harness != Harness::Antigravity)
@@ -3021,6 +3038,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     let coverage = ScanCoverage {
         t3_unattributed: unplaced.unattributed,
         t3_removed: unplaced.removed,
+        unreadable_project_files: unreadable_projects.len() as u64,
         requests: requests.len() as u64,
         source_known: requests
             .iter()

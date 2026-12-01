@@ -2981,6 +2981,92 @@ fn t3_cli_keeps_native_usage_and_reports_optional_and_auxiliary_gaps() {
 }
 
 #[test]
+fn a_broken_project_settings_file_is_left_out_and_the_scan_carries_on() {
+    let w = Workspace::new();
+    w.settings(r#"{"promptCacheTtl":"1h"}"#);
+    // A checkout left mid-merge, beside one whose settings read.
+    let broken = w.home.join("broken");
+    let fine = w.home.join("fine");
+    std::fs::create_dir_all(broken.join(".claude")).unwrap();
+    std::fs::create_dir_all(fine.join(".claude")).unwrap();
+    let file = broken.join(".claude/settings.json");
+    std::fs::write(
+        &file,
+        "<<<<<<< HEAD\n{\"promptCacheTtl\":\"5m\"}\n=======\n{}\n>>>>>>> branch\n",
+    )
+    .unwrap();
+    std::fs::write(fine.join(".claude/settings.json"), "{}").unwrap();
+    let tool = |name: &str| json!({"name": name, "description": "synthetic schema ".repeat(50), "input_schema": {"type": "object"}});
+    // WebFetch is called only in the broken project, and Glob, carried only in the fine
+    // one, is never called.
+    let mut records = vec![];
+    for (i, (cwd, extra, called)) in [
+        (&fine, Some("Glob"), "Bash"),
+        (&broken, None, "WebFetch"),
+        (&fine, Some("Glob"), "Bash"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tools: Vec<Value> = ["Bash", "WebFetch"]
+            .into_iter()
+            .chain(extra)
+            .map(tool)
+            .collect();
+        let input = 1000 * tools.len();
+        records.push(json!({"type": "api-request", "id": format!("api-{i}"), "cwd": native_path(cwd), "sessionId": format!("session-{i}"), "timestamp": format!("2026-11-0{}T00:00:00Z", i + 1), "params": {
+            "model": "claude-opus-5-5", "system": "synthetic system", "messages": [], "tools": tools
+        }}));
+        records.push(json!({"type": "assistant", "uuid": format!("block-{i}"), "cwd": native_path(cwd), "sessionId": format!("session-{i}"), "timestamp": format!("2026-11-0{}T00:00:01Z", i + 1), "entrypoint": "sdk-ts", "requestRef": format!("api-{i}"), "message": {
+            "id": format!("message-{i}"), "model": "claude-opus-5-5", "content": [{"type": "tool_use", "id": format!("call-{i}"), "name": called, "input": {}}], "usage": {
+                "input_tokens": input, "output_tokens": 100, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}, "service_tier": "standard", "speed": "standard", "inference_geo": "global"
+            }
+        }}));
+    }
+    let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+    std::fs::write(w.transcript(), lines.join("\n") + "\n").unwrap();
+    let base = prices_args(&w);
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let left_out = "Left out or assumed: 1 unreadable project settings file.";
+    let limit = format!(
+        "Coverage limit: Claude Code project settings {} could not be read or parsed",
+        native_path(&file)
+    );
+
+    let (status, stdout, stderr) = run(&mut command(&w, &args(&base, &[])));
+    // 1 is the never-used Glob line's verdict; a scan that fails exits 2.
+    assert_eq!(status, 1, "{stderr}{stdout}");
+    assert!(words(&stdout).contains(left_out), "{stdout}");
+    // The other project's switch is still offered.
+    let (word, heading, _) = report_line(&stdout, "Glob tool");
+    assert_eq!(word, "change", "{heading}");
+    // WebFetch, called only where the settings can't be read, still counts as used.
+    let (word, heading, _) = report_line(&stdout, "WebFetch tool");
+    assert_eq!(word, "keep", "{heading}");
+
+    let (status, details, stderr) = run(&mut command(&w, &args(&base, &["--details"])));
+    assert_eq!(status, 1, "{stderr}{details}");
+    assert!(words(&details).contains(&words(&limit)), "{details}");
+    // Every request is priced, the broken project's two among them.
+    let report = analysis(&w, |d| d.claude_dirs = vec![native_path(&w.claude)], 1.0);
+    assert_eq!(report.scan.coverage.unreadable_project_files, 1);
+    assert_eq!(report.scan.requests.len(), 3);
+    // The broken project's cache lifetime is unknown, so the user file's 1h holds for no
+    // one value across the profile.
+    assert!(report.scan.profiles[0].ttl.main.varies);
+
+    let (status, stdout, stderr) = run(&mut command(&w, &args(&base, &["--defaults"])));
+    assert_eq!(status, 1, "{stderr}{stdout}");
+    assert!(words(&stdout).contains(left_out), "{stdout}");
+
+    // A broken user file still fails the scan.
+    w.settings("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> branch\n");
+    let (status, _, stderr) = run(&mut command(&w, &args(&base, &[])));
+    assert_eq!(status, 2, "{stderr}");
+}
+
+#[test]
 fn defaults_report_pretends_the_settings_files_away_and_writes_nothing() {
     let w = Workspace::new();
     // The user turned WebFetch off after its first request, Glob after its last, and

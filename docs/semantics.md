@@ -37,10 +37,21 @@ config or Git metadata file is read only when it is a regular file of at most
 64 MiB (512 MiB for the Claude Code state file a profile uses, such as
 `~/.claude.json`, about the longest string Node holds, whatever another file's
 name); a named pipe, a device or an oversized file is rejected rather than
-hanging the scan or exhausting memory. A rejected file in a project fails the
-scan, except an OpenCode project settings file, which leaves the MCP servers
-and skills under that project with no switch and names the project in the
-report. An
+hanging the scan or exhausting memory. A rejected or malformed Claude Code or
+Codex project-level settings file, such as a checkout's `.claude/settings.json`
+left mid-merge with conflict markers, is left out rather than failing the scan:
+the report counts it under "Left out or assumed" and `--details` names it under
+"Coverage limit". That project's requests are still priced from their
+transcripts, but what its settings decide there (speed, background features,
+idle compaction, cache lifetime, subagents, and for the latest session's
+directory memory, effort and the model allowlist) reads as unresolved, and a
+Codex file that can't be read counts among those that may set the turn-end
+threshold, the instruction budget, memories and the model. It doesn't hold back
+switches in the user's file, which elsewhere in the profile still apply. An
+OpenCode project settings file that can't be read leaves the MCP servers and
+skills under that project with no switch and names the project. Any other rejected file in a project, and a
+user, profile or managed settings file or the Claude Code state file, still
+fails the scan. An
 OpenCode permission pattern or action over 4096 bytes leaves the skill it could
 match unresolved. Of the process environment, only the
 variables some reader reads by name are kept, and the environment readers

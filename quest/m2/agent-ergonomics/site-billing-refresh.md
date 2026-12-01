@@ -9,6 +9,10 @@ the opening that lists what doctor read, the typed command shows the
 
 ## Plan
 
+Decided 2026-12-01 (maintainer, /quest-run, at the pick of
+[kixel-ai/token-max#356](https://github.com/kixel-ai/token-max/pull/356)): ✅
+keep this follow-up (rejected: drop it).
+
 Run after the non-interactive doctor controls land on `main`, because site.py
 needs the new `--billing` flag in the release build. The command, with
 `PROFILE=plan|api` answers, is in `docs/releasing.md`.

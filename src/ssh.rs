@@ -31,7 +31,7 @@ use crate::build_info::VERSION;
 use crate::cli::{Printed, Render, Rendered, render};
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    Event, Failed, Offers, Owner, Plan, Style, Written, preview, write as write_plan,
+    Event, Failed, Offers, Owner, Plan, Style, Written, diffs, preview, write as write_plan,
 };
 use crate::model::Millis;
 use crate::reader::{Reach, ScanOptions, scan};
@@ -1255,6 +1255,19 @@ impl Remote {
         }
     }
 
+    /// The destination's diff of each file `events` would change, for `doctor --diff`, once
+    /// it checked them against its files; nothing is written there.
+    pub fn diff(&mut self, events: &[Event]) -> Result<String, ScanError> {
+        let answer = Answer::Diff {
+            events: events.to_vec(),
+        };
+        let doing = "before its diffs arrived; no settings were changed there";
+        match self.exchange(&answer, Limit::PREVIEW, doing)? {
+            Outcome::Reviewed(reviewed) => Ok(reviewed.preview),
+            _ => Err(self.session.wrong_result(None)),
+        }
+    }
+
     /// Write the reviewed changes there, returning each file it reported written. A failure
     /// the destination reports names what it wrote first; one whose reply was lost or wrong
     /// may have made any change. The audit stays open for [`Remote::vibes`] or [`Remote::end`].
@@ -1675,6 +1688,14 @@ fn walk_here(
                     preview,
                     files: counts.0,
                     changes: counts.1,
+                })))
+            }
+            Answer::Diff { events } => {
+                let planned = walked.owner.plan(&events)?;
+                Ok(Some(Outcome::Reviewed(Reviewed {
+                    preview: diffs(&planned, &walked.style),
+                    files: planned.file_count(),
+                    changes: planned.change_count(),
                 })))
             }
             Answer::Write => match plan.take() {

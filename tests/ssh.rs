@@ -543,6 +543,60 @@ fn a_remote_report_matches_running_there() {
     assert!(!text.contains("don't add amounts across hosts"), "{text}");
 }
 
+/// `--diff` shows a destination's edits as it would make them, masked there, and `--billing`
+/// answers for its profiles by the names the questions would give them.
+#[test]
+fn a_destination_diffs_its_edits_and_takes_billing_answers() {
+    // One line, so the diff's context holds the variable beside the edited TTL.
+    const SETTINGS: &str =
+        r#"{"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"SYNTHETIC_SECRET_VALUE"}}"#;
+    let hosts = Hosts::new();
+    hosts.host("devbox");
+    std::fs::write(hosts.settings("devbox"), SETTINGS).unwrap();
+    let unknown = "default 1h on a Claude plan, 5m on usage credits or an API key";
+    let (status, text, stderr) = hosts.run(&["--ssh", "devbox", "--check", "main-agent"]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(flat(&text).contains(unknown), "{text}");
+    let (status, text, stderr) = hosts.run(&[
+        "--ssh",
+        "devbox",
+        "--diff",
+        "--check",
+        "main-agent",
+        "--billing",
+        "devbox:~/.claude=plan",
+        "--billing",
+        "api",
+    ]);
+    assert_eq!(status, 1, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(!flat(&text).contains(unknown), "{text}");
+    // Only devbox's TTL differs from what it pays for's default: 5m on a plan.
+    let change = text.lines().find(|l| l.starts_with("  change ")).unwrap();
+    assert!(change.contains(" [devbox] "), "{text}");
+    let (_, diff) = text
+        .split_once("\n  DIFF  devbox:~/.claude/settings.json\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        diff.contains(r#"  - {"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"****"}}"#),
+        "{diff}"
+    );
+    assert!(diff.contains(r#"  +   "promptCacheTtl": "1h","#), "{diff}");
+    assert!(!text.contains("SYNTHETIC_SECRET_VALUE"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(hosts.settings("devbox")).unwrap(),
+        SETTINGS
+    );
+    // A profile no host lists fails the run.
+    let (status, text, stderr) =
+        hosts.run(&["--ssh", "devbox", "--billing", "devbox:~/.nope=plan"]);
+    assert_eq!((status, text.as_str()), (2, ""));
+    assert!(
+        stderr.contains("--billing names \"devbox:~/.nope\", which is not a Claude profile"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn keepalive_retains_costs_unknowns_and_caps_over_ssh() {
     let hosts = Hosts::new();

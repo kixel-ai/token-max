@@ -210,6 +210,8 @@ pub struct Reviewed {
 pub enum Answer {
     /// How the person answered the destination's offers, in order.
     Review { events: Vec<Event> },
+    /// The files as these answers would change them, for `doctor --diff`, which writes nothing.
+    Diff { events: Vec<Event> },
     /// The person confirmed: write the reviewed changes.
     Write,
     /// `doctor`'s walk is over: offer `vibes`' changes next, from the files as they are now.

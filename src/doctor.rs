@@ -1682,6 +1682,37 @@ impl Remaining {
         remaining
     }
 
+    /// Each of `fixes`' edits or step apart, with the report lines it comes from, by which
+    /// `--check` selects it.
+    pub fn each(fixes: &[Fix], style: &Style) -> Vec<(Vec<Origin>, Remaining)> {
+        fixes
+            .iter()
+            .map(|fix| (fix.origins.clone(), Remaining::of([fix], style)))
+            .collect()
+    }
+
+    /// Add `other`'s edits and steps after these, each edit once, as [`Remaining::of`]
+    /// would list both's changes.
+    pub fn merge(&mut self, other: &Remaining) {
+        if self.host.is_none() {
+            self.host.clone_from(&other.host);
+        }
+        for theirs in &other.files {
+            let unmade = self.file(&theirs.file, theirs.harness);
+            for edit in &theirs.edits {
+                if !unmade.edits.contains(edit) {
+                    unmade.edits.push(edit.clone());
+                }
+            }
+            for removal in &theirs.removals {
+                if !unmade.removals.contains(removal) {
+                    unmade.removals.push(removal.clone());
+                }
+            }
+        }
+        self.steps.extend(other.steps.iter().cloned());
+    }
+
     /// Add the step by hand `name` takes, and why the doctor cannot take it.
     fn step(&mut self, name: &str, step: &str, reason: &str, style: &Style) {
         self.steps.push((
@@ -4312,13 +4343,7 @@ pub fn ask(
 /// Each file's text as `plan` would change it, then where each is backed up first, for the
 /// confirm to show before anything is written.
 pub fn preview(plan: &Plan, style: &Style) -> String {
-    let mut text = String::new();
-    for pending in &plan.files {
-        // Every accepted edit was checked to apply when it was offered.
-        let after = apply(&pending.target, &pending.edits, &pending.removals)
-            .expect("accepted changes apply");
-        text += &diff(pending, &after, style);
-    }
+    let mut text = changed(plan, style, "");
     // Each file's backup, so nothing is written that the person wasn't told would be.
     let mut kept = String::new();
     for pending in &plan.files {
@@ -4335,6 +4360,24 @@ pub fn preview(plan: &Plan, style: &Style) -> String {
     }
     if !kept.is_empty() {
         text += &format!("\n{kept}");
+    }
+    text
+}
+
+/// Each file's text as `plan` would change it, as `doctor --diff` ends its report: a section
+/// for each file, as the report's edits have, which nothing will write.
+pub fn diffs(plan: &Plan, style: &Style) -> String {
+    changed(plan, style, "DIFF  ")
+}
+
+/// Each file's text as `plan` would change it, after `title` and the file's name.
+fn changed(plan: &Plan, style: &Style, title: &str) -> String {
+    let mut text = String::new();
+    for pending in &plan.files {
+        // Every accepted edit was checked to apply when it was offered.
+        let after = apply(&pending.target, &pending.edits, &pending.removals)
+            .expect("accepted changes apply");
+        text += &diff(pending, &after, style, title);
     }
     text
 }
@@ -4423,7 +4466,7 @@ fn shown(edits: &[Edit]) -> Vec<&[String]> {
 /// How `target`'s text would change to `after`: its name, then each changed line with a
 /// line of context on either side, removed lines red and added ones green.
 /// Secret values show masked, as `mask` describes.
-fn diff(pending: &Pending, after: &str, style: &Style) -> String {
+fn diff(pending: &Pending, after: &str, style: &Style, title: &str) -> String {
     let target = &pending.target;
     let mask = if style.unicode {
         "••••"
@@ -4438,7 +4481,7 @@ fn diff(pending: &Pending, after: &str, style: &Style) -> String {
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     };
     let (before, after) = (hide(target.before.as_deref().unwrap_or("")), hide(after));
-    let path = style.file(&target.file);
+    let path = format!("{title}{}", style.file(&target.file));
     let mut text = format!(
         "\n{}",
         style.spans(&[(&path, BOLD)], style.width, MARGIN, None)
@@ -4486,6 +4529,8 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
             Some("env" | "headers"),
             Some(_),
         ] => true,
+        // A server's launch arguments may carry a credential inline.
+        [.., Some("mcpServers"), Some(_), Some("args"), None] => true,
         [Some("env"), Some(key)] => !edited
             .iter()
             .any(|p| matches!(p, [env, k] if env == "env" && k == key)),
@@ -4495,14 +4540,15 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
 
 /// Whether the OpenCode config value at `path` may hold a secret: anything under a key
 /// that holds variables, headers, OAuth settings or an API key, wherever it sits, such as
-/// an MCP server's, a provider's or an agent's request headers.
+/// an MCP server's, a provider's or an agent's request headers, and each part of an MCP
+/// server's command line, under `mcp` or OpenCode 2's `mcp.servers`.
 fn secret_opencode(path: &[Option<&str>]) -> bool {
     path.iter().any(|key| {
         matches!(
             key,
             Some("environment" | "env" | "headers" | "oauth" | "apiKey" | "api_key")
         )
-    })
+    }) || matches!(path, [.., Some("command"), None]) && path.contains(&Some("mcp"))
 }
 
 /// `text` with each scalar value that `secret` names by its path replaced by `mask` in
@@ -4731,7 +4777,8 @@ fn mask_toml(text: &str, mask: &str) -> String {
             }
         }
     };
-    let servers = ["env", "http_headers", "bearer_token"];
+    // A server's launch arguments may carry a credential inline, as its command line can.
+    let servers = ["env", "http_headers", "bearer_token", "args"];
     each(table(doc.get_mut("mcp_servers")), &servers);
     for (_, profile) in table(doc.get_mut("profiles"))
         .into_iter()
@@ -7873,7 +7920,7 @@ mod tests {
         let edited: Vec<&[String]> = edited.iter().map(Vec::as_slice).collect();
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &edited)),
-            "{\n  \"env\": {\"API_KEY\": \"****\", \"DISABLE_X\": \"1\"},\n  \"mcpServers\": {\n    \"gh\": {\n      \"command\": \"gh\", \"args\": [\"a\"],\n      \"env\": {\"GITHUB_TOKEN\": \"****\", \"N\": \"****\"}\n    }\n  },\n  \"projects\": {\"/p\": {\"mcpServers\": {\"web\": {\"headers\": {\"Authorization\": \"****\"}, \"url\": \"https://x\"}}}}\n}\n"
+            "{\n  \"env\": {\"API_KEY\": \"****\", \"DISABLE_X\": \"1\"},\n  \"mcpServers\": {\n    \"gh\": {\n      \"command\": \"gh\", \"args\": [\"****\"],\n      \"env\": {\"GITHUB_TOKEN\": \"****\", \"N\": \"****\"}\n    }\n  },\n  \"projects\": {\"/p\": {\"mcpServers\": {\"web\": {\"headers\": {\"Authorization\": \"****\"}, \"url\": \"https://x\"}}}}\n}\n"
         );
     }
 
@@ -7901,7 +7948,7 @@ mod tests {
         let text = "[profiles.p.mcp_servers.s]\nenv = { K = \"v\" }\nhttp_headers = { A = \"b\" }\n\n[model_providers.m]\nbase_url = \"https://u:p@host/v1?key=k&x\"\nhttp_headers = { A = \"b\" }\nquery_params = { \"api-version\" = \"1\" }\nexperimental_bearer_token = \"sk\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#t\" # kept\nbearer_token = \"t\"\nargs = [\"--to\", \"see https://host/a?token=t now\"]\n";
         assert_eq!(
             mask_toml(text, "****"),
-            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = [\"--to\", \"see https://host/a?token=**** now\"]\n"
+            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = \"****\"\n"
         );
         // A file that does not parse can't say where its secrets are, so none of it shows.
         assert_eq!(mask_toml("a = \"sk\"\n[b\nc", "****"), "****\n****\n****");
@@ -7914,6 +7961,15 @@ mod tests {
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &[])),
             masked
+        );
+        // An OpenCode local server's command line may carry a credential, as an argument.
+        assert_eq!(
+            mask_json(
+                r#"{"mcp": {"l": {"command": ["npx", "--key", "k"]}, "servers": {"n": {"command": ["k2"]}}}, "command": {"c": {"template": "t"}}}"#,
+                "****",
+                secret_opencode
+            ),
+            r#"{"mcp": {"l": {"command": ["****", "****", "****"]}, "servers": {"n": {"command": ["****"]}}}, "command": {"c": {"template": "t"}}}"#
         );
         // OpenCode's remote servers take the same URL masking.
         let text =

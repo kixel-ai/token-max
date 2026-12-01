@@ -1,16 +1,18 @@
 """Write max.kixel.me's terminal: the maintainer's `token-max doctor --defaults`, as HTML.
 
 Usage, from the repository root after `cargo build --release`, on the maintainer's host:
-    python3 assets/demo/site.py site/public ~/.claude=p desktop:~/.claude=p --since 2026-10-25 --ssh desktop ...
+    python3 assets/demo/site.py site/public ~/.claude=plan desktop:~/.claude=plan --since 2026-10-25 --ssh desktop ...
 
 Runs the release binary in a pseudo-terminal against this host's own transcripts and those of
-any --ssh destination, passing every argument that is not a PROFILE=ANSWER on to doctor and
-answering each "How is PROFILE paid for?" question with the PROFILE=ANSWER given for it, a
-destination's PROFILE named after its host as in desktop:~/.claude, and replaces
-what sits between index.html's <!-- doctor --> and <!-- /doctor --> markers. Each question
-becomes a .step the page reveals in turn, then each section of the report; the run's timing
-goes between style.css's run markers, since the page's CSP allows no inline styles. Two more
-runs on a terminal too wide to wrap a row repeat it and answer every profile as API. The hosts'
+any --ssh destination, passing every argument that is not a PROFILE=plan or PROFILE=api on to
+doctor and each of those as --billing PROFILE=..., a destination's PROFILE named after its
+host as in desktop:~/.claude; a profile left out is left unknown. Doctor fails on a PROFILE
+that names no profile it would ask about, and this fails on any question doctor asks. It
+replaces what sits between index.html's <!-- doctor --> and <!-- /doctor --> markers. The
+opening listing what doctor read becomes a .step the page reveals first, then each section of
+the report; the run's timing goes between style.css's run markers, since the page's CSP allows
+no inline styles. Two more runs on a terminal too wide to wrap a row repeat it and answer
+every profile as API. The hosts'
 totals, which --ssh prints, and their changes fill the results section between index.html's
 <!-- results --> markers: the shown run's usage and saving on the subscription, the API run's
 saving at API rates, and both wide runs' changes ranked by setting, each skill or MCP server
@@ -37,6 +39,8 @@ COLUMNS = 100
 WIDE = 10000
 # Every question ends in its dim choices, then ": ".
 PROMPT = re.compile(rb"\x1b\[0m: $")
+# The billing answers, as site.py takes them.
+BILLING = ("plan", "api")
 SGR = re.compile(r"\x1b\[([0-9;]*)m")
 CLASSES = {"1": "b", "2": "d", "31": "r", "32": "g", "33": "y", "35": "p"}
 # A report section opens with its bold uppercase heading.
@@ -56,8 +60,8 @@ TOTAL = re.compile(r"^token-max: total over ")
 SUMMARY = re.compile(r"^  \d[\d,]* changes? ")
 
 
-def run(command: list[str], answers: dict[str, str], columns: int) -> str:
-    """Answer each question once its prompt shows, then read to exit, on a terminal `columns` wide."""
+def run(command: list[str], columns: int) -> str:
+    """Read the run to exit, on a terminal `columns` wide, failing on any question it asks."""
     root = Path.cwd()
     env = {
         "HOME": os.environ["HOME"],
@@ -65,6 +69,8 @@ def run(command: list[str], answers: dict[str, str], columns: int) -> str:
         "TERM": "xterm-256color",
         "LANG": "C.UTF-8",
     }
+    # This script's stderr, which the child's would otherwise replace with the terminal.
+    err = os.dup(2)
     pid, fd = pty.fork()
     if pid == 0:
         import fcntl
@@ -72,11 +78,11 @@ def run(command: list[str], answers: dict[str, str], columns: int) -> str:
         import termios
 
         fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 50, columns, 0, 0))
-        # Progress goes to stderr on a terminal; the page shows only the report.
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, 2)
+        # Progress and errors go to this script's stderr, so the page shows only the report
+        # and a failure, such as a --billing PROFILE doctor doesn't ask about, says why.
+        os.dup2(err, 2)
         os.execvpe("token-max", command, env)
-    out, pending, asked = b"", b"", set()
+    out = b""
     while True:
         try:
             data = os.read(fd, 65536)
@@ -85,25 +91,19 @@ def run(command: list[str], answers: dict[str, str], columns: int) -> str:
         if not data:
             break
         out += data
-        pending += data
-        if PROMPT.search(pending):
-            question = SGR.sub("", pending.decode().rsplit("\n", 1)[-1])
-            if install := re.search(r"Install crabx on (\S+)\?", question):
-                os.kill(pid, 9)
-                sys.exit(f"{install.group(1)} has no way to fetch token-max; install crabx there first, since this recorder never approves an install")
-            match = re.search(r"How is (\S+) paid for\?", question)
-            if not match or match.group(1) not in answers:
-                os.kill(pid, 9)
-                sys.exit(f"no answer given for {question.strip()!r}")
-            asked.add(match.group(1))
-            os.write(fd, answers[match.group(1)].encode() + b"\r")
-            pending = b""
+        # --billing answers how each profile pays, so the only question left is whether to
+        # install crabx on a destination, which this recorder never approves.
+        if PROMPT.search(out):
+            question = SGR.sub("", out.decode().rsplit("\n", 1)[-1]).strip()
+            os.kill(pid, 9)
+            if "paid for?" in question:
+                sys.exit(f"doctor asked {question!r}; pass at least one PROFILE=plan or PROFILE=api")
+            sys.exit(f"doctor asked {question!r}; install crabx there first, since this recorder answers nothing")
     _, status = os.waitpid(pid, 0)
+    os.close(err)
     # 1 means it recommends a change, as any report on real transcripts should.
     if os.waitstatus_to_exitcode(status) not in (0, 1):
         sys.exit(f"{' '.join(command)} exited with {os.waitstatus_to_exitcode(status)}")
-    if unasked := set(answers) - asked:
-        sys.exit(f"doctor never asked about {', '.join(sorted(unasked))}")
     return out.decode()
 
 
@@ -131,9 +131,9 @@ def line_html(line: str) -> str:
 
 
 def steps(transcript: str) -> tuple[list[list[str]], int]:
-    """Split the run into steps: each question with its answer, then each report section.
+    """Split the run into steps: the opening listing what doctor read, then each report section.
 
-    Returns the steps as lines of HTML and how many of them are questions."""
+    Returns the steps as lines of HTML and how many of them come before the scan."""
     out, lines, questions, rests = [], [], 0, 0
     raws = transcript.replace("\r\n", "\n").split("\n")
     plains = [SGR.sub("", raw.split("\r")[-1]) for raw in raws]
@@ -148,15 +148,14 @@ def steps(transcript: str) -> tuple[list[list[str]], int]:
         if rest.match(plain):
             line = f'<span class="rest">{line}</span>'
             rests += 1
-        if re.search(r"\[0m: [a-z]$", raw.rstrip()):
-            prompt, answer = line[:-1], line[-1]
-            lines.append(f'{prompt}<span class="ans">{answer}</span><span class="cur"></span>')
-            out.append(lines)
-            lines, questions = [], questions + 1
-        elif starts(plain):
+        if starts(plain):
             while lines and not lines[-1]:
                 lines.pop()
-            if lines:
+            # What precedes the first report title is the opening, which waits for a reader.
+            if lines and TITLE.match(plain) and not out:
+                out.append(lines)
+                questions += 1
+            elif lines:
                 out.append(lines + [""])
             lines = [line]
             what = next((w for h, w in CUT.items() if plain.strip().startswith(h)), None)
@@ -213,7 +212,7 @@ def art(step: list[str]) -> list[str]:
 
 
 def timing(typed: str, count: int, questions: int) -> str:
-    """CSS for when each step and its answer show: questions wait for a reader, the report streams."""
+    """CSS for when each step shows: the opening waits for a reader, the report streams."""
     typing = 0.03 * len(typed)
     rules = [
         f".term.play .typed {{ animation: type {typing:.1f}s steps({len(typed)}) 0.3s both; }}",
@@ -224,7 +223,7 @@ def timing(typed: str, count: int, questions: int) -> str:
         # The first step is the command line's sibling at nth-child(2).
         gap = 1.4 if n < questions else 0
         rules.append(f".step:nth-child({n + 2}) {{ --t: {t:.1f}s; --gap: {gap:.1f}s; }}")
-        # A pause for the scan after the last answer, and for the summary that ends the
+        # A pause for the scan after the opening, and for the summary that ends the
         # report's first section before the CHANGES push it up.
         t += gap + (1.5 if n == questions - 1 else 2.5 if n == questions else 0.6)
     return "\n".join(rules) + "\n"
@@ -258,7 +257,7 @@ def changes(transcript: str, api: set[str], api_rates: bool) -> dict[str, list]:
     [measured $/mo, $/mo that depends on how a profile pays, whether any part has a ~,
     how many lines, the measured $/mo outside the profiles in `api`, whether any part is
     a lower bound]. `api_rates` says
-    every profile doctor asked about was answered as API."""
+    every profile was answered as API."""
     rows: dict[str, list] = {}
     # Each change row. Under --details a section's members follow its row two cells in, so
     # the members count and the section's row doesn't.
@@ -396,8 +395,8 @@ FOLDED = {"Skill ": "Skills", "MCP server ": "MCP servers", "MCP tool ": "MCP to
 def results(shown: str, plan: str, api: str, paid: set[str], since: date, now: datetime) -> tuple[str, str]:
     """The results section and its bars' CSS: the shown run, whose totals the page's terminal
     prints, and two WIDE runs whose rows it parses: the plan run as the maintainer pays, and the
-    run with every profile answered as API. A profile answered s keeps its main-TTL change "up
-    to"; billing picks only that change's default, and for a change to 1h "up to" prices it
+    run with every profile answered as API. A profile left unanswered keeps its main-TTL change
+    "up to"; billing picks only that change's default, and for a change to 1h "up to" prices it
     against the API's 5m, so it counts in full at API rates."""
     # The boxes and the subscription column repeat the terminal's figures; the rows come from
     # a later run, so they are checked against that run's own totals.
@@ -529,8 +528,8 @@ def main() -> None:
         if not sep or arg.startswith("-"):
             command.append(arg)
             continue
-        if answer not in ("p", "a", "s"):
-            sys.exit(f"{arg!r} is not PROFILE=p, PROFILE=a or PROFILE=s")
+        if answer not in BILLING:
+            sys.exit(f"{arg!r} is not PROFILE=plan or PROFILE=api")
         home = os.environ["HOME"]
         answers["~" + profile[len(home) :] if profile.startswith(home) else profile] = answer
     # The usage boxes name the window, so the run must set its start.
@@ -539,17 +538,19 @@ def main() -> None:
     if len(starts) != 1:
         sys.exit("pass one --since YYYY-MM-DD, so the usage boxes can name their window")
     since = date.fromisoformat(starts[0])
-    typed = " ".join(command)
+    billing = [f"--billing={profile}={answer}" for profile, answer in answers.items()]
+    # The page shows the command as run, answers included.
+    typed = " ".join(command + billing)
     # Doctor dates its window in UTC, ending when it runs.
     now = datetime.now(timezone.utc)
-    transcript = run(command, answers, COLUMNS)
+    transcript = run(command + billing, COLUMNS)
     # The results parse each change's row from runs too wide to wrap one: the same run, and one
     # with every profile answered as API for the API-rate column. --details lists each section's
     # changes, so the breakdown names settings rather than sections.
-    plan = run(command + ["--details"], answers, WIDE)
-    api = run(command + ["--details"], {profile: "a" for profile in answers}, WIDE)
+    plan = run(command + billing + ["--details"], WIDE)
+    api = run(command + ["--billing=api", "--details"], WIDE)
     run_steps, questions = steps(transcript)
-    figures, bars = results(transcript, plan, api, {p for p, a in answers.items() if a == "a"}, since, now)
+    figures, bars = results(transcript, plan, api, {p for p, a in answers.items() if a == "api"}, since, now)
     body = "".join(f'<span class="step">{chr(10).join(s)}\n</span>' for s in run_steps)
     fragment = f'<pre class="screen"><code><span class="cmdline">$ <span class="typed">{typed}</span>\n</span>{body}</code></pre>'
     replace(site / "index.html", "<!-- doctor -->", "<!-- /doctor -->", fragment)

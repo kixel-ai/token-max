@@ -971,6 +971,30 @@ fn arguments_follow_strict_parse_args() {
             "--harness goes after token-max sessions",
         ),
         (&["--ssh-scan"], "--ssh-scan conflicts with --claude-dir"),
+        (&["--diff=1"], "--diff does not take a value"),
+        (
+            &["--diff", "--defaults"],
+            "--diff conflicts with --defaults",
+        ),
+        (&["--check="], "--check requires a name"),
+        (&["--check"], "--check requires a value"),
+        (
+            &["--billing", "monthly"],
+            "--billing takes plan, api, PROFILE=plan or PROFILE=api, not \"monthly\"",
+        ),
+        (
+            &["--billing", "plan", "--billing", "api"],
+            "--billing answers for every profile more than once",
+        ),
+        (
+            &["--billing", "~/.claude=plan", "--billing", "~/.claude/=api"],
+            "--billing answers for \"~/.claude\" more than once",
+        ),
+        (
+            &["--billing", "=plan"],
+            "--billing requires a profile before =",
+        ),
+        (&["--billing"], "--billing requires a value"),
     ] {
         let (status, stdout, stderr) = invoke(extra);
         assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
@@ -1016,6 +1040,30 @@ fn arguments_follow_strict_parse_args() {
             );
         }
     }
+    // `vibes` takes the questions' flags, and none of the report's.
+    for flag in ["--diff", "--changes-only"] {
+        assert_eq!(
+            top(&["vibes", flag]),
+            (
+                2,
+                String::new(),
+                format!(
+                    "token-max: {flag} goes after token-max doctor; use token-max vibes --help\n"
+                )
+            )
+        );
+    }
+    for args in [
+        &["sessions", "--no-interactive"][..],
+        &["audit", "--billing", "plan"],
+    ] {
+        let (status, _, stderr) = top(args);
+        assert_eq!(status, 2, "{args:?}");
+        assert!(
+            stderr.contains("goes after token-max doctor or vibes"),
+            "{stderr}"
+        );
+    }
     let (status, stdout, stderr) = top(&[]);
     assert_eq!((status, &*stdout), (2, ""));
     assert!(stderr.starts_with("token-max: agent settings") && stderr.contains("\n  doctor "));
@@ -1056,6 +1104,114 @@ fn arguments_follow_strict_parse_args() {
         assert_eq!(status, 2, "{value}");
         assert!(stderr.contains("requires a dollar amount"), "{value}");
     }
+}
+
+#[test]
+fn doctor_selects_lines_shows_masked_diffs_and_takes_billing_answers() {
+    // One line, so the diff's context holds the variable beside the edited TTL.
+    const SETTINGS: &str =
+        r#"{"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"SYNTHETIC_SECRET_VALUE"}}"#;
+    let w = Workspace::new();
+    w.fixture();
+    w.settings(SETTINGS);
+    let base = prices_args(&w);
+    let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
+    let (status, whole, stderr) = invoke(&[]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(!whole.contains("DIFF") && !whole.contains("Showing only"));
+
+    let (status, stdout, stderr) = invoke(&["--diff"]);
+    assert_eq!(status, 1, "{stderr}");
+    // The report is the same, ending with the diff.
+    let (report, diff) = stdout
+        .split_once(&format!(
+            "\n  DIFF  {}\n",
+            native_path("~/.claude/settings.json")
+        ))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert_eq!(whole.split_once("\n  token-max vibes").unwrap().0, report);
+    assert!(
+        diff.contains(r#"  - {"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"****"}}"#),
+        "{diff}"
+    );
+    assert!(diff.contains(r#"  +   "promptCacheTtl": "1h","#), "{diff}");
+    assert!(
+        diff.contains(r#"  +     "SYNTHETIC_TOKEN": "****""#),
+        "{diff}"
+    );
+    assert!(!format!("{stdout}{stderr}").contains("SYNTHETIC_SECRET_VALUE"));
+    let settings = std::fs::read_to_string(w.claude.join("settings.json")).unwrap();
+    assert_eq!(settings, SETTINGS);
+
+    // A check keeps the lines it names and their edits, under the whole report's headline,
+    // and the exit code follows them.
+    let (status, stdout, stderr) = invoke(&["--check", "PROMPT CACHE"]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(stdout.contains("\n  1 change recommended.\n"), "{stdout}");
+    assert!(
+        stdout.contains("Showing only the lines matching --check PROMPT CACHE;"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  change   Main-agent prompt cache TTL "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  unknown  Subagent prompt cache TTL "),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Fast mode") && !stdout.contains("Auto memory"));
+    let edits = format!(
+        "  EDITS  {}\n    promptCacheTtl = \"1h\"\n",
+        native_path("~/.claude/settings.json")
+    );
+    assert!(stdout.contains(&edits), "{stdout}");
+    let (status, stdout, stderr) = invoke(&["--check", "fast mode", "--check", "auto memory"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stdout.contains("  keep     Fast mode "), "{stdout}");
+    assert!(
+        !stdout.contains("CHANGES") && !stdout.contains("EDITS"),
+        "{stdout}"
+    );
+    let (status, stdout, stderr) = invoke(&["--changes-only", "--diff"]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(stdout.contains("Showing only the changes;") && stdout.contains("  DIFF  "));
+    assert!(!stdout.contains("EVERYTHING ELSE") && !stdout.contains("Fast mode"));
+    // A check whose line has no change shows no diff.
+    let (_, stdout, _) = invoke(&["--diff", "--check", "fast mode"]);
+    assert!(!stdout.contains("DIFF"), "{stdout}");
+    let (status, stdout, stderr) = invoke(&["--check", "nope"]);
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert_eq!(
+        stderr,
+        "token-max: --check \"nope\" matches no line of the report; use token-max doctor --help\n"
+    );
+
+    // How the profile pays picks its main TTL's default; the profile is named as the
+    // question names it, or by its path.
+    let unknown = "default 1h on a Claude plan, 5m on usage credits or an API key";
+    assert!(whole.contains(unknown), "{whole}");
+    let claude = native_path(&w.claude);
+    for (answer, default) in [
+        ("plan", "default 1h, "),
+        // On the API, 5m is the main TTL's default, so the setting differs from none.
+        ("~/.claude=api", "No setting was found to differ"),
+        (&format!("{claude}=plan"), "default 1h, "),
+    ] {
+        let (status, stdout, stderr) = invoke(&["--billing", answer]);
+        assert!(status < 2, "{answer}: {stderr}");
+        assert!(
+            stdout.contains(default) && !stdout.contains(unknown),
+            "{answer}: {stdout}"
+        );
+    }
+    let (status, stdout, stderr) = invoke(&["--billing", "~/.claude-work=plan"]);
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert_eq!(
+        stderr,
+        // slash ok: the profile as given
+        "token-max: --billing names \"~/.claude-work\", which is not a Claude profile on the Anthropic API with transcripts on any host read; no report produced\n"
+    );
 }
 
 #[test]
@@ -2429,6 +2585,142 @@ mod unix {
             words(&stdout).contains("Set to opus in ~/.claude/settings.json, but none would load from these settings: ~/.claude/settings.json:availableModels excludes it."),
             "{stdout}"
         );
+    }
+
+    /// On a terminal, `--no-interactive`, CI and a dumb terminal print the report as a pipe
+    /// would get it, asking nothing and drawing no progress, and `--billing` answers the
+    /// billing question a terminal would ask.
+    #[test]
+    fn a_terminal_run_can_ask_nothing() {
+        let w = Workspace::new();
+        w.fixture();
+        w.settings(r#"{"promptCacheTtl":"5m"}"#);
+        let base = prices_args(&w);
+        for (extra, env) in [
+            (&["--no-interactive"][..], None),
+            (&[], Some(("CI", "true"))),
+            (&["--plain"], Some(("TERM", "dumb"))),
+        ] {
+            let mut c = command(&w, &args(&base, extra));
+            c.envs(env).env("NO_COLOR", "1");
+            // No input arrives, so a question would wait until the test times out.
+            let (status, stdout, stderr) = typed(&mut c, b"");
+            assert_eq!(status, 1, "{extra:?} {env:?}: {stderr}");
+            assert_eq!(stderr, "", "{extra:?} {env:?}");
+            assert!(!stdout.contains("paid for?"), "{extra:?} {env:?}: {stdout}");
+            assert!(stdout.contains("1 change recommended."), "{stdout}");
+            assert!(stdout.contains("EDITS"), "{stdout}");
+        }
+        // CI set to false is no CI, so the terminal is asked how the profile pays; --diff
+        // prints the report after it rather than walking.
+        let mut c = command(&w, &args(&base, &["--diff"]));
+        c.env("CI", "false").env("NO_COLOR", "1");
+        let (status, stdout, stderr) = typed(&mut c, b"p\n");
+        assert_eq!(status, 1, "{stderr}");
+        assert!(
+            stdout.contains("paid for?") && stdout.contains("  DIFF  "),
+            "{stdout}"
+        );
+        assert!(stdout.contains("default 1h, "), "{stdout}");
+        // --billing answers it instead.
+        let mut c = command(&w, &args(&base, &["--diff", "--billing", "plan"]));
+        c.env("NO_COLOR", "1");
+        let (status, stdout, stderr) = typed(&mut c, b"");
+        assert_eq!(status, 1, "{stderr}");
+        assert!(
+            !stdout.contains("paid for?") && stdout.contains("default 1h, "),
+            "{stdout}"
+        );
+    }
+
+    /// Progress redraws rows above the cursor, as the piggy-bank panel does, only while
+    /// stdin is a terminal too, since a run whose input is piped is likely being captured.
+    #[test]
+    fn piped_stdin_keeps_progress_to_one_line() {
+        let w = Workspace::new();
+        w.fixture();
+        let pipe = w.home.join("prices.json");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo creates a named pipe at a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let prices = std::fs::read(fixture("prices.json")).unwrap();
+        let claude = native_path(&w.claude);
+        let pipe = native_path(&pipe);
+        // The cursor moving up, which only the panel does.
+        let up = |text: &str| {
+            text.match_indices("\x1b[").any(|(at, _)| {
+                text[at + 2..]
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with('A')
+            })
+        };
+        for terminal_stdin in [false, true] {
+            let args = [
+                "doctor",
+                "--claude-dir",
+                &claude,
+                "--prices-file",
+                &pipe,
+                "--billing",
+                "plan",
+            ];
+            let mut c = command(&w, &args);
+            c.env("LANG", "C.UTF-8");
+            let keyboard = Pty::new(100);
+            let (shown, screen) = Pty::new(100).drain();
+            let Pty {
+                master: progress,
+                slave: drawn,
+            } = Pty::new(100);
+            if terminal_stdin {
+                c.stdin(Stdio::from(keyboard.slave.try_clone().unwrap()));
+            }
+            c.stdout(shown).stderr(Stdio::from(drawn));
+            let mut child = c.spawn().unwrap();
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // The prices wait until progress has drawn for a second, the panel's first
+            // redraws included, then end the wait.
+            let mut stderr = std::fs::File::from(progress);
+            let (mut seen, mut buf) = (vec![], [0; 4096]);
+            // A second of the line's spinner, or the panel, whichever comes first.
+            while !String::from_utf8_lossy(&seen).contains(" 1s")
+                && !up(&String::from_utf8_lossy(&seen))
+            {
+                match stderr.read(&mut buf) {
+                    Ok(n @ 1..) => seen.extend_from_slice(&buf[..n]),
+                    _ => panic!("stderr ended: {}", String::from_utf8_lossy(&seen)),
+                }
+            }
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            // The rest is read too, so a full terminal never blocks the child's progress.
+            let rest = std::thread::spawn(move || {
+                let mut rest = vec![];
+                let _ = stderr.read_to_end(&mut rest);
+                rest
+            });
+            if terminal_stdin {
+                // On a terminal, the panel draws; the walk that follows needs no test here.
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(keyboard);
+                let _ = screen.join();
+                let _ = rest.join();
+                assert!(up(&text), "{text}");
+                continue;
+            }
+            std::fs::write(&pipe, &prices).unwrap();
+            // On a plan, the unset main TTL is the 1h it would recommend.
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+            assert!(screen.join().unwrap().contains("EVERYTHING ELSE"));
+            let text = text + &String::from_utf8_lossy(&rest.join().unwrap());
+            assert!(!up(&text), "{text}");
+            assert!(
+                text.contains("token-max: Loading public prices..."),
+                "{text}"
+            );
+        }
     }
 
     fn signal(pid: u32, signal: libc::c_int) {

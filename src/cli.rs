@@ -17,14 +17,16 @@ use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Fix, Found, Landed, Offers, Owner, Selection, Style, Total, Walking,
-    ask, confirm, finish, opening, preview, write, wrote,
+    BillingQuestions, Confirm, Event, Fix, Found, Landed, Offers, Owner, Selection, Style, Total,
+    Walking, ask, confirm, finish, opening, preview, write, wrote,
 };
 use crate::model::{Billing, Harness, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
-use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
+use crate::report::{
+    Listing, Origin, ReportOptions, Select, format_report, opening_note, totals_section,
+};
 use crate::safe::{ScanError, display};
 use crate::sessions::{Options as SessionOptions, Session, export};
 use crate::ssh::{self, Reply, Scope};
@@ -67,6 +69,11 @@ Usage: token-max doctor [options]
   --details               Show grouped check evidence, assumptions, uncertainty and sources
   --defaults              Report as a user with no settings files would see it, offering nothing
   --plain                 Plain text without color or decorative Unicode, asking line by line
+  --no-interactive        Print the report and ask nothing, even on a terminal
+  --billing ANSWER        How Claude profiles pay, plan, api or PROFILE=plan|api, instead of asking (repeatable)
+  --diff                  End with each change's edits as a diff of its file, secrets masked
+  --changes-only          Leave out EVERYTHING ELSE, the lines that are no change
+  --check NAME            Show only lines whose name contains NAME, ignoring case (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -v, --version           Show the package version
   -h, --help              Show this help
@@ -79,13 +86,21 @@ Prints which settings to change, with the evidence for each. When stdin and stdo
 both a terminal, it then offers the changes it can make in sections, such as never-used
 skills or the cache TTLs, as a checklist (Space checks, s splits a section, Enter shows
 the checked edits as a diff of each file, y writes, q stops), and writes the profile's own
-settings.json or config.toml only after that y. With --plain or --details, or under
-TERM=dumb, it asks about each section instead (y, n, s to split a section, or q to stop)
-and writes after a final yes. A change another owner would override, such as a shell variable,
-a project or managed settings file or T3, is listed to make by hand. Without a terminal it
-prints the report, each change or section naming its settings and the rest one line
-per kind of feature or setting, and edits nothing; --details lists every line under its
-row, and each edit's exact JSON or TOML.
+settings.json or config.toml only after that y. With --plain or --details it asks about
+each section instead (y, n, s to split a section, or q to stop) and writes after a final
+yes. A change another owner would override, such as a shell variable, a project or managed
+settings file or T3, is listed to make by hand. Without a terminal, or with --no-interactive,
+under TERM=dumb or when CI is set, it prints the report, each change or section naming its
+settings and the rest one line per kind of feature or setting, and edits nothing; --details
+lists every line under its row, and each edit's exact JSON or TOML. --diff, --changes-only
+and --check also print the report rather than offering changes, even on a terminal.
+
+--diff ends the report with each file as accepting every change shown would edit it, as the
+walk's confirm shows it, values that may be secrets masked; it leaves out removing a
+never-used MCP server's configuration, which the walk asks about after a yes. --check
+matches a line's name, its section's, such as never-used skills, or its kind's, and fails
+when one matches no line; the headline still counts every line, and the exit code follows
+the lines shown.
 
 With --defaults it reads every user, project and local settings file, T3 Code's settings
 and the shell's setting variables as unset, so each setting is at its Claude Code, Codex, OpenCode or Antigravity
@@ -112,10 +127,14 @@ uses of a Claude or ChatGPT plan's limits, and what Claude's usage credits bill 
 line notes where a provider documents that a plan counts something differently, such as fast
 mode. Which plan a profile is signed in to is never read; on a terminal, doctor asks how
 each Claude profile pays, to price its main-agent cache TTL against the one default that
-applies. Never retains or prints prompt or reply text; of a tool or skill it keeps only the
-first sentence of the description it ships, which is configuration. Color is automatic on
-terminals; NO_COLOR disables it. Progress goes to stderr only on interactive terminals,
-never with redirected output.
+applies, unless --billing answers: plan or api for every profile, or PROFILE=plan or
+PROFILE=api for one, named as the question names it, such as ~/.claude or
+devbox:~/.claude, or by its path. --billing replaces the questions, so a profile it
+doesn't name is left unknown. Never retains or prints prompt or reply text; of a tool or
+skill it keeps only the first sentence of the description it ships, which is
+configuration. Color is automatic on terminals; NO_COLOR disables it. Progress goes to
+stderr only on interactive terminals, never with redirected output, and redraws more than
+one row only while stdin is a terminal too.
 SIGINT/SIGTERM cancel with exit 2 and no success report; settings are written only after
 the list of accepted changes is confirmed.
 
@@ -140,6 +159,8 @@ Usage: token-max vibes [options]
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also read an SSH destination, putting this build there first if needed (repeatable)
   --plain                 Plain text without color or decorative Unicode, asking line by line
+  --no-interactive        Print the cards and ask nothing, even on a terminal
+  --billing ANSWER        How Claude profiles pay, plan, api or PROFILE=plan|api, instead of asking (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -v, --version           Show the package version
   -h, --help              Show this help
@@ -156,10 +177,12 @@ checks a card that names the settings to change, Enter shows the checked edits a
 each file, and y writes the profile's own settings.json, one edit per file. With --plain,
 each such card asks instead (y, n, or q to stop), and a final yes writes. A change another
 owner would override is named to make by hand. Every other card is shown with no question.
-Without a terminal it prints the cards, each change naming its edit, and edits nothing.
+Without a terminal, or with --no-interactive, under TERM=dumb or when CI is set, it prints
+the cards, each change naming its edit, and edits nothing.
 
 It reads the hosts, profiles and window token-max doctor reads, with the same flags, and
-on a terminal it asks the same question about how each Claude profile pays.
+on a terminal it asks the same question about how each Claude profile pays, which
+--billing answers as it does for doctor.
 
 Exit 0: printed, or walked. Exit 2: scan, pricing, argument or cancellation failure.
 ";
@@ -434,6 +457,8 @@ struct Shown {
     /// advice is unmeasured.
     tally: bool,
     look: Look,
+    /// Whether the animated panel may replace the line; see [`Gather::panel`].
+    panel: bool,
 }
 
 impl Shown {
@@ -446,6 +471,7 @@ impl Shown {
             whose,
             tally,
             look,
+            panel: true,
         }
     }
 
@@ -614,7 +640,8 @@ impl Meter {
                     let read = shared.reading.read.load(Ordering::Relaxed);
                     let (cols, height) = progress_size();
                     let room = cols.max(2) - 1;
-                    let rich_scan = shared.look.unicode && room >= 64 && height >= 14;
+                    let rich_scan =
+                        shared.panel && shared.look.unicode && room >= 64 && height >= 14;
                     // The local scan may still be reading after the phase moves on, as
                     // when SSH hosts' prices or reports arrive first.
                     if read < total {
@@ -1065,6 +1092,11 @@ struct Values {
     plain: bool,
     details: bool,
     defaults: bool,
+    no_interactive: bool,
+    diff: bool,
+    changes_only: bool,
+    billing: Vec<String>,
+    checks: Vec<String>,
     version: bool,
     help: bool,
     project: bool,
@@ -1096,11 +1128,16 @@ impl Values {
             "antigravity-dir" => Repeat(&mut self.antigravity_dirs),
             "t3-dir" => Repeat(&mut self.t3_dirs),
             "ssh" => Repeat(&mut self.ssh),
+            "billing" => Repeat(&mut self.billing),
+            "check" => Repeat(&mut self.checks),
             "prices-file" => One(&mut self.prices_file),
             "all" => Flag(&mut self.all),
             "plain" => Flag(&mut self.plain),
             "details" => Flag(&mut self.details),
             "defaults" => Flag(&mut self.defaults),
+            "no-interactive" => Flag(&mut self.no_interactive),
+            "diff" => Flag(&mut self.diff),
+            "changes-only" => Flag(&mut self.changes_only),
             "version" => Flag(&mut self.version),
             "help" => Flag(&mut self.help),
             "project" => Flag(&mut self.project),
@@ -1158,10 +1195,14 @@ impl Options {
                 "doctor, vibes or sessions",
             ),
             "limit" => (matches!(self, Sessions | Audit), "sessions or audit"),
-            "plain" => (matches!(self, Doctor | Vibes), "doctor or vibes"),
+            "plain" | "no-interactive" | "billing" => {
+                (matches!(self, Doctor | Vibes), "doctor or vibes")
+            }
             "all" | "repo" => (matches!(self, Audit), "audit"),
             "harness" => (matches!(self, Sessions), "sessions"),
-            "details" | "defaults" | "max-cost-per-use" => (matches!(self, Doctor), "doctor"),
+            "details" | "defaults" | "max-cost-per-use" | "diff" | "changes-only" | "check" => {
+                (matches!(self, Doctor), "doctor")
+            }
             "project" | "force" => (matches!(self, Install), "skill install"),
             "ssh-scan" => {
                 return if matches!(self, Doctor | Sessions | Audit) {
@@ -1279,6 +1320,13 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
     }
     if values.project && !values.claude_dirs.is_empty() {
         return Err(options.error("--project conflicts with --claude-dir"));
+    }
+    // The settings files a diff would show are the ones `--defaults` pretends away.
+    if values.defaults && values.diff {
+        return Err(options.error("--diff conflicts with --defaults"));
+    }
+    if values.checks.iter().any(|c| c.trim().is_empty()) {
+        return Err(options.error("--check requires a name"));
     }
     Ok(values)
 }
@@ -1810,7 +1858,9 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         job: Job::Sessions(SessionOptions { harness, limit }),
         home: None,
         progress: None,
+        panel: false,
         ask: None,
+        pay: None,
     })?;
     let mut sessions: Vec<(jiff::Timestamp, Session)> = vec![];
     for (host, reply) in replies {
@@ -1937,7 +1987,9 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         },
         home: None,
         progress: None,
+        panel: false,
         ask: None,
+        pay: None,
     })?;
     let mut audits = vec![];
     for (host, reply) in replies {
@@ -2062,17 +2114,149 @@ struct Gather {
     home: Option<String>,
     /// Show each phase, and a bar while this host's transcripts are read, on stderr.
     progress: Option<Look>,
-    /// Ask on this terminal how each host's Claude profiles pay, before that host scans.
-    ask: Option<Ask>,
+    /// Let that progress be the animated panel, which redraws rows above the cursor: only
+    /// while stdin is a terminal too, since a run with its input piped is likely captured.
+    panel: bool,
+    /// Ask on this terminal, as these print: whether to install crabx on a destination, and
+    /// how each Claude profile pays unless `pay` gives the answers.
+    ask: Option<Style>,
+    /// How each host's Claude profiles pay, answered before that host scans; None leaves
+    /// each one's billing unknown.
+    pay: Option<Pay>,
 }
 
-/// The billing questions: how each Claude profile on the Anthropic API with transcripts pays,
-/// which picks its main TTL's default.
-struct Ask {
-    /// This host's profiles to ask about, by root.
+/// How each Claude profile on the Anthropic API with transcripts pays, which picks its main
+/// TTL's default.
+struct Pay {
+    /// This host's profiles, by root.
     roots: Vec<String>,
-    /// How the questions print, with this host's paths from its home.
+    /// How this host's paths print, from its home.
     style: Style,
+    /// The `--billing` answers; None asks on the terminal instead.
+    given: Option<Given>,
+}
+
+/// The `--billing` answers, which replace the billing questions: one for every profile, and
+/// one for each profile named. A profile neither covers is left unknown, as a skip leaves it.
+#[derive(Debug)]
+struct Given {
+    every: Option<Billing>,
+    /// Each profile named, as given, its answer, and whether it named a profile listed yet.
+    named: Vec<(String, Billing, bool)>,
+}
+
+impl Given {
+    /// Parse each `--billing` value, `plan`, `api`, `PROFILE=plan` or `PROFILE=api`; None
+    /// when there are none.
+    fn parse(values: &[String], options: Options) -> Result<Option<Given>, ScanError> {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let mut given = Given {
+            every: None,
+            named: vec![],
+        };
+        for value in values {
+            let (profile, answer) = match value.rsplit_once('=') {
+                Some((profile, answer)) => (Some(profile), answer),
+                None => (None, value.as_str()),
+            };
+            let billing = match answer.to_ascii_lowercase().as_str() {
+                "plan" => Billing::Plan,
+                "api" => Billing::Api,
+                _ => {
+                    return Err(options.error(format_args!(
+                        "--billing takes plan, api, PROFILE=plan or PROFILE=api, not {}",
+                        display(value)
+                    )));
+                }
+            };
+            match profile {
+                None if given.every.is_some() => {
+                    return Err(options.error("--billing answers for every profile more than once"));
+                }
+                None => given.every = Some(billing),
+                Some("") => return Err(options.error("--billing requires a profile before =")),
+                Some(profile) => {
+                    // A directory reads the same with a trailing separator.
+                    let profile = match profile.trim_end_matches(['/', '\\']) {
+                        "" => profile,
+                        trimmed => trimmed,
+                    };
+                    if given.named.iter().any(|(named, ..)| named == profile) {
+                        return Err(options.error(format_args!(
+                            "--billing answers for {} more than once",
+                            display(profile)
+                        )));
+                    }
+                    given.named.push((profile.to_string(), billing, false));
+                }
+            }
+        }
+        Ok(Some(given))
+    }
+
+    /// The answer for each of `roots`, one host's profiles, whose paths print as `style`
+    /// prints them: the answer for the profile named, else the one for every profile.
+    fn answer(&mut self, roots: &[String], style: &Style) -> IndexMap<String, Billing> {
+        let mut answers = IndexMap::default();
+        for root in roots {
+            let named = self
+                .named
+                .iter_mut()
+                .find(|(profile, ..)| names(profile, root, style));
+            let answer = match named {
+                Some((_, billing, used)) => {
+                    *used = true;
+                    Some(*billing)
+                }
+                None => self.every,
+            };
+            if let Some(billing) = answer {
+                answers.insert(root.clone(), billing);
+            }
+        }
+        answers
+    }
+
+    /// Fail on a profile named that no host listed, once every host has.
+    fn check(&self) -> Result<(), ScanError> {
+        match self.named.iter().find(|(.., used)| !used) {
+            Some((profile, ..)) => Err(ScanError::new(format!(
+                "--billing names {}, which is not a Claude profile on the Anthropic API with transcripts on any host read; no report produced",
+                display(profile)
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether `profile`, as given to `--billing`, names the profile at `root` on the host whose
+/// paths print as `style` prints them: as the billing question shows it, such as
+/// `~/.claude` or `devbox:~/.claude`, by its full path after any host, or here by any path
+/// that resolves to it.
+fn names(profile: &str, root: &str, style: &Style) -> bool {
+    if profile == style.file(root) {
+        return true;
+    }
+    match &style.host {
+        Some(host) => {
+            profile
+                .strip_prefix(host.as_str())
+                .and_then(|path| path.strip_prefix(':'))
+                == Some(root)
+        }
+        None => {
+            // `~` from this host's home, so `~/.claude` also names it where paths print `\`.
+            let path = match (profile.strip_prefix('~'), &style.home) {
+                (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                    format!("{home}{rest}")
+                }
+                _ => profile.to_string(),
+            };
+            profile == root || crate::discovery::realpath(&path).is_ok_and(|path| path == root)
+        }
+    }
 }
 
 /// The terminal failed, as when it closed.
@@ -2092,6 +2276,8 @@ struct Asking<'a> {
     hosts: Vec<Option<String>>,
     /// How questions print, when this run asks any.
     style: Option<Style>,
+    /// The `--billing` answers, which replace the billing questions.
+    given: Option<Given>,
 }
 
 impl Asking<'_> {
@@ -2144,6 +2330,12 @@ impl Asking<'_> {
         roots: &[String],
         style: &Style,
     ) -> Result<IndexMap<String, Billing>, ScanError> {
+        while let Ok(arrival) = self.results.try_recv() {
+            self.keep(arrival, &mut None)?;
+        }
+        if let Some(given) = &mut self.given {
+            return Ok(given.answer(roots, style));
+        }
         let mut answers = IndexMap::default();
         for root in roots {
             while let Ok(arrival) = self.results.try_recv() {
@@ -2234,14 +2426,20 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         job,
         home,
         progress,
+        panel,
         ask,
+        mut pay,
     } = run;
     let reading = Arc::new(Reading::default());
     // A destination's `vibes` sends no usage, so the line counts only this host's.
     let whose = (!destinations.is_empty() && matches!(job, Job::Report { vibes: true, .. }))
         .then_some("this host");
     let tally = matches!(job, Job::Report { vibes: false, .. });
-    let shown = progress.map(|look| Arc::new(Shown::new(look, reading.clone(), whose, tally)));
+    let shown = progress.map(|look| {
+        let mut shown = Shown::new(look, reading.clone(), whose, tally);
+        shown.panel = panel;
+        Arc::new(shown)
+    });
     let scope = match job {
         Job::Report { .. } => Scope::Report { defaults },
         Job::Sessions(_) => Scope::Sessions,
@@ -2289,12 +2487,12 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let sender = sender.clone();
         let index = hosts.len();
         let (request, receiver) = mpsc::channel();
-        let (pay, payment) = mpsc::channel();
+        let (answers, payment) = mpsc::channel();
         requests.push((request, labeled(Some(&destination))));
-        if ask.is_none() {
-            let _ = pay.send(Paid::default());
+        if pay.is_none() {
+            let _ = answers.send(Paid::default());
         }
-        payments.push(pay);
+        payments.push(answers);
         hosts.push(Some(destination.clone()));
         let shown = shown.clone();
         let may_ask = ask.is_some();
@@ -2341,11 +2539,14 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         profiles: hosts.iter().map(|_| None).collect(),
         early: vec![],
         hosts: hosts.clone(),
-        style: ask.as_ref().map(|ask| ask.style.clone()),
+        style: ask.clone(),
+        given: pay.as_mut().and_then(|pay| pay.given.take()),
     };
-    if let Some(ask) = &ask {
-        enter(Phase::Asking);
-        discovery.billing = asking.ask(&ask.roots, &ask.style).map_err(stop)?;
+    if let Some(pay) = &pay {
+        if asking.given.is_none() {
+            enter(Phase::Asking);
+        }
+        discovery.billing = asking.ask(&pay.roots, &pay.style).map_err(stop)?;
     }
     // A lone local scan runs on this thread, so the analysis reuses the memory the scan
     // frees rather than leaving it to another thread's allocator arena.
@@ -2372,9 +2573,9 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             inline = Some((0, job));
         }
     }
-    if let Some(ask) = &ask {
+    if let Some(pay) = &pay {
         let asked = (|| {
-            for (index, pay) in (1..).zip(&payments) {
+            for (index, paying) in (1..).zip(&payments) {
                 // Shown while a destination still connects, or this host still reads.
                 let mut waiting = (asking.profiles[index].is_none())
                     .then_some(shown.clone())
@@ -2389,12 +2590,12 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                 let style = Style {
                     home: profiles.home,
                     host: hosts[index].clone(),
-                    ..ask.style.clone()
+                    ..pay.style.clone()
                 };
                 let profiles = asking.ask(&profiles.roots, &style)?;
-                let _ = pay.send(Paid { profiles });
+                let _ = paying.send(Paid { profiles });
             }
-            Ok(())
+            asking.given.as_ref().map_or(Ok(()), Given::check)
         })();
         asked.map_err(stop)?;
         enter(Phase::Running);
@@ -2547,13 +2748,20 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             ),
         ));
     }
+    let given = Given::parse(&values.billing, options)?;
     let (mut discovery, destinations) = hosts(&mut values)?;
     if values.defaults {
         discovery.pretend_defaults();
     }
+    let stdin = io::stdin().is_terminal();
     let stdout = io::stdout().is_terminal();
-    let terminal = stdout && io::stdin().is_terminal();
     let term_dumb = env("TERM").as_deref() == Some("dumb");
+    // `--no-interactive`, a CI job and a dumb terminal print the report and ask nothing, even
+    // on a terminal, as an agent's or a script's pseudo-terminal would otherwise be asked.
+    let ci = env_nonempty("CI")
+        .is_some_and(|ci| !matches!(ci.to_ascii_lowercase().as_str(), "0" | "false"));
+    let interactive = !values.no_interactive && !ci && !term_dumb;
+    let terminal = interactive && stdout && stdin;
     let unicode_locale = env_nonempty("LC_ALL")
         .or_else(|| env_nonempty("LC_CTYPE"))
         .or_else(|| env_nonempty("LANG"))
@@ -2563,12 +2771,17 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         });
     let color = stdout && !values.plain && env_nonempty("NO_COLOR").is_none() && !term_dumb;
     let unicode = stdout && !values.plain && !term_dumb && unicode_locale;
-    // A report with the settings files pretended away has no changes to make.
-    let walk = terminal && !values.defaults;
+    // A report with the settings files pretended away has no changes to make, and one that
+    // shows its edits as diffs or only some of its lines is printed for reading.
+    let select = Select {
+        checks: values.checks.clone(),
+        changes_only: values.changes_only,
+    };
+    let walk = terminal && !values.defaults && !values.diff && select.is_all();
     // The walk is the inline TUI on a terminal big enough to draw one, unless `--plain` asks
     // for the line-by-line questions or `--details` for the report's full evidence, which
     // only the line-by-line walk prints.
-    let rich_tui = walk && !values.plain && !values.details && !term_dumb && tui::fits();
+    let rich_tui = walk && !values.plain && !values.details && tui::fits();
     let format = Format {
         width: width(),
         color,
@@ -2580,18 +2793,22 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     let style = format.style(home.clone());
     // On a terminal, open with what the run is about to read, then ask how each host's Claude
     // profiles on the Anthropic API pay, which picks each one's main TTL default and the
-    // advice that follows from it; without a terminal the report names both defaults.
-    let ask = if terminal {
+    // advice that follows from it, unless `--billing` answers; with neither, the report names
+    // both defaults.
+    let pay = if terminal || given.is_some() {
         let found = discover(&discovery)?;
-        let failed = |_| ScanError::new("cannot use the terminal; no report produced");
-        let opening = opening(&Found::list(&found), &destinations, &style);
-        io::stdout()
-            .lock()
-            .write_all(opening.as_bytes())
-            .map_err(failed)?;
-        Some(Ask {
+        if terminal {
+            let failed = |_| ScanError::new("cannot use the terminal; no report produced");
+            let opening = opening(&Found::list(&found), &destinations, &style);
+            io::stdout()
+                .lock()
+                .write_all(opening.as_bytes())
+                .map_err(failed)?;
+        }
+        Some(Pay {
             roots: found.billing_roots(),
             style: style.clone(),
+            given,
         })
     } else {
         None
@@ -2605,13 +2822,16 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         job: Job::Report {
             max_cost_per_use_usd,
             format,
-            walk,
+            // A destination keeps its files open for a diff of its changes, as for a walk.
+            walk: walk || values.diff,
             vibes: advice,
         },
         home: home.clone(),
-        progress: (stdout && io::stderr().is_terminal() && !term_dumb)
+        progress: (interactive && stdout && io::stderr().is_terminal())
             .then_some(Look { color, unicode }),
-        ask,
+        panel: stdin,
+        ask: terminal.then(|| style.clone()),
+        pay,
     })?;
     let sections = replies.len();
     let mut code = 0;
@@ -2621,6 +2841,8 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     // Each host's advice off a terminal, for `vibes` to print.
     let mut cards: Vec<(Option<String>, Vec<Item>, Style)> = vec![];
     let mut sum: Option<Totals> = None;
+    // Each host's edits as diffs of its files, for `--diff`.
+    let mut diffs = String::new();
     for (ssh, reply) in replies {
         let there = |theirs: &Option<String>| Style {
             home: theirs.clone(),
@@ -2641,22 +2863,42 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                     turned_off,
                 } = *rendered;
                 let monthly = printed.totals.rate();
-                let side = walk.then(|| {
-                    let (fixes, turned_off) = if advice {
-                        (vibes::fixes(&printed.vibes), vec![])
-                    } else {
-                        (fixes, turned_off)
-                    };
-                    Side::Here {
-                        owner: Owner::new(fixes, turned_off, home.clone(), monthly),
-                        monthly,
-                        written: vec![],
-                    }
-                });
+                // `--diff` is printed, never walked.
+                let side = if values.diff {
+                    let owner = Owner::new(fixes, turned_off, home.clone(), monthly);
+                    let plan = owner.plan(&every_change(owner.offers(), &select))?;
+                    diffs += &crate::doctor::diffs(&plan, &style);
+                    None
+                } else {
+                    walk.then(|| {
+                        let (fixes, turned_off) = if advice {
+                            (vibes::fixes(&printed.vibes), vec![])
+                        } else {
+                            (fixes, turned_off)
+                        };
+                        Side::Here {
+                            owner: Owner::new(fixes, turned_off, home.clone(), monthly),
+                            monthly,
+                            written: vec![],
+                        }
+                    })
+                };
                 let items = printed.vibes.clone();
                 (Some(printed), side, items)
             }
             Reply::Report(printed) => {
+                let items = printed.vibes.clone();
+                (Some(printed), None, items)
+            }
+            // A destination kept open only for `--diff` sends its diffs, then ends.
+            Reply::Walk {
+                printed,
+                offers,
+                mut remote,
+            } if !walk => {
+                let shown = remote.diff(&every_change(&offers, &select))?;
+                remote.end()?;
+                diffs += &crate::safe::remote_text(&shown, color);
                 let items = printed.vibes.clone();
                 (Some(printed), None, items)
             }
@@ -2685,10 +2927,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         };
         if let Some(printed) = printed {
             code = code.max(u8::from(printed.change));
-            match &mut sum {
-                Some(sum) => sum.merge(&printed.totals),
-                None => sum = Some(*printed.totals.clone()),
-            }
+            add(&mut sum, &printed.totals);
             listings.push((ssh.clone(), *printed.listing));
         }
         if let Some(side) = side {
@@ -2755,12 +2994,26 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         }
         kept.sort_by(|a, b| crate::report::by_saving(a.saving_usd, b.saving_usd));
     }
-    let listing = match (listings.len(), &sum) {
+    let mut listing = match (listings.len(), &sum) {
         (0, _) => None,
         (1, _) => listings.pop().map(|(_, listing)| listing),
         (_, Some(sum)) => Some(Listing::join(listings, sum, options)),
         (_, None) => unreachable!("every report adds to the sum"),
     };
+    if let Some(listing) = &mut listing
+        && !select.is_all()
+    {
+        if let Some(check) = listing.select(select.clone()) {
+            return Err(Options::Doctor.error(format_args!(
+                "--check {} matches no line of the report",
+                display(&check)
+            )));
+        }
+        // The exit code follows the lines shown, so a script can ask about one setting.
+        if !select.checks.is_empty() {
+            code = u8::from(listing.change());
+        }
+    }
     if walk {
         // A walk opens with the report's title, or several hosts' total, and what the settings
         // save against the defaults, so the credit comes before any question.
@@ -2832,7 +3085,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             .collect();
         return Ok((Output::Text(vibes::text(&hosts, &style)), 0));
     }
-    let text = listing.map_or_else(String::new, |l| l.text());
+    let text = listing.map_or_else(String::new, |l| l.text()) + &diffs;
     // Off a terminal, the advice this report leaves out is one command away. Under
     // `--defaults` the count is of settings pretended away, which `vibes` reads as they are.
     let pending: usize = cards
@@ -2850,6 +3103,27 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         String::new()
     };
     Ok((Output::Text(format!("{text}{hint}")), code))
+}
+
+/// Add a host's `totals` to the `sum` of every host's so far.
+fn add(sum: &mut Option<Totals>, totals: &Totals) {
+    match sum {
+        Some(sum) => sum.merge(totals),
+        None => *sum = Some(totals.clone()),
+    }
+}
+
+/// The answers accepting each of `offers`' changes whose line `select` shows, which
+/// `--diff` shows as the walk's confirm would after a yes to each. Removing an MCP server's
+/// configuration is a further question the walk asks, so a diff leaves it out.
+fn every_change(offers: &Offers, select: &Select) -> Vec<Event> {
+    offers
+        .offers
+        .iter()
+        .enumerate()
+        .filter(|(_, offer)| select.keeps(&[&offer.fix.name, &offer.fix.section.label]))
+        .map(|(offer, _)| Event::Choose { offer, yes: true })
+        .collect()
 }
 
 /// Walk through every host's changes, as the checklist or line by line; the line-by-line walk
@@ -3669,6 +3943,49 @@ mod tests {
     }
 
     #[test]
+    fn billing_answers_name_a_profile_as_its_question_does_or_by_its_path() {
+        let values = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let mut given = Given::parse(
+            &values(&["api", "devbox:~/.claude-work/=plan", "/srv/team=plan"]),
+            Options::Doctor,
+        )
+        .unwrap()
+        .unwrap();
+        let here = Style {
+            home: Some("/home/me".into()),
+            ..plain_style()
+        };
+        let devbox = Style {
+            home: Some("/home/dev".into()),
+            host: Some("devbox".into()),
+            ..plain_style()
+        };
+        let roots = |roots: &[&str]| values(roots);
+        // This host's ~/.claude-work is not devbox's, so it takes the answer for every profile.
+        let answers = given.answer(&roots(&["/home/me/.claude-work", "/srv/team"]), &here);
+        assert_eq!(answers["/home/me/.claude-work"], Billing::Api);
+        assert_eq!(answers["/srv/team"], Billing::Plan);
+        assert!(given.check().is_err());
+        let answers = given.answer(
+            &roots(&["/home/dev/.claude-work", "/home/dev/.claude"]),
+            &devbox,
+        );
+        assert_eq!(answers["/home/dev/.claude-work"], Billing::Plan);
+        assert_eq!(answers["/home/dev/.claude"], Billing::Api);
+        given.check().unwrap();
+        // A destination's profile also goes by its full path after the host, and a profile
+        // with no answer for every profile is left out, unknown.
+        let mut given = Given::parse(&values(&["devbox:/home/dev/.claude=plan"]), Options::Vibes)
+            .unwrap()
+            .unwrap();
+        let answers = given.answer(&roots(&["/home/dev/.claude", "/home/dev/.other"]), &devbox);
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers["/home/dev/.claude"], Billing::Plan);
+        given.check().unwrap();
+        assert!(Given::parse(&[], Options::Doctor).unwrap().is_none());
+    }
+
+    #[test]
     fn a_failed_host_stops_the_questions_before_the_next_one() {
         let (sender, results) = mpsc::channel();
         let profiles = ssh::Profiles {
@@ -3686,6 +4003,7 @@ mod tests {
             early: vec![],
             hosts: vec![None, Some("devbox".into()), Some("laptop".into())],
             style: None,
+            given: None,
         };
         let style = plain_style();
         // Failing before it prompts, so this test never reads its own stdin.

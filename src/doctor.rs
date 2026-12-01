@@ -1682,6 +1682,40 @@ impl Remaining {
         remaining
     }
 
+    /// Each of `fixes`' edits or step apart, with the names `--check` selects it by: its
+    /// line's and its section's.
+    pub fn each(fixes: &[Fix], style: &Style) -> Vec<(Vec<String>, Remaining)> {
+        fixes
+            .iter()
+            .map(|fix| {
+                let names = vec![fix.name.clone(), fix.section.label.clone()];
+                (names, Remaining::of([fix], style))
+            })
+            .collect()
+    }
+
+    /// Add `other`'s edits and steps after these, each edit once, as [`Remaining::of`]
+    /// would list both's changes.
+    pub fn merge(&mut self, other: &Remaining) {
+        if self.host.is_none() {
+            self.host.clone_from(&other.host);
+        }
+        for theirs in &other.files {
+            let unmade = self.file(&theirs.file, theirs.harness);
+            for edit in &theirs.edits {
+                if !unmade.edits.contains(edit) {
+                    unmade.edits.push(edit.clone());
+                }
+            }
+            for removal in &theirs.removals {
+                if !unmade.removals.contains(removal) {
+                    unmade.removals.push(removal.clone());
+                }
+            }
+        }
+        self.steps.extend(other.steps.iter().cloned());
+    }
+
     /// Add the step by hand `name` takes, and why the doctor cannot take it.
     fn step(&mut self, name: &str, step: &str, reason: &str, style: &Style) {
         self.steps.push((
@@ -4312,13 +4346,7 @@ pub fn ask(
 /// Each file's text as `plan` would change it, then where each is backed up first, for the
 /// confirm to show before anything is written.
 pub fn preview(plan: &Plan, style: &Style) -> String {
-    let mut text = String::new();
-    for pending in &plan.files {
-        // Every accepted edit was checked to apply when it was offered.
-        let after = apply(&pending.target, &pending.edits, &pending.removals)
-            .expect("accepted changes apply");
-        text += &diff(pending, &after, style);
-    }
+    let mut text = changed(plan, style, "");
     // Each file's backup, so nothing is written that the person wasn't told would be.
     let mut kept = String::new();
     for pending in &plan.files {
@@ -4335,6 +4363,24 @@ pub fn preview(plan: &Plan, style: &Style) -> String {
     }
     if !kept.is_empty() {
         text += &format!("\n{kept}");
+    }
+    text
+}
+
+/// Each file's text as `plan` would change it, as `doctor --diff` ends its report: a section
+/// for each file, as the report's edits have, which nothing will write.
+pub fn diffs(plan: &Plan, style: &Style) -> String {
+    changed(plan, style, "DIFF  ")
+}
+
+/// Each file's text as `plan` would change it, after `title` and the file's name.
+fn changed(plan: &Plan, style: &Style, title: &str) -> String {
+    let mut text = String::new();
+    for pending in &plan.files {
+        // Every accepted edit was checked to apply when it was offered.
+        let after = apply(&pending.target, &pending.edits, &pending.removals)
+            .expect("accepted changes apply");
+        text += &diff(pending, &after, style, title);
     }
     text
 }
@@ -4423,7 +4469,7 @@ fn shown(edits: &[Edit]) -> Vec<&[String]> {
 /// How `target`'s text would change to `after`: its name, then each changed line with a
 /// line of context on either side, removed lines red and added ones green.
 /// Secret values show masked, as `mask` describes.
-fn diff(pending: &Pending, after: &str, style: &Style) -> String {
+fn diff(pending: &Pending, after: &str, style: &Style, title: &str) -> String {
     let target = &pending.target;
     let mask = if style.unicode {
         "••••"
@@ -4438,7 +4484,7 @@ fn diff(pending: &Pending, after: &str, style: &Style) -> String {
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     };
     let (before, after) = (hide(target.before.as_deref().unwrap_or("")), hide(after));
-    let path = style.file(&target.file);
+    let path = format!("{title}{}", style.file(&target.file));
     let mut text = format!(
         "\n{}",
         style.spans(&[(&path, BOLD)], style.width, MARGIN, None)

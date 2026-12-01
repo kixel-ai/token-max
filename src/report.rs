@@ -1579,7 +1579,7 @@ pub fn format_report<'a>(
             .filter(|h| h.name != "this host")
             .map(|h| h.name.to_string()),
     };
-    let remaining = crate::doctor::Remaining::of(fixes, &style);
+    let remaining = crate::doctor::Remaining::each(fixes, &style);
     Listing {
         title,
         notes,
@@ -1597,8 +1597,62 @@ pub fn format_report<'a>(
         spend: out.spend,
         credit,
         remaining: vec![remaining],
+        select: Select::default(),
         hosts: vec![],
     }
+}
+
+/// Which lines of a report print, for `doctor --check` and `--changes-only`.
+#[derive(Clone, Debug, Default)]
+pub struct Select {
+    /// Print only the lines whose name, section or kind contains one of these, ignoring case.
+    pub checks: Vec<String>,
+    /// Leave out EVERYTHING ELSE: every line that is no change.
+    pub changes_only: bool,
+}
+
+impl Select {
+    /// Whether every line prints.
+    pub fn is_all(&self) -> bool {
+        self.checks.is_empty() && !self.changes_only
+    }
+
+    /// Whether the checks keep a line or change known by `names`.
+    pub fn keeps<S: AsRef<str>>(&self, names: &[S]) -> bool {
+        self.checks.is_empty() || self.checks.iter().any(|check| matches(check, names))
+    }
+
+    /// What the report leaves out, which it says under the headline that counts every line.
+    fn note(&self) -> String {
+        let what = if self.changes_only {
+            "changes"
+        } else {
+            "lines"
+        };
+        let checks: Vec<String> = self
+            .checks
+            .iter()
+            .map(|check| format!("--check {}", terminal_text(check)))
+            .collect();
+        let matching = match checks.as_slice() {
+            [] => String::new(),
+            _ => format!(" matching {}", checks.join(" or ")),
+        };
+        format!("Showing only the {what}{matching}; the headline counts every line.")
+    }
+
+    /// Whether `row` prints.
+    fn row(&self, row: &Row) -> bool {
+        (!self.changes_only || row.offered()) && self.keeps(&row.names())
+    }
+}
+
+/// Whether `check` is part of one of `names`, ignoring case.
+fn matches<S: AsRef<str>>(check: &str, names: &[S]) -> bool {
+    let check = check.to_lowercase();
+    names
+        .iter()
+        .any(|name| name.as_ref().to_lowercase().contains(&check))
 }
 
 /// The edits and steps left to make, after the rest of a report or walk: a section titled
@@ -1681,9 +1735,12 @@ pub struct Listing {
     spend: Spend,
     /// What the settings its lines name save against the defaults; None under `--defaults`.
     credit: Option<crate::defaults::Credit>,
-    /// The edits and steps its changes name, by host, which the report without a terminal
-    /// ends with.
-    remaining: Vec<crate::doctor::Remaining>,
+    /// The edits and steps its changes name, by host and then by change with the names
+    /// `--check` selects it by, which the report without a terminal ends with.
+    remaining: Vec<Vec<(Vec<String>, crate::doctor::Remaining)>>,
+    /// The lines it prints, all unless `doctor --check` or `--changes-only` narrowed them.
+    #[serde(skip)]
+    select: Select,
     /// Each host's own title, notes, guidance and evidence, in a report of several hosts.
     #[serde(skip)]
     hosts: Vec<Notes>,
@@ -1807,12 +1864,39 @@ impl Listing {
         (items, other_features)
     }
 
+    /// Print only the lines `select` keeps, and only the edits and steps of those changes;
+    /// the headline still counts every line. Returns a check that names no line.
+    pub fn select(&mut self, select: Select) -> Option<String> {
+        let unmatched = select
+            .checks
+            .iter()
+            .find(|check| !self.rows.iter().any(|row| matches(check, &row.names())))
+            .cloned();
+        self.select = select;
+        unmatched
+    }
+
+    /// Whether a line it prints is a recommended change, which exits 1.
+    pub fn change(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.mark == Mark::Change && self.select.row(row))
+    }
+
     /// The report as printed without a terminal, ending with the edits its changes name.
     pub fn text(&self) -> String {
         let closing: String = self
             .remaining
             .iter()
-            .map(|r| closing(r, "EDITS", self.options))
+            .map(|host| {
+                let mut kept = crate::doctor::Remaining::default();
+                for (names, remaining) in host {
+                    if self.select.keeps(names) {
+                        kept.merge(remaining);
+                    }
+                }
+                closing(&kept, "EDITS", self.options)
+            })
             .collect();
         format!("{}{}{closing}", self.title, self.with_list(None))
     }
@@ -1860,6 +1944,7 @@ impl Listing {
             spend: Spend::joined(totals),
             credit: totals.credit.clone(),
             remaining: vec![],
+            select: Select::default(),
             hosts: vec![],
         };
         // A change's own index, apart across hosts, so two hosts' changes never read as one.
@@ -1908,7 +1993,16 @@ impl Listing {
             out.blank();
         }
         self.head(&mut out);
-        rows_section(&self.rows, review, &mut out);
+        if !self.select.is_all() {
+            out.line(&self.select.note(), 0, DIM);
+        }
+        let rows: Vec<Row> = self
+            .rows
+            .iter()
+            .filter(|row| self.select.row(row))
+            .cloned()
+            .collect();
+        rows_section(&rows, review, &mut out);
         out.text.push_str(&self.guidance);
         self.footer(&mut out);
         out.text.push_str(&self.evidence);
@@ -5018,6 +5112,15 @@ impl Row {
     /// A change the report recommends or suggests, which leads the list.
     fn offered(&self) -> bool {
         matches!(self.mark, Mark::Change | Mark::Consider)
+    }
+
+    /// What `--check` selects it by: its name, its section's and its kind's.
+    fn names(&self) -> Vec<&str> {
+        let section = self.section.as_ref().map(|m| m.section.label.as_str());
+        std::iter::once(self.name.as_str())
+            .chain(section)
+            .chain(self.group.as_deref())
+            .collect()
     }
 
     /// What it cost over the window, extrapolated over unpriced requests with a ~ and its

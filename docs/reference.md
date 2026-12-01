@@ -5,7 +5,7 @@ the accounting underneath.
 
 - [Running it](#running-it) · [Applying changes](#applying-changes) · [Profiles](#profiles) · [Other hosts over SSH](#other-hosts-over-ssh)
 - [Prices](#prices) · [Plans and API prices](#plans-and-api-prices) · [Window](#window) · [Exit codes](#exit-codes-and-unreadable-lines)
-- [Reading the report](#reading-the-report) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
+- [Reading the report](#reading-the-report) · [Without questions](#without-questions) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
 - [Session export](#session-export) · [Transcript audit](#transcript-audit) · [Token audit skill](#token-audit-skill)
 
 ## Running it
@@ -59,8 +59,9 @@ the report dates its prices.
 
 On a terminal at least 48 columns by 20 rows, `doctor` shows its changes as an
 inline [checklist](#the-checklist) below the prompt. With `--plain` or
-`--details`, under `TERM=dumb`, or on a smaller terminal, it walks through them
-line by line, as the rest of this section says.
+`--details`, or on a smaller terminal, it walks through them line by line, as
+the rest of this section says. `--no-interactive`, `TERM=dumb` and a set `CI`
+print the report instead, as [Without questions](#without-questions) says.
 
 After the scan, the line-by-line walk opens with one header line naming what it read: the
 requests, the sessions they ran in (each subagent counted with the session
@@ -692,6 +693,17 @@ question, or a run without a terminal keeps naming both defaults. Nothing is
 stored: the next run asks again, so a profile that changes how it pays is
 never priced from a stale answer.
 
+`--billing` answers instead, on a terminal or off one, for `doctor` and
+`vibes`, and then no billing question is asked. `--billing plan` or
+`--billing api` answers for every profile; `--billing PROFILE=plan` or
+`PROFILE=api` answers for one, and is repeatable. `PROFILE` names it as the
+question would, such as `~/.claude` or `devbox:~/.claude`, by its full path
+after a destination's name, or on this host by any path that resolves to it.
+A named answer wins over the one for every profile, and a profile neither
+covers is left unknown, as a skip leaves it. A `PROFILE` that names no
+profile the question would be asked about, on any host, fails the run with
+exit `2` before any report.
+
 An answer holds only where every recorded project of the profile resolves the
 same default. A project whose settings send its requests to a cloud provider defaults to 5m under the same unset setting, so under a plan answer the
 profile's main default goes back to unknown: the line names both defaults and
@@ -725,7 +737,8 @@ diagnostic. A `doctor` report that recommends a change still exits `1`.
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
 When `doctor` walks through the changes on a terminal, it exits `0`, or
 `2` for a failure or cancellation. Otherwise its exit codes are `0` for no applicable
-change, `1` for a recommended setting or feature change, and `2`
+change, `1` for a recommended setting or feature change (with
+[`--check`](#without-questions), one among the lines shown), and `2`
 for a failed scan, unreadable or invalid `--prices-file`, invalid argument, or cancellation. A failed run emits no
 success report or partial recommendations. Invalid selected usage fails with only
 a file and line. Complete lines that are not JSON objects, which harnesses leave
@@ -1181,6 +1194,42 @@ printed; skills synced from claude.ai share one line and one sentence. A
 feature with neither says it has no recorded description, and an MCP server
 without one names its tools instead.
 
+## Without questions
+
+`--no-interactive` makes `doctor` and `vibes` print as they do without a
+terminal, even when stdin and stdout are one: no billing question, no walk or
+checklist, no install question for an SSH destination, and no progress. A set
+`CI`, other than `0` or `false`, and `TERM=dumb` do the same, since a CI job's
+or an agent's pseudo-terminal has nobody to answer. Color still follows the
+terminal and `NO_COLOR`. [`--billing`](#how-a-profile-pays) answers how each
+Claude profile pays without a question. Progress that redraws more than its
+own row, the panel, also needs stdin to be a terminal, so a run whose input is
+piped, such as `< /dev/null`, shows at most the one progress line.
+
+Three more `doctor` options narrow or extend the report for a script or an
+agent, and print the report rather than walking through the changes, even on
+a terminal, where they still ask how a profile pays unless `--billing`
+answers:
+
+- `--diff` ends the report with a `DIFF` section for each file, showing it as
+  accepting every change listed would edit it, as the walk's confirm shows it:
+  the changed lines with one line of context, and values that may hold a
+  secret, such as an `env` variable no edit sets or an MCP server's headers,
+  masked as `****`. It leaves out removing a never-used MCP server's
+  configuration, a further question the walk asks after a yes. An SSH
+  destination makes its own diffs from its own files, masked there. Nothing is
+  written. It conflicts with `--defaults`, whose settings files are pretended
+  away.
+- `--changes-only` leaves out EVERYTHING ELSE, every line that is no change.
+- `--check NAME`, repeatable, prints only the lines whose name, section, such
+  as never-used skills, or kind, such as Skills, contains `NAME`, ignoring
+  case, and only those changes' edits. One that matches no line fails the run
+  with exit `2`. The headline, total and comparison with the defaults still
+  cover every line, and a dim line under them says what was left out. The exit
+  code follows the lines shown, so `doctor --check "main-agent prompt cache"`
+  exits `1` only when that setting should change. `--details`' evidence cards
+  after the list still cover every check.
+
 ## Details and terminal layout
 
 Use `--details` for each line's What sentence and evidence under it, the sources, then evidence
@@ -1209,10 +1258,11 @@ the verdict in its color, the saving green, and labels dim. `NO_COLOR`
 disables color, and `--plain` also disables decorative Unicode, and either
 puts the verdict word back in place of the dot. Evidence cards keep their
 verdict words and only add color, and each names its claim. Redirected output
-is plain, and progress appears only on interactive stderr.
+is plain, and progress appears only on interactive stderr, never under
+[`--no-interactive`](#without-questions).
 Unicode decorations require a UTF-8 locale. Progress is one line that shows each
 phase in turn and clears itself before the report. With Unicode on a stderr at
-least 65 columns by 14 rows, it is instead a ten-row panel beside an animated
+least 65 columns by 14 rows, and stdin a terminal too, it is instead a ten-row panel beside an animated
 piggy bank: the phase, a bar of the bytes read or the checks done, the
 sessions, requests and spend, and what the changes found so far save, with a
 saving that depends on how usage is paid on a row of its own, written short,
@@ -2137,8 +2187,8 @@ their costs are measured; only the advice about them is here.
 
 On a terminal, the cards are a [checklist](#the-checklist), each unchecked:
 Space checks a card that names the settings to change, Enter shows the checked
-edits as a diff of each file and `y` writes them. With `--plain`, under
-`TERM=dumb`, or on a terminal too small for the checklist, such a card ends with `Change`, the edit and its file, and asks
+edits as a diff of each file and `y` writes them. With `--plain`, or on a
+terminal too small for the checklist, such a card ends with `Change`, the edit and its file, and asks
 `Accept?` with `y`, `n` or `q` to stop, and the accepted edits are shown as a
 diff and written after a final yes. Every other card is shown with no question.
 Either way the write uses the checks, lock and [backups](#backups) `doctor`

@@ -1596,7 +1596,7 @@ pub fn format_report<'a>(
         home: out.home,
         spend: out.spend,
         credit,
-        remaining: vec![remaining],
+        remaining: vec![(None, remaining)],
         select: Select::default(),
         hosts: vec![],
     }
@@ -1735,9 +1735,9 @@ pub struct Listing {
     spend: Spend,
     /// What the settings its lines name save against the defaults; None under `--defaults`.
     credit: Option<crate::defaults::Credit>,
-    /// The edits and steps its changes name, by host and then by change with the names
-    /// `--check` selects it by, which the report without a terminal ends with.
-    remaining: Vec<Vec<(Vec<String>, crate::doctor::Remaining)>>,
+    /// The edits and steps its changes name, by host (None for this one) and then by change
+    /// with the lines it comes from, which the report without a terminal ends with.
+    remaining: Vec<(Option<String>, Changes)>,
     /// The lines it prints, all unless `doctor --check` or `--changes-only` narrowed them.
     #[serde(skip)]
     select: Select,
@@ -1754,6 +1754,9 @@ struct Notes {
     guidance: String,
     evidence: String,
 }
+
+/// Each change's edits and steps apart, with the report lines it comes from.
+type Changes = Vec<(Vec<Origin>, crate::doctor::Remaining)>;
 
 /// A change's answer in `doctor`'s walk, by the host whose line it is (None for this host's)
 /// and its line there.
@@ -1876,6 +1879,17 @@ impl Listing {
         unmatched
     }
 
+    /// Whether it prints a line of `host`'s (None for this one) that is one of `origins`,
+    /// which selects a change's edits and steps; every change prints when every line does.
+    pub fn shows(&self, host: Option<&str>, origins: &[Origin]) -> bool {
+        self.select.is_all()
+            || self.rows.iter().any(|row| {
+                row.host.as_deref() == host
+                    && row.origin.is_some_and(|o| origins.contains(&o))
+                    && self.select.row(row)
+            })
+    }
+
     /// Whether a line it prints is a recommended change, which exits 1.
     pub fn change(&self) -> bool {
         self.rows
@@ -1888,10 +1902,10 @@ impl Listing {
         let closing: String = self
             .remaining
             .iter()
-            .map(|host| {
+            .map(|(host, changes)| {
                 let mut kept = crate::doctor::Remaining::default();
-                for (names, remaining) in host {
-                    if self.select.keeps(names) {
+                for (origins, remaining) in changes {
+                    if self.shows(host.as_deref(), origins) {
                         kept.merge(remaining);
                     }
                 }
@@ -1969,7 +1983,12 @@ impl Listing {
                 hosted(&mut row, host.as_deref());
                 joined.rows.push(row);
             }
-            joined.remaining.extend(listing.remaining);
+            joined.remaining.extend(
+                listing
+                    .remaining
+                    .into_iter()
+                    .map(|(_, changes)| (host.clone(), changes)),
+            );
             joined.hosts.push(Notes {
                 title: escape(listing.title),
                 notes: escape(listing.notes),

@@ -1682,15 +1682,12 @@ impl Remaining {
         remaining
     }
 
-    /// Each of `fixes`' edits or step apart, with the names `--check` selects it by: its
-    /// line's and its section's.
-    pub fn each(fixes: &[Fix], style: &Style) -> Vec<(Vec<String>, Remaining)> {
+    /// Each of `fixes`' edits or step apart, with the report lines it comes from, by which
+    /// `--check` selects it.
+    pub fn each(fixes: &[Fix], style: &Style) -> Vec<(Vec<Origin>, Remaining)> {
         fixes
             .iter()
-            .map(|fix| {
-                let names = vec![fix.name.clone(), fix.section.label.clone()];
-                (names, Remaining::of([fix], style))
-            })
+            .map(|fix| (fix.origins.clone(), Remaining::of([fix], style)))
             .collect()
     }
 
@@ -4532,6 +4529,8 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
             Some("env" | "headers"),
             Some(_),
         ] => true,
+        // A server's launch arguments may carry a credential inline.
+        [.., Some("mcpServers"), Some(_), Some("args"), None] => true,
         [Some("env"), Some(key)] => !edited
             .iter()
             .any(|p| matches!(p, [env, k] if env == "env" && k == key)),
@@ -4548,7 +4547,7 @@ fn secret_opencode(path: &[Option<&str>]) -> bool {
             key,
             Some("environment" | "env" | "headers" | "oauth" | "apiKey" | "api_key")
         )
-    })
+    }) || matches!(path, [.., Some("mcp"), Some(_), Some("command"), None])
 }
 
 /// `text` with each scalar value that `secret` names by its path replaced by `mask` in
@@ -4777,7 +4776,8 @@ fn mask_toml(text: &str, mask: &str) -> String {
             }
         }
     };
-    let servers = ["env", "http_headers", "bearer_token"];
+    // A server's launch arguments may carry a credential inline, as its command line can.
+    let servers = ["env", "http_headers", "bearer_token", "args"];
     each(table(doc.get_mut("mcp_servers")), &servers);
     for (_, profile) in table(doc.get_mut("profiles"))
         .into_iter()
@@ -7919,7 +7919,7 @@ mod tests {
         let edited: Vec<&[String]> = edited.iter().map(Vec::as_slice).collect();
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &edited)),
-            "{\n  \"env\": {\"API_KEY\": \"****\", \"DISABLE_X\": \"1\"},\n  \"mcpServers\": {\n    \"gh\": {\n      \"command\": \"gh\", \"args\": [\"a\"],\n      \"env\": {\"GITHUB_TOKEN\": \"****\", \"N\": \"****\"}\n    }\n  },\n  \"projects\": {\"/p\": {\"mcpServers\": {\"web\": {\"headers\": {\"Authorization\": \"****\"}, \"url\": \"https://x\"}}}}\n}\n"
+            "{\n  \"env\": {\"API_KEY\": \"****\", \"DISABLE_X\": \"1\"},\n  \"mcpServers\": {\n    \"gh\": {\n      \"command\": \"gh\", \"args\": [\"****\"],\n      \"env\": {\"GITHUB_TOKEN\": \"****\", \"N\": \"****\"}\n    }\n  },\n  \"projects\": {\"/p\": {\"mcpServers\": {\"web\": {\"headers\": {\"Authorization\": \"****\"}, \"url\": \"https://x\"}}}}\n}\n"
         );
     }
 
@@ -7947,7 +7947,7 @@ mod tests {
         let text = "[profiles.p.mcp_servers.s]\nenv = { K = \"v\" }\nhttp_headers = { A = \"b\" }\n\n[model_providers.m]\nbase_url = \"https://u:p@host/v1?key=k&x\"\nhttp_headers = { A = \"b\" }\nquery_params = { \"api-version\" = \"1\" }\nexperimental_bearer_token = \"sk\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#t\" # kept\nbearer_token = \"t\"\nargs = [\"--to\", \"see https://host/a?token=t now\"]\n";
         assert_eq!(
             mask_toml(text, "****"),
-            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = [\"--to\", \"see https://host/a?token=**** now\"]\n"
+            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = \"****\"\n"
         );
         // A file that does not parse can't say where its secrets are, so none of it shows.
         assert_eq!(mask_toml("a = \"sk\"\n[b\nc", "****"), "****\n****\n****");
@@ -7960,6 +7960,15 @@ mod tests {
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &[])),
             masked
+        );
+        // An OpenCode local server's command line may carry a credential, as an argument.
+        assert_eq!(
+            mask_json(
+                r#"{"mcp": {"l": {"command": ["npx", "--key", "k"]}}, "command": {"c": {"template": "t"}}}"#,
+                "****",
+                secret_opencode
+            ),
+            r#"{"mcp": {"l": {"command": ["****", "****", "****"]}}, "command": {"c": {"template": "t"}}}"#
         );
         // OpenCode's remote servers take the same URL masking.
         let text =

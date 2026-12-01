@@ -73,7 +73,7 @@ Usage: token-max doctor [options]
   --billing ANSWER        How Claude profiles pay, plan, api or PROFILE=plan|api, instead of asking (repeatable)
   --diff                  End with each change's edits as a diff of its file, secrets masked
   --changes-only          Leave out EVERYTHING ELSE, the lines that are no change
-  --check NAME            Show only lines whose name contains NAME, ignoring case (repeatable)
+  --check NAME            Show only lines whose name, section or kind contains NAME, ignoring case (repeatable)
   --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -v, --version           Show the package version
   -h, --help              Show this help
@@ -97,7 +97,7 @@ and --check also print the report rather than offering changes, even on a termin
 
 --diff ends the report with each file as accepting every change shown would edit it, as the
 walk's confirm shows it, values that may be secrets masked; it leaves out removing a
-never-used MCP server's configuration, which the walk asks about after a yes. --check
+never-used MCP server's configuration or denying it, which the walk asks about after a yes. --check
 matches a line's name, its section's, such as never-used skills, or its kind's, and fails
 when one matches no line; the headline still counts every line, and the exit code follows
 the lines shown.
@@ -2198,25 +2198,36 @@ impl Given {
 
     /// The answer for each of `roots`, one host's profiles, whose paths print as `style`
     /// prints them: the answer for the profile named, else the one for every profile.
-    fn answer(&mut self, roots: &[String], style: &Style) -> IndexMap<String, Billing> {
+    /// Fails on a profile two answers name, however each spells it.
+    fn answer(
+        &mut self,
+        roots: &[String],
+        style: &Style,
+    ) -> Result<IndexMap<String, Billing>, ScanError> {
         let mut answers = IndexMap::default();
         for root in roots {
-            let named = self
+            let mut named = self
                 .named
                 .iter_mut()
-                .find(|(profile, ..)| names(profile, root, style));
-            let answer = match named {
-                Some((_, billing, used)) => {
+                .filter(|(profile, ..)| names(profile, root, style));
+            let answer = match (named.next(), named.next()) {
+                (Some(_), Some(_)) => {
+                    return Err(ScanError::new(format!(
+                        "--billing answers for {} more than once; no report produced",
+                        display(&style.file(root))
+                    )));
+                }
+                (Some((_, billing, used)), None) => {
                     *used = true;
                     Some(*billing)
                 }
-                None => self.every,
+                (None, _) => self.every,
             };
             if let Some(billing) = answer {
                 answers.insert(root.clone(), billing);
             }
         }
-        answers
+        Ok(answers)
     }
 
     /// Fail on a profile named that no host listed, once every host has.
@@ -2334,7 +2345,7 @@ impl Asking<'_> {
             self.keep(arrival, &mut None)?;
         }
         if let Some(given) = &mut self.given {
-            return Ok(given.answer(roots, style));
+            return given.answer(roots, style);
         }
         let mut answers = IndexMap::default();
         for root in roots {
@@ -2841,8 +2852,8 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     // Each host's advice off a terminal, for `vibes` to print.
     let mut cards: Vec<(Option<String>, Vec<Item>, Style)> = vec![];
     let mut sum: Option<Totals> = None;
-    // Each host's edits as diffs of its files, for `--diff`.
-    let mut diffs = String::new();
+    // Each host whose edits `--diff` shows, once the lines it shows are known.
+    let mut diffing: Vec<(Option<String>, Diffing)> = vec![];
     for (ssh, reply) in replies {
         let there = |theirs: &Option<String>| Style {
             home: theirs.clone(),
@@ -2866,8 +2877,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                 // `--diff` is printed, never walked.
                 let side = if values.diff {
                     let owner = Owner::new(fixes, turned_off, home.clone(), monthly);
-                    let plan = owner.plan(&every_change(owner.offers(), &select))?;
-                    diffs += &crate::doctor::diffs(&plan, &style);
+                    diffing.push((None, Diffing::Here(owner)));
                     None
                 } else {
                     walk.then(|| {
@@ -2890,15 +2900,13 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                 let items = printed.vibes.clone();
                 (Some(printed), None, items)
             }
-            // A destination kept open only for `--diff` sends its diffs, then ends.
+            // A destination kept open only for `--diff`, which sends its diffs later.
             Reply::Walk {
                 printed,
                 offers,
-                mut remote,
+                remote,
             } if !walk => {
-                let shown = remote.diff(&every_change(&offers, &select))?;
-                remote.end()?;
-                diffs += &crate::safe::remote_text(&shown, color);
+                diffing.push((ssh.clone(), Diffing::There(offers, remote)));
                 let items = printed.vibes.clone();
                 (Some(printed), None, items)
             }
@@ -3085,6 +3093,29 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             .collect();
         return Ok((Output::Text(vibes::text(&hosts, &style)), 0));
     }
+    // Each host's diffs of the changes the report shows, each made on the host that owns
+    // its files.
+    let mut diffs = String::new();
+    for (host, diffing) in diffing {
+        let events = |offers: &Offers| {
+            every_change(offers, |fix| {
+                listing
+                    .as_ref()
+                    .is_some_and(|l| l.shows(host.as_deref(), &fix.origins))
+            })
+        };
+        match diffing {
+            Diffing::Here(owner) => {
+                let plan = owner.plan(&events(owner.offers()))?;
+                diffs += &crate::doctor::diffs(&plan, &style);
+            }
+            Diffing::There(offers, mut remote) => {
+                let shown = remote.diff(&events(&offers))?;
+                remote.end()?;
+                diffs += &crate::safe::remote_text(&shown, color);
+            }
+        }
+    }
     let text = listing.map_or_else(String::new, |l| l.text()) + &diffs;
     // Off a terminal, the advice this report leaves out is one command away. Under
     // `--defaults` the count is of settings pretended away, which `vibes` reads as they are.
@@ -3113,15 +3144,22 @@ fn add(sum: &mut Option<Totals>, totals: &Totals) {
     }
 }
 
-/// The answers accepting each of `offers`' changes whose line `select` shows, which
-/// `--diff` shows as the walk's confirm would after a yes to each. Removing an MCP server's
-/// configuration is a further question the walk asks, so a diff leaves it out.
-fn every_change(offers: &Offers, select: &Select) -> Vec<Event> {
+/// A host whose edits `--diff` shows: this one's offers, or a destination's kept open.
+enum Diffing {
+    Here(Owner),
+    There(Box<Offers>, ssh::Remote),
+}
+
+/// The answers accepting each of `offers`' changes that `shown` keeps, which `--diff` shows
+/// as the walk's confirm would after a yes to each. Removing an MCP server's configuration
+/// or adding it to `deniedMcpServers` is a further question the walk asks, so a diff leaves
+/// both out.
+fn every_change(offers: &Offers, shown: impl Fn(&Fix) -> bool) -> Vec<Event> {
     offers
         .offers
         .iter()
         .enumerate()
-        .filter(|(_, offer)| select.keeps(&[&offer.fix.name, &offer.fix.section.label]))
+        .filter(|(_, offer)| shown(&offer.fix))
         .map(|(offer, _)| Event::Choose { offer, yes: true })
         .collect()
 }
@@ -3962,14 +4000,18 @@ mod tests {
         };
         let roots = |roots: &[&str]| values(roots);
         // This host's ~/.claude-work is not devbox's, so it takes the answer for every profile.
-        let answers = given.answer(&roots(&["/home/me/.claude-work", "/srv/team"]), &here);
+        let answers = given
+            .answer(&roots(&["/home/me/.claude-work", "/srv/team"]), &here)
+            .unwrap();
         assert_eq!(answers["/home/me/.claude-work"], Billing::Api);
         assert_eq!(answers["/srv/team"], Billing::Plan);
         assert!(given.check().is_err());
-        let answers = given.answer(
-            &roots(&["/home/dev/.claude-work", "/home/dev/.claude"]),
-            &devbox,
-        );
+        let answers = given
+            .answer(
+                &roots(&["/home/dev/.claude-work", "/home/dev/.claude"]),
+                &devbox,
+            )
+            .unwrap();
         assert_eq!(answers["/home/dev/.claude-work"], Billing::Plan);
         assert_eq!(answers["/home/dev/.claude"], Billing::Api);
         given.check().unwrap();
@@ -3978,10 +4020,26 @@ mod tests {
         let mut given = Given::parse(&values(&["devbox:/home/dev/.claude=plan"]), Options::Vibes)
             .unwrap()
             .unwrap();
-        let answers = given.answer(&roots(&["/home/dev/.claude", "/home/dev/.other"]), &devbox);
+        let answers = given
+            .answer(&roots(&["/home/dev/.claude", "/home/dev/.other"]), &devbox)
+            .unwrap();
         assert_eq!(answers.len(), 1);
         assert_eq!(answers["/home/dev/.claude"], Billing::Plan);
         given.check().unwrap();
+        // Two spellings of one profile are two answers for it.
+        let mut given = Given::parse(
+            &values(&["devbox:~/.claude=plan", "devbox:/home/dev/.claude=api"]),
+            Options::Doctor,
+        )
+        .unwrap()
+        .unwrap();
+        let error = given
+            .answer(&roots(&["/home/dev/.claude"]), &devbox)
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "--billing answers for \"devbox:~/.claude\" more than once; no report produced"
+        );
         assert!(Given::parse(&[], Options::Doctor).unwrap().is_none());
     }
 

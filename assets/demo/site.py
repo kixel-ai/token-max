@@ -96,6 +96,8 @@ def run(command: list[str], columns: int) -> str:
         if PROMPT.search(out):
             question = SGR.sub("", out.decode().rsplit("\n", 1)[-1]).strip()
             os.kill(pid, 9)
+            if "paid for?" in question:
+                sys.exit(f"doctor asked {question!r}; pass at least one PROFILE=plan or PROFILE=api")
             sys.exit(f"doctor asked {question!r}; install crabx there first, since this recorder answers nothing")
     _, status = os.waitpid(pid, 0)
     os.close(err)

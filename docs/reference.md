@@ -1215,15 +1215,17 @@ answers:
   accepting every change listed would edit it, as the walk's confirm shows it:
   the changed lines with one line of context, and values that may hold a
   secret, such as an `env` variable no edit sets or an MCP server's headers,
-  masked as `****`. It leaves out removing a never-used MCP server's
-  configuration, a further question the walk asks after a yes. An SSH
+  masked as `****`, as are an MCP server's launch arguments. It leaves out
+  removing a never-used MCP server's configuration or adding it to
+  `deniedMcpServers`, further questions the walk asks after a yes. An SSH
   destination makes its own diffs from its own files, masked there. Nothing is
   written. It conflicts with `--defaults`, whose settings files are pretended
   away.
 - `--changes-only` leaves out EVERYTHING ELSE, every line that is no change.
 - `--check NAME`, repeatable, prints only the lines whose name, section, such
   as never-used skills, or kind, such as Skills, contains `NAME`, ignoring
-  case, and only those changes' edits. One that matches no line fails the run
+  case, and only the edits, steps and diffs of the changes on those lines. One
+  that matches no line fails the run
   with exit `2`. The headline, total and comparison with the defaults still
   cover every line, and a dim line under them says what was left out. The exit
   code follows the lines shown, so `doctor --check "main-agent prompt cache"`

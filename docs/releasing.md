@@ -93,13 +93,14 @@ The API column's percent adds the total's two rounded percents, so it can be
 one point off; `docs/results.md` and the README's top are
 an earlier, fuller replay and need not match it. After a change to doctor's
 questions or output, run it again from the repository root on `nixos` after
-`cargo build --release`, answering how each host's Claude profiles pay, a
+`cargo build --release`, saying how each host's Claude profiles pay as
+`PROFILE=plan` or `PROFILE=api`, which it passes to doctor as `--billing`, a
 destination's named after its host, and adding `--ssh kixtop` and its profiles
 when the laptop is online:
 
 ```sh
-python3 assets/demo/site.py site/public ~/.claude=p ~/.claude-api-credits=a ~/.claude-personal.merged-20261106=a \
-  desktop:~/.claude=p desktop:~/.claude-api-credits=a fedora:~/.claude=p \
+python3 assets/demo/site.py site/public ~/.claude=plan ~/.claude-api-credits=api ~/.claude-personal.merged-20261106=api \
+  desktop:~/.claude=plan desktop:~/.claude-api-credits=api fedora:~/.claude=plan \
   --since "$(date -u -d '29 days ago' +%F)" --ssh desktop --ssh fedora
 ```
 

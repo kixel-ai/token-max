@@ -129,7 +129,7 @@ nix shell nixpkgs#wrangler -c wrangler deploy
 
 max.kixel.ai, the page's first host, answers every path with a 301 to the same
 path and query on max.kixel.me, so shared `/install.sh` and `/run.sh` links keep
-working. `site/redirect/` is that Worker, named `max-kixel-ai` like the
+resolving (`/run.sh` to its retirement stub). `site/redirect/` is that Worker, named `max-kixel-ai` like the
 assets-only Worker it replaced; deploy it the same way from its directory, only
 when it changes.
 
@@ -205,8 +205,10 @@ allowed). It runs `check` on the branch's commit; the jobs that publish only
 run on `main` without `dry-run`.
 
 After publication, run both installers through max.kixel.me from a clean home
-without a Rust toolchain, with `CRABX_MINIMUM_RELEASE_AGE=0s` so the unpinned
-install takes the new release rather than waiting a day for it;
+without a Rust toolchain, with `CRABX_MINIMUM_RELEASE_AGE=0s` set for the
+installers and for every check of the `token-max` they install, since the
+unpinned launcher would otherwise wait a day for the new release and doesn't
+keep the installer's environment, and check that each reports the new version;
 `npx @kixel/crabx token-max@<version> --version`; and `cargo
 binstall token-max` and `cargo install --locked token-max` from a clean
 `CARGO_HOME`; verify help, version and a synthetic priced analysis for each.

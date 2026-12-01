@@ -88,9 +88,9 @@ installers, which install `crabx` and then `token-max`, checking the release's
 attestation, in `~/.local/bin` by default. On Windows that directory joins
 your `Path` (in the running window too with `install.ps1`, in new terminals
 otherwise); on macOS and Linux, add it to your `PATH` yourself if it's
-missing. With Node, `npx @kixel/crabx install token-max`, run from your home
-directory as above, does the same, and `npx @kixel/crabx token-max doctor`
-runs it without installing either; with crabx 0.2.0 or later installed, that's
+missing. With Node, and from your home directory as above for either
+command, `npx @kixel/crabx install token-max` does the same, and
+`npx @kixel/crabx token-max doctor` runs it without installing either; with crabx 0.2.0 or later installed, that's
 `crabx install token-max` and `crabx token-max doctor`. crabx needs glibc, so on Alpine use Cargo.
 
 `cargo binstall token-max` downloads the same binary, and

@@ -26,7 +26,7 @@ described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.
 
 `npx @kixel/crabx token-max doctor` runs `token-max doctor` from the newest
-release without installing it, and `crabx token-max doctor` does the same
+release at least a day old without installing it, and `crabx token-max doctor` does the same
 where [crabx](https://crabx.kixel.me) 0.2.0 or later is installed: crabx downloads the
 release archive for this platform, checks its attestation, caches it, and
 runs it with the terminal, so the changes are still offered. Unpinned, crabx

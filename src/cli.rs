@@ -2018,7 +2018,18 @@ fn slice(args: &[String]) -> Result<(Output, u8), ScanError> {
                     "directory flags select this host's profiles, so they conflict with --ssh",
                 ));
             }
-            ssh::slice(destination, &request)?
+            let (lines, prune_warning) = ssh::slice(destination, &request)?;
+            if let Some(reason) = prune_warning {
+                let message = format!(
+                    "{}: SSH cache pruning skipped ({reason})",
+                    crate::safe::terminal_text(destination)
+                );
+                let _ = write_json(
+                    &mut io::stderr().lock(),
+                    &serde_json::json!({ "warning": message }),
+                );
+            }
+            lines
         }
         _ => return Err(Options::Slice.error("audit slice reads one host, so pass --ssh once")),
     };

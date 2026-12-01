@@ -1201,11 +1201,15 @@ impl Connected {
 
 /// Read `request`'s lines on `destination`, which its own discovery confines as this host's
 /// does and redacts, checking that each is one requested and redacting it again, whatever
-/// the destination sent.
-pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, ScanError> {
+/// the destination sent, with why it could not prune its SSH cache, if it couldn't.
+pub fn slice(
+    destination: &str,
+    request: &SliceRequest,
+) -> Result<(Vec<Line>, Option<&'static str>), ScanError> {
     let Connected {
         mut session,
         mut stream,
+        prune_warning,
         ..
     } = connect(destination, None, Scope::Slice, None)?;
     if let Some(stdin) = session.stdin.as_mut() {
@@ -1245,12 +1249,13 @@ pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, Sca
             exit(status)
         )));
     }
-    Ok(lines)
+    Ok((lines, prune_warning))
 }
 
 /// Run as a slice's SSH destination: read the coordinator's request, then send the lines this
 /// host's discovery allows, redacted, or why not, returning the exit code.
 pub fn serve_slice() -> u8 {
+    let pin = release_pin();
     let mut stdout = BufWriter::new(io::stdout().lock());
     let header = Header {
         token_max_scan: wire::IDENTITY.to_owned(),
@@ -1258,7 +1263,12 @@ pub fn serve_slice() -> u8 {
     if wire::write(&mut stdout, &header).is_err() {
         return 2;
     }
-    let result = panic::catch_unwind(|| {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        pin.map_err(|error| {
+            ScanError::new(format!(
+                "could not remove the SSH cache launch link: {error}"
+            ))
+        })?;
         let mut stdin = BufReader::new(io::stdin());
         let Ok(request) = Stream::new(&mut stdin, Limit::NONE).value::<SliceRequest>(Limit::NONE)
         else {
@@ -1269,7 +1279,7 @@ pub fn serve_slice() -> u8 {
         // A slice reads the transcripts the audit points at, Claude Code's and Codex's.
         discovery.unreplayed = false;
         crate::slice::read(&discover(&discovery)?, &request)
-    })
+    }))
     .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no lines read")));
     let outcome = match result {
         Ok(lines) => Outcome::Slice { lines },

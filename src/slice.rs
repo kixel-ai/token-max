@@ -538,6 +538,9 @@ const FIELDS: &[&str] = &[
     "path",
     "workdir",
     "stop_details",
+    // What [`read`] writes for a line it can't show.
+    "unparsed",
+    "oversized",
 ];
 
 fn length(text: &str) -> Value {
@@ -605,7 +608,8 @@ fn argv(items: Vec<Value>, source: Source) -> Value {
         && flag.len() >= 2
         && flag.starts_with('-')
         && flag.ends_with('c')
-        && flag[1..].bytes().all(|b| b.is_ascii_lowercase())
+        // `o` takes an option's name, which zsh lets it carry attached, as in `-onoc`.
+        && flag[1..].bytes().all(|b| b.is_ascii_lowercase() && b != b'o')
     {
         return script(text);
     }
@@ -890,6 +894,7 @@ mod tests {
             json!(["zsh", "-osynthetic_private", "run.zsh", "synthetic_private"]),
             json!(["bash", "-s", "--", "--synthetic-private"]),
             json!(["bash", "task.sh", "-c", "--verbose"]),
+            json!(["zsh", "-onoc", "synthetic_private.zsh"]),
         ] {
             let program = if argv[0] == "zsh" {
                 "zsh"
@@ -994,6 +999,10 @@ mod tests {
             redact(r#"{"type": "user", "message": {"content": "synthetic-private"#),
             json!({"unparsed": 58})
         );
+        // A destination's markers for lines it couldn't show arrive as they are.
+        for marker in [json!({"unparsed": 58}), json!({"oversized": 300})] {
+            assert_eq!(again(marker.clone()), marker);
+        }
         assert_eq!(redact("\"synthetic-private\""), json!("<17 chars>"));
     }
 

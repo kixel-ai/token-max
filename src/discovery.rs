@@ -183,6 +183,22 @@ impl DiscoveryOptions {
         self.pretend_switches_on(harness, on, file, found)
     }
 
+    /// [`Self::pretend_on`] for a project-level `file`, where one that can't be read turns
+    /// nothing on and is recorded in `left_out`.
+    fn pretend_project_on(
+        &self,
+        harness: Harness,
+        on: &mut Vec<(String, Control)>,
+        file: &str,
+        left_out: &mut Vec<String>,
+    ) -> Result<(), ScanError> {
+        if self.defaults && settings(file, harness).is_err() {
+            leave_out(left_out, file);
+            return Ok(());
+        }
+        self.pretend_on(harness, on, file)
+    }
+
     /// Under `--defaults`, add to `on` each server the state file `file` turns off with
     /// `/mcp` in the project at `cwd`, which Claude Code keys by the directory or its
     /// repository's root.
@@ -253,6 +269,23 @@ impl DiscoveryOptions {
             || !self.opencode_dirs.is_empty()
             || !self.antigravity_dirs.is_empty()
             || !self.t3_dirs.is_empty()
+    }
+
+    /// Read a project-level settings file as [`Self::settings`] does, or None when it can't
+    /// be read or parsed, which `left_out` records. A checkout's file, such as one left
+    /// mid-merge, is no reason to fail the scan, so the caller leaves what that project's
+    /// settings decide unresolved instead.
+    pub(crate) fn project_settings(
+        &self,
+        file: &str,
+        harness: Harness,
+        left_out: &mut Vec<String>,
+    ) -> Option<Map<String, Value>> {
+        let config = self.settings(file, harness).ok();
+        if config.is_none() {
+            leave_out(left_out, file);
+        }
+        config
     }
 
     /// Read a settings file as this run sees it. Under `--defaults` a user, project or
@@ -813,10 +846,11 @@ fn unanswer_mixed_defaults(profile: &mut Profile) {
 /// Each existing recorded directory's cache TTLs for a Claude profile under `env`: the user,
 /// project, local and managed settings Claude Code reads there. Subagents count, since they
 /// read the same files. A missing directory runs nothing more, so it decides no current value.
-/// `known` holds directories already read, which keep that one observation.
+/// `known` holds directories already read, which keep that one observation. A directory whose
+/// project settings can't be read decides none either, and is recorded on the profile.
 fn directory_ttls(
     options: &DiscoveryOptions,
-    profile: &Profile,
+    profile: &mut Profile,
     env: &Env,
     requests: &[Request],
     known: IndexMap<String, PerBucket<TtlControl>>,
@@ -837,10 +871,16 @@ fn directory_ttls(
         if !existing_directory(cwd)? {
             continue;
         }
-        let [project_file, legacy_file, local_file] = claude_project_files(cwd, options)?;
-        let project = options.settings(&project_file, Harness::Claude)?;
-        let legacy = options.settings(&legacy_file, Harness::Claude)?;
-        let local = options.settings(&local_file, Harness::Claude)?;
+        let Ok(
+            [
+                (project_file, project),
+                (legacy_file, legacy),
+                (local_file, local),
+            ],
+        ) = claude_project_settings(cwd, options, &mut profile.unreadable_project_files)?
+        else {
+            continue;
+        };
         let scopes = [
             SettingsScope {
                 config: &user,
@@ -1172,6 +1212,44 @@ pub(crate) fn existing_directory(cwd: &str) -> Result<bool, ScanError> {
     }
 }
 
+/// Record a project-level settings file that can't be read, once.
+fn leave_out(left_out: &mut Vec<String>, file: &str) {
+    if !left_out.iter().any(|f| f == file) {
+        left_out.push(file.into());
+    }
+}
+
+/// Why a project's settings-derived values are unresolved when `files` can't be read.
+pub(crate) fn unreadable_project(files: &[String]) -> String {
+    format!(
+        "project settings {} can't be read or parsed, so what they set there is unknown",
+        files.join(", ")
+    )
+}
+
+/// The project, legacy local and local settings Claude reads at an existing `cwd`, each with
+/// its file; or, when one can't be read, why that project's values are unresolved, with each
+/// such file recorded in `left_out`.
+pub(crate) fn claude_project_settings(
+    cwd: &str,
+    options: &DiscoveryOptions,
+    left_out: &mut Vec<String>,
+) -> Result<Result<[SettingsFile; 3], String>, ScanError> {
+    let files = claude_project_files(cwd, options)?;
+    let mut broken = vec![];
+    let read = files.map(|file| {
+        let config = options.project_settings(&file, Harness::Claude, left_out);
+        if config.is_none() {
+            broken.push(file.clone());
+        }
+        (file, config.unwrap_or_default())
+    });
+    Ok(match broken.is_empty() {
+        true => Ok(read),
+        false => Err(unreadable_project(&broken)),
+    })
+}
+
 /// The project, legacy local and local settings files Claude reads at an existing `cwd`.
 pub(crate) fn claude_project_files(
     cwd: &str,
@@ -1210,15 +1288,18 @@ pub fn discover_inbound(
     for profile in profiles.iter_mut().filter(|p| p.harness == Harness::Claude) {
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
         let directory = latest_settled(requests, profile, &t3)?.directory;
-        let repository = match directory {
-            Some(cwd) => claude_project_configs(options, profile, cwd)?,
-            None => vec![],
+        let (repository, unresolved) = match directory {
+            Some(cwd) => match claude_project_configs(options, profile, cwd)? {
+                Ok(configs) => (configs, None),
+                Err(why) => (vec![], Some(why)),
+            },
+            None => (vec![], None),
         };
         let scopes: Vec<SettingsScope> = repository
             .iter()
             .map(|(file, config)| SettingsScope { config, file })
             .collect();
-        profile.inbound = Some(InboundControl {
+        let mut inbound = InboundControl {
             directory: directory.map(String::from),
             ..claude_inbound(
                 SettingsScope {
@@ -1231,7 +1312,11 @@ pub fn discover_inbound(
                 },
                 &scopes,
             )?
-        });
+        };
+        if unresolved.is_some() {
+            inbound.unresolved = unresolved;
+        }
+        profile.inbound = Some(inbound);
     }
     Ok(())
 }
@@ -1311,23 +1396,34 @@ fn note_unsettled_model(
 }
 
 /// A settings file and what it holds.
-type SettingsFile = (String, Map<String, Value>);
+pub(crate) type SettingsFile = (String, Map<String, Value>);
 
 /// The Claude settings files `profile` reads at an existing `cwd`, besides its own: a session
-/// in the home directory reads the user's own file as its project's.
+/// in the home directory reads the user's own file as its project's. When one can't be read,
+/// why what they set is unknown instead, with the profile recording the file.
 fn claude_project_configs(
     options: &DiscoveryOptions,
-    profile: &Profile,
+    profile: &mut Profile,
     cwd: &str,
-) -> Result<Vec<SettingsFile>, ScanError> {
+) -> Result<Result<Vec<SettingsFile>, String>, ScanError> {
     let mut configs = vec![];
+    let mut broken = vec![];
     for file in claude_project_files(cwd, options)? {
         if !same_file(&file, &profile.settings_file) {
-            let config = options.settings(&file, Harness::Claude)?;
-            configs.push((file, config));
+            match options.project_settings(
+                &file,
+                Harness::Claude,
+                &mut profile.unreadable_project_files,
+            ) {
+                Some(config) => configs.push((file, config)),
+                None => broken.push(file),
+            }
         }
     }
-    Ok(configs)
+    Ok(match broken.is_empty() {
+        true => Ok(configs),
+        false => Err(unreadable_project(&broken)),
+    })
 }
 
 /// Resolve each native Claude profile's auto memory, main-session effort, advisor and model
@@ -1361,9 +1457,12 @@ pub fn discover_latest_claude_controls(
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
         let local_env = if active == profile.root { env } else { &empty };
         let Latest { directory, model } = latest_settled(requests, profile, &t3)?;
-        let project = match directory {
-            Some(cwd) => claude_project_configs(options, profile, cwd)?,
-            None => vec![],
+        let (project, unresolved) = match directory {
+            Some(cwd) => match claude_project_configs(options, profile, cwd)? {
+                Ok(configs) => (configs, None),
+                Err(why) => (vec![], Some(why)),
+            },
+            None => (vec![], None),
         };
         let scopes: Vec<SettingsScope> = std::iter::once(SettingsScope {
             config: &user,
@@ -1379,12 +1478,17 @@ pub fn discover_latest_claude_controls(
             file: managed_file,
         }))
         .collect();
-        profile.memory = Some(MemoryControl {
+        let mut memory = MemoryControl {
             directory: directory.map(Into::into),
             ..claude_memory(&scopes, local_env)?
-        });
+        };
         let mut effort = claude_effort(&scopes, &profile.settings_file, local_env, model)?;
         note_unsettled_model(&mut effort, profile, requests);
+        if let Some(why) = &unresolved {
+            memory.unresolved = Some(why.clone());
+            effort.unresolved = Some(why.clone());
+        }
+        profile.memory = Some(memory);
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
@@ -1403,6 +1507,10 @@ pub fn discover_latest_claude_controls(
                 "the admin console's settings, cached in {remote_file}, can't be read"
             ))),
         };
+        // A project file that can't be read may set its own allowlist.
+        if let Some(why) = unresolved {
+            profile.allowlist = Some(Allowlist::Unknown(why));
+        }
         // Claude Code disables an advisor the allowlist blocks for the whole session.
         if advisor.blocked.is_none()
             && let (Some(model), Some(list)) = (&advisor.model, &profile.allowlist)
@@ -1526,35 +1634,53 @@ pub fn discover_claude_controls(
             .background_directories
             .insert(String::new(), unknown);
         for cwd in directories(relevant.into_iter()) {
-            if !existing_directory(cwd)? {
+            let mut unresolved = |profile: &mut Profile, label: &str, reasons: [&str; 3]| {
                 let mut controls = profile.background.clone();
-                unresolved_background(
-                    &mut controls,
-                    "working directory missing",
-                    "recorded working directory is missing or not absolute; current project/local ownership and launch selection are unresolved",
-                );
+                unresolved_background(&mut controls, label, reasons[0]);
                 profile.background_directories.insert(cwd.into(), controls);
                 if let Some(mut speed) = profile.speed.clone() {
                     speed.resolved = false;
                     speed.value = None;
-                    speed.reason =
-                        "recorded working directory no longer exists; current ownership unresolved"
-                            .into();
+                    speed.reason = reasons[1].into();
                     speed_directories.insert(cwd.into(), speed);
                 }
                 if let Some(mut idle) = profile.idle.clone() {
                     idle.resolved = false;
-                    idle.reason = "recorded working directory no longer exists; current project/local ownership is unresolved".into();
+                    idle.reason = reasons[2].into();
                     idle_directories.insert(cwd.into(), idle);
                 }
+            };
+            if !existing_directory(cwd)? {
+                unresolved(
+                    profile,
+                    "working directory missing",
+                    [
+                        "recorded working directory is missing or not absolute; current project/local ownership and launch selection are unresolved",
+                        "recorded working directory no longer exists; current ownership unresolved",
+                        "recorded working directory no longer exists; current project/local ownership is unresolved",
+                    ],
+                );
                 continue;
             }
-            let [project_file, legacy_file, local_file] = claude_project_files(cwd, options)?;
-            let project = options.settings(&project_file, Harness::Claude)?;
-            let legacy = options.settings(&legacy_file, Harness::Claude)?;
-            let local = options.settings(&local_file, Harness::Claude)?;
+            let [
+                (project_file, project),
+                (legacy_file, legacy),
+                (local_file, local),
+            ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)?
+            {
+                Ok(read) => read,
+                Err(why) => {
+                    unresolved(profile, "project settings unreadable", [&why; 3]);
+                    continue;
+                }
+            };
             for file in [&project_file, &legacy_file, &local_file] {
-                options.pretend_on(Harness::Claude, &mut profile.pretended_on, file)?;
+                options.pretend_project_on(
+                    Harness::Claude,
+                    &mut profile.pretended_on,
+                    file,
+                    &mut profile.unreadable_project_files,
+                )?;
             }
             if let Some(state) = &profile.claude_config {
                 options.pretend_mcp_on(&mut profile.pretended_on, state, cwd)?;
@@ -1746,10 +1872,26 @@ pub fn discover_claude_controls(
             if !existing_directory(cwd)? {
                 continue;
             }
-            let [project_file, legacy_file, local_file] = claude_project_files(cwd, options)?;
-            let project = options.settings(&project_file, Harness::Claude)?;
-            let legacy = options.settings(&legacy_file, Harness::Claude)?;
-            let local = options.settings(&local_file, Harness::Claude)?;
+            let [
+                (project_file, project),
+                (legacy_file, legacy),
+                (local_file, local),
+            ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)?
+            {
+                Ok(read) => read,
+                Err(why) => {
+                    directories_controls.insert(
+                        cwd.to_string(),
+                        IdleControl {
+                            resolved: false,
+                            reason: why,
+                            ttl: ttls.get(cwd).cloned().or_else(|| base.ttl.clone()),
+                            ..base.clone()
+                        },
+                    );
+                    continue;
+                }
+            };
             let scopes = [
                 user_scope,
                 SettingsScope {
@@ -1948,13 +2090,32 @@ pub fn discover_codex_controls(
             let root = paths.last().expect("cwd is included");
             let trust = codex_trust(&base_scopes, cwd, root);
             let mut layers = Vec::new();
+            let mut broken = vec![];
             for path in &paths {
                 if trust == Some("untrusted") {
                     continue;
                 }
                 let file = join(&[path, ".codex", "config.toml"]);
-                let config = options.settings(&file, Harness::Codex)?;
-                options.pretend_on(Harness::Codex, &mut profile.pretended_on, &file)?;
+                let Some(config) = options.project_settings(
+                    &file,
+                    Harness::Codex,
+                    &mut profile.unreadable_project_files,
+                ) else {
+                    // It may set anything a layer can, which no run records.
+                    for files in [&mut budget_overrides, &mut turn_end_files] {
+                        if !files.contains(&file) {
+                            files.push(file.clone());
+                        }
+                    }
+                    broken.push(file);
+                    continue;
+                };
+                options.pretend_project_on(
+                    Harness::Codex,
+                    &mut profile.pretended_on,
+                    &file,
+                    &mut profile.unreadable_project_files,
+                )?;
                 let overrides = CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k));
                 let known = profile
                     .speed_directories
@@ -2004,18 +2165,25 @@ pub fn discover_codex_controls(
                     &profile.settings_file,
                     &options.home,
                     keep,
+                    &mut profile.unreadable_project_files,
                 )? {
                     if same_file(&file, &profile.settings_file) {
                         continue;
                     }
-                    if options
-                        .settings(&file, Harness::Codex)?
-                        .contains_key(TURN_END_KEY)
+                    let config = options.project_settings(
+                        &file,
+                        Harness::Codex,
+                        &mut profile.unreadable_project_files,
+                    );
+                    if config
+                        .as_ref()
+                        .is_none_or(|config| config.contains_key(TURN_END_KEY))
                         && !turn_end_files.contains(&file)
                     {
                         turn_end_files.push(file.clone());
                     }
-                    if !outranking.contains(&file) {
+                    // One that can't be read would hold back every switch in the profile.
+                    if config.is_some() && !outranking.contains(&file) {
                         outranking.push(file);
                     }
                 }
@@ -2065,6 +2233,24 @@ pub fn discover_codex_controls(
                     c.reason +=
                         "; current project is untrusted, so project config layers are ignored";
                 }
+            }
+            if !broken.is_empty() {
+                let why = unreadable_project(&broken);
+                unresolved_background(&mut controls, "project settings unreadable", &why);
+                let speed = profile
+                    .speed
+                    .clone()
+                    .expect("every discovered profile has a speed control");
+                profile.speed_directories.get_or_insert_default().insert(
+                    cwd.into(),
+                    SpeedControl {
+                        value: None,
+                        resolved: false,
+                        owner: broken.join(", "),
+                        reason: why,
+                        ..speed
+                    },
+                );
             }
             profile.background_directories.insert(cwd.into(), controls);
         }
@@ -2184,13 +2370,20 @@ pub fn discover_latest_codex_controls(
             let root = paths.last().expect("cwd is included");
             let trust = codex_trust(&base_scopes, cwd, root);
             let mut layers = Vec::new();
+            let mut broken = vec![];
             for path in &paths {
                 if trust == Some("untrusted") {
                     continue;
                 }
                 let file = join(&[path, ".codex", "config.toml"]);
-                let config = options.settings(&file, Harness::Codex)?;
-                layers.push((file, config));
+                match options.project_settings(
+                    &file,
+                    Harness::Codex,
+                    &mut profile.unreadable_project_files,
+                ) {
+                    Some(config) => layers.push((file, config)),
+                    None => broken.push(file),
+                }
             }
             let mut scopes = base_scopes.to_vec();
             if trust != Some("untrusted") {
@@ -2213,6 +2406,10 @@ pub fn discover_latest_codex_controls(
                 .map(|(file, _)| file.clone())
                 .collect();
             effort = codex_effort(trusted, &profile.settings_file, catalog.as_ref(), model)?;
+            let broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
+            if let Some(why) = &broken_why {
+                effort.unresolved = Some(why.clone());
+            }
             effort_files.extend(
                 layers
                     .iter()
@@ -2228,6 +2425,7 @@ pub fn discover_latest_codex_controls(
                     &profile.settings_file,
                     &options.home,
                     sets_codex_effort,
+                    &mut profile.unreadable_project_files,
                 )? {
                     if !effort_files.iter().any(|f| same_file(f, &file)) {
                         effort_files.push(file);
@@ -2238,7 +2436,13 @@ pub fn discover_latest_codex_controls(
             // A named profile's project_root_markers or projects can change which
             // project layers apply, which matters only where one sets memories.
             let moved = if marker_selection {
-                ancestors_setting_codex_memory(options, cwd, &profile.settings_file, &options.home)?
+                ancestors_setting_codex_memory(
+                    options,
+                    cwd,
+                    &profile.settings_file,
+                    &options.home,
+                    &mut profile.unreadable_project_files,
+                )?
             } else {
                 vec![]
             };
@@ -2249,7 +2453,7 @@ pub fn discover_latest_codex_controls(
             let same = |a: &str, b: &str| {
                 a == b || realpath(a).is_ok_and(|a| realpath(b).is_ok_and(|b| a == b))
             };
-            for file in untrusted.into_iter().chain(moved) {
+            for file in untrusted.into_iter().chain(moved).chain(broken) {
                 if !overrides.iter().any(|o| same(o, &file)) {
                     overrides.push(file);
                 }
@@ -2262,6 +2466,7 @@ pub fn discover_latest_codex_controls(
                     "a .codex/config.toml above the latest session's directory sets memories, and a named config profile that can change which project config applies may have been selected",
                 ),
                 selected.memory_reason,
+                broken_why.as_deref(),
             ]
             .into_iter()
             .flatten()
@@ -2338,15 +2543,21 @@ fn pretend_t3_projects_on(
                     .iter()
                     .map(|path| join(&[path, ".codex", "config.toml"]))
                     .collect(),
-                Harness::OpenCode => crate::opencode::project_layers(options, &cwd)?
-                    .into_iter()
-                    .map(|layer| layer.file)
-                    .collect(),
+                // The OpenCode reader already left a project it can't read unresolved.
+                Harness::OpenCode => match crate::opencode::project_layers(options, &cwd) {
+                    Ok(layers) => layers.into_iter().map(|layer| layer.file).collect(),
+                    Err(_) => continue,
+                },
                 // Antigravity has no switch token-max offers.
                 Harness::Antigravity => vec![],
             };
             for file in &files {
-                options.pretend_on(harness, &mut profile.pretended_on, file)?;
+                options.pretend_project_on(
+                    harness,
+                    &mut profile.pretended_on,
+                    file,
+                    &mut profile.unreadable_project_files,
+                )?;
             }
             if let Some(state) = &profile.claude_config {
                 options.pretend_mcp_on(&mut profile.pretended_on, state, &cwd)?;
@@ -2386,8 +2597,9 @@ fn ancestors_setting_codex_memory(
     cwd: &str,
     user: &str,
     home: &str,
+    left_out: &mut Vec<String>,
 ) -> Result<Vec<String>, ScanError> {
-    ancestor_codex_configs(options, cwd, user, home, sets_codex_memory)
+    ancestor_codex_configs(options, cwd, user, home, sets_codex_memory, left_out)
 }
 
 /// Whether two paths name one file, as recorded or once resolved; a file that does not
@@ -2405,13 +2617,15 @@ pub(crate) fn same_file(a: &str, b: &str) -> bool {
 }
 
 /// Every `.codex/config.toml` from `cwd` up to the user's home, or the filesystem root
-/// outside it, other than the user's own, whose settings `keep` accepts.
+/// outside it, other than the user's own, whose settings `keep` accepts, or that can't be
+/// read, so may set anything; `left_out` records each of those.
 fn ancestor_codex_configs(
     options: &DiscoveryOptions,
     cwd: &str,
     user: &str,
     home: &str,
     keep: impl Fn(&Map<String, Value>) -> bool,
+    left_out: &mut Vec<String>,
 ) -> Result<Vec<String>, ScanError> {
     // Walk and stop on normalized forms, such as resolved symlinks and Windows' `\\?\`
     // prefix: a symlinked cwd's physical parents are its ancestors, not the link's. A path
@@ -2423,7 +2637,11 @@ fn ancestor_codex_configs(
     let mut path = cwd.as_str();
     loop {
         let file = join(&[path, ".codex", "config.toml"]);
-        if file != user && keep(&options.settings(&file, Harness::Codex)?) {
+        if file != user
+            && options
+                .project_settings(&file, Harness::Codex, left_out)
+                .is_none_or(|config| keep(&config))
+        {
             files.push(file);
         }
         if path == home || dirname(path) == path {
@@ -3038,6 +3256,7 @@ pub(crate) fn profile(
         instruction_budget_file,
         instruction_budget_unresolved: None,
         outranking_files: vec![],
+        unreadable_project_files: vec![],
         ttl_directories: IndexMap::default(),
         claude_config,
         updater,
@@ -3643,8 +3862,14 @@ mod tests {
         let file = |dir: &Path| native_path(dir.join(".codex/config.toml"));
         let o = options(&w);
         let found = |stop: &Path| {
-            ancestors_setting_codex_memory(&o, &native_path(&cwd), &file(&home), &native_path(stop))
-                .unwrap()
+            ancestors_setting_codex_memory(
+                &o,
+                &native_path(&cwd),
+                &file(&home),
+                &native_path(stop),
+                &mut vec![],
+            )
+            .unwrap()
         };
         // The home's own is the user layer, and above the home is no one's project.
         assert_eq!(found(&home), [file(&cwd), file(&home.join("repo"))]);
@@ -3668,6 +3893,7 @@ mod tests {
                 &native_path(&link),
                 &file(&home),
                 &native_path(&home),
+                &mut vec![],
             )
             .unwrap();
             assert_eq!(linked, [file(&cwd), file(&home.join("repo"))]);
@@ -4328,6 +4554,61 @@ mod tests {
         write(&config, &format!("{key} = 101\n"));
         let error = discover(&options(&w)).unwrap_err();
         assert_eq!(error.message, "invalid turn-end compaction threshold");
+    }
+
+    #[test]
+    fn a_codex_project_config_that_cannot_be_parsed_leaves_its_project_unresolved() {
+        let w = Workspace::new();
+        let repo = w.home.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let project = repo.join(".codex/config.toml");
+        write(
+            &project,
+            "<<<<<<< HEAD\nmodel = \"a\"\n=======\n>>>>>>> branch\n",
+        );
+        let file = native_path(&project);
+        for defaults in [false, true] {
+            let mut o = options(&w);
+            o.defaults = defaults;
+            let mut d = discover(&o).unwrap();
+            let codex = |d: &Discovery| {
+                d.profiles
+                    .iter()
+                    .find(|p| p.harness == Harness::Codex)
+                    .unwrap()
+                    .clone()
+            };
+            let mut main = request(&codex(&d), Some(&repo));
+            main.harness = Harness::Codex;
+            let mut subagent = main.clone();
+            subagent.agent = Agent::Subagent;
+            let requests = [main, subagent];
+            codex_controls(&o, &mut d.profiles, &requests).unwrap();
+            crate::subagents::discover(&o, &mut d.profiles, &requests, &[]).unwrap();
+            let p = codex(&d);
+            assert_eq!(p.unreadable_project_files, vec![file.clone()]);
+            assert!(p.outranking_files.is_empty());
+            let cwd = native_path(&repo);
+            let speed = &p.speed_directories.as_ref().unwrap()[&cwd];
+            assert!(!speed.resolved && speed.reason.contains(&file));
+            assert!(
+                p.background_directories[&cwd]
+                    .iter()
+                    .all(|c| c.value.is_none())
+            );
+            assert!(
+                p.agents.directories[&cwd]
+                    .unresolved
+                    .as_ref()
+                    .unwrap()
+                    .contains(&file)
+            );
+            assert!(p.turn_end.unwrap().unresolved.unwrap().contains(&file));
+            assert!(p.effort.unwrap().unresolved.unwrap().contains(&file));
+        }
+        // The user's own file still fails.
+        write(w.codex.join("config.toml"), "<<<<<<< HEAD\n");
+        assert!(discover(&options(&w)).is_err());
     }
 
     // Active-profile environment, managed policy and current project ownership suppress stale preferences.

@@ -511,6 +511,7 @@ pub(crate) fn profile(
         instruction_budget_file: None,
         instruction_budget_unresolved: None,
         outranking_files: vec![],
+        unreadable_project_files: vec![],
         ttl_directories: IndexMap::default(),
         claude_config: None,
         updater: None,

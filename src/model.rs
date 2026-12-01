@@ -1223,6 +1223,9 @@ pub struct Profile {
     /// project's, a managed one or a named Codex profile, so a switch they set overrides
     /// the same switch in `settings_file`. Only files that hold settings are listed.
     pub outranking_files: Vec<String>,
+    /// Project-level settings files this profile's recorded directories read that can't be
+    /// read or parsed, each left out with its project's settings-derived values unresolved.
+    pub unreadable_project_files: Vec<String>,
     /// Each existing recorded directory's cache TTLs, from which the profile's are settled
     /// once T3 attributes its requests.
     pub ttl_directories: IndexMap<String, PerBucket<TtlControl>>,
@@ -3435,6 +3438,8 @@ pub struct ScanCoverage {
     pub t3_unattributed: u64,
     /// Selected requests whose every T3 owner was removed from its settings, each counted once.
     pub t3_removed: u64,
+    /// Distinct project-level settings files that couldn't be read or parsed, each left out.
+    pub unreadable_project_files: u64,
     pub issues: Vec<String>,
 }
 

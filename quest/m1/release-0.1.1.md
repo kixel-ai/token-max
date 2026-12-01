@@ -24,24 +24,22 @@ Decided 2026-11-30 (maintainer, /quest-run): ✅ 0.1.1 also waits for
 #339 beyond those already queued; also [#317](https://github.com/kixel-ai/token-max/pull/317),
 the repeat-run cache, which has open measurement work and ships in a later release).
 
+The preparation (version bump, price refresh with the four retired rates the
+maintainer kept in [#369](https://github.com/kixel-ai/token-max/pull/369#issuecomment-7320526515),
+and the re-recorded page) landed in
+[#369](https://github.com/kixel-ai/token-max/pull/369).
+
 Steps:
 
-1. Once the PRs above are on `main`, refresh the bundled `models.dev` price
-   snapshot and bump `Cargo.toml` and `Cargo.lock` to `0.1.1`, then run
-   `cargo build --release` and re-record the page's terminal with
-   `assets/demo/site.py` on `nixos` (`docs/releasing.md`'s max.kixel.me
-   section), since #338 and #332 change the report it shows and the demo must
-   show the 0.1.1 binary and prices. Read the result for private repository,
-   customer or project names, and land it all through one reviewed squash PR.
-2. Dispatch the **Release** workflow on `main` with `version=0.1.1` and
+1. Dispatch the **Release** workflow on `main` with `version=0.1.1` and
    `authentication=trusted` (`docs/releasing.md`), and verify all eight
    archives carry crabx attestations.
-3. Immediately after publication, verify pinned `crabx token-max@0.1.1 --version`
+2. Immediately after publication, verify pinned `crabx token-max@0.1.1 --version`
    and an interactive `npx @kixel/crabx token-max@0.1.1 doctor` run on the
    zero-network binary. Wait 24 hours after 0.1.1's crates.io `pubtime` for
    unpinned `crabx` to select 0.1.1 (record the exact `pubtime` + 24h
    timestamp under `## Waiting` and `## Scheduled` once published).
-4. Quest's `SETUP.md` no longer runs `run.sh`/`run.ps1` since
+3. Quest's `SETUP.md` no longer runs `run.sh`/`run.ps1` since
    [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) merged on 2026-12-01, so
    the deployed stubs can't break its command. Deploy `site/` from `main` with
    `nix shell nixpkgs#wrangler -c wrangler deploy`, verify `https://max.kixel.me`

@@ -80,8 +80,9 @@ zero-network:
     echo "zero-network: doctor, vibes, sessions and audit opened no IPv4 or IPv6 socket"
 
 # Refresh the bundled public prices from models.dev, keeping the fields pricing reads, one
-# model per line so a refresh diffs by model. The new catalog and its fetch time are staged
-# together and replace the old pair only once this build's own parser accepts the catalog.
+# model per line so a refresh diffs by model. Retired rates fill only missing IDs, marked
+# deprecated so no recommendation picks them. The new catalog and its fetch time replace the
+# old pair only once this build's parser accepts it.
 prices:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -90,9 +91,16 @@ prices:
     trap 'rm -rf "$stage"' EXIT
     curl --fail --silent --show-error --proto =https --max-redirs 0 -o "$stage/api.json" https://models.dev/api.json
     date -u +%Y-%m-%dT%H:%M:%S.000Z > "$stage/fetched"
-    jq -r '
+    jq -r --slurpfile retired src/prices/retired.json '
         def keep: {family, release_date, tool_call, status, modalities: (.modalities | if . == null then null else {output} end), limit: (.limit | if . == null then null else {context} end), cost}
             | with_entries(select(.value != null));
+        if any(.[]; .models | type == "object" and length > 0) then .
+        else error("models.dev catalog contains no models") end
+        |
+        reduce ($retired[0].models | to_entries[]) as $provider (.;
+            .[$provider.key].models = (($provider.value | map_values(.status = "deprecated"))
+                + (.[$provider.key].models // {})))
+        |
         to_entries | sort_by(.key)
         | map("\(.key | tojson): {\"models\": {\n"
             + ((.value.models // {}) | to_entries | sort_by(.key) | map("\(.key | tojson): \(.value | keep | tojson)") | join(",\n"))

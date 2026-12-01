@@ -2277,6 +2277,41 @@ mod tests {
     }
 
     #[test]
+    fn retired_models_still_price_recorded_requests() {
+        let catalog = load_prices(None).unwrap();
+        for (harness, provider, model, cost_per_million) in [
+            (Harness::Claude, "anthropic", "claude-sonnet-4-5", 18.30),
+            (
+                Harness::Claude,
+                "anthropic",
+                "claude-sonnet-4-5-20250929",
+                18.30,
+            ),
+            (Harness::OpenCode, "opencode", "kimi-k2.7-code", 5.14),
+            (Harness::OpenCode, "opencode-go", "kimi-k2.7-code", 5.14),
+        ] {
+            let mut request = make_request();
+            request.harness = harness;
+            request.provider = Some(provider.into());
+            request.model = Some(model.into());
+            request.parts[0].model = Some(model.into());
+            request.parts[0].usage = claude_usage(ClaudeUsage {
+                input: 1000,
+                read: 1000,
+                write: 0,
+                output: 1000,
+                ..ClaudeUsage::default()
+            });
+            let cost = price_request(&catalog, &request);
+            assert!(
+                close(cost.total_usd.map(Usd::to_f64), cost_per_million / 1000.0),
+                "{provider}/{model}: {cost:?}"
+            );
+            assert_eq!(catalog.cheapest(provider, Some(&[model])), None);
+        }
+    }
+
+    #[test]
     fn openai_cache_reads_and_writes_replace_ordinary_input_and_reasoning_stays_a_subset() {
         let catalog = prices();
         let r = codex_request();

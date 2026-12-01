@@ -320,10 +320,10 @@ fn path_key(path: &Path, root: Option<&str>) -> Option<PathBuf> {
     if let Some(Component::Prefix(prefix)) = path.components().next() {
         use std::path::Prefix;
         match prefix.kind() {
-            Prefix::VerbatimUNC(server, share) => {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
                 let mut ordinary = PathBuf::from(format!(
                     r"\\{}\{}",
-                    server.to_string_lossy(),
+                    server.to_string_lossy().to_ascii_lowercase(),
                     share.to_string_lossy(),
                 ));
                 ordinary.extend(path.components().skip(1));
@@ -741,9 +741,9 @@ mod tests {
     fn windows_share_keys_normalize_spelling_without_resolving_the_target() {
         let expected = PathBuf::from(r"\\localhost\share\mirror.git");
         for path in [
-            r"\\localhost\share\scratch\..\mirror.git",
+            r"\\LOCALHOST\share\scratch\..\mirror.git",
             "//localhost/share/mirror.git",
-            r"\\?\UNC\localhost\share\mirror.git",
+            r"\\?\UNC\LocalHost\share\mirror.git",
         ] {
             assert_eq!(path_key(Path::new(path), None), Some(expected.clone()));
         }

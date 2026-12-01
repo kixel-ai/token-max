@@ -7,7 +7,7 @@ throw @'
 token-max: run.ps1 is retired. Run token-max through crabx, which checks the release's attestation,
 from your home directory, since npx in a checkout can run that checkout's own packages:
 
-  cd ~; npx.cmd @kixel/crabx token-max doctor
+  npx.cmd @kixel/crabx token-max doctor
 
 Or install it:
 

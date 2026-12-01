@@ -205,8 +205,9 @@ allowed). It runs `check` on the branch's commit; the jobs that publish only
 run on `main` without `dry-run`.
 
 After publication, run both installers through max.kixel.me from a clean home
-without a Rust toolchain, `npx @kixel/crabx token-max@<version> --version`
-(pinned, since unpinned crabx waits a day for a new release), and `cargo
+without a Rust toolchain, with `CRABX_MINIMUM_RELEASE_AGE=0s` so the unpinned
+install takes the new release rather than waiting a day for it;
+`npx @kixel/crabx token-max@<version> --version`; and `cargo
 binstall token-max` and `cargo install --locked token-max` from a clean
 `CARGO_HOME`; verify help, version and a synthetic priced analysis for each.
 Check that `/run.sh` and `/run.ps1` still serve the retirement stubs. A failed publish is a release failure, never permission to

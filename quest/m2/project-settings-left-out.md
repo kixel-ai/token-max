@@ -39,13 +39,13 @@ Where the change goes:
   - `src/discovery.rs`, in the Claude Code project reads (`project`,
     `legacy` and `local` in the loop over unread checkouts) and the Codex
     project config read;
-  - `src/subagents.rs`, the project agent and role reads;
+  - `src/subagents.rs`, the project agent read that propagates with `?`;
   - `--defaults`' pretend path: `pretend_t3_projects_on`'s
     `project_layers(...)?` and `pretend_on`'s `settings(file, harness)?`.
     This path stops the scan even for OpenCode project files today.
 - **Leave alone:** a few callers already continue past a bad file:
   `doctor::outranked` and its `outranking` callers, the Claude `.mcp.json`
-  read, Codex role files, and the Antigravity effort read. Antigravity reads
+  read, the Codex role file read in `src/subagents.rs`, and the Antigravity effort read. Antigravity reads
   no project settings file, so it is out of scope.
 - **Report:** add a "Left out or assumed" count with the noun "unreadable
   project settings files", and push each file and its host into

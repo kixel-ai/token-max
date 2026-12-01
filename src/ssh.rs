@@ -499,13 +499,18 @@ impl Session {
         ScanError::new(format!("{}: {}", self.destination, message(status)))
     }
 
-    /// Attribute a failed command locally and render only its known category.
-    fn remote_error(&mut self, scope: Scope, kind: FailureKind) -> ScanError {
+    /// Attribute a failed command locally and render only its known category, followed by
+    /// what `doing` it cut short when that names the step.
+    fn remote_error(&mut self, scope: Scope, kind: FailureKind, doing: Option<&str>) -> ScanError {
         self.fail(true, |_| {
             let mut message = format!("token-max {} failed there", scope.command());
             if let Some(detail) = kind.description() {
                 message.push_str(": ");
                 message.push_str(detail);
+            }
+            if let Some(doing) = doing {
+                message.push(' ');
+                message.push_str(doing);
             }
             message
         })
@@ -994,7 +999,9 @@ pub fn connect(
     let profiles = match scope {
         Scope::Report { .. } => match stream.value::<Outcome>(Limit::PROFILES) {
             Ok(Outcome::Profiles { home, roots }) => Some(Profiles { home, roots }),
-            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, failed.kind)),
+            Ok(Outcome::Error(failed)) => {
+                return Err(session.remote_error(scope, failed.kind, None));
+            }
             Ok(_) => return Err(session.wrong_result(None)),
             Err(error) => {
                 return Err(session.fail(true, |status| match status {
@@ -1126,7 +1133,9 @@ impl Connected {
             ) => {
                 return Err(session.wrong_result(None));
             }
-            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, failed.kind)),
+            Ok(Outcome::Error(failed)) => {
+                return Err(session.remote_error(scope, failed.kind, None));
+            }
             Err(error) => return Err(invalid(&mut session, error)),
         };
         if scanned != since {
@@ -1242,9 +1251,16 @@ pub fn slice(
         Ok(Outcome::Slice { lines }) => lines,
         Ok(Outcome::Error(failed)) => {
             const MAX_PATH_BYTES: usize = 1024;
-            let mut error = session.remote_error(Scope::Slice, failed.kind);
+            let mut error = session.remote_error(Scope::Slice, failed.kind, None);
+            let names_file = matches!(
+                failed.kind,
+                FailureKind::NotTranscript
+                    | FailureKind::UnreadableTranscript
+                    | FailureKind::ChangedTranscript
+                    | FailureKind::PastEnd
+            );
             // The request names the file, but the failure establishes no line within it.
-            if request.file.len() <= MAX_PATH_BYTES {
+            if names_file && request.file.len() <= MAX_PATH_BYTES {
                 error.location = Some(Location {
                     file: request.file.as_str().into(),
                     line: 0,
@@ -1339,7 +1355,11 @@ impl Remote {
         doing: &str,
     ) -> Result<Outcome, ScanError> {
         match self.reply(answer, limit, doing)? {
-            Outcome::Error(failed) => Err(self.session.remote_error(self.scope, failed.kind)),
+            Outcome::Error(failed) => {
+                Err(self
+                    .session
+                    .remote_error(self.scope, failed.kind, Some(doing)))
+            }
             outcome => Ok(outcome),
         }
     }
@@ -1410,7 +1430,7 @@ impl Remote {
         match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
             Ok(Outcome::Wrote { written }) => Ok(written),
             Ok(Outcome::Error(failed)) => Err(Failed {
-                error: self.session.remote_error(self.scope, failed.kind),
+                error: self.session.remote_error(self.scope, failed.kind, None),
                 written: failed.written,
                 targets: failed.targets,
             }),

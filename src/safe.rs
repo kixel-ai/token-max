@@ -178,7 +178,7 @@ impl FailureKind {
             Self::ChangedTranscript => "the requested transcript changed while it was read",
             Self::PastEnd => "a requested line is past the end of the transcript",
             Self::Review => "could not review the proposed changes",
-            Self::Write => "could not write all confirmed changes",
+            Self::Write => "could not write the confirmed changes",
             Self::SettingsChanged => {
                 "settings changed while token-max was running; nothing was written on the destination, so run it again"
             }

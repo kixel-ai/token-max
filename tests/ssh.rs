@@ -1754,30 +1754,38 @@ fn remote_errors_print_only_local_messages_and_paths() {
         file.push('a');
     }
     let overlong = format!("{file}a");
-    for (command, mut run_command, show_path) in [
-        ("doctor", hosts.invoke("doctor", &[]), false),
-        ("vibes", hosts.invoke("vibes", &[]), false),
-        ("sessions", hosts.invoke("sessions", &[]), false),
-        ("audit", hosts.invoke("audit", &["--all"]), false),
+    let scan = ("scan", ": could not scan the profiles");
+    let unknown = ("unrecognized category with remote prose", "");
+    let unreadable = (
+        "unreadableTranscript",
+        ": could not read the requested transcript",
+    );
+    let discovery = ("discovery", ": could not discover profiles");
+    for (command, mut run_command, show_path, (kind, detail)) in [
+        ("doctor", hosts.invoke("doctor", &[]), false, scan),
+        ("vibes", hosts.invoke("vibes", &[]), false, unknown),
+        ("sessions", hosts.invoke("sessions", &[]), false, unknown),
+        ("audit", hosts.invoke("audit", &["--all"]), false, scan),
         (
             "audit slice",
             hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
             true,
+            unreadable,
         ),
         (
             "audit slice",
             hosts.bare(&["audit", "slice", &overlong, "--lines", "1"]),
             false,
+            unreadable,
+        ),
+        // A failure that isn't about the requested file doesn't name it.
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
+            false,
+            discovery,
         ),
     ] {
-        let (kind, detail) = match command {
-            "doctor" | "audit" => ("scan", ": could not scan the profiles"),
-            "audit slice" => (
-                "unreadableTranscript",
-                ": could not read the requested transcript",
-            ),
-            _ => ("unrecognized category with remote prose", ""),
-        };
         let mut outcome = json!({
             "error": {
                 "message": "untrusted message from destination\n\u{1b}[31m",

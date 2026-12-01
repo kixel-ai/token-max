@@ -1543,24 +1543,27 @@ argument, read or write failure.
 Kixel's pick, since what the audit saves is not measured. It looks for
 `skills/token-audit/SKILL.md`, through any link, in each Claude Code
 home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
-`~/.claude`, and for Antigravity in `~/.agents`, its root or
-`$GEMINI_HOME/config`. An earlier release's copy,
+`~/.claude`, and for Antigravity in the `config` of each `GEMINI_HOME` that
+selected it and its root, else `~/.agents`, since Antigravity loads its own copy
+first. An earlier release's copy,
 which pre-approves the `npx` fallback a checkout can redirect, counts as
 missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
 profiles missing it and, as a step by hand, `token-max skill install` with
-`--claude-dir` for each Claude Code home missing it, quoted when its path needs
+`--claude-dir` for each Claude Code home missing it, and for each directory
+whose earlier release's copy Antigravity loads first, quoted when its path needs
 it. A bare `token-max skill install` joins it only when Codex, OpenCode or
 Antigravity is missing the skill, since a bare install also writes `~/.agents` and refuses the whole run
 when the copy there differs; the shell's own Claude Code home then rides along
 with it rather than being named, but a T3 instance's never does. When no home
 needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's or
-one a directory flag selected, the step first creates `~/.agents`, which a
-bare install then writes. A host with no Claude Code or Codex profile gets no
-card, since the audit reads only their transcripts.
+Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's, a
+T3 instance's, or one a directory flag selected, the step first creates
+`~/.agents`, which a bare install then writes. A host with only OpenCode or
+Antigravity gets the card too: the audit reads only Claude Code's and Codex's
+transcripts, but the skill there can audit them on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
 step also names `npx @kixel/crabx token-max` for a host where token-max isn't
 on the `PATH`, such as an `--ssh` destination holding only the cached copy

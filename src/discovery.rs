@@ -2988,6 +2988,7 @@ pub(crate) fn profile(
         let homes = crate::skill::Homes {
             user: &options.home,
             active: &installer,
+            gemini: &[],
         };
         crate::skill::found(harness, &canonical, &homes)
     });
@@ -3297,6 +3298,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let active_agy = realpath(&crate::antigravity::cli_root(home, env)).unwrap_or_default();
     roots.sort_by(|a, b| locale_compare(&a.path, &b.path));
     let mut profiles: IndexMap<String, Profile> = IndexMap::default();
+    // The profiles a root in its harness's default directory selected.
+    let mut defaulted: HashSet<String> = HashSet::default();
     for root in &mut roots {
         if root.status == RootState::Excluded {
             continue;
@@ -3331,12 +3334,15 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             }
         };
         let key = format!("{}{canonical}", root.harness.as_str());
+        if root.origin == RootOrigin::Default {
+            defaulted.insert(key.clone());
+        }
         if let Some(previous) = profiles.get_mut(&key) {
             previous.aliases.push(root.path.clone());
             continue;
         }
         let shell = if canonical == active_agy { env } else { &empty };
-        let mut profile = match root.harness {
+        let profile = match root.harness {
             Harness::Claude | Harness::Codex => {
                 profile(options, root.harness, canonical, root.path.clone(), &key)?
             }
@@ -3359,46 +3365,43 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 profile
             }
         };
-        // OpenCode and Antigravity read the token-audit skill from `~/.agents`, which a bare
-        // install writes when it, the shell's Codex home or either's default directory
-        // exists; `--defaults` looks for none.
-        if matches!(root.harness, Harness::OpenCode | Harness::Antigravity) && !options.defaults {
-            let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
-            let codex = resolve(
-                codex
-                    .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
-                    .as_str(),
-            );
-            let homes = crate::skill::Homes {
-                user: home,
-                active: &codex,
-            };
-            let mut found = crate::skill::found(root.harness, &profile.root, &homes);
-            // A bare install writes `~/.agents` for a profile in its default directory too.
-            found.default |= root.origin == RootOrigin::Default;
-            profile.skill = Some(found);
-        }
         profiles.insert(key, profile);
     }
     let mut profiles: Vec<Profile> = profiles.into_values().collect();
     let t3 = crate::t3::discover(options, &mut profiles)?;
-    // T3's OpenCode and Antigravity instances read the skill as the native ones do.
-    for profile in &mut profiles {
-        if matches!(profile.harness, Harness::OpenCode | Harness::Antigravity)
-            && profile.skill.is_none()
-            && !options.defaults
-        {
-            let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
-            let codex = resolve(
-                codex
-                    .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
-                    .as_str(),
-            );
+    // OpenCode and Antigravity, native or T3's, read the token-audit skill from `~/.agents`,
+    // which a bare install writes when it, the shell's Codex home or either's default
+    // directory exists; Antigravity reads its own copies first. `--defaults` looks for none.
+    if !options.defaults {
+        let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
+        let codex = resolve(
+            codex
+                .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
+                .as_str(),
+        );
+        for profile in &mut profiles {
+            if !matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
+                continue;
+            }
+            // Each path that names an Antigravity root sits in the GEMINI_HOME it selects.
+            let gemini: Vec<String> = match profile.harness {
+                Harness::Antigravity => profile
+                    .aliases
+                    .iter()
+                    .map(|alias| dirname(alias).to_string())
+                    .collect(),
+                _ => vec![],
+            };
             let homes = crate::skill::Homes {
                 user: home,
                 active: &codex,
+                gemini: &gemini,
             };
-            profile.skill = Some(crate::skill::found(profile.harness, &profile.root, &homes));
+            let mut found = crate::skill::found(profile.harness, &profile.root, &homes);
+            // A bare install writes `~/.agents` for a profile in its default directory too.
+            let key = format!("{}{}", profile.harness.as_str(), profile.root);
+            found.default |= profile.t3.is_none() && defaulted.contains(&key);
+            profile.skill = Some(found);
         }
     }
     let mut walk = Walk::default();
@@ -4388,7 +4391,7 @@ mod tests {
                 ..options(&w)
             })
             .unwrap();
-            data.profiles[0].skill.unwrap().default
+            data.profiles[0].skill.as_ref().unwrap().default
         };
         assert!(!bare(""));
         assert!(bare(&native_path(&custom)));

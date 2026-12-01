@@ -189,14 +189,14 @@ pub fn check(request: &Request, lines: &[Line]) -> Result<(), &'static str> {
 /// A destination's record redacted again, as hostile input: a record [`redact`] made comes
 /// back as it was, and anything else shows no more than a transcript line would.
 pub fn again(record: Value) -> Value {
-    safe(record, &[])
+    safe(record, &[], Source::Destination)
 }
 
 /// A transcript line's structure without its text. A line that is not JSON, such as one torn
 /// mid-write, becomes `{"unparsed": N}`, its length in characters.
 pub fn redact(text: &str) -> Value {
     match serde_json::from_str::<Value>(text) {
-        Ok(value) => safe(value, &[]),
+        Ok(value) => safe(value, &[], Source::Transcript),
         Err(_) => json!({"unparsed": text.chars().count()}),
     }
 }
@@ -345,11 +345,19 @@ fn kept(at: &[&str]) -> Option<&'static [&'static str]> {
     }
 }
 
+/// What [`safe`] reads: a transcript's line, or a destination's record [`redact`] made there,
+/// whose command shapes are shaped again rather than read as a command's arguments.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Transcript,
+    Destination,
+}
+
 /// `value` at `at` with its text replaced by lengths: a record's own fields and a tool call's
 /// paths and command shape stay; a key that could be data shows as its length and position;
 /// arrays keep their first 20 items. What it makes it leaves as it is, so it can run again on
 /// a destination's records.
-fn safe(value: Value, at: &[&str]) -> Value {
+fn safe(value: Value, at: &[&str], source: Source) -> Value {
     match value {
         Value::Object(map) => {
             let keep = kept(at);
@@ -371,16 +379,16 @@ fn safe(value: Value, at: &[&str]) -> Value {
                     Value::String(text) if hidden(&text) => Value::String(text),
                     Value::String(text) if key == "arguments" => {
                         match serde_json::from_str::<Value>(&text) {
-                            Ok(parsed) => safe(parsed, &[at, &["arguments"]].concat()),
+                            Ok(parsed) => safe(parsed, &[at, &["arguments"]].concat(), source),
                             Err(_) => length(&text),
                         }
                     }
                     Value::String(text) if keep.is_some() && command(&key) => script(&text),
-                    Value::Array(items) if keep.is_some() && command(&key) => argv(items),
+                    Value::Array(items) if keep.is_some() && command(&key) => argv(items, source),
                     Value::String(text) if keep.is_some_and(|k| k.contains(&key.as_str())) => {
                         Value::String(text.chars().take(200).collect())
                     }
-                    value => safe(value, &[at, &[key.as_str()]].concat()),
+                    value => safe(value, &[at, &[key.as_str()]].concat(), source),
                 };
                 out.insert(key, value);
             }
@@ -393,7 +401,11 @@ fn safe(value: Value, at: &[&str]) -> Value {
                 Some(Value::String(text)) if count == 21 && more(text) => items.pop(),
                 _ => (count > 20).then(|| Value::String(format!("+{} more", count - 20))),
             };
-            let mut out: Vec<Value> = items.into_iter().take(20).map(|v| safe(v, at)).collect();
+            let mut out: Vec<Value> = items
+                .into_iter()
+                .take(20)
+                .map(|v| safe(v, at, source))
+                .collect();
             out.extend(cut);
             Value::Array(out)
         }
@@ -441,16 +453,24 @@ fn command(key: &str) -> bool {
 }
 
 /// An argument list's shape: its program, a known tool's subcommand and flags without values,
-/// or for `sh -c` and its kin, its script's. A list of lists is a script's shape [`script`]
-/// made, each shaped again.
-fn argv(items: Vec<Value>) -> Value {
-    if !items.is_empty() && items.iter().all(Value::is_array) {
-        let shapes: Vec<Vec<String>> = items
-            .into_iter()
-            .take(4)
-            .map(|shape| simple(&words(shape)))
-            .collect();
-        return json!(shapes);
+/// or for `sh -c` and its kin, its script's. A transcript's list holding lists or objects is
+/// data, such as an MCP tool's rows, so it shows as its length. A destination's list is a
+/// shape [`redact`] made there, a script's list of commands or one command's, each shaped
+/// again but never read as a shell's arguments.
+fn argv(items: Vec<Value>, source: Source) -> Value {
+    if source == Source::Destination {
+        if !items.is_empty() && items.iter().all(Value::is_array) {
+            let shapes: Vec<Vec<String>> = items
+                .into_iter()
+                .take(4)
+                .map(|shape| simple(&words(shape)))
+                .collect();
+            return json!(shapes);
+        }
+        return json!(simple(&words(Value::Array(items))));
+    }
+    if items.iter().any(|v| v.is_array() || v.is_object()) {
+        return length(&Value::Array(items).to_string());
     }
     let words = words(Value::Array(items));
     if let [shell, flag, text] = words.as_slice()
@@ -697,6 +717,16 @@ mod tests {
         assert_eq!(again(json!([1, "+5 more"])), json!([1, "<7 chars>"]));
         let long: Vec<Value> = (0..22).map(Value::from).collect();
         assert_eq!(again(json!(long)).as_array().unwrap()[20], "+2 more");
+        // A transcript's list of lists is data, not a script's shapes; a destination's flat
+        // shape is never read as a shell's arguments again.
+        assert_eq!(
+            shown(json!({"command": [["synthetic-private-slug", 1]]}))["command"],
+            "<30 chars>"
+        );
+        assert_eq!(
+            shown(json!({"command": ["bash", "-c", "make", "$0", "-v"]}))["command"],
+            json!(["bash", "-c", "-v"])
+        );
     }
 
     fn commands(text: &str) -> Value {

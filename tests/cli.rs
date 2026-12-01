@@ -3229,6 +3229,25 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     assert_eq!(status, 2, "{stderr}");
     assert!(stderr.contains("is not a directory"), "{stderr}");
 
+    // OpenCode's or Antigravity's default directory has it write ~/.agents, which they read,
+    // even with no Codex home.
+    let bare = Workspace::new();
+    std::fs::remove_dir_all(&bare.codex).unwrap();
+    std::fs::remove_dir_all(&bare.claude).unwrap();
+    let (status, _, stderr) = run(&mut command(&bare, &["skill", "install"]));
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("found no Claude Code, Codex, OpenCode"),
+        "{stderr}"
+    );
+    std::fs::create_dir_all(bare.home.join(".gemini/antigravity-cli")).unwrap();
+    let (status, stdout, stderr) = run(&mut command(&bare, &["skill", "install"]));
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(
+        stdout,
+        format!("installed: {}\n", shown(&bare.home.join(".agents")))
+    );
+
     // CLAUDE_CONFIG_DIR moves Claude Code's home.
     let moved = w.home.join("moved");
     std::fs::create_dir_all(&moved).unwrap();

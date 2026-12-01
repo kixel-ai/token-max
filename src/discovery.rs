@@ -3360,7 +3360,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             }
         };
         // OpenCode and Antigravity read the token-audit skill from `~/.agents`, which a bare
-        // install writes when it or the shell's Codex home exists; `--defaults` looks for none.
+        // install writes when it, the shell's Codex home or either's default directory
+        // exists; `--defaults` looks for none.
         if matches!(root.harness, Harness::OpenCode | Harness::Antigravity) && !options.defaults {
             let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
             let codex = resolve(
@@ -3372,7 +3373,10 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 user: home,
                 active: &codex,
             };
-            profile.skill = Some(crate::skill::found(root.harness, &profile.root, &homes));
+            let mut found = crate::skill::found(root.harness, &profile.root, &homes);
+            // A bare install writes `~/.agents` for a profile in its default directory too.
+            found.default |= root.origin == RootOrigin::Default;
+            profile.skill = Some(found);
         }
         profiles.insert(key, profile);
     }

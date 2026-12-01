@@ -492,9 +492,7 @@ const TOOLS: &[&str] = &[
 /// subcommand, and its flags without values.
 fn simple(words: &[String]) -> Vec<String> {
     let assignment = |word: &str| {
-        let Some((name, _)) = word.split_once('=') else {
-            return None;
-        };
+        let (name, _) = word.split_once('=')?;
         let mut chars = name.chars();
         (chars
             .next()

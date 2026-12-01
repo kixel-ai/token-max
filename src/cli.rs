@@ -303,8 +303,9 @@ installs it too.
 skill audit prints those instructions.
 
 skill install writes token-audit/SKILL.md into the skills directory of this host's Claude
-Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex
-and other harnesses look, when it or a Codex home (CODEX_HOME or ~/.codex) exists; a
+Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex,
+OpenCode, Antigravity and other harnesses look, when it, a Codex home (CODEX_HOME or
+~/.codex), or OpenCode's or Antigravity's default directory exists; a
 directory two of them share through a symlink is written once. --claude-dir installs into
 the named Claude Code homes only. A SKILL.md that already matches is left as it is, and an
 earlier release's is replaced; one that differs otherwise is replaced only with --force,
@@ -1919,6 +1920,8 @@ fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
                 home: std::env::home_dir(),
                 claude_env: env_nonempty("CLAUDE_CONFIG_DIR").map(PathBuf::from),
                 codex_env: env_nonempty("CODEX_HOME").map(PathBuf::from),
+                others: DiscoveryOptions::host()
+                    .is_ok_and(|host| !crate::discovery::unaudited(&host).is_empty()),
                 claude_dirs: values.claude_dirs.into_iter().map(PathBuf::from).collect(),
             };
             Ok((Output::Text(crate::skill::install(&options)?), 0))

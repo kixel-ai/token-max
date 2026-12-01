@@ -39,6 +39,9 @@ pub struct Install {
     pub claude_env: Option<PathBuf>,
     /// `CODEX_HOME`, which moves Codex's home.
     pub codex_env: Option<PathBuf>,
+    /// Whether OpenCode or Antigravity has a profile in its default directory, which reads
+    /// `~/.agents` as Codex does.
+    pub others: bool,
 }
 
 /// One skills directory to hold `token-audit/SKILL.md`.
@@ -169,11 +172,11 @@ fn roots(options: &Install) -> Result<Vec<PathBuf>, ScanError> {
     // is deprecated, and a copy in both would list the skill twice.
     let agents = home
         .map(|h| h.join(".agents"))
-        .filter(|dir| codex.is_some() || dir.is_dir());
+        .filter(|dir| codex.is_some() || options.others || dir.is_dir());
     let found: Vec<PathBuf> = [claude, agents].into_iter().flatten().collect();
     if found.is_empty() {
         return Err(ScanError::new(
-            "found no Claude Code, Codex or ~/.agents directory; use --claude-dir or --project",
+            "found no Claude Code, Codex, OpenCode, Antigravity or ~/.agents directory; use --claude-dir or --project",
         ));
     }
     Ok(found)
@@ -700,13 +703,8 @@ mod tests {
             false,
         );
         let card = item(&[claude, opencode, agy], home).unwrap();
-        assert!(
-            card.text.starts_with(
-                "Missing or out of date for Antigravity in ~/.gemini/antigravity-cli. "
-            ), // slash ok: roots pass through unchanged
-            "{}",
-            card.text
-        );
+        let missing = "Missing or out of date for Antigravity in ~/.gemini/antigravity-cli. "; // slash ok: roots pass through unchanged
+        assert!(card.text.starts_with(missing), "{}", card.text);
         match card.how {
             Some(How::Manual { step, .. }) => assert!(
                 step.starts_with("create ")

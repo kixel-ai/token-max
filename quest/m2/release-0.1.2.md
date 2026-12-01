@@ -9,9 +9,9 @@ Releases and verified through `crabx` so the maintainer can try and promote
 
 ## Plan
 
-Added during `/quest-review` of the pre-release audit quest plan: finishing
-[native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md) lands it on
-`main`, but [trying and promoting `/token-audit`](/quest/m2/try-token-audit.md)
+Added during `/quest-review` of the pre-release audit quest plan: native
+`audit slice` landed on `main` in
+[#355](https://github.com/kixel-ai/token-max/pull/355), but [trying and promoting `/token-audit`](/quest/m2/try-token-audit.md)
 installs a published release whose `token-max skill audit` serves the updated
 guide. Cutting 0.1.2 publishes `audit slice` before that trial.
 

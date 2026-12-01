@@ -20,10 +20,17 @@ four. That PR's review suggested the general form, keeping every row an
 earlier snapshot priced, but the maintainer's decision there covered only the
 four.
 
-Generalize it. When refreshing, carry each row that disappears from the
-current `src/prices/models.json` into `retired.json`, forced to `deprecated`
-and stamped with that row's source date, so later refreshes keep it.
-Fresh models.dev data wins whenever the ID comes back.
+Generalize it. Compare the new fetch with the previous *fetched* snapshot,
+not with `src/prices/models.json`: that file already contains the
+`retired.json` rows, because the justfile merges them in. Each row that
+disappears goes into `retired.json` with its last published rates, forced to
+`deprecated`, and stamped with the previous snapshot's `src/prices/fetched`
+date (rows have no date of their own). A row already in `retired.json` keeps
+its original stamp.
+
+Fresh models.dev data wins whenever an ID comes back. When an ID that has
+returned is dropped again, its new carried row overwrites the stale
+`retired.json` entry, so replays never price it at rates two snapshots old.
 
 Guard against a bad fetch. Fail the refresh loudly, rather than retaining or
 accepting the change, when compared with the current snapshot:

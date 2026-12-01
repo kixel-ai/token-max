@@ -15,5 +15,7 @@ symlinked `target`, and passed when given the cache's real path. They compare a
 temporary or target-relative path that token-max reports resolved against one
 the test built unresolved.
 
-Reproduce it first, then resolve the expected path (`std::fs::canonicalize`)
-where those tests build it, without loosening the assertions.
+Reproduce it first. Every one of those paths comes from `Workspace::new`
+(`tests/cli.rs`), which joins `CARGO_TARGET_TMPDIR` without resolving it. Fix
+it there: after `create_dir_all`, canonicalize `home` and build the other
+paths from it, so future tests inherit the fix. Don't loosen any assertion.

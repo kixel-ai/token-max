@@ -25,7 +25,17 @@ current `src/prices/models.json` into `retired.json`, forced to `deprecated`
 and stamped with that row's source date, so later refreshes keep it.
 Fresh models.dev data wins whenever the ID comes back.
 
-Guard against a bad fetch: a provider or a large share of rows vanishing at
-once, or rates zeroed as happened to 13 Baseten models during 0.1.1's
-refresh, should fail the refresh loudly rather than be retained or accepted.
-Document the policy beside the price catalog in `docs/`.
+Guard against a bad fetch. Fail the refresh loudly, rather than retaining or
+accepting the change, when compared with the current snapshot:
+
+- a whole provider vanishes;
+- an unusually large share of rows vanishes;
+- a row's paid rate *changes to* zero, as happened to 13 Baseten models during
+  0.1.1's refresh. Rows already at zero are fine: the snapshot has hundreds
+  with `"input":0`.
+
+A genuine upstream change passes through a checked-in accept list, for example
+`src/prices/accepted.json` naming the provider or row and the change, so the
+refresh PR's reviewer sees each acceptance in the diff. An accepted removal is
+not retained, and an accepted zeroing replaces the old rate. Document the
+policy and the accept list beside the price catalog in `docs/`.

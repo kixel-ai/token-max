@@ -473,19 +473,29 @@ fn argv(items: Vec<Value>, source: Source) -> Value {
         return length(&Value::Array(items).to_string());
     }
     let words = words(Value::Array(items));
-    if let [shell, flag, text] = words.as_slice()
-        && matches!(
-            shell.rsplit('/').next(),
-            Some("sh" | "bash" | "zsh" | "dash")
-        )
-        && flag.len() >= 2
-        && flag.starts_with('-')
-        && flag.ends_with('c')
-        && flag[1..].bytes().all(|b| b.is_ascii_lowercase())
+    if let [program, flag, text] = words.as_slice()
+        && shell(program)
+        && runs(flag)
     {
         return script(text);
     }
     json!(simple(&words))
+}
+
+/// Whether `program` is `sh` or a kin whose `-c` takes a script.
+fn shell(program: &str) -> bool {
+    matches!(
+        program.rsplit('/').next(),
+        Some("sh" | "bash" | "zsh" | "dash")
+    )
+}
+
+/// Whether a shell's flag `word`, such as `-c` or `-lc`, makes its next word the script.
+fn runs(word: &str) -> bool {
+    word.len() >= 2
+        && word.starts_with('-')
+        && word.ends_with('c')
+        && word[1..].bytes().all(|b| b.is_ascii_lowercase())
 }
 
 /// A list's items as words, any that isn't text as its JSON.
@@ -591,6 +601,7 @@ fn simple(words: &[String]) -> Vec<String> {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     });
+    let shell = shell(&program);
     out.push(program);
     let flags = match subcommand {
         Some(subcommand) => {
@@ -599,7 +610,23 @@ fn simple(words: &[String]) -> Vec<String> {
         }
         None => &rest[1..],
     };
-    out.extend(flags.iter().filter_map(|w| flag(w)));
+    // A shell's script follows its `-c` and may look like a flag, so it shows as `?`; the
+    // flag stays whole, or as `-c` when long, so a second pass finds it again.
+    let mut script = false;
+    for word in flags {
+        if std::mem::take(&mut script) {
+            out.push("?".into());
+        } else if shell && runs(word) {
+            script = true;
+            out.push(if word.len() <= 4 {
+                word.clone()
+            } else {
+                "-c".into()
+            });
+        } else {
+            out.extend(flag(word));
+        }
+    }
     out
 }
 
@@ -725,7 +752,16 @@ mod tests {
         );
         assert_eq!(
             shown(json!({"command": ["bash", "-c", "make", "$0", "-v"]}))["command"],
-            json!(["bash", "-c", "-v"])
+            json!(["bash", "-c", "?", "-v"])
+        );
+        // A script after a shell's `-c` is never a flag, in either pass.
+        assert_eq!(
+            again(json!({"command": ["bash", "-lc", "--synthetic-private"]})),
+            json!({"command": ["bash", "-lc", "?"]})
+        );
+        assert_eq!(
+            shown(json!({"command": ["/bin/sh", "-eflc", "--synthetic-private", "x"]}))["command"],
+            json!(["sh", "-c", "?"])
         );
     }
 

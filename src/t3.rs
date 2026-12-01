@@ -1246,6 +1246,15 @@ fn antigravity_override<'a>(
     }
 }
 
+/// The private `GEMINI_HOME` T3 gives the Antigravity instance `id` in the state directory
+/// `state`, named by the ID's SHA-256 as `identity` spells it.
+pub(crate) fn antigravity_home(state: &str, id: &str) -> PathBuf {
+    Path::new(state)
+        .join("providers")
+        .join("antigravity")
+        .join(identity(id))
+}
+
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
 /// `GEMINI_HOME` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
@@ -1256,12 +1265,7 @@ fn antigravity_instance(
     file: &Path,
     threshold: crate::antigravity::Override<'_>,
 ) -> Result<Result<Profile, Excluded>, ScanError> {
-    // T3 names the directory by the ID's SHA-256, as `identity` spells it.
-    let native_root = Path::new(&state.path)
-        .join("providers")
-        .join("antigravity")
-        .join(identity(id))
-        .join(crate::antigravity::ACP);
+    let native_root = antigravity_home(&state.path, id).join(crate::antigravity::ACP);
     let root = match crate::discovery::realpath(&native_root.to_string_lossy()) {
         Ok(root) => root,
         Err(e) if e.kind() == ErrorKind::NotFound => {

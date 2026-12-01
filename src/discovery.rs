@@ -3383,9 +3383,14 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             if !matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
                 continue;
             }
-            // Each path that names an Antigravity root sits in the GEMINI_HOME it selects.
-            let gemini: Vec<String> = match profile.harness {
-                Harness::Antigravity => profile
+            // Each path that names a native Antigravity root sits in the GEMINI_HOME it
+            // selects; T3 gives an instance its own, whatever its root links to.
+            let gemini: Vec<String> = match (profile.harness, &profile.t3) {
+                (Harness::Antigravity, Some(t3)) => {
+                    let home = crate::t3::antigravity_home(&t3.state, &t3.instance);
+                    vec![home.to_string_lossy().into_owned()]
+                }
+                (Harness::Antigravity, None) => profile
                     .aliases
                     .iter()
                     .map(|alias| dirname(alias).to_string())

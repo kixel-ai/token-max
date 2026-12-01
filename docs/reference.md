@@ -1474,7 +1474,9 @@ read.
 selected profile's history, as the audit read it: it is resolved, following
 every link and `..`, before the check, so neither a path nor a link planted in a
 history directory reads any other file, and the file opened must be the one
-discovery found. The directory flags select profiles as `audit`'s do. With
+discovery found. A transcript in a project directory that links outside its
+history directory is refused for the same reason, though `audit` reads it; the
+skill hands such a finding to the person instead. The directory flags select profiles as `audit`'s do. With
 `--ssh`, the destination checks the file against its own discovery and sends
 the lines redacted, so no raw line leaves it, and this host checks each is
 one it asked for and redacts it again, which leaves a redacted record as it
@@ -1545,16 +1547,16 @@ Kixel's pick, since what the audit saves is not measured. It looks for
 home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
 `~/.claude`, and for Antigravity in the `config` of each `GEMINI_HOME` that
 selected it and its root, else `~/.agents`, since Antigravity loads its own copy
-first. An earlier release's copy,
-which pre-approves the `npx` fallback a checkout can redirect, counts as
-missing; nothing else of a copy is read. A copy in a
+first. An earlier stub, which pre-approves the `npx` fallback a checkout can
+redirect or needs `jq`, counts as missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
 profiles missing it and, as a step by hand, `token-max skill install` with
 `--claude-dir` for each Claude Code home missing it, and for each directory
 whose earlier release's copy Antigravity loads first, quoted when its path needs
-it. A bare `token-max skill install` joins it only when Codex, OpenCode or
+it. Such a copy that is a link is named for removal first, since the install
+never writes through a link. A bare `token-max skill install` joins it only when Codex, OpenCode or
 Antigravity is missing the skill, since a bare install also writes `~/.agents` and refuses the whole run
 when the copy there differs; the shell's own Claude Code home then rides along
 with it rather than being named, but a T3 instance's never does. When no home

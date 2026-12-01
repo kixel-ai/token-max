@@ -1,7 +1,7 @@
 """Write a synthetic Claude Code home for the README recording: no real sessions.
 
-Usage: python3 home.py DIR [SESSIONS]. Timestamps end now, so the walk's monthly figures stay
-put. SESSIONS, 24 by default, spreads more sessions over the same two weeks, so a recording can
+Usage: python3 home.py DIR [SESSIONS]. Timestamps end now, so the recording's monthly figures
+stay put. SESSIONS, 24 by default, spreads more sessions over the same two weeks, so a recording can
 show the scan's progress.
 """
 

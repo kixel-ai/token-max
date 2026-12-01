@@ -501,6 +501,9 @@ const FIELDS: &[&str] = &[
     "command",
     "stdout",
     "stderr",
+    // A queued command's, as `reader` reads it.
+    "prompt",
+    "origin",
     // Codex's records, their payloads and items.
     "payload",
     "item",
@@ -893,6 +896,13 @@ mod tests {
         // A program's option name is shown only in a tool call's input.
         let flagged = shown(json!({"message": {"-n": 1}, "type": "user"}));
         assert_eq!(flagged["message"]["<2 chars, #0>"], 1);
+        let queued = shown(json!({"attachment": {
+            "type": "queued_command",
+            "prompt": "synthetic private",
+            "origin": {"kind": "peer"},
+        }}));
+        assert_eq!(queued["attachment"]["prompt"], "<17 chars>");
+        assert!(queued["attachment"]["origin"].is_object());
         // Containers past the depth limit show as their length, so the wire's envelope still
         // parses.
         let mut deep = json!("synthetic_private");

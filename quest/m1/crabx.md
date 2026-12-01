@@ -97,7 +97,3 @@ Recommendations:
   [Release 0.1.1](/quest/m1/release-0.1.1.md) after publication; the old
   `TOKEN_MAX_RELEASES` upgrade-guard check is removed because
   `src/upgrade.rs` is gone.)
-
-## Required
-
-- [Release 0.1.0](/quest/m1/release-0.1.md) - the first release crabx runs, built by crabx's pipeline, since crabx 0.2.0 refuses the branch-signed 0.0.1

@@ -35,17 +35,18 @@ Decided 2026-11-30 (maintainer, /quest-run): ✅ deploy max.kixel.me only with 0
 [Release 0.1.1](/quest/m1/release-0.1.1.md), whose last step deploys the page and runs the
 clean-home install checks, so this quest no longer does either.
 
-What remains:
+Verified 2026-11-30T23:42Z (coordinator, then agent): an unpinned crabx runs 0.1.0, which the
+[crabx tabs](/quest/m1/crabx.md) needed: `d=$(mktemp -d); HOME=$d XDG_CACHE_HOME=$d/.cache
+npm_config_cache=$d/.npm npx -y @kixel/crabx token-max --version` printed `0.1.0`.
 
-1. Once an unpinned crabx takes 0.1.0 (the `## Waiting` item), which the
-   [crabx tabs](/quest/m1/crabx.md) need, delete that item.
-2. After step 1, open a kixel-ai/quest PR replacing `SETUP.md`'s `run.sh`/`run.ps1` lines
-   (and their "the release's checksums" claim) with `npx @kixel/crabx token-max doctor`,
-   checked from a clean home first. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here
-   (rejected: a separate quest in kixel-ai/quest; drop). Decided 2026-11-30 (maintainer,
-   /quest-run): ✅ switch to crabx (rejected: drop only the checksums phrase), since the
-   [crabx tabs](/quest/m1/crabx.md) retire the run scripts into stubs that exit non-zero, which
-   would break SETUP.md's command for every agent.
+What remains: [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) replaces
+`SETUP.md`'s `run.sh`/`run.ps1` lines (and their "the release's checksums" claim) with
+`npx @kixel/crabx token-max doctor`, checked from a clean home first (the `## Waiting` item);
+delete this quest once it merges. Decided 2026-11-29 (maintainer, /quest-run): ✅ a step here
+(rejected: a separate quest in kixel-ai/quest; drop). Decided 2026-11-30 (maintainer,
+/quest-run): ✅ switch to crabx (rejected: drop only the checksums phrase), since the
+[crabx tabs](/quest/m1/crabx.md) retire the run scripts into stubs that exit non-zero, which
+would break SETUP.md's command for every agent.
 
 The rest passed on 2026-11-29: `gh attestation verify --signer-workflow
 kixel-ai/crabx/.github/workflows/crabx.yml` on all eight archives; `npx @kixel/crabx
@@ -73,8 +74,4 @@ main.
 
 ## Waiting
 
-- kixel-ai/crabx: an unpinned crabx runs 0.1.0 only from 2026-11-30T23:35:14Z (15:35 PST), 24 hours after its crates.io `pubtime`. Verify with `d=$(mktemp -d); HOME=$d XDG_CACHE_HOME=$d/.cache npm_config_cache=$d/.npm npx -y @kixel/crabx token-max --version`, which must print `0.1.0` (before then it takes 0.0.1 and refuses it: `attestation from branch "refs/heads/main" is not signed by the crabx pipeline`), then delete this item.
-
-## Scheduled
-
-- 2026-11-30 - an unpinned crabx takes 0.1.0 from 2026-11-30T23:35:14Z
+- kixel-ai/quest: [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) switches `SETUP.md`'s token-max step from the retiring `run.sh`/`run.ps1` to `npx @kixel/crabx token-max doctor`. Check with `gh pr view 1115 -R kixel-ai/quest --json state`; once it or a replacement that drops the run scripts from Quest's `SETUP.md` is `MERGED`, delete this quest. If it closes unmerged, reopen or replace it first, since [Release 0.1.1](/quest/m1/release-0.1.1.md)'s deploy of the run-script stubs would break `SETUP.md`'s current command.

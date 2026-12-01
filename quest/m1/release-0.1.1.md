@@ -41,18 +41,14 @@ Steps:
    zero-network binary. Wait 24 hours after 0.1.1's crates.io `pubtime` for
    unpinned `crabx` to select 0.1.1 (record the exact `pubtime` + 24h
    timestamp under `## Waiting` and `## Scheduled` once published).
-4. Once Quest's `SETUP.md` no longer runs `run.sh`/`run.ps1`, through
-   [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) or a merged replacement
-   (the deployed stubs would otherwise break its command), deploy `site/` from `main` with
+4. Quest's `SETUP.md` no longer runs `run.sh`/`run.ps1` since
+   [kixel-ai/quest#1115](https://github.com/kixel-ai/quest/pull/1115) merged on 2026-12-01, so
+   the deployed stubs can't break its command. Deploy `site/` from `main` with
    `nix shell nixpkgs#wrangler -c wrangler deploy`, verify `https://max.kixel.me`
    opens on `node` with no visible placeholder copy and that `/run.sh` and
    `/run.ps1` serve the retirement stubs, and run clean-home checks for
    `npx @kixel/crabx token-max --version` (printing `0.1.1`), `install.sh`,
    `install.ps1`, `cargo binstall`, and `cargo install --locked`.
-
-## Waiting
-
-- kixel-ai/token-max: [#336](https://github.com/kixel-ai/token-max/pull/336), [#331](https://github.com/kixel-ai/token-max/pull/331), [#330](https://github.com/kixel-ai/token-max/pull/330) and [#332](https://github.com/kixel-ai/token-max/pull/332) merge (the Plan's 2026-11-30 decision). Verify with `gh pr view <n> --repo kixel-ai/token-max --json state` for each, and delete this item once all four are `MERGED`.
 
 ## Required
 

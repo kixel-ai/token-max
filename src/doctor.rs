@@ -4905,9 +4905,8 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
     Ok(written)
 }
 
-/// A write that failed, after the files it names were written: what a destination's failure
-/// replies with too.
-#[derive(Debug, Serialize, Deserialize)]
+/// A write that failed after writing the files it names.
+#[derive(Debug)]
 pub struct Failed {
     pub error: ScanError,
     /// Each file written before the failure, which stays written.

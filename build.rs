@@ -27,7 +27,7 @@ const SOURCES: &[&str] = &[
     "doctor.rs",
     "mcp.rs",
     "report.rs",
-    // Its `ScanError` is the stream's error outcome.
+    // Its `FailureKind` is the stream's error category.
     "safe.rs",
     // Its items are what `vibes` carries.
     "vibes.rs",

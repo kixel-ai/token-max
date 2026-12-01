@@ -1744,20 +1744,16 @@ fn any_failed_destination_fails_the_whole_report() {
 }
 
 #[test]
-fn remote_errors_are_quoted_and_bounded_for_each_command() {
+fn remote_errors_render_local_messages_and_keep_only_bounded_paths() {
     let hosts = Hosts::new();
     let header = hosts.header();
     let reply = hosts.root.join("error-outcome");
-    let message = format!("bad\"\n\u{1b}[31m{}hidden suffix", "🦀".repeat(400));
-    let file = format!("hostile\u{202e}\r{}hidden suffix", "é".repeat(700));
-    let outcome = json!({
-        "error": {
-            "error": {"message": message, "location": {"file": file, "line": 42}},
-            "written": [],
-            "targets": []
-        }
-    });
-    std::fs::write(&reply, format!("{outcome}\n")).unwrap();
+    let mut file = String::from("/shared/\u{202e}\n");
+    file.push_str(&"é".repeat((1024 - file.len()) / 2));
+    if file.len() < 1024 {
+        file.push('a');
+    }
+    let overlong = format!("{file}a");
     for (command, mut run_command) in [
         ("doctor", hosts.invoke("doctor", &[])),
         ("vibes", hosts.invoke("vibes", &[])),
@@ -1768,6 +1764,28 @@ fn remote_errors_are_quoted_and_bounded_for_each_command() {
             hosts.bare(&["audit", "slice", "sample.jsonl", "--lines", "1"]),
         ),
     ] {
+        let (kind, detail) = match command {
+            "doctor" | "audit" => ("scan", ": could not scan the profiles"),
+            "audit slice" => (
+                "unreadableTranscript",
+                ": could not read the requested transcript",
+            ),
+            _ => ("unrecognized category with remote prose", ""),
+        };
+        let mut outcome = json!({
+            "error": {
+                "message": "untrusted message from destination\n\u{1b}[31m",
+                "error": {"message": "untrusted message from legacy destination", "location": null},
+                "kind": kind,
+                "location": {"file": if command == "audit" { &overlong } else { &file }, "line": 42},
+                "written": [],
+                "targets": []
+            }
+        });
+        if command == "vibes" {
+            outcome["error"].as_object_mut().unwrap().remove("kind");
+        }
+        std::fs::write(&reply, format!("{outcome}\n")).unwrap();
         // Doctor fails before profiles arrive, vibes after answering for its profiles.
         let profiles = if command == "vibes" {
             r#"echo '{"profiles":{"home":null,"roots":[]}}'; read -r paid;"#
@@ -1781,32 +1799,34 @@ fn remote_errors_are_quoted_and_bounded_for_each_command() {
                 reply.display()
             ),
         );
-        let (status, _, stderr) = run(run_command.args(["--ssh", "hostile"]));
-        assert_eq!(status, 2, "{command}: {stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{command}");
-        assert!(!stderr.contains("hidden suffix"), "{command}");
-        let (message, location) = match command {
-            "doctor" | "vibes" => (stderr.clone(), stderr.clone()),
+        let (status, stdout, stderr) = run(run_command.args(["--ssh", "hostile"]));
+        assert_eq!((status, stdout.as_str()), (2, ""), "{command}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{command}: {stderr}");
+        assert!(!stderr.contains("remote prose"), "{stderr}");
+        assert!(!stderr.contains("untrusted message"), "{stderr}");
+        assert!(!stderr.contains(['\u{1b}', '\u{202e}']), "{stderr}");
+        let message = format!("hostile: token-max {command} failed there{detail}");
+        match command {
+            "doctor" | "vibes" => assert_eq!(
+                stderr,
+                format!(
+                    "token-max: {message} at \"{}\":42\n",
+                    file.replace('\u{202e}', r"\u202e").replace('\n', r"\n")
+                )
+            ),
             _ => {
                 let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
-                assert_eq!(diagnostic["location"]["line"], 42);
-                (
-                    diagnostic["error"].as_str().unwrap().to_owned(),
-                    diagnostic["location"]["file"].as_str().unwrap().to_owned(),
-                )
+                if command == "audit" {
+                    assert_eq!(diagnostic, json!({"error": message}));
+                } else {
+                    assert!(stderr.contains(r"\u202e\n"), "{stderr}");
+                    assert_eq!(
+                        diagnostic,
+                        json!({"error": message, "location": {"file": file, "line": 42}})
+                    );
+                }
             }
-        };
-        assert!(
-            message.contains(&format!("hostile: token-max {command} failed there")),
-            "{command}: {message}"
-        );
-        assert!(
-            message.contains(r#""bad\"\n\u001b[31m"#),
-            "{command}: {message}"
-        );
-        assert!(location.contains(r"\u202e"), "{command}: {location}");
-        assert!(!message.contains('\u{1b}'));
-        assert!(!location.contains(['\r', '\u{202e}']));
+        }
     }
 }
 
@@ -2782,8 +2802,8 @@ fn a_destination_takes_answers_only_for_the_profiles_it_listed() {
     assert_eq!(
         stderr,
         concat!(
-            "token-max: devbox: token-max doctor failed there ",
-            "(remote error \"the coordinator answered how a profile pays that this host did not list\")\n"
+            "token-max: devbox: token-max doctor failed there: ",
+            "the coordinator answered how a profile pays that this host did not list\n"
         )
     );
 }

@@ -124,6 +124,64 @@ thread_local! {
 pub struct ScanError {
     pub message: String,
     pub location: Option<Location>,
+    #[serde(skip)]
+    pub kind: FailureKind,
+}
+
+/// Failure categories a destination can report without sending its diagnostic text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailureKind {
+    CacheLink,
+    Discovery,
+    Scan,
+    InvalidBilling,
+    InvalidJob,
+    InvalidWindow,
+    Analysis,
+    InvalidRanges,
+    NotTranscript,
+    UnreadableTranscript,
+    ChangedTranscript,
+    PastEnd,
+    Review,
+    Write,
+    Advice,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl FailureKind {
+    /// The coordinator's wording for this category, when it can give more detail.
+    pub fn description(self) -> Option<&'static str> {
+        Some(match self {
+            Self::CacheLink => "could not remove the SSH cache launch link",
+            Self::Discovery => "could not discover profiles",
+            Self::Scan => "could not scan the profiles",
+            Self::InvalidBilling => {
+                "the coordinator answered how a profile pays that this host did not list"
+            }
+            Self::InvalidJob => {
+                "the coordinator requested a different job than the destination scanned for"
+            }
+            Self::InvalidWindow => {
+                "the coordinator requested a different window than the destination scanned"
+            }
+            Self::Analysis => "analysis failed",
+            Self::InvalidRanges => "the destination refused the requested line ranges",
+            Self::NotTranscript => {
+                "the requested file is not a Claude Code or Codex transcript token-max found on the destination"
+            }
+            Self::UnreadableTranscript => "could not read the requested transcript",
+            Self::ChangedTranscript => "the requested transcript changed while it was read",
+            Self::PastEnd => "a requested line is past the end of the transcript",
+            Self::Review => "could not review the proposed changes",
+            Self::Write => "could not write all confirmed changes",
+            Self::Advice => "could not prepare advice",
+            Self::Unknown => return None,
+        })
+    }
 }
 
 impl std::fmt::Display for ScanError {
@@ -140,14 +198,21 @@ impl ScanError {
         Self {
             message: message.into(),
             location: None,
+            kind: FailureKind::Unknown,
         }
     }
     /// An error at a transcript location.
     pub fn at(message: impl Into<String>, location: Location) -> Self {
         Self {
-            message: message.into(),
             location: Some(location),
+            ..Self::new(message)
         }
+    }
+
+    /// Give this error a category that can be sent without its local wording.
+    pub fn with_kind(mut self, kind: FailureKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 

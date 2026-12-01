@@ -37,7 +37,7 @@ use crate::doctor::{
 };
 use crate::model::Millis;
 use crate::reader::{Reach, ScanOptions, scan};
-use crate::safe::{ScanError, display, iso, terminal_text};
+use crate::safe::{FailureKind, ScanError, iso, terminal_text};
 use crate::sessions::{self, export};
 use crate::slice::{Line, Request as SliceRequest};
 use crate::vibes::Item;
@@ -496,19 +496,23 @@ impl Session {
         ScanError::new(format!("{}: {}", self.destination, message(status)))
     }
 
-    /// Attribute a failed command locally and quote the destination's bounded diagnostic.
-    fn remote_error(&mut self, scope: Scope, error: ScanError) -> ScanError {
+    /// Attribute a failed command locally and render only its known category.
+    fn remote_error(&mut self, scope: Scope, failure: &wire::Failure) -> ScanError {
+        const MAX_PATH_BYTES: usize = 1024;
         let mut local = self.fail(true, |_| {
-            format!(
-                "token-max {} failed there (remote error {})",
-                scope.command(),
-                display(&error_detail(&error.message))
-            )
+            let mut message = format!("token-max {} failed there", scope.command());
+            if let Some(detail) = failure.kind.description() {
+                message.push_str(": ");
+                message.push_str(detail);
+            }
+            message
         });
-        local.location = error.location.map(|mut location| {
-            location.file = terminal_text(&error_detail(&location.file)).into();
-            location
-        });
+        // The terminal and JSON writers escape the path. An incomplete path could name another file.
+        local.location = failure
+            .location
+            .as_ref()
+            .filter(|location| location.file.len() <= MAX_PATH_BYTES)
+            .cloned();
         local
     }
 
@@ -519,16 +523,6 @@ impl Session {
             Some(doing) => format!("token-max sent a different result than requested {doing}"),
             None => "token-max sent a different result than requested".into(),
         })
-    }
-}
-
-/// Cut each remote field before escaping it, so even the escaped diagnostic stays small.
-fn error_detail(text: &str) -> std::borrow::Cow<'_, str> {
-    const MAX_BYTES: usize = 1024;
-    if text.len() <= MAX_BYTES {
-        text.into()
-    } else {
-        format!("{}…", &text[..text.floor_char_boundary(MAX_BYTES)]).into()
     }
 }
 
@@ -1005,7 +999,7 @@ pub fn connect(
     let profiles = match scope {
         Scope::Report { .. } => match stream.value::<Outcome>(Limit::PROFILES) {
             Ok(Outcome::Profiles { home, roots }) => Some(Profiles { home, roots }),
-            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, failed.error)),
+            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, &failed)),
             Ok(_) => return Err(session.wrong_result(None)),
             Err(error) => {
                 return Err(session.fail(true, |status| match status {
@@ -1137,7 +1131,7 @@ impl Connected {
             ) => {
                 return Err(session.wrong_result(None));
             }
-            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, failed.error)),
+            Ok(Outcome::Error(failed)) => return Err(session.remote_error(scope, &failed)),
             Err(error) => return Err(invalid(&mut session, error)),
         };
         if scanned != since {
@@ -1252,7 +1246,7 @@ pub fn slice(
     };
     let lines = match stream.value::<Outcome>(Limit::SLICE) {
         Ok(Outcome::Slice { lines }) => lines,
-        Ok(Outcome::Error(failed)) => return Err(session.remote_error(Scope::Slice, failed.error)),
+        Ok(Outcome::Error(failed)) => return Err(session.remote_error(Scope::Slice, &failed)),
         Ok(_) => return Err(session.wrong_result(None)),
         Err(error) => return Err(invalid(&mut session, error)),
     };
@@ -1292,23 +1286,22 @@ pub fn serve_slice() -> u8 {
         return 2;
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        pin.map_err(|error| {
-            ScanError::new(format!(
-                "could not remove the SSH cache launch link: {error}"
-            ))
-        })?;
+        pin.map_err(|_| ssh_error(FailureKind::CacheLink))?;
         let mut stdin = BufReader::new(io::stdin());
         let Ok(request) = Stream::new(&mut stdin, Limit::NONE).value::<SliceRequest>(Limit::NONE)
         else {
             // Not this build's coordinator, or it is gone.
             std::process::exit(2);
         };
-        let mut discovery = DiscoveryOptions::host()?;
+        let mut discovery =
+            DiscoveryOptions::host().map_err(|error| error.with_kind(FailureKind::Discovery))?;
         // A slice reads the transcripts the audit points at, Claude Code's and Codex's.
         discovery.unreplayed = false;
-        crate::slice::read(&discover(&discovery)?, &request)
+        let profiles =
+            discover(&discovery).map_err(|error| error.with_kind(FailureKind::Discovery))?;
+        crate::slice::read(&profiles, &request)
     }))
-    .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no lines read")));
+    .unwrap_or_else(|_| Err(ssh_error(FailureKind::Analysis)));
     let outcome = match result {
         Ok(lines) => Outcome::Slice { lines },
         Err(error) => Outcome::Error(error.into()),
@@ -1341,7 +1334,7 @@ impl Remote {
         doing: &str,
     ) -> Result<Outcome, ScanError> {
         match self.reply(answer, limit, doing)? {
-            Outcome::Error(failed) => Err(self.session.remote_error(self.scope, failed.error)),
+            Outcome::Error(failed) => Err(self.session.remote_error(self.scope, &failed)),
             outcome => Ok(outcome),
         }
     }
@@ -1412,8 +1405,9 @@ impl Remote {
         match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
             Ok(Outcome::Wrote { written }) => Ok(written),
             Ok(Outcome::Error(failed)) => Err(Failed {
-                error: self.session.remote_error(self.scope, failed.error),
-                ..failed
+                error: self.session.remote_error(self.scope, &failed),
+                written: failed.written,
+                targets: failed.targets,
             }),
             Ok(_) => Err(Failed::unknown(self.session.wrong_result(Some(WRITING)))),
             Err(error) => Err(Failed::unknown(error)),
@@ -1643,12 +1637,9 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         return 2;
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        pin.map_err(|error| {
-            ScanError::new(format!(
-                "could not remove the SSH cache launch link: {error}"
-            ))
-        })?;
-        let mut discovery = DiscoveryOptions::host()?;
+        pin.map_err(|_| ssh_error(FailureKind::CacheLink))?;
+        let mut discovery =
+            DiscoveryOptions::host().map_err(|error| error.with_kind(FailureKind::Discovery))?;
         if matches!(scope, Scope::Report { defaults: true, .. }) {
             discovery.pretend_defaults();
         }
@@ -1664,7 +1655,9 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         );
         let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
         if matches!(scope, Scope::Report { .. }) {
-            let roots = discover(&discovery)?.billing_roots();
+            let roots = discover(&discovery)
+                .map_err(|error| error.with_kind(FailureKind::Discovery))?
+                .billing_roots();
             let profiles = Outcome::Profiles {
                 home: home.clone(),
                 roots: roots.clone(),
@@ -1676,9 +1669,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 unreachable!("the answers come first")
             };
             if paid.profiles.keys().any(|root| !roots.contains(root)) {
-                return Err(ScanError::new(
-                    "the coordinator answered how a profile pays that this host did not list",
-                ));
+                return Err(ssh_error(FailureKind::InvalidBilling));
             }
             discovery.billing = paid.profiles;
         }
@@ -1692,7 +1683,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             since,
             reach,
             reading: None,
-        })?;
+        })
+        .map_err(|error| error.with_kind(FailureKind::Scan))?;
         // The stdin thread sends the request before anything ends it.
         let Ok(Incoming::Request(request)) = incoming.recv() else {
             unreachable!("the request comes next")
@@ -1703,9 +1695,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
-            return Err(ScanError::new(
-                "the coordinator asked for another job than this host scanned for",
-            ));
+            return Err(ssh_error(FailureKind::InvalidJob));
         }
         let (max_cost_per_use_usd, format, walk, advice) = match &request.job {
             Job::Report {
@@ -1715,7 +1705,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 vibes,
             } => (*max_cost_per_use_usd, format, *walk, *vibes),
             Job::Sessions(options) => {
-                let sessions = export(&scan, &request.catalog, options)?;
+                let sessions = export(&scan, &request.catalog, options)
+                    .map_err(|error| error.with_kind(FailureKind::Analysis))?;
                 return Ok((Outcome::Sessions { since, sessions }, None));
             }
             Job::Audit {
@@ -1724,16 +1715,17 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 since: cutoff,
             } => {
                 if since != Some(*cutoff) {
-                    return Err(ScanError::new(
-                        "the coordinator asked for another window than this host scanned",
-                    ));
+                    return Err(ssh_error(FailureKind::InvalidWindow));
                 }
                 let options = Options {
                     filter,
                     since: *cutoff,
                     limit: *limit,
                 };
-                let mut audit = Box::new(audit(&scan, &request.catalog, &options)?);
+                let mut audit = Box::new(
+                    audit(&scan, &request.catalog, &options)
+                        .map_err(|error| error.with_kind(FailureKind::Analysis))?,
+                );
                 audit.unaudited = crate::audit::skipped(&unaudited, &scan);
                 return Ok((Outcome::Audit { since, audit }, None));
             }
@@ -1759,7 +1751,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 home: home.as_deref(),
                 reading: None,
             },
-        )?;
+        )
+        .map_err(|error| error.with_kind(FailureKind::Analysis))?;
         // A walk of `vibes` alone reads only the files its own changes name.
         let owner = |home: Option<String>| match advice {
             true => crate::vibes::owner(&vibes, home, totals.rate()),
@@ -1793,7 +1786,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         Ok((outcome, walked))
     }))
-    .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
+    .unwrap_or_else(|_| Err(ssh_error(FailureKind::Analysis)));
     let (outcome, walked) = match result {
         Ok((outcome, walked)) => (outcome, walked),
         Err(error) => (Outcome::Error(error.into()), None),
@@ -1823,7 +1816,12 @@ fn walk_here(
         let Ok(Incoming::Answer(answer)) = incoming.recv() else {
             return 2;
         };
-        let write = matches!(answer, Answer::Write);
+        let kind = match answer {
+            Answer::Review { .. } | Answer::Diff { .. } | Answer::Done => FailureKind::Review,
+            Answer::Write => FailureKind::Write,
+            Answer::Vibes => FailureKind::Advice,
+        };
+        let write = kind == FailureKind::Write;
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| match answer {
             Answer::Done => Ok(None),
             Answer::Review { events } => {
@@ -1864,15 +1862,19 @@ fn walk_here(
         }))
         .unwrap_or_else(|_| {
             // A write that panicked may have written any of its files.
-            Err(match write {
-                true => Failed::unknown(ScanError::new("token-max failed while applying changes")),
-                false => ScanError::new("token-max failed while reviewing changes").into(),
+            Err(if write {
+                Failed::unknown(ssh_error(kind))
+            } else {
+                ssh_error(kind).into()
             })
         });
         let outcome = match outcome {
             Ok(None) => return 0,
             Ok(Some(outcome)) => outcome,
-            Err(error) => Outcome::Error(error),
+            Err(mut error) => {
+                error.error.kind = kind;
+                Outcome::Error(error.into())
+            }
         };
         let failed = matches!(outcome, Outcome::Error(_));
         let sent = wire::write(stdout, &outcome);
@@ -1883,6 +1885,11 @@ fn walk_here(
             return 2;
         }
     }
+}
+
+/// A server-side failure whose details are already represented by its category.
+fn ssh_error(kind: FailureKind) -> ScanError {
+    ScanError::new(kind.description().unwrap_or("remote command failed")).with_kind(kind)
 }
 
 #[cfg(all(test, unix))]

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::{Audit, Filter};
 use crate::collections::IndexMap;
 use crate::doctor::{Event, Failed, Offers, Style, Written};
-use crate::model::{Billing, Location, Millis};
+use crate::model::{Billing, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
 use crate::safe::{FailureKind, ScanError};
@@ -203,12 +203,11 @@ pub enum Outcome {
     Error(Failure),
 }
 
-/// An error category, an optional source location and any partial write receipts.
+/// An error category and any partial write receipts.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Failure {
     #[serde(default)]
     pub kind: FailureKind,
-    pub location: Option<Location>,
     pub written: Vec<Written>,
     pub targets: Option<Vec<usize>>,
 }
@@ -217,7 +216,6 @@ impl From<Failed> for Failure {
     fn from(failed: Failed) -> Self {
         Self {
             kind: failed.error.kind,
-            location: failed.error.location,
             written: failed.written,
             targets: failed.targets,
         }
@@ -478,12 +476,12 @@ mod tests {
     }
 
     #[test]
-    fn errors_keep_their_location_and_the_format_its_settings() {
+    fn errors_keep_only_the_category_and_write_receipts() {
         let mut bytes = vec![];
         let error = ScanError::at(
             "local-only diagnostic",
             crate::model::Location {
-                file: "a.jsonl".into(),
+                file: "local-only-path.jsonl".into(),
                 line: 7,
             },
         )
@@ -500,11 +498,9 @@ mod tests {
             targets: Some(vec![1]),
         };
         write(&mut bytes, &Outcome::Error(failed.into())).unwrap();
-        assert!(
-            !std::str::from_utf8(&bytes)
-                .unwrap()
-                .contains(&error.message)
-        );
+        let json = std::str::from_utf8(&bytes).unwrap();
+        assert!(!json.contains(&error.message));
+        assert!(!json.contains("local-only-path.jsonl"));
         let outcome: Outcome = Stream::new(&bytes[..], Limit::NONE)
             .value(Limit::NONE)
             .unwrap();
@@ -512,13 +508,15 @@ mod tests {
             panic!("{outcome:?}")
         };
         assert_eq!(sent.kind, FailureKind::Write);
-        assert_eq!(sent.location, error.location);
         assert_eq!(sent.targets, Some(vec![1]));
         assert_eq!(
             (sent.written[0].file.as_str(), sent.written[0].edits),
             ("settings.json", 2)
         );
+    }
 
+    #[test]
+    fn report_format_keeps_its_settings() {
         let Job::Report { format, .. } = request().job else {
             unreachable!()
         };

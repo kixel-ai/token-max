@@ -1744,7 +1744,7 @@ fn any_failed_destination_fails_the_whole_report() {
 }
 
 #[test]
-fn remote_errors_render_local_messages_and_keep_only_bounded_paths() {
+fn remote_errors_print_only_local_messages_and_paths() {
     let hosts = Hosts::new();
     let header = hosts.header();
     let reply = hosts.root.join("error-outcome");
@@ -1754,14 +1754,20 @@ fn remote_errors_render_local_messages_and_keep_only_bounded_paths() {
         file.push('a');
     }
     let overlong = format!("{file}a");
-    for (command, mut run_command) in [
-        ("doctor", hosts.invoke("doctor", &[])),
-        ("vibes", hosts.invoke("vibes", &[])),
-        ("sessions", hosts.invoke("sessions", &[])),
-        ("audit", hosts.invoke("audit", &["--all"])),
+    for (command, mut run_command, show_path) in [
+        ("doctor", hosts.invoke("doctor", &[]), false),
+        ("vibes", hosts.invoke("vibes", &[]), false),
+        ("sessions", hosts.invoke("sessions", &[]), false),
+        ("audit", hosts.invoke("audit", &["--all"]), false),
         (
             "audit slice",
-            hosts.bare(&["audit", "slice", "sample.jsonl", "--lines", "1"]),
+            hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
+            true,
+        ),
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &overlong, "--lines", "1"]),
+            false,
         ),
     ] {
         let (kind, detail) = match command {
@@ -1777,7 +1783,7 @@ fn remote_errors_render_local_messages_and_keep_only_bounded_paths() {
                 "message": "untrusted message from destination\n\u{1b}[31m",
                 "error": {"message": "untrusted message from legacy destination", "location": null},
                 "kind": kind,
-                "location": {"file": if command == "audit" { &overlong } else { &file }, "line": 42},
+                "location": {"file": "untrusted path from destination", "line": 42},
                 "written": [],
                 "targets": []
             }
@@ -1804,26 +1810,21 @@ fn remote_errors_render_local_messages_and_keep_only_bounded_paths() {
         assert_eq!(stderr.lines().count(), 1, "{command}: {stderr}");
         assert!(!stderr.contains("remote prose"), "{stderr}");
         assert!(!stderr.contains("untrusted message"), "{stderr}");
+        assert!(!stderr.contains("untrusted path"), "{stderr}");
         assert!(!stderr.contains(['\u{1b}', '\u{202e}']), "{stderr}");
         let message = format!("hostile: token-max {command} failed there{detail}");
         match command {
-            "doctor" | "vibes" => assert_eq!(
-                stderr,
-                format!(
-                    "token-max: {message} at \"{}\":42\n",
-                    file.replace('\u{202e}', r"\u202e").replace('\n', r"\n")
-                )
-            ),
+            "doctor" | "vibes" => assert_eq!(stderr, format!("token-max: {message}\n")),
             _ => {
                 let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
-                if command == "audit" {
-                    assert_eq!(diagnostic, json!({"error": message}));
-                } else {
+                if show_path {
                     assert!(stderr.contains(r"\u202e\n"), "{stderr}");
                     assert_eq!(
                         diagnostic,
-                        json!({"error": message, "location": {"file": file, "line": 42}})
+                        json!({"error": message, "location": {"file": file, "line": 0}})
                     );
+                } else {
+                    assert_eq!(diagnostic, json!({"error": message}));
                 }
             }
         }

@@ -11112,6 +11112,7 @@ pub(crate) mod tests {
             missing: 0,
             instances: Default::default(),
             text_generation: None,
+            unaudited: vec![],
         });
         let mut group = report.historical[0].clone();
         group.profiles = vec![crate::t3::profile_key("/state", "gone")];
@@ -11149,6 +11150,7 @@ pub(crate) mod tests {
             missing: 1,
             instances: Default::default(),
             text_generation: None,
+            unaudited: vec![],
         });
         // One request unresolved in two states counts once.
         report.scan.coverage.t3_unattributed = 1;

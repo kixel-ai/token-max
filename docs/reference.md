@@ -1481,7 +1481,12 @@ The object holds:
   and lists the lines of its first requests in that file (`earlyLines`), to
   sample how it started, and of its first failed tool results (`errorLines`).
 - `assumptions`: what the prices assume, which
-  [the semantics](semantics.md#transcript-audit) explain.
+  [the semantics](semantics.md#transcript-audit) explain, and for each host
+  with OpenCode or Antigravity profiles in their default directories, or
+  enabled OpenCode or Antigravity instances in a selected T3 state, that their
+  sessions are not audited, since the audit reads only Claude Code and Codex
+  transcripts. Directory flags select this host's profiles, so with them this
+  host names only the T3 instances they select.
 
 Every list is ranked and keeps `--limit` entries, 10 by default, so the object
 fits an agent's context. A cost is a lower bound where `unpriced` counts
@@ -1499,6 +1504,49 @@ pointer's host. Any failed host fails the whole run. Errors go to
 stderr as JSON. Exit 0: printed. Exit 2: scan, pricing, argument or
 cancellation failure.
 
+### Reading a finding's lines
+
+`token-max audit slice` prints the lines a finding points at, without their
+text, for the skill to read:
+
+```sh
+token-max audit slice 'FILE' --lines '120-140,300-310'
+token-max audit slice 'FILE' --lines 120-140 --ssh devbox
+```
+
+It prints each selected line once, in file order, as `{"line": N, "record":
+...}`, at most 1000 lines per command; a range that runs past the end stops
+there, and one that starts past it fails. The record keeps a line's structure
+by where its fields sit in Claude Code's and Codex's records: types, times,
+models, effort, tool names, statuses, exit codes and numbers. From a tool
+call's input it keeps file paths, and each command's program, a known tool's
+subcommand such as `git commit`, and flags without their values, read only up
+to the command's first quote, escape, substitution, grouping, heredoc or
+comment, since `sh` and PowerShell delimit what follows differently. A shell
+given only a command string, as in `bash -lc 'make test'`, shows that script's
+shape; any other call to a shell, Windows' `cmd`, `powershell` and `pwsh`
+included, shows as `[shell, "?"]`, since each shell reads its
+arguments its own way and any of them can be a script. Every other string
+becomes its length, every key that could be data, such as a tool result's or
+an MCP server's, or one at a record's own level that isn't a field slice keeps,
+its length and position, and a line that is not JSON, such as one
+torn mid-write, `{"unparsed": N}`, so later lines still read. Containers nested
+past 100 levels show as their length, and a line over 256 MiB as
+`{"oversized": N}`, its bytes; lines not asked for are never held.
+
+`FILE` must be a Claude Code or Codex transcript that discovery finds in a
+selected profile's history, as the audit read it: it is resolved, following
+every link and `..`, before the check, so neither a path nor a link planted in a
+history directory reads any other file, and the file opened must be the one
+discovery found. A transcript in a project directory that links outside its
+history directory is refused for the same reason, though `audit` reads it; the
+skill hands such a finding to the person instead. The directory flags select profiles as `audit`'s do. With
+`--ssh`, the destination checks the file against its own discovery and sends
+the lines redacted, so no raw line leaves it, and this host checks each is
+one it asked for and redacts it again, which leaves a redacted record as it
+is, so what a destination sends shows no more than a transcript line would. Errors go to stderr as JSON. Exit 0: printed. Exit 2:
+argument, read or SSH failure.
+
 ## Token audit skill
 
 The `token-audit` skill has an agent run `token-max audit`, read the transcript
@@ -1509,50 +1557,42 @@ file, such as an `AGENTS.md` line, and applies it only after a yes. Settings are
 left to `doctor`.
 
 ```sh
-token-max skill install          # this host's Claude Code and Codex homes
+token-max skill install          # this host's Claude Code home and ~/.agents
 npx skills add kixel-ai/token-max --skill token-audit -g
 ```
 
 Then ask for `/token-audit` in Claude Code, `$token-audit` in Codex, or a
-transcript audit in any harness that reads Agent Skills.
+transcript audit in OpenCode, Antigravity or any harness that reads Agent
+Skills. Whichever harness runs it, the audit reads Claude Code's and Codex's
+transcripts.
 
 The installed `SKILL.md` only runs `token-max skill audit`, which prints the
 instructions from the installed `token-max`, so updating `token-max` updates
 the skill. When `token-max` is not on `PATH`, or is a release without
-`token-max skill`, the skill runs it through `npx @kixel/crabx` from the home
+`token-max audit slice`, the skill runs it through `npx @kixel/crabx` from the home
 directory, giving `token-max audit` the checkout with `--repo` unless it
 audits the whole host, since npx in a checkout resolves packages through that
 checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
 command: the skill pre-approves only an installed `token-max skill audit` and
-`token-max audit`, with or without arguments. When that fails too, it says it
-needs token-max 0.1.0 or newer, the first release with `token-max skill` and
-the first crabx runs. An earlier release's `SKILL.md` pre-approved the npx
-fallback, so `vibes` counts it as missing and `token-max skill install`
-replaces it. The agent needs `jq`.
+`token-max audit`, with or without arguments, `token-max audit slice` included.
+It first checks that `token-max audit slice --help` runs, since an older
+token-max's instructions need `jq`. When neither runs it, it says it needs
+token-max 0.1.2 or newer, the first release with `token-max audit slice`. An earlier release's
+`SKILL.md` pre-approved the npx fallback, so `vibes` counts it as missing and
+`token-max skill install` replaces it.
 
-The agent reads every transcript line through the `jq` program
-`token-max skill filter` prints, locally or piped from `ssh` for a remote
-pointer, as `f=$(token-max skill filter) && test -n "$f" && sed -n '120,140p' 'FILE' | jq -cR "$f"`,
-which reads nothing unless the filter printed, or through `Get-Content` and
-`Select-Object` in PowerShell, with the program in a temporary file since
-PowerShell can strip its quotes; Claude Code asks before each
-such read, so the person sees what is read. Each line parses alone, so a torn
-line shows as `{"unparsed": N}` and the lines after it still read. The filter
-keeps a record's own fields by where they sit in Claude Code's and Codex's
-records: types, times, models, effort, tool names, statuses, exit codes and
-numbers. From a tool call's input it keeps file paths, each command's program, a
-known tool's subcommand such as `git commit`, and flags without their values.
-It replaces every other string with its length, and of a tool's result or
-anything else it doesn't know keeps only the numbers, each key shown as its
-length, so prompts, replies, tool input
-and tool output never reach the agent's context. A finding that needs the raw
-text, or a file whose name holds shell syntax, is left to the person, with its
-file and line.
+The agent reads every transcript line with
+[`token-max audit slice`](#reading-a-findings-lines), on this host or, for a
+pointer with a `host`, with `--ssh`, so prompts, replies, tool input and tool
+output never reach its context, and needs no `jq` or shell recipe. A finding
+that needs the raw text, or a file `audit slice` refuses, is left to the
+person, with its file and line.
 
 `token-max skill install` writes `token-audit/SKILL.md` into the `skills`
 directory of Claude Code's home (`CLAUDE_CONFIG_DIR` or `~/.claude`) when it
-exists, and of `~/.agents` when it or a Codex home (`CODEX_HOME` or `~/.codex`)
-exists. Codex reads user skills from `~/.agents/skills` whatever its home, and
+exists, and of `~/.agents` when it, a Codex home (`CODEX_HOME` or `~/.codex`),
+or OpenCode's or Antigravity's default directory exists. OpenCode and
+Antigravity read user skills from `~/.agents/skills` too. Codex reads user skills from `~/.agents/skills` whatever its home, and
 still reads its deprecated `$CODEX_HOME/skills`, so a copy there too would list
 the skill twice. `--claude-dir` names the Claude Code homes instead and installs
 nowhere else. `--project` writes the current directory's `.agents`, and
@@ -1568,21 +1608,35 @@ argument, read or write failure.
 `token-max vibes` has a `Token audit skill` card for each host,
 Kixel's pick, since what the audit saves is not measured. It looks for
 `skills/token-audit/SKILL.md`, through any link, in each Claude Code
-home, and for Codex in `~/.agents` or its home. An earlier release's copy,
-which pre-approves the `npx` fallback a checkout can redirect, counts as
-missing; nothing else of a copy is read. A copy in a
+home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
+`~/.claude`, and for Antigravity where its inventory resolves the user skill
+for each `GEMINI_HOME` that selected it, or T3 gave it: that home's `config`
+and plugins and the root, else `~/.agents`, since Antigravity loads its own
+copy first. Every home must load a current copy. Only `doctor` and `vibes`
+look, since Antigravity's lookup reads its settings, which `sessions` and
+`audit` never open. An Antigravity config that doesn't parse leaves its
+install unknown, with no line on the card. An earlier stub, which pre-approves the `npx` fallback a checkout can
+redirect or needs `jq`, counts as missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
 profiles missing it and, as a step by hand, `token-max skill install` with
-`--claude-dir` for each Claude Code home missing it, quoted when its path needs
-it. A bare `token-max skill install` joins it only when Codex is missing the
-skill, since a bare install also writes `~/.agents` and refuses the whole run
+`--claude-dir` for each Claude Code home missing it, and for each directory
+whose earlier release's copy Antigravity loads in a `skills/token-audit`
+directory, quoted when its path needs it. Such a copy that is a link is named
+for removal first, since the install never writes through a link. One a
+manifest names elsewhere is to be replaced where it is, or the manifest
+changed, since others may read it. A bare `token-max skill install` joins it
+only when Codex or OpenCode is missing the skill, or an Antigravity home loads
+none or loads `~/.agents/skills/token-audit/SKILL.md`'s earlier copy, since a bare install also writes `~/.agents` and refuses the whole run
 when the copy there differs; the shell's own Claude Code home then rides along
 with it rather than being named, but a T3 instance's never does. When no home
-needs naming, `npx skills add` is offered beside it. When Codex is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, the step first creates
-`~/.agents`, which a bare install then writes.
+needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
+Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's, a
+T3 instance's, or one a directory flag selected, the step first creates
+`~/.agents`, which a bare install then writes. A host with only OpenCode or
+Antigravity gets the card too: the audit reads only Claude Code's and Codex's
+transcripts, but the skill there can audit them on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
 step also names `npx @kixel/crabx token-max` for a host where token-max isn't
 on the `PATH`, such as an `--ssh` destination holding only the cached copy
@@ -2194,7 +2248,7 @@ an exit code.
 | [Auto memory](#auto-memory-in-vibes) | Every auto memory or Codex memories line: off is advised when most main sessions ran in a repository with a CLAUDE.md or AGENTS.md. |
 | [Code intelligence](#code-intelligence) | Claude sessions read or edited files of a typed language whose official language server plugin a new session wouldn't load: Anthropic's [costs page](https://code.claude.com/docs/en/costs#install-code-intelligence-plugins-for-typed-languages). |
 | OpenCode upgrade | An OpenCode profile whose latest session, by the creation time OpenCode recorded, was created by a version before 2.3.2 and sent a request to gpt-6.2-sol or gpt-6.2-astra, which never cache a Responses request's top-level instructions but do cache a leading developer message ([openai/codex#62312](https://github.com/openai/codex/issues/62312)); a [user's report](https://x.com/TekonBurns/status/2123525121168314876) says 2.3.2 moved OpenCode's system prompt there. A resumed older session is not the latest, since a session records the version that created it. It names the version alone, as for Codex, prices nothing, and a version that isn't plain digits gets no card. |
-| [Token audit skill](#token-audit-skill) | Every Claude Code and Codex profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
+| [Token audit skill](#token-audit-skill) | Every Claude Code, Codex, OpenCode and Antigravity profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
 
 The effort, instruction-file, subagent, Fable and advisor lines stay in `doctor`, where
 their costs are measured; only the advice about them is here.

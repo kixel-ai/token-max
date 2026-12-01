@@ -754,6 +754,7 @@ mod tests {
                 managed_settings_file: native_path(w.managed_settings_file()),
                 codex_system_config_file: native_path(w.home.join("system.toml")),
                 codex_requirements_file: native_path(w.home.join("requirements.toml")),
+                skills: true,
                 defaults: false,
                 billing: Default::default(),
             }
@@ -1088,6 +1089,7 @@ mod tests {
             let speed = || {
                 scanned(DiscoveryOptions {
                     codex_requirements_file: native_path(&requirements),
+                    skills: true,
                     defaults: false,
                     ..codex_dirs(&w)
                 })
@@ -1293,6 +1295,7 @@ mod tests {
             let speed = || {
                 scanned(DiscoveryOptions {
                     codex_requirements_file: native_path(&requirements),
+                    skills: true,
                     defaults: false,
                     ..codex_dirs(&w)
                 })

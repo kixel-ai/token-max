@@ -68,6 +68,9 @@ pub struct DiscoveryOptions {
     /// Read every user, project and local settings file as unset, as `doctor --defaults`
     /// shows the report; managed and system policy still apply.
     pub defaults: bool,
+    /// Whether to look for the token-audit skill, which only `doctor`'s and `vibes`' card
+    /// reads; Antigravity's lookup reads its settings, which nothing else here may.
+    pub skills: bool,
     /// How each Claude profile pays, by its canonical root, as doctor asked.
     pub billing: IndexMap<String, Billing>,
 }
@@ -99,6 +102,7 @@ impl DiscoveryOptions {
             managed_settings_file: managed_settings_path(std::env::consts::OS).into(),
             codex_system_config_file: "/etc/codex/config.toml".into(),
             codex_requirements_file: "/etc/codex/requirements.toml".into(),
+            skills: false,
             defaults: false,
             billing: IndexMap::default(),
         })
@@ -2593,6 +2597,25 @@ fn file_key(info: &fs::Metadata, canonical: &str) -> (FileKey, u64) {
     ((0, 0, canonical.to_string()), info.len())
 }
 
+/// An open file's identity as a [`Snapshot`] of `canonical` records it, read from the open
+/// file itself so a path swapped since cannot stand in; None when it can't be read.
+#[cfg(unix)]
+pub(crate) fn opened(file: &fs::File, canonical: &str) -> Option<(u64, u64)> {
+    let ((device, inode, _), _) = file_key(&file.metadata().ok()?, canonical);
+    Some((device, inode))
+}
+
+#[cfg(windows)]
+pub(crate) fn opened(file: &fs::File, _canonical: &str) -> Option<(u64, u64)> {
+    let info = winapi_util::file::information(file).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn opened(_file: &fs::File, _canonical: &str) -> Option<(u64, u64)> {
+    Some((0, 0))
+}
+
 /// Snapshots in discovery order, and the directories each profile has already walked.
 #[derive(Default)]
 struct Walk {
@@ -2959,7 +2982,7 @@ pub(crate) fn profile(
         }
     });
     // `--defaults`, whose report has no cards, looks for no skill.
-    let skill = (!options.defaults).then(|| {
+    let skill = (options.skills && !options.defaults).then(|| {
         // The home `token-max skill install` selects, which reads an empty variable as unset.
         let installer = options.env.get(variable).filter(|v| !v.is_empty());
         let installer = resolve(installer.unwrap_or(&default_root));
@@ -2967,9 +2990,11 @@ pub(crate) fn profile(
         let homes = crate::skill::Homes {
             user: &options.home,
             active: &installer,
+            gemini: &[],
         };
         crate::skill::found(harness, &canonical, &homes)
     });
+    let skill = skill.flatten();
     let claude_config = claude.then(|| claude_config(&options.home, &canonical, explicit));
     // Claude Code rewrites its state file while it runs, so one that doesn't parse now
     // leaves the install unknown, as a missing one does, rather than failing the scan.
@@ -3139,6 +3164,37 @@ fn allowlists(config: &Map<String, Value>) -> Vec<Control> {
         .collect()
 }
 
+/// The default roots of OpenCode and Antigravity, whose history is not replayed; a missing
+/// one is skipped.
+fn unreplayed_roots(home: &str, env: &Env) -> Vec<(Harness, String)> {
+    let empty = Env::default();
+    let mut roots = vec![
+        (Harness::OpenCode, crate::opencode::data_dir(home, &empty)),
+        (Harness::Antigravity, crate::antigravity::cli_root(home)),
+    ];
+    // `XDG_DATA_HOME` is set for every XDG program, not to select OpenCode, so the data
+    // directory it implies is a default one too.
+    if env.get("XDG_DATA_HOME").is_some_and(|d| !d.is_empty()) {
+        roots.push((Harness::OpenCode, crate::opencode::data_dir(home, env)));
+    }
+    roots
+}
+
+/// The harnesses whose sessions the transcript audit reads none of, OpenCode and Antigravity,
+/// that discovery would find a profile of here; none when directory flags select the profiles.
+pub fn unaudited(options: &DiscoveryOptions) -> Vec<Harness> {
+    let mut found = vec![];
+    if options.explicit() {
+        return found;
+    }
+    for (harness, root) in unreplayed_roots(&options.home, &options.env) {
+        if !found.contains(&harness) && std::path::Path::new(&root).is_dir() {
+            found.push(harness);
+        }
+    }
+    found
+}
+
 /// Discover configuration aliases and freeze every selected file's length before parsing.
 pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let home = options.home.as_str();
@@ -3159,18 +3215,9 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let empty = Env::default();
     if options.unreplayed {
-        add(
-            &mut candidates,
-            Harness::OpenCode,
-            &crate::opencode::data_dir(home, &empty),
-            RootOrigin::Default,
-        );
-        add(
-            &mut candidates,
-            Harness::Antigravity,
-            &crate::antigravity::cli_root(home),
-            RootOrigin::Default,
-        );
+        for (harness, root) in unreplayed_roots(home, env) {
+            add(&mut candidates, harness, &root, RootOrigin::Default);
+        }
     }
     for (harness, variable) in [
         (Harness::Claude, "CLAUDE_CONFIG_DIR"),
@@ -3179,17 +3226,6 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         if let Some(dir) = env.get(variable).filter(|d| !d.is_empty()) {
             add(&mut candidates, harness, dir, RootOrigin::Environment);
         }
-    }
-    // `XDG_DATA_HOME` is set for every XDG program, not to select OpenCode, so the data
-    // directory it implies is a default one: missing, it is skipped.
-    if options.unreplayed && env.get("XDG_DATA_HOME").is_some_and(|d| !d.is_empty()) {
-        let dir = crate::opencode::data_dir(home, env);
-        add(
-            &mut candidates,
-            Harness::OpenCode,
-            &dir,
-            RootOrigin::Default,
-        );
     }
     let unreadable = || error("cannot discover home directory", home, 0);
     let mut entries = Vec::new();
@@ -3254,6 +3290,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let active_agy = realpath(&crate::antigravity::cli_root(home)).unwrap_or_default();
     roots.sort_by(|a, b| locale_compare(&a.path, &b.path));
     let mut profiles: IndexMap<String, Profile> = IndexMap::default();
+    // The profiles a root in its harness's default directory selected.
+    let mut defaulted: HashSet<String> = HashSet::default();
     for root in &mut roots {
         if root.status == RootState::Excluded {
             continue;
@@ -3288,6 +3326,9 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             }
         };
         let key = format!("{}{canonical}", root.harness.as_str());
+        if root.origin == RootOrigin::Default {
+            defaulted.insert(key.clone());
+        }
         if let Some(previous) = profiles.get_mut(&key) {
             previous.aliases.push(root.path.clone());
             continue;
@@ -3320,6 +3361,49 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let mut profiles: Vec<Profile> = profiles.into_values().collect();
     let t3 = crate::t3::discover(options, &mut profiles)?;
+    // OpenCode and Antigravity, native or T3's, read the token-audit skill from `~/.agents`,
+    // which a bare install writes when it, the shell's Codex home or either's default
+    // directory exists; Antigravity reads its own copies first. Only the card looks.
+    if options.skills && !options.defaults {
+        let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
+        let codex = resolve(
+            codex
+                .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
+                .as_str(),
+        );
+        for profile in &mut profiles {
+            if !matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
+                continue;
+            }
+            // Each path that names a native Antigravity root sits in the GEMINI_HOME it
+            // selects; T3 gives an instance its own, whatever its root links to.
+            let gemini: Vec<String> = match (profile.harness, &profile.t3) {
+                (Harness::Antigravity, Some(t3)) => {
+                    let home = crate::t3::antigravity_home(&t3.state, &t3.instance);
+                    vec![home.to_string_lossy().into_owned()]
+                }
+                (Harness::Antigravity, None) => profile
+                    .aliases
+                    .iter()
+                    .map(|alias| dirname(alias).to_string())
+                    .collect(),
+                _ => vec![],
+            };
+            let homes = crate::skill::Homes {
+                user: home,
+                active: &codex,
+                gemini: &gemini,
+            };
+            // A bare install writes `~/.agents` for a profile in its default directory too.
+            let key = format!("{}{}", profile.harness.as_str(), profile.root);
+            let default = profile.t3.is_none() && defaulted.contains(&key);
+            profile.skill =
+                crate::skill::found(profile.harness, &profile.root, &homes).map(|mut found| {
+                    found.default |= default;
+                    found
+                });
+        }
+    }
     let mut walk = Walk::default();
     // OpenCode's database and Antigravity's transcripts are read by their own modules.
     for (index, profile) in profiles.iter().enumerate() {
@@ -3513,6 +3597,7 @@ mod tests {
             managed_settings_file: native_path(w.managed_settings_file()),
             codex_system_config_file: native_path(w.home.join("system.toml")),
             codex_requirements_file: native_path(w.home.join("requirements.toml")),
+            skills: true,
             defaults: false,
             billing: IndexMap::default(),
         }
@@ -4307,10 +4392,17 @@ mod tests {
                 ..options(&w)
             })
             .unwrap();
-            data.profiles[0].skill.unwrap().default
+            data.profiles[0].skill.as_ref().unwrap().default
         };
         assert!(!bare(""));
         assert!(bare(&native_path(&custom)));
+        // Only a report's card looks, so other commands read no skills directory.
+        let data = discover(&DiscoveryOptions {
+            skills: false,
+            ..options(&w)
+        })
+        .unwrap();
+        assert!(data.profiles.iter().all(|p| p.skill.is_none()));
     }
 
     // Codex legacy/named profiles and project selection stay advisory; local requirements can block premium.

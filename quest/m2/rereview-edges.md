@@ -89,9 +89,7 @@ Audit skill and privacy:
 
 - [#275](https://github.com/kixel-ai/token-max/pull/275): `audit.rs` takes a
   fork's location before the session's own, and `audit.md` reads
-  `previous`..`at` as one range across files. (The `slice.jq` quoting leaks
-  and missing PowerShell-over-SSH recipe are superseded by
-  [native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md).)
+  `previous`..`at` as one range across files.
 - [#329](https://github.com/kixel-ai/token-max/pull/329)'s review: when
   Codex is missing the token-audit skill and the Claude Code copy is
   user-edited, the card's bare `token-max skill install` also writes that

@@ -5,6 +5,8 @@
 //! authentication and host keys. The destination reads its own histories and settings, prices
 //! them with the coordinator's catalog, and sends back only its printed report, its session
 //! lines or its audit's ranked findings (see [`crate::wire`]); its scan never leaves it.
+//! `token-max audit slice --ssh-scan` scans nothing and sends the transcript lines asked for,
+//! which this host redacts.
 //!
 //! For a walk through a report's changes, the audit stays open: the destination keeps the
 //! settings files it read, and this host sends it the person's answers and their confirm, so
@@ -37,6 +39,7 @@ use crate::model::Millis;
 use crate::reader::{Reach, ScanOptions, scan};
 use crate::safe::{ScanError, iso, terminal_text};
 use crate::sessions::{self, export};
+use crate::slice::{Line, Request as SliceRequest};
 use crate::vibes::Item;
 use crate::wire::{self, Answer, Header, Job, Limit, Outcome, Paid, Request, Reviewed, Stream};
 
@@ -343,6 +346,8 @@ pub enum Scope {
     Sessions,
     /// An audit's findings.
     Audit,
+    /// One transcript's lines, which scans nothing.
+    Slice,
 }
 
 impl Scope {
@@ -352,6 +357,7 @@ impl Scope {
             Scope::Report { .. } => Reach::History,
             Scope::Sessions => Reach::Window,
             Scope::Audit => Reach::Replay,
+            Scope::Slice => unreachable!("a slice scans nothing"),
         }
     }
 
@@ -372,16 +378,18 @@ impl Scope {
             ]),
             Scope::Sessions => Limit::stream(&[Limit::HEADER, Limit::SESSIONS, Limit::END]),
             Scope::Audit => Limit::stream(&[Limit::HEADER, Limit::AUDIT, Limit::END]),
+            Scope::Slice => Limit::stream(&[Limit::HEADER, Limit::SLICE, Limit::END]),
         }
     }
 }
 
 fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     let since = since.map(iso);
-    let command = match scope {
-        Scope::Report { .. } => "doctor",
-        Scope::Sessions => "sessions",
-        Scope::Audit => "audit",
+    let command: &[&str] = match scope {
+        Scope::Report { .. } => &["doctor"],
+        Scope::Sessions => &["sessions"],
+        Scope::Audit => &["audit"],
+        Scope::Slice => &["audit", "slice"],
     };
     let mut args = vec![
         std::env::consts::OS,
@@ -389,9 +397,9 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
         &binary.name,
         VERSION,
         crate::build_info::ANALYZER,
-        command,
-        "--ssh-scan",
     ];
+    args.extend(command);
+    args.push("--ssh-scan");
     if let Some(since) = &since {
         args.extend(["--since", since]);
     }
@@ -979,7 +987,7 @@ pub fn connect(
                 }));
             }
         },
-        Scope::Sessions | Scope::Audit => None,
+        Scope::Sessions | Scope::Audit | Scope::Slice => None,
     };
     Ok(Connected {
         session,
@@ -1029,6 +1037,7 @@ impl Connected {
             Scope::Report { .. } => Limit::REPORT,
             Scope::Sessions => Limit::SESSIONS,
             Scope::Audit => Limit::AUDIT,
+            Scope::Slice => unreachable!("a slice is read by slice()"),
         };
         std::thread::spawn(move || {
             let outcome = stream.value(limit);
@@ -1093,7 +1102,12 @@ impl Connected {
                 (since, Reply::Sessions(sessions), None, false)
             }
             Ok(Outcome::Audit { since, audit }) => (since, Reply::Audit(audit), None, false),
-            Ok(Outcome::Profiles { .. } | Outcome::Reviewed(_) | Outcome::Wrote { .. }) => {
+            Ok(
+                Outcome::Profiles { .. }
+                | Outcome::Reviewed(_)
+                | Outcome::Wrote { .. }
+                | Outcome::Slice { .. },
+            ) => {
                 return Err(session.wrong_result(None));
             }
             Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
@@ -1183,6 +1197,99 @@ impl Connected {
         }
         Ok(reply)
     }
+}
+
+/// Read `request`'s lines on `destination`, which its own discovery confines as this host's
+/// does and redacts, checking that each is one requested and redacting it again, whatever
+/// the destination sent, with why it could not prune its SSH cache, if it couldn't.
+pub fn slice(
+    destination: &str,
+    request: &SliceRequest,
+) -> Result<(Vec<Line>, Option<&'static str>), ScanError> {
+    let Connected {
+        mut session,
+        mut stream,
+        prune_warning,
+        ..
+    } = connect(destination, None, Scope::Slice, None)?;
+    if let Some(stdin) = session.stdin.as_mut() {
+        // A destination that already failed has stopped reading; its outcome says why.
+        let _ = wire::write(&mut BufWriter::new(stdin), request);
+    }
+    let invalid = |session: &mut Session, error: wire::Error| {
+        session.fail(true, |status| match status {
+            Some(SSH_FAILED) => "SSH connection lost during the slice".into(),
+            _ => invalid_stream(&error, status, None),
+        })
+    };
+    let lines = match stream.value::<Outcome>(Limit::SLICE) {
+        Ok(Outcome::Slice { lines }) => lines,
+        Ok(Outcome::Error(failed)) => return Err(session.remote_error(failed.error)),
+        Ok(_) => return Err(session.wrong_result(None)),
+        Err(error) => return Err(invalid(&mut session, error)),
+    };
+    if let Err(problem) = crate::slice::check(request, &lines) {
+        return Err(session.fail(true, |_| format!("token-max there {problem}")));
+    }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| Line {
+            line: line.line,
+            record: crate::slice::again(line.record),
+        })
+        .collect();
+    if let Err(error) = stream.end() {
+        return Err(invalid(&mut session, error));
+    }
+    let status = session.stop(false).and_then(|s| s.code());
+    if status != Some(0) {
+        return Err(ScanError::new(format!(
+            "{}: token-max failed after sending its lines ({})",
+            session.destination,
+            exit(status)
+        )));
+    }
+    Ok((lines, prune_warning))
+}
+
+/// Run as a slice's SSH destination: read the coordinator's request, then send the lines this
+/// host's discovery allows, redacted, or why not, returning the exit code.
+pub fn serve_slice() -> u8 {
+    let pin = release_pin();
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    let header = Header {
+        token_max_scan: wire::IDENTITY.to_owned(),
+    };
+    if wire::write(&mut stdout, &header).is_err() {
+        return 2;
+    }
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        pin.map_err(|error| {
+            ScanError::new(format!(
+                "could not remove the SSH cache launch link: {error}"
+            ))
+        })?;
+        let mut stdin = BufReader::new(io::stdin());
+        let Ok(request) = Stream::new(&mut stdin, Limit::NONE).value::<SliceRequest>(Limit::NONE)
+        else {
+            // Not this build's coordinator, or it is gone.
+            std::process::exit(2);
+        };
+        let mut discovery = DiscoveryOptions::host()?;
+        // A slice reads the transcripts the audit points at, Claude Code's and Codex's.
+        discovery.unreplayed = false;
+        crate::slice::read(&discover(&discovery)?, &request)
+    }))
+    .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no lines read")));
+    let outcome = match result {
+        Ok(lines) => Outcome::Slice { lines },
+        Err(error) => Outcome::Error(error.into()),
+    };
+    let failed = matches!(outcome, Outcome::Error(_));
+    if wire::write(&mut stdout, &outcome).is_err() || failed {
+        return 2;
+    }
+    0
 }
 
 /// A destination's audit kept open for this host's walk through its changes.
@@ -1518,6 +1625,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         }
         // The transcript audit reads Claude Code and Codex alone.
         discovery.unreplayed = scope != Scope::Audit;
+        // Only a report's card asks whether the token-audit skill is installed.
+        discovery.skills = scope == (Scope::Report { defaults: false });
         let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
         if matches!(scope, Scope::Report { .. }) {
             let roots = discover(&discovery)?.billing_roots();
@@ -1538,6 +1647,10 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             }
             discovery.billing = paid.profiles;
         }
+        let unaudited = match scope {
+            Scope::Audit => crate::discovery::unaudited(&discovery),
+            _ => vec![],
+        };
         let reach = scope.reach();
         let scan = scan(&ScanOptions {
             discovery,
@@ -1585,7 +1698,8 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                     since: *cutoff,
                     limit: *limit,
                 };
-                let audit = Box::new(audit(&scan, &request.catalog, &options)?);
+                let mut audit = Box::new(audit(&scan, &request.catalog, &options)?);
+                audit.unaudited = crate::audit::skipped(&unaudited, &scan);
                 return Ok((Outcome::Audit { since, audit }, None));
             }
         };

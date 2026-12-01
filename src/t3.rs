@@ -681,6 +681,7 @@ pub(crate) fn discover(
                     missing: 0,
                     instances: HashSet::default(),
                     text_generation: None,
+                    unaudited: vec![],
                 });
                 continue;
             }
@@ -757,6 +758,7 @@ pub(crate) fn discover(
             missing: 0,
             instances: instances.keys().cloned().collect(),
             text_generation: Some(text_generation(&settings, &instances, &file)),
+            unaudited: vec![],
         };
         // Recorded before any home is probed: policy may have moved a missing home elsewhere.
         if managed_policy_unresolved() {
@@ -767,8 +769,18 @@ pub(crate) fn discover(
             let harness = match instance.driver.as_str() {
                 "claudeAgent" => Harness::Claude,
                 "codex" => Harness::Codex,
-                // The transcript audit reads no OpenCode history.
-                "opencode" if !options.unreplayed => continue,
+                // The transcript audit reads no OpenCode or Antigravity history, and names
+                // what it skipped.
+                "opencode" | "antigravity" if !options.unreplayed => {
+                    let harness = match instance.driver.as_str() {
+                        "opencode" => Harness::OpenCode,
+                        _ => Harness::Antigravity,
+                    };
+                    if enabled && !state.unaudited.contains(&harness) {
+                        state.unaudited.push(harness);
+                    }
+                    continue;
+                }
                 "opencode" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
@@ -788,7 +800,6 @@ pub(crate) fn discover(
                     }
                     continue;
                 }
-                "antigravity" if !options.unreplayed => continue,
                 "antigravity" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
@@ -1246,6 +1257,15 @@ fn antigravity_override<'a>(
     }
 }
 
+/// The private `GEMINI_HOME` T3 gives the Antigravity instance `id` in the state directory
+/// `state`, named by the ID's SHA-256 as `identity` spells it.
+pub(crate) fn antigravity_home(state: &str, id: &str) -> PathBuf {
+    Path::new(state)
+        .join("providers")
+        .join("antigravity")
+        .join(identity(id))
+}
+
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
 /// `--gemini-dir` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
@@ -1256,12 +1276,7 @@ fn antigravity_instance(
     file: &Path,
     threshold: crate::antigravity::Override<'_>,
 ) -> Result<Result<Profile, Excluded>, ScanError> {
-    // T3 names the directory by the ID's SHA-256, as `identity` spells it.
-    let native_root = Path::new(&state.path)
-        .join("providers")
-        .join("antigravity")
-        .join(identity(id))
-        .join(crate::antigravity::ACP);
+    let native_root = antigravity_home(&state.path, id).join(crate::antigravity::ACP);
     let root = match crate::discovery::realpath(&native_root.to_string_lossy()) {
         Ok(root) => root,
         Err(e) if e.kind() == ErrorKind::NotFound => {

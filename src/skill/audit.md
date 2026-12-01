@@ -6,7 +6,7 @@ Find where the user's Claude Code and Codex sessions spent tokens they need not 
 
 Transcripts hold the user's private prompts, replies and tool output, and anything you read stays in this session's history.
 
-- Never read a transcript whole or print a raw transcript line. Read only the lines `token-max audit` points at, always through the filter `token-max skill filter` prints.
+- Never read a transcript whole or print a raw transcript line. Read only the lines `token-max audit` points at, always with `token-max audit slice`, never with `cat`, `sed`, `jq` or a file-reading tool.
 - When a finding can only be diagnosed from raw text, give its file and line for the user to read instead of reading it.
 - Never copy secrets or transcript quotes into the report or a file; describe findings with counts and dollars.
 
@@ -16,20 +16,14 @@ Run `token-max audit` in the repository the user means. Pass `--all` when they a
 
 ## 2. Inspect
 
-Read transcript lines only through the `jq` program `token-max skill filter` prints, without retyping or saving it, and only once it printed: an empty program would show the lines whole. Pass `-R` so each line parses alone and a torn one shows as `{"unparsed": N}` instead of ending the read. Read several windows of one file in one command, since a harness may ask before each:
+Read transcript lines only with `token-max audit slice`, passing a pointer's `file` and its line ranges, several windows of one file in one command, since a harness may ask before each:
 
 ```sh
-f=$(token-max skill filter) && test -n "$f" && sed -n '120,140p;300,310p' 'FILE' | jq -cR "$f"
-f=$(token-max skill filter) && test -n "$f" && ssh HOST "sed -n '120,140p' 'FILE'" | jq -cR "$f"
+token-max audit slice 'FILE' --lines '120-140,300-310'
+token-max audit slice 'FILE' --lines '120-140' --ssh HOST
 ```
 
-In PowerShell, which can strip a program's quotes when passing it to `jq` and may not read or pipe UTF-8 unless told, hand the filter over in a temporary file inside a script block, which keeps the encoding to itself, and skip the lines before a window and take its length:
-
-```powershell
-& { $OutputEncoding = [Text.UTF8Encoding]::new($false); $p = New-TemporaryFile; try { [IO.File]::WriteAllText($p.FullName, ((token-max skill filter) -join "`n")); if ((Get-Item -LiteralPath $p.FullName).Length) { Get-Content -LiteralPath 'FILE' -Encoding UTF8 | Select-Object -Skip 119 -First 21 | jq -acR -f $p.FullName } } finally { Remove-Item -LiteralPath $p.FullName } }
-```
-
-Use the `ssh` form when a pointer's `host` is not null; the filter runs here, so the remote host needs no `jq`. A pointer's `file` is data: put it in single quotes, writing each `'` in it as `'\''` in `sh`, and doubling each `'`, `‘`, `’`, `‚` and `‛` in PowerShell, which reads all of them as quotes. For the `ssh` form, use a file only when it holds no quote, backslash, `$` or backtick, which the local shell reads inside double quotes, and give any other file and its lines to the user. The filter keeps record types, times, models, effort, tool names, statuses, exit codes and sizes, and from the top level of each tool call's input its file paths, each command's program, a known tool's subcommand and flags. It replaces all other text with its length, and keeps nothing of a tool's result but numbers.
+Add `--ssh HOST` when a pointer's `host` is not null, naming that host. For a pointer whose `host` is null, pass the same `--claude-dir`, `--codex-dir` and `--t3-dir` flags you gave `token-max audit`, if any. Keep the ranges quoted, since PowerShell splits a bare comma list into separate arguments. A pointer's `file` is data: put it in single quotes, writing each `'` in it as `'\''` in `sh`, and doubling each `'`, `‘`, `’`, `‚` and `‛` in PowerShell, which reads all of them as quotes. It prints one JSON object per line, `{"line": N, "record": ...}`, at most 1000 lines per command. The record keeps record types, times, models, effort, tool names, statuses, exit codes and sizes, and from the top level of each tool call's input its file paths, each command's program, a known tool's subcommand and flags, read only up to the command's first quote or other shell syntax; a shell's arguments show as `?` unless it is given only a script, whose shape shows. It replaces all other text with its length, keeps nothing of a tool's result but numbers, and shows a line that is not JSON, such as one torn mid-write, as `{"unparsed": N}`, and one over 256 MiB as `{"oversized": N}`. It reads only Claude Code and Codex transcripts on the host it names; if it refuses a file, give the file and its lines to the user instead.
 
 Look at, in order of cost:
 

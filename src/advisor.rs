@@ -798,6 +798,7 @@ mod tests {
             missing: 0,
             instances: Default::default(),
             text_generation: None,
+            unaudited: vec![],
         });
         scan.requests.push(request(&gone, 1));
         let lines = advisor_use(&scan, &catalog, None);

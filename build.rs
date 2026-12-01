@@ -31,6 +31,8 @@ const SOURCES: &[&str] = &[
     "safe.rs",
     // Its items are what `vibes` carries.
     "vibes.rs",
+    // Its request and lines are what a slice carries.
+    "slice.rs",
 ];
 
 fn main() {

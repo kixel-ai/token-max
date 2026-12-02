@@ -2276,38 +2276,26 @@ mod tests {
         assert_eq!(local.source, file.to_string_lossy());
     }
 
+    /// `just prices` keeps every row a refresh drops in retired.json, and the bundled catalog
+    /// must price each at exactly those rates without ever recommending it.
     #[test]
-    fn retired_models_still_price_recorded_requests() {
+    fn the_bundled_snapshot_prices_every_retired_row_at_its_last_rates() {
         let catalog = load_prices(None).unwrap();
-        for (harness, provider, model, cost_per_million) in [
-            (Harness::Claude, "anthropic", "claude-sonnet-4-5", 18.30),
-            (
-                Harness::Claude,
-                "anthropic",
-                "claude-sonnet-4-5-20250929",
-                18.30,
-            ),
-            (Harness::OpenCode, "opencode", "kimi-k2.7-code", 5.14),
-            (Harness::OpenCode, "opencode-go", "kimi-k2.7-code", 5.14),
-        ] {
-            let mut request = make_request();
-            request.harness = harness;
-            request.provider = Some(provider.into());
-            request.model = Some(model.into());
-            request.parts[0].model = Some(model.into());
-            request.parts[0].usage = claude_usage(ClaudeUsage {
-                input: 1000,
-                read: 1000,
-                write: 0,
-                output: 1000,
-                ..ClaudeUsage::default()
-            });
-            let cost = price_request(&catalog, &request);
-            assert!(
-                close(cost.total_usd.map(Usd::to_f64), cost_per_million / 1000.0),
-                "{provider}/{model}: {cost:?}"
-            );
-            assert_eq!(catalog.cheapest(provider, Some(&[model])), None);
+        let retired: Value = serde_json::from_str(include_str!("prices/retired.json")).unwrap();
+        let providers = retired["models"].as_object().unwrap();
+        assert!(!providers.is_empty());
+        for (provider, rows) in providers {
+            for (model, row) in rows.as_object().unwrap() {
+                assert_eq!(row["status"], "deprecated", "{provider}/{model}");
+                assert!(row["fetched_at"].as_str().is_some(), "{provider}/{model}");
+                let expected = model_price(row).unwrap();
+                assert_eq!(
+                    catalog.model(provider, model),
+                    Some(&expected),
+                    "{provider}/{model}"
+                );
+                assert_eq!(catalog.cheapest(provider, Some(&[model])), None);
+            }
         }
     }
 

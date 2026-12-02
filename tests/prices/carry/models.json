@@ -1,12 +1,12 @@
 {
 "a": {"models": {
-"back": {"cost":{"input":5}},
+"also": {"cost":{"input":3}},
 "free": {"cost":{"input":0}},
 "gone": {"cost":{"input":2}},
 "live": {"cost":{"input":1,"cache_read":0.1}},
 "old": {"cost":{"input":6},"status":"deprecated"},
-"returned": {"cost":{"input":7},"status":"deprecated"},
-"same": {"cost":{"input":3}}
+"relisted": {"cost":{"input":9},"status":"deprecated"},
+"returned": {"cost":{"input":7},"status":"deprecated"}
 }},
 "b": {"models": {
 "m00": {"cost":{"input":1}},

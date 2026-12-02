@@ -614,17 +614,15 @@ refreshes the snapshot, which the release checklist runs before each release.
 
 A refresh keeps every provider and model the bundled snapshot prices and the
 new fetch lacks, so a transcript that used a retired model stays priced. The
-row keeps its last known rates and moves to `src/prices/retired.json`, which
-dates each row by the snapshot it came from: a row already there with the same
-fields keeps its date, and any other takes the replaced snapshot's fetch time.
-Retired rows fill only the IDs models.dev omits, so a model that returns is
-priced at its fresh rates, and if it leaves again its newer rates replace the
-older retired row. The refresh marks retired rows deprecated, so they price
-replays but no model recommendation picks them.
+row keeps its last known rates and moves to `src/prices/retired.json`, dated by
+the fetch time of the snapshot it came from. A model models.dev lists again
+leaves `retired.json` and is priced at its fresh rates; if it leaves again, it
+returns with those newer rates and date. The refresh marks retired rows
+deprecated, so they price replays but no model recommendation picks them.
 
 A refresh fails, naming each change, when compared with the bundled snapshot
 a whole provider vanishes, more than a tenth of the rows models.dev listed last
-time vanish, or a rate above zero becomes zero. A genuine upstream change
+time vanish (the error lists them), or a rate above zero becomes zero. A genuine upstream change
 passes once `src/prices/accepted.json` names it, so the refresh's diff shows
 each acceptance:
 
@@ -636,8 +634,7 @@ each acceptance:
 ```
 
 An entry without `model` covers the whole provider. An accepted removal is not
-retained, and drops any retired row for that ID that models.dev had listed
-again; rows the provider retired earlier stay. An accepted zeroing replaces the
+retained; rows the provider retired earlier stay. An accepted zeroing replaces the
 old rate. An entry that matches no change in the fetch fails the refresh, so
 empty the list before the next one.
 

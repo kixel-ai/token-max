@@ -20,6 +20,13 @@
           "input": 8
         },
         "name": "returned"
+      },
+      "relisted": {
+        "cost": {
+          "input": 9
+        },
+        "status": "deprecated",
+        "name": "relisted"
       }
     }
   },

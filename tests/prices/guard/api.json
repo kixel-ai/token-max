@@ -22,7 +22,14 @@
             {
               "tier": {
                 "type": "context",
-                "size": 0
+                "size": 128000
+              },
+              "input": 1.5
+            },
+            {
+              "tier": {
+                "type": "context",
+                "size": 200000
               },
               "input": 0
             }

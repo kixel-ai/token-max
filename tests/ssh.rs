@@ -41,6 +41,8 @@ impl Hosts {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("bin")).unwrap();
+        // Discovery reports resolved paths on both sides of the fake SSH connection.
+        let root = root.canonicalize().unwrap();
         // Destinations get only the commands their scripts run, so a token-max the developer
         // installed can't stand in for the one under test.
         let tools = root.join("tools");

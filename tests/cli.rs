@@ -31,6 +31,11 @@ impl Workspace {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        std::fs::create_dir_all(&home).unwrap();
+        // Match the CLI's resolved paths through a symlinked target. On Windows,
+        // canonicalize adds a verbatim prefix the CLI strips from its output.
+        #[cfg(unix)]
+        let home = home.canonicalize().unwrap();
         let claude = home.join(".claude");
         let codex = home.join(".codex");
         std::fs::create_dir_all(claude.join("projects/project")).unwrap();

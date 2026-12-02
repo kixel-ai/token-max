@@ -30,4 +30,3 @@ Steps:
 ## Required
 
 - [Release 0.1.1](/quest/m1/release-0.1.1.md) - previous release
-- [Wait for the dispatched binaries run](/quest/m2/release-dispatch-race.md) - so the release needs no manual rerun

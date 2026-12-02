@@ -20,7 +20,7 @@ A Rust CLI that reads this host's Claude Code and Codex transcripts and settings
 - The README is for someone deciding whether to run the tool; per-check behavior and caveats go in `docs/`.
 - Tests use small synthetic transcripts checked into the repository, never real sessions.
 - Make a deliberate lint exception with `#[expect(lint, reason = "...")]`.
-- `nix develop -c just check` runs the Linux CI checks; `nix develop -c just test --test cli` focuses a test run.
+- `just check` runs the Linux CI checks; `just test --test cli` focuses a test run.
 - When doctor's questions change, rerun `assets/demo/walk.tape` with the synthetic demo home and `assets/demo/site.py` on the maintainer's real hosts; the regular checks run neither.
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.

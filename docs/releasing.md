@@ -191,15 +191,17 @@ instead. Then, in order:
 3. `publish` runs `cargo publish --locked` from the restricted environment.
 4. `binaries` creates the `v<version>` release on that tag, not yet latest,
    unless a pipeline run already did. It dispatches `binaries.yml` rather than
-   waiting for its daily run, waits for that run, and marks the release latest
-   once it has every archive token-max fetches.
+   waiting for its daily run. Before watching the run, it checks that GitHub
+   lists it, retrying HTTP 404 for up to 12 attempts, five seconds apart. It
+   marks the release latest once it has every archive token-max fetches.
 
 A failure before step 2 leaves nothing public, and one before step 3 only the
 tag: a retry from another commit needs it deleted. crates.io cannot be undone,
-so it goes after everything that can fail is checked; if `binaries` fails,
-rerun it in the same run, since preflight refuses a new run for a version
-crates.io has. A pipeline build that fails reruns alone in the pipeline's run,
-and a later pipeline run fills any archive still missing. Inspect the package
+so it goes after everything that can fail is checked. If the run lookup still
+returns HTTP 404, check the pipeline run ID in the error. If you need to rerun
+`binaries`, do so in the same Release run, since preflight refuses a new run
+for a version crates.io has. Rerun a failed pipeline build in the pipeline's
+run. A later pipeline run fills any archive still missing. Inspect the package
 first with `cargo publish --locked --dry-run` and `cargo package --list`.
 
 To check a change to the release itself, dispatch **Release** from its

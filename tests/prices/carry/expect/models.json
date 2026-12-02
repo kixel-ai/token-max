@@ -1,0 +1,43 @@
+{
+"a": {"models": {
+"also": {"status":"deprecated","cost":{"input":3}},
+"free": {"cost":{"input":0}},
+"gone": {"status":"deprecated","cost":{"input":2}},
+"live": {"cost":{"input":1,"cache_read":0.1}},
+"old": {"status":"deprecated","cost":{"input":6}},
+"relisted": {"status":"deprecated","cost":{"input":9}},
+"returned": {"cost":{"input":8}}
+}},
+"b": {"models": {
+"m00": {"cost":{"input":1}},
+"m01": {"cost":{"input":1}},
+"m02": {"cost":{"input":1}},
+"m03": {"cost":{"input":1}},
+"m04": {"cost":{"input":1}},
+"m05": {"cost":{"input":1}},
+"m06": {"cost":{"input":1}},
+"m07": {"cost":{"input":1}},
+"m08": {"cost":{"input":1}},
+"m09": {"cost":{"input":1}},
+"m10": {"cost":{"input":1}},
+"m11": {"cost":{"input":1}},
+"m12": {"cost":{"input":1}},
+"m13": {"cost":{"input":1}},
+"m14": {"cost":{"input":1}},
+"m15": {"cost":{"input":1}},
+"m16": {"cost":{"input":1}},
+"m17": {"cost":{"input":1}},
+"m18": {"cost":{"input":1}},
+"m19": {"cost":{"input":1}},
+"m20": {"cost":{"input":1}},
+"m21": {"cost":{"input":1}},
+"m22": {"cost":{"input":1}},
+"m23": {"cost":{"input":1}},
+"m24": {"cost":{"input":1}},
+"m25": {"cost":{"input":1}},
+"m26": {"cost":{"input":1}}
+}},
+"empty": {"models": {
+
+}}
+}

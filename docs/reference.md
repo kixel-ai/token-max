@@ -611,10 +611,32 @@ models.dev catalog of your own instead, such as a newer download of
 `api.json`, and the footer names the file and its modification date. A file
 that can't be read or isn't a valid catalog fails the run. `just prices`
 refreshes the snapshot, which the release checklist runs before each release.
-When models.dev omits a model listed in `src/prices/retired.json`, the refresh
-uses its last published rate for that exact provider and model, which records
-the date of the snapshot it came from. The refresh marks these entries
+
+A refresh keeps every provider and model the bundled snapshot prices and the
+new fetch lacks, so a transcript that used a retired model stays priced. The
+row keeps its last known rates and moves to `src/prices/retired.json`, dated by
+the fetch time of the snapshot it came from. A model models.dev lists again
+leaves `retired.json` and is priced at its fresh rates; if it leaves again, it
+returns with those newer rates and date. The refresh marks retired rows
 deprecated, so they price replays but no model recommendation picks them.
+
+A refresh fails, naming each change, when compared with the bundled snapshot
+a whole provider vanishes, more than a tenth of the rows models.dev listed last
+time vanish (the error lists them), or a rate above zero becomes zero. A genuine upstream change
+passes once `src/prices/accepted.json` names it, so the refresh's diff shows
+each acceptance:
+
+```json
+[
+  {"provider": "ai21", "change": "removed"},
+  {"provider": "baseten", "model": "some-model", "change": "zeroed"}
+]
+```
+
+An entry without `model` covers the whole provider. An accepted removal is not
+retained; rows the provider retired earlier stay. An accepted zeroing replaces the
+old rate. An entry that matches no change in the fetch fails the refresh, so
+empty the list before the next one.
 
 A Claude request that records no provider is priced at the catalog of the
 provider its profile sends requests to: Amazon Bedrock's for Bedrock or its

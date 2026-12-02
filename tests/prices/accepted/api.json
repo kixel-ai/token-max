@@ -1,0 +1,19 @@
+{
+  "a": {
+    "id": "a",
+    "models": {
+      "keep": {
+        "cost": {
+          "input": 1
+        },
+        "name": "keep"
+      },
+      "zero": {
+        "cost": {
+          "input": 0
+        },
+        "name": "zero"
+      }
+    }
+  }
+}

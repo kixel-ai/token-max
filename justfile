@@ -5,6 +5,7 @@ check:
     just lockfile
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
+    just prices-test
     just test
     if [ "$(uname)" = Linux ] && sudo -n true 2>/dev/null; then just zero-network; else echo "zero-network: skipped, it needs Linux and passwordless sudo"; fi
 
@@ -80,9 +81,10 @@ zero-network:
     echo "zero-network: doctor, vibes, sessions and audit opened no IPv4 or IPv6 socket"
 
 # Refresh the bundled public prices from models.dev, keeping the fields pricing reads, one
-# model per line so a refresh diffs by model. Retired rates fill only missing IDs, marked
-# deprecated so no recommendation picks them. The new catalog and its fetch time replace the
-# old pair only once this build's parser accepts it.
+# model per line so a refresh diffs by model. Every row the fetch drops stays at its last
+# known rates, marked deprecated so no recommendation picks them, and a fetch that drops a
+# provider or many rows, or zeroes a rate, fails unless src/prices/accepted.json names the
+# change. The new files replace the old only once this build's parser accepts the catalog.
 prices:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -91,22 +93,7 @@ prices:
     trap 'rm -rf "$stage"' EXIT
     curl --fail --silent --show-error --proto =https --max-redirs 0 -o "$stage/api.json" https://models.dev/api.json
     date -u +%Y-%m-%dT%H:%M:%S.000Z > "$stage/fetched"
-    jq -r --slurpfile retired src/prices/retired.json '
-        def keep: {family, release_date, tool_call, status, modalities: (.modalities | if . == null then null else {output} end), limit: (.limit | if . == null then null else {context} end), cost}
-            | with_entries(select(.value != null));
-        if any(.[]; .models | type == "object" and length > 0) then .
-        else error("models.dev catalog contains no models") end
-        |
-        reduce ($retired[0].models | to_entries[]) as $provider (.;
-            .[$provider.key].models = (($provider.value | map_values(.status = "deprecated"))
-                + (.[$provider.key].models // {})))
-        |
-        to_entries | sort_by(.key)
-        | map("\(.key | tojson): {\"models\": {\n"
-            + ((.value.models // {}) | to_entries | sort_by(.key) | map("\(.key | tojson): \(.value | keep | tojson)") | join(",\n"))
-            + "\n}}")
-        | "{\n" + join(",\n") + "\n}"
-    ' "$stage/api.json" > "$stage/models.json"
+    just prices-merge src/prices "$stage/api.json" "$stage"
     # Build with the caller's HOME, where a rustup toolchain and Cargo's registry cache live;
     # only the run sees the empty one.
     bin="$(just bin)"
@@ -114,4 +101,44 @@ prices:
     mkdir "$stage/home"
     HOME="$stage/home" "$bin" sessions --claude-dir "$stage/home" --prices-file "$stage/models.json" > /dev/null
     mv "$stage/models.json" src/prices/models.json
+    mv "$stage/retired.json" src/prices/retired.json
     mv "$stage/fetched" src/prices/fetched
+
+# Merge a models.dev fetch into the catalog in dir (models.json, retired.json, accepted.json
+# and fetched), writing the new models.json and retired.json to out.
+[private]
+prices-merge dir api out:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for file in models retired; do
+        jq -n -r --slurpfile api "{{api}}" --slurpfile snapshot "{{dir}}/models.json" \
+            --slurpfile retired "{{dir}}/retired.json" --slurpfile accepted "{{dir}}/accepted.json" \
+            --rawfile fetched "{{dir}}/fetched" --arg out "$file" -f src/prices/refresh.jq > "{{out}}/$file.json"
+    done
+
+# Run the price refresh's merge on each synthetic catalog in tests/prices: a case passes when
+# it writes the expected models.json and retired.json, or fails with each line of its error.
+prices-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p .tmp
+    stage="$(mktemp -d "$PWD/.tmp/prices-test.XXXXXX")"
+    trap 'rm -rf "$stage"' EXIT
+    for case in tests/prices/*/; do
+        out="$stage/$(basename "$case")"
+        mkdir "$out"
+        if [ -f "$case/error" ]; then
+            if just prices-merge "$case" "$case/api.json" "$out" 2> "$out/stderr"; then
+                echo "prices-test: $case merged, but should fail" >&2
+                exit 1
+            fi
+            while IFS= read -r line; do
+                grep -qF -- "$line" "$out/stderr" || { echo "prices-test: $case failed without: $line" >&2; cat "$out/stderr" >&2; exit 1; }
+            done < "$case/error"
+        else
+            just prices-merge "$case" "$case/api.json" "$out"
+            diff -u "$case/expect/models.json" "$out/models.json"
+            diff -u "$case/expect/retired.json" "$out/retired.json"
+        fi
+    done
+    echo "prices-test: $(ls -d tests/prices/*/ | wc -l | tr -d ' ') cases passed"

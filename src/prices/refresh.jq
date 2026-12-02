@@ -10,7 +10,7 @@ def keep: {family, release_date, tool_call, status, modalities: (.modalities | i
     | with_entries(select(.value != null));
 
 # Tiers keyed by their descriptor, so a rate compares with the same tier's after a tier is added.
-def tiered: if (.tiers | type) == "array" then .tiers |= (map({key: (.tier | tojson), value: del(.tier)}) | from_entries) else . end;
+def tiered: if (.tiers | type) == "array" then .tiers |= (map({key: "\(.tier.type)>\(.tier.size)", value: del(.tier)}) | from_entries) else . end;
 
 # One entry per line within each provider, so a refresh diffs by model.
 def lines: to_entries | sort_by(.key) | map("\(.key | tojson): \(.value | tojson)") | join(",\n");

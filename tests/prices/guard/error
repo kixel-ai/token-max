@@ -1,5 +1,5 @@
 provider b vanished
 a/zero: cost.reasoning changed to 0
-a/tiered: cost.tiers.{"type":"context","size":200000}.input changed to 0
+a/tiered: cost.tiers.context>200000.input changed to 0
 {"provider":"a","model":"nope","change":"removed"} matches no change
 {"provider":"a","change":"renamed"} needs a change of

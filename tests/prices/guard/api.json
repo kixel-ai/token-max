@@ -28,8 +28,8 @@
             },
             {
               "tier": {
-                "type": "context",
-                "size": 200000
+                "size": 200000,
+                "type": "context"
               },
               "input": 0
             }

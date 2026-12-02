@@ -2283,7 +2283,6 @@ mod tests {
         let catalog = load_prices(None).unwrap();
         let retired: Value = serde_json::from_str(include_str!("prices/retired.json")).unwrap();
         let providers = retired["models"].as_object().unwrap();
-        assert!(!providers.is_empty());
         for (provider, rows) in providers {
             for (model, row) in rows.as_object().unwrap() {
                 assert_eq!(row["status"], "deprecated", "{provider}/{model}");

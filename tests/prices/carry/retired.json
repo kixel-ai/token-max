@@ -1,0 +1,35 @@
+{
+  "source": "https://models.dev/api.json",
+  "models": {
+    "a": {
+      "same": {
+        "fetched_at": "2025-06-01T00:00:00.000Z",
+        "cost": {
+          "input": 3
+        },
+        "status": "deprecated"
+      },
+      "back": {
+        "fetched_at": "2025-06-01T00:00:00.000Z",
+        "cost": {
+          "input": 4
+        },
+        "status": "deprecated"
+      },
+      "old": {
+        "fetched_at": "2025-01-01T00:00:00.000Z",
+        "cost": {
+          "input": 6
+        },
+        "status": "deprecated"
+      },
+      "returned": {
+        "fetched_at": "2025-01-01T00:00:00.000Z",
+        "cost": {
+          "input": 7
+        },
+        "status": "deprecated"
+      }
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[
+  {
+    "provider": "a",
+    "model": "nope",
+    "change": "removed"
+  },
+  {
+    "provider": "a",
+    "change": "renamed"
+  }
+]

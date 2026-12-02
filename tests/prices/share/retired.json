@@ -1,0 +1,14 @@
+{
+  "source": "https://models.dev/api.json",
+  "models": {
+    "a": {
+      "old": {
+        "fetched_at": "2025-01-01T00:00:00.000Z",
+        "cost": {
+          "input": 1
+        },
+        "status": "deprecated"
+      }
+    }
+  }
+}

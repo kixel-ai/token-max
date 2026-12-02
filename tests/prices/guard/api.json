@@ -1,0 +1,35 @@
+{
+  "a": {
+    "id": "a",
+    "models": {
+      "keep": {
+        "cost": {
+          "input": 1
+        },
+        "name": "keep"
+      },
+      "zero": {
+        "cost": {
+          "input": 1,
+          "reasoning": 0
+        },
+        "name": "zero"
+      },
+      "tiered": {
+        "cost": {
+          "input": 1,
+          "tiers": [
+            {
+              "tier": {
+                "type": "context",
+                "size": 0
+              },
+              "input": 0
+            }
+          ]
+        },
+        "name": "tiered"
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+"a": {"models": {
+"drop": {"cost":{"input":2}},
+"keep": {"cost":{"input":1}},
+"zero": {"cost":{"input":2}}
+}},
+"c": {"models": {
+"old": {"cost":{"input":3},"status":"deprecated"},
+"one": {"cost":{"input":1}},
+"two": {"cost":{"input":2}}
+}}
+}

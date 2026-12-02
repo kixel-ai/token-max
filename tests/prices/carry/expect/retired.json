@@ -1,0 +1,12 @@
+{
+"source": "https://models.dev/api.json",
+"models": {
+"a": {
+"back": {"fetched_at":"2026-01-01T00:00:00.000Z","status":"deprecated","cost":{"input":5}},
+"gone": {"fetched_at":"2026-01-01T00:00:00.000Z","status":"deprecated","cost":{"input":2}},
+"old": {"fetched_at":"2025-01-01T00:00:00.000Z","status":"deprecated","cost":{"input":6}},
+"returned": {"fetched_at":"2025-01-01T00:00:00.000Z","status":"deprecated","cost":{"input":7}},
+"same": {"fetched_at":"2025-06-01T00:00:00.000Z","status":"deprecated","cost":{"input":3}}
+}
+}
+}

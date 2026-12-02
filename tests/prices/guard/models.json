@@ -1,0 +1,10 @@
+{
+"a": {"models": {
+"keep": {"cost":{"input":1}},
+"tiered": {"cost":{"input":1,"tiers":[{"tier":{"type":"context","size":200000},"input":2}]}},
+"zero": {"cost":{"input":1,"reasoning":2}}
+}},
+"b": {"models": {
+"x": {"cost":{"input":1}}
+}}
+}

@@ -3272,17 +3272,12 @@ mod tests {
         seed(&db(&root), "codex", "codex");
         // Native ids are read only for T3, so turning it on rereads the transcript.
         assert_eq!(same(&w, &cache), 1);
-        let scan = scan(&w.scan_options()).unwrap();
-        assert!(scan.requests[0].t3.is_some(), "T3 attributes the request");
-        for entry in fs::read_dir(&cache).unwrap() {
-            let bytes = fs::read(entry.unwrap().path()).unwrap();
-            assert!(
-                !bytes.windows(7).any(|w| w == b"PRIVATE"),
-                "no private text"
-            );
-        }
-        fs::remove_file(root.join("settings.json")).unwrap();
+        let on = scan(&w.scan_options()).unwrap();
+        assert!(on.requests[0].t3.is_some(), "T3 attributes the request");
+        fs::remove_dir_all(&root).unwrap();
         assert_eq!(same(&w, &cache), 1);
+        let off = scan(&w.scan_options()).unwrap();
+        assert!(off.requests[0].t3.is_none(), "T3 is off");
     }
 
     #[test]

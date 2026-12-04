@@ -495,7 +495,7 @@ impl Cache {
         let name = key.name();
         self.used.insert(name.clone());
         self.file.clear();
-        let mut file = std::fs::File::open(self.dir.join(&name)).ok()?;
+        let mut file = crate::safe::open_regular(self.dir.join(&name)).ok()?;
         std::io::Read::read_to_end(&mut file, &mut self.file).ok()?;
         let (stored, compressed) = parse(&self.file)?;
         // A changed transcript's entry is rejected before the work of decompressing it.
@@ -661,7 +661,7 @@ fn parse(bytes: &[u8]) -> Option<(Key, &[u8])> {
 /// The key at the head of the entry at `path`, read without the rest of the entry.
 fn header(path: &std::path::Path) -> Option<Key> {
     use std::io::Read as _;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = crate::safe::open_regular(path).ok()?;
     let mut head = [0; MAGIC.len() + 4];
     file.read_exact(&mut head).ok()?;
     let length = u32::from_le_bytes(*head.strip_prefix(MAGIC)?.first_chunk::<4>()?);

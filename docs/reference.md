@@ -65,8 +65,8 @@ the report dates its prices.
 derived in `token-max/scan` under `$XDG_CACHE_HOME` or `~/.cache`, apart from
 the downloaded binaries. An entry holds what the report
 is built from: counts, times, IDs and digests, and metadata such as working
-directories, branch names, repository URLs, file, skill and tool names, and,
-with T3 Code, native session and message IDs. It never holds a prompt or a
+directories, branch names, repository URLs, file, skill and tool names, native
+session IDs, and, with T3 Code, the native turn, message and record IDs it joins on. It never holds a prompt or a
 reply. Entries are compressed and, on Linux and macOS, readable only by you; on
 Windows they take the directory's permissions. On a
 large history they took about 6% of the transcripts' size.

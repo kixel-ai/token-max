@@ -115,7 +115,20 @@ pub const SERVERS: [Server; 8] = [
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
+#[serde(try_from = "u8")]
 pub struct Lsp(u8);
+
+impl TryFrom<u8> for Lsp {
+    type Error = &'static str;
+
+    fn try_from(index: u8) -> Result<Self, Self::Error> {
+        if usize::from(index) < SERVERS.len() {
+            Ok(Lsp(index))
+        } else {
+            Err("no language server has this index")
+        }
+    }
+}
 
 impl Lsp {
     /// The language of the file at `path`, read from its extension; None for any other file.

@@ -1884,7 +1884,7 @@ fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
 fn cache_dir() -> Result<PathBuf, ScanError> {
     // The XDG spec ignores an empty or relative base, which would put the cache under
     // whatever directory the command ran in.
-    let base = env("XDG_CACHE_HOME")
+    let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|base| base.is_absolute());
     let base = match base {

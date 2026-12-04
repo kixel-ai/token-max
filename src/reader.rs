@@ -5268,7 +5268,43 @@ pub(crate) mod cache_tests {
         let untiered = reply.replace("\"service_tier\":\"standard\",", "");
         let copy = format!("{untiered}\n{boundary}\n").replace("session-a", "session-d");
         put(&project.join("c-copy.jsonl"), &copy, 0);
-        let total = 6;
+        // A null tools map clears what the full world state listed but keeps the provided
+        // tool it named again, which the entry's views must carry.
+        let mut cleared: Vec<String> = lines("codex.jsonl")
+            .replace("thread-a", "thread-n")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let usage = cleared[4].replace("response-a", "response-n");
+        let at = "\"timestamp\":\"2026-11-01T00:00:01Z\"";
+        cleared.splice(
+            4..4,
+            [
+                format!(
+                    r#"{{"type":"response_item",{at},"payload":{{"type":"additional_tools","tools":[{{"name":"mcp__kept","description":"d"}}]}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"world_state",{at},"payload":{{"full":true,"state":{{"tools":{{"mcp__a":"a","mcp__kept":"k"}}}}}}}}"#
+                ),
+            ],
+        );
+        cleared.extend([
+            format!(r#"{{"type":"world_state",{at},"payload":{{"full":false,"state":{{"tools":null}}}}}}"#),
+            usage,
+        ]);
+        put(
+            &w.codex.join("sessions/null-tools.jsonl"),
+            &(cleared.join("\n") + "\n"),
+            0,
+        );
+        let removed = |scan: &Scan| {
+            scan.exposure
+                .requests
+                .iter()
+                .any(|r| !r.view.removed.is_empty())
+        };
+        assert!(removed(&scan(&w.scan_options()).unwrap()));
+        let total = 7;
         assert_eq!(same(&w, &cache), total, "unchanged transcripts are reused");
         let entries = || -> Vec<PathBuf> {
             std::fs::read_dir(&cache)

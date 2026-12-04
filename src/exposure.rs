@@ -218,8 +218,8 @@ pub struct ExposureReader {
     held: IndexMap<Text, (i64, bool)>,
     // The last snapshot of `held`, shared until it changes.
     held_snapshot: Option<Arc<[(Text, i64, bool)]>>,
-    // Tools the harness provides for the whole session, which a full world state does not replace.
-    provided: HashSet<Text>,
+    // Provided revisions by component key, which a world-state clear preserves while active.
+    provided: HashMap<Text, Text>,
     // Each component revision this transcript placed: its key, category and earliest time.
     placed: HashMap<Text, (Id, Category, Millis)>,
     // Each component field this transcript set, as last set.
@@ -558,7 +558,7 @@ impl ExposureReader {
             call_tools: HashMap::default(),
             held: IndexMap::default(),
             held_snapshot: None,
-            provided: HashSet::default(),
+            provided: HashMap::default(),
             placed: HashMap::default(),
             fields: HashMap::default(),
             refs: HashMap::default(),
@@ -729,12 +729,13 @@ impl ExposureReader {
                 let tool = record(Some(v))?;
                 let name = text(tool.get("name"))?;
                 let category = tool_category(name);
-                self.component(
+                let revision = self.component(
                     New::active(category, name, "provided-additional-tools"),
                     Content::Json(v),
                     line.at(),
                 );
-                self.provided.insert(component_key(category, name).into());
+                self.provided
+                    .insert(component_key(category, name).into(), revision);
             }
         }
         if kind == Some("api-request-shape") {
@@ -1441,7 +1442,9 @@ impl ExposureReader {
         let pending = &mut self.pending_removed;
         let provided = &self.provided;
         self.active.retain(|key, (revision, c)| {
-            if category.is_none_or(|category| category == *c) && !provided.contains(key) {
+            if category.is_none_or(|category| category == *c)
+                && provided.get(key) != Some(&*revision)
+            {
                 pending.insert(revision.clone());
                 false
             } else {
@@ -1625,10 +1628,14 @@ impl ExposureReader {
             ("tools", Category::McpDiscovery),
             ("top_level_tools", Category::McpSchema),
         ] {
-            if !state.contains_key(field) {
+            let Some(value) = state.get(field) else {
+                continue;
+            };
+            if value.is_null() {
+                self.clear(Some(category));
                 continue;
             }
-            for (name, value) in js_entries(record(state.get(field))?) {
+            for (name, value) in js_entries(record(Some(value))?) {
                 if value.is_null() {
                     self.remove(category, name);
                     continue;
@@ -1683,12 +1690,14 @@ impl ExposureReader {
             return Ok(());
         }
         // Like provided tools, it stays until the next full context replaces it.
-        self.provided
-            .insert(component_key(Category::Memory, MEMORY_SUMMARY).into());
-        self.component(
+        let revision = self.component(
             New::active(Category::Memory, MEMORY_SUMMARY, "codex-memory-summary"),
             Content::Text(&parts.join("\n")),
             at,
+        );
+        self.provided.insert(
+            component_key(Category::Memory, MEMORY_SUMMARY).into(),
+            revision,
         );
         Ok(())
     }
@@ -4419,6 +4428,59 @@ mod tests {
         let invalid = json!({ "type": "world_state", "payload": { "state": { "tools": [] } } });
         let error = feed.push(&mut c, invalid).unwrap_err();
         assert_eq!(error.message, "invalid context object");
+    }
+
+    #[test]
+    fn world_state_null_tool_maps_clear_only_their_category() {
+        let mut c = Collector::new(None);
+        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
+        feed.all(
+            &mut c,
+            vec![
+                json!({ "type": "session_meta", "timestamp": at(0), "payload": { "id": "s" } }),
+                json!({ "type": "response_item", "timestamp": at(1), "payload": {
+                    "type": "additional_tools", "tools": [
+                        { "name": "mcp__replaced", "description": "provided first" },
+                        { "name": "mcp__kept", "description": "provided independently" },
+                    ] } }),
+                json!({ "type": "world_state", "timestamp": at(1), "payload": { "full": true,
+                    "state": {
+                        "agents_md": { "text": "instructions" },
+                        "tools": { "mcp__a": "description a", "mcp__b": "description b" },
+                        "top_level_tools": { "mcp__replaced": "0123456789", "functions": "abcdef" },
+                    } } }),
+                json!({ "type": "token_usage_record", "timestamp": at(2) }),
+                json!({ "type": "world_state", "timestamp": at(2), "payload": { "full": false,
+                    "state": { "tools": null } } }),
+                json!({ "type": "token_usage_record", "timestamp": at(3) }),
+                json!({ "type": "world_state", "timestamp": at(4), "payload": { "full": false,
+                    "state": { "top_level_tools": null } } }),
+                json!({ "type": "token_usage_record", "timestamp": at(5) }),
+            ],
+        );
+        let requests = [4, 6, 8].map(|line| feed.request(&format!("r{line}"), line, None));
+        let scan = c.finish(&requests, &[], None);
+        let names = |ids: &Ids| {
+            ids.iter()
+                .map(|id| {
+                    scan.components
+                        .iter()
+                        .find(|component| component.id == *id)
+                        .unwrap()
+                        .name
+                        .as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = &scan.requests[1].view;
+        assert_eq!(names(&first.removed), ["mcp__a", "mcp__b"]);
+        assert_eq!(
+            names(&first.candidates),
+            ["mcp__replaced", "mcp__kept", "agents_md", "functions"]
+        );
+        let second = &scan.requests[2].view;
+        assert_eq!(names(&second.removed), ["mcp__replaced", "functions"]);
+        assert_eq!(names(&second.candidates), ["mcp__kept", "agents_md"]);
     }
 
     #[test]

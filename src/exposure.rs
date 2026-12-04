@@ -1737,10 +1737,14 @@ impl ExposureCollector {
             ("tools", Category::McpDiscovery),
             ("top_level_tools", Category::McpSchema),
         ] {
-            if !state.contains_key(field) {
+            let Some(value) = state.get(field) else {
+                continue;
+            };
+            if value.is_null() {
+                self.clear(Some(category));
                 continue;
             }
-            for (name, value) in js_entries(record(state.get(field))?) {
+            for (name, value) in js_entries(record(Some(value))?) {
                 if value.is_null() {
                     self.remove(category, name);
                     continue;
@@ -4055,6 +4059,45 @@ mod tests {
         let invalid = json!({ "type": "world_state", "payload": { "state": { "tools": [] } } });
         let error = feed.push(&mut c, invalid).unwrap_err();
         assert_eq!(error.message, "invalid context object");
+    }
+
+    #[test]
+    fn world_state_null_tool_maps_clear_only_their_category() {
+        let mut c = ExposureCollector::new(None);
+        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
+        feed.all(
+            &mut c,
+            vec![
+                json!({ "type": "session_meta", "timestamp": at(0), "payload": { "id": "s" } }),
+                json!({ "type": "world_state", "timestamp": at(1), "payload": { "full": true,
+                    "state": {
+                        "agents_md": { "text": "instructions" },
+                        "tools": { "mcp__a": "description a", "mcp__b": "description b" },
+                        "top_level_tools": { "functions": "0123456789" },
+                    } } }),
+                json!({ "type": "world_state", "timestamp": at(2), "payload": { "full": false,
+                    "state": { "tools": null } } }),
+                json!({ "type": "token_usage_record", "timestamp": at(3) }),
+                json!({ "type": "world_state", "timestamp": at(4), "payload": { "full": false,
+                    "state": { "top_level_tools": null } } }),
+                json!({ "type": "token_usage_record", "timestamp": at(5) }),
+            ],
+        );
+        let requests = [feed.request("r1", 4, None), feed.request("r2", 6, None)];
+        let scan = c.finish(&requests, &[], None);
+        let categories = |ids: &Ids| ids.iter().map(|id| category(&scan, id)).collect::<Vec<_>>();
+        let first = &scan.requests[0].view;
+        assert_eq!(
+            categories(&first.removed),
+            [Category::McpDiscovery, Category::McpDiscovery]
+        );
+        assert_eq!(
+            categories(&first.candidates),
+            [Category::Instructions, Category::McpSchema]
+        );
+        let second = &scan.requests[1].view;
+        assert_eq!(categories(&second.removed), [Category::McpSchema]);
+        assert_eq!(categories(&second.candidates), [Category::Instructions]);
     }
 
     #[test]

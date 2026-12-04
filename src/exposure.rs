@@ -117,8 +117,8 @@ pub struct ExposureCollector {
     epochs: u64,
     // The last snapshot of `held`, shared until it changes.
     held_snapshot: Option<Arc<ResultTotals>>,
-    // Tools the harness provides for the whole session, which a full world state does not replace.
-    provided: HashSet<Text>,
+    // Provided revisions by component key, which a world-state clear preserves while active.
+    provided: HashMap<Text, Text>,
     components: IndexMap<Text, Component>,
     // Invocations by id, with their copies; `sessions` and `profiles` are filled on finish.
     invocations: IndexMap<String, (Invocation, Copies)>,
@@ -445,7 +445,7 @@ impl ExposureCollector {
             held_epoch: 0,
             epochs: 0,
             held_snapshot: None,
-            provided: HashSet::default(),
+            provided: HashMap::default(),
             components: IndexMap::default(),
             invocations: IndexMap::default(),
             observations: HashMap::default(),
@@ -613,12 +613,13 @@ impl ExposureCollector {
                 let tool = record(Some(v))?;
                 let name = text(tool.get("name"))?;
                 let category = tool_category(name);
-                self.component(
+                let revision = self.component(
                     New::active(category, name, "provided-additional-tools"),
                     Content::Json(v),
                     line.at(),
                 );
-                self.provided.insert(component_key(category, name).into());
+                self.provided
+                    .insert(component_key(category, name).into(), revision);
             }
         }
         if kind == Some("api-request-shape") {
@@ -1529,7 +1530,9 @@ impl ExposureCollector {
         let pending = &mut self.pending_removed;
         let provided = &self.provided;
         self.active.retain(|key, (revision, c)| {
-            if category.is_none_or(|category| category == *c) && !provided.contains(key) {
+            if category.is_none_or(|category| category == *c)
+                && provided.get(key) != Some(&*revision)
+            {
                 pending.insert(revision.clone());
                 false
             } else {
@@ -1799,12 +1802,14 @@ impl ExposureCollector {
             return Ok(());
         }
         // Like provided tools, it stays until the next full context replaces it.
-        self.provided
-            .insert(component_key(Category::Memory, MEMORY_SUMMARY).into());
-        self.component(
+        let revision = self.component(
             New::active(Category::Memory, MEMORY_SUMMARY, "codex-memory-summary"),
             Content::Text(&parts.join("\n")),
             at,
+        );
+        self.provided.insert(
+            component_key(Category::Memory, MEMORY_SUMMARY).into(),
+            revision,
         );
         Ok(())
     }
@@ -4069,12 +4074,18 @@ mod tests {
             &mut c,
             vec![
                 json!({ "type": "session_meta", "timestamp": at(0), "payload": { "id": "s" } }),
+                json!({ "type": "response_item", "timestamp": at(1), "payload": {
+                    "type": "additional_tools", "tools": [
+                        { "name": "mcp__replaced", "description": "provided first" },
+                        { "name": "mcp__kept", "description": "provided independently" },
+                    ] } }),
                 json!({ "type": "world_state", "timestamp": at(1), "payload": { "full": true,
                     "state": {
                         "agents_md": { "text": "instructions" },
                         "tools": { "mcp__a": "description a", "mcp__b": "description b" },
-                        "top_level_tools": { "functions": "0123456789" },
+                        "top_level_tools": { "mcp__replaced": "0123456789", "functions": "abcdef" },
                     } } }),
+                json!({ "type": "token_usage_record", "timestamp": at(2) }),
                 json!({ "type": "world_state", "timestamp": at(2), "payload": { "full": false,
                     "state": { "tools": null } } }),
                 json!({ "type": "token_usage_record", "timestamp": at(3) }),
@@ -4083,21 +4094,29 @@ mod tests {
                 json!({ "type": "token_usage_record", "timestamp": at(5) }),
             ],
         );
-        let requests = [feed.request("r1", 4, None), feed.request("r2", 6, None)];
+        let requests = [4, 6, 8].map(|line| feed.request(&format!("r{line}"), line, None));
         let scan = c.finish(&requests, &[], None);
-        let categories = |ids: &Ids| ids.iter().map(|id| category(&scan, id)).collect::<Vec<_>>();
-        let first = &scan.requests[0].view;
+        let names = |ids: &Ids| {
+            ids.iter()
+                .map(|id| {
+                    scan.components
+                        .iter()
+                        .find(|component| component.id == *id)
+                        .unwrap()
+                        .name
+                        .as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = &scan.requests[1].view;
+        assert_eq!(names(&first.removed), ["mcp__a", "mcp__b"]);
         assert_eq!(
-            categories(&first.removed),
-            [Category::McpDiscovery, Category::McpDiscovery]
+            names(&first.candidates),
+            ["mcp__replaced", "mcp__kept", "agents_md", "functions"]
         );
-        assert_eq!(
-            categories(&first.candidates),
-            [Category::Instructions, Category::McpSchema]
-        );
-        let second = &scan.requests[1].view;
-        assert_eq!(categories(&second.removed), [Category::McpSchema]);
-        assert_eq!(categories(&second.candidates), [Category::Instructions]);
+        let second = &scan.requests[2].view;
+        assert_eq!(names(&second.removed), ["mcp__replaced", "functions"]);
+        assert_eq!(names(&second.candidates), ["mcp__kept", "agents_md"]);
     }
 
     #[test]

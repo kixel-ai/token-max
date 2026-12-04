@@ -3,7 +3,7 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use support::native_path;
 
@@ -213,11 +213,22 @@ fn run(command: &mut Command) -> (i32, String, String) {
         stdout,
         stderr,
     } = command.output().unwrap();
+    let stderr = String::from_utf8(stderr).unwrap();
     (
-        status.code().unwrap(),
+        exit_code(status, command, &stderr),
         String::from_utf8(stdout).unwrap(),
-        String::from_utf8(stderr).unwrap(),
+        stderr,
     )
+}
+
+/// The child's exit code, failing with its arguments, status and stderr if it has none.
+///
+/// A signal ends a Unix child without a code; Display names the signal and any core dump.
+fn exit_code(status: ExitStatus, command: &Command, stderr: &str) -> i32 {
+    status.code().unwrap_or_else(|| {
+        let args: Vec<_> = command.get_args().collect();
+        panic!("token-max {args:?} ended by {status}, not an exit code; stderr:\n{stderr}")
+    })
 }
 
 fn prices_args(w: &Workspace) -> Vec<String> {
@@ -2008,7 +2019,8 @@ mod unix {
             || String::from_utf8(output.stdout).unwrap(),
             |reader| reader.join().unwrap(),
         );
-        (output.status.code().unwrap(), stdout, err.join().unwrap())
+        let stderr = err.join().unwrap();
+        (exit_code(output.status, command, &stderr), stdout, stderr)
     }
 
     #[test]
@@ -2183,9 +2195,9 @@ mod unix {
         // advice, whose Bash cap asks nothing once the TTL it compares with is written, yes
         // to its window, no to its advisor, and yes to writing the window.
         keyboard.write_all(b"p\ny\ny\ny\ny\nn\ny\n").unwrap();
-        let status = child.wait().unwrap().code().unwrap();
+        let status = child.wait().unwrap();
         let (stdout, stderr) = (out.join().unwrap(), err.join().unwrap());
-        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(exit_code(status, &c, &stderr), 0, "{stderr}");
         // The window ends now, so a per-month figure follows the clock; its percent of
         // the window's spend does not.
         let stdout = per_month_masked(&stdout);
@@ -2500,10 +2512,11 @@ mod unix {
         while let Ok(n @ 1..) = screen.read(&mut buf) {
             out.extend_from_slice(&buf[..n]);
         }
-        let status = child.wait().unwrap().code().unwrap();
+        let status = child.wait().unwrap();
         drop(keyboard);
         let out = String::from_utf8(out).unwrap();
-        (status, out, err.join().unwrap())
+        let stderr = err.join().unwrap();
+        (exit_code(status, command, &stderr), out, stderr)
     }
 
     /// Run `command` with stdin, stdout and stderr on terminals, typing `keys`.
@@ -2522,9 +2535,14 @@ mod unix {
             .stderr(Stdio::null());
         let mut keyboard = std::fs::File::from(master);
         keyboard.write_all(keys).unwrap();
-        let status = child.wait().unwrap().code().unwrap();
+        let status = child.wait().unwrap();
         drop(keyboard);
-        (status, out.join().unwrap(), err.join().unwrap())
+        let stderr = err.join().unwrap();
+        (
+            exit_code(status, command, &stderr),
+            out.join().unwrap(),
+            stderr,
+        )
     }
 
     #[test]

@@ -65,20 +65,23 @@ the report dates its prices.
 derived in `token-max/scan` under `$XDG_CACHE_HOME` or `~/.cache`, apart from
 the downloaded binaries. An entry holds what the report
 is built from: counts, times, IDs and digests, and metadata such as working
-directories, branch names, repository URLs, file, skill and tool names, native
-session IDs, and, with T3 Code, the native turn, message and record IDs it joins on. It never holds a prompt or a
-reply. Entries are compressed and, on Linux and macOS, readable only by you; on
+directories, branch names, repository URLs, file, skill and tool names, the
+first sentence of each tool and skill description, native session IDs, and,
+with T3 Code, the native turn, message and record IDs it joins on. It never
+holds a prompt or a reply. Entries are compressed and, on Linux and macOS, readable only by you; on
 Windows they take the directory's permissions. On a
 large history they took about 6% of the transcripts' size.
 
 A later run applies an unchanged transcript's entry instead of reading the
-transcript. It reads a transcript again when the file's identity, length or
-modification time changed, or the subagent metadata beside it, and when its
+transcript. It reads a transcript again when the file's identity, length,
+modification time or change time changed, or the subagent metadata beside it,
+and when its
 profiles, their roots, `--since`, whether T3 Code is configured, or the
 token-max build differ. Each transcript keeps one entry, so a run with another
 `--since` replaces it. A relative `--since`, such as `7d`, moves its bound on
-every run, so it neither uses nor keeps entries. A
-transcript that depended on an earlier one, such as a request that names a shape another
+every run, so it neither uses nor keeps entries. Windows reports no change
+time, so there a same-length rewrite that restores the modification time goes
+unnoticed. A transcript that depended on an earlier one, such as a request that names a shape another
 transcript recorded or a reply whose earlier copy prices the compactions after it, is read again when what it found there changed. One
 written in the 2 seconds before the scan began is read but not kept, since a
 later write in the same clock tick could leave it looking unchanged. An entry

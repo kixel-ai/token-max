@@ -758,7 +758,6 @@ fn a_tool_only_recommendation_sets_exit_one() {
     assert_eq!(write.verdict, Some(Verdict::Off));
 }
 
-/// The synthetic fixture rewritten so one recorded summary precedes four large writes.
 #[test]
 fn doctor_keeps_scan_entries_unless_since_is_relative() {
     let w = Workspace::new();
@@ -783,6 +782,7 @@ fn doctor_keeps_scan_entries_unless_since_is_relative() {
     assert_eq!(entries(), 1);
 }
 
+/// The synthetic fixture rewritten so one recorded summary precedes four large writes.
 fn compaction_transcript() -> String {
     let records: Vec<Value> = std::fs::read_to_string(fixture("claude.jsonl"))
         .unwrap()

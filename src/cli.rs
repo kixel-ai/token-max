@@ -220,9 +220,11 @@ it; start and end of its requests; models, one entry per model and reasoning eff
 requests (each request once in every entry it reaches), inputTokens (uncached),
 cacheWriteTokens, cacheReadTokens, outputTokens, costUsd and complete; costUsd, the exact
 total, which can differ in the last digit from adding the models' costUsd; complete;
-skippedLines, the unreadable lines in its files; files. A cost is a lower bound when
-complete is false: a request could not be priced, or a file had unreadable or unfinished
-lines.
+skippedLines, the unreadable lines in its files; deferredBytes, the bytes of unfinished
+trailing lines its snapshot left out, which a writer may finish later; files. A cost is a
+lower bound when complete is false: a request could not be priced, or a file had unreadable
+or unfinished lines. An exporter older than deferredBytes omits it: read that as unknown,
+not 0.
 
 With --repo, recorded repositories and current checkouts can both match, as in audit.
 SSH destinations can match only plain network remotes.

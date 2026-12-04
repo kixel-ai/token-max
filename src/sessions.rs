@@ -293,9 +293,12 @@ pub struct Session {
     /// The exact total of the models' costs, which can differ in the last digit from adding
     /// their rounded values.
     pub cost_usd: Usd,
-    /// False when any request could not be priced or a file had unreadable lines.
+    /// False when any request could not be priced or a file had unreadable or unfinished lines.
     pub complete: bool,
     pub skipped_lines: u64,
+    /// Bytes of unfinished trailing lines this snapshot left out, which the writer may
+    /// finish before a consumer checks; false in `complete` while nonzero.
+    pub deferred_bytes: u64,
     pub files: Vec<String>,
 }
 
@@ -525,6 +528,7 @@ pub fn export(
             complete: models.iter().all(|m| m.complete) && skipped_lines == 0 && deferred == 0,
             models,
             skipped_lines,
+            deferred_bytes: deferred,
             files: files.iter().map(|f| f.to_string()).collect(),
         };
         result.push((totals.start, session));
@@ -670,6 +674,62 @@ mod tests {
             "the copied reply stays with session-a"
         );
         assert!(fork.complete && close(fork.cost_usd.to_f64(), 0.0041));
+    }
+
+    #[test]
+    fn a_line_still_being_written_is_deferred_in_its_snapshot_whatever_the_writer_does_next() {
+        let w = Workspace::new();
+        let file = w.claude.join("projects/project/session-a.jsonl");
+        let first = reply("session-a", "a1", "2026-11-01T00:01:00Z", "main", "high");
+        let second = format!(
+            "{}\n",
+            reply("session-a", "a2", "2026-11-01T00:02:00Z", "main", "high")
+        );
+        let (head, tail) = second.split_at(second.len() / 2);
+        write(&file, &[first], head);
+        let options = w.scan_options();
+        let snapshot = scan(&options).unwrap();
+        let sessions = export(&snapshot, &prices(), &Options::default()).unwrap();
+        assert_eq!(sessions[0].deferred_bytes, head.len() as u64);
+        assert_eq!(sessions[0].skipped_lines, 0);
+        assert_eq!(sessions[0].models[0].requests, 1);
+        assert!(!sessions[0].complete);
+
+        // The writer finishes the line after the snapshot: the snapshot still says it left
+        // the line out.
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(tail);
+        std::fs::write(&file, text).unwrap();
+        let again = export(&snapshot, &prices(), &Options::default()).unwrap();
+        assert_eq!(again, sessions);
+
+        // The next scan reads it whole.
+        let next = export(&scan(&options).unwrap(), &prices(), &Options::default()).unwrap();
+        assert_eq!((next[0].deferred_bytes, next[0].models[0].requests), (0, 2));
+        assert!(next[0].complete);
+    }
+
+    #[test]
+    fn an_unpriced_session_read_whole_defers_nothing() {
+        let w = Workspace::new();
+        let mut unknown = reply("session-a", "a1", "2026-11-01T00:01:00Z", "main", "high");
+        unknown["message"]["model"] = json!("claude-unlisted-1");
+        write(
+            &w.claude.join("projects/project/session-a.jsonl"),
+            &[unknown],
+            "",
+        );
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
+        assert!(
+            !sessions[0].complete,
+            "an unpriced request is a lower bound"
+        );
+        assert_eq!(sessions[0].deferred_bytes, 0);
     }
 
     /// Export with and without skipping transcripts, require the same requests and

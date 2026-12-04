@@ -1411,6 +1411,17 @@ session. A cost is a lower bound, marked `"complete": false`, when a request
 could not be priced or a transcript had unreadable or unfinished lines.
 Compaction summaries the transcripts never recorded are not estimated here.
 
+`skippedLines` counts a session's unreadable lines. `deferredBytes` counts the
+bytes of unfinished trailing lines its transcripts' snapshot left out: a line
+the writer had only half written when the scan froze the file. It comes from
+the same snapshot as the session's totals, so it stays nonzero even if the
+writer finishes the line before a consumer looks, and a consumer can tell that
+the totals left it out; once the writer has finished the line, the next export
+reads it and reports `0`. Sessions that share a transcript, as a fork and its
+source do, each count its bytes. Both keep `complete` false while nonzero. An exporter older than
+`deferredBytes` omits the field, so a consumer should read an absent field as
+unknown, not `0`. Adding the field is additive.
+
 With `--since`, only the transcripts the window depends on are read whole, so
 a recent window costs what its own transcripts hold rather than the whole
 history. Every transcript is first scanned for its record times and the

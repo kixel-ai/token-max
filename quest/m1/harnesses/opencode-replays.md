@@ -65,8 +65,8 @@ Recommendations:
   `warming.duration`; the keepalive report text assumes no setting exists and
   needs OpenCode wording. A provider's or model's `cache.warming`, or a project
   file that sets warming, leaves the line advisory. Providers without
-  documented cache lifetimes stay unpriced and say so. The walk gains a
-  question, so rerun `assets/demo/walk.tape` and `assets/demo/site.py`.
+  documented cache lifetimes stay unpriced and say so. This adds a `doctor`
+  question, so rerun `assets/demo/social.tape` and `assets/demo/site.py`.
 - `compaction`: emit a compaction `StructuralEvent` for each OpenCode
   compaction message, linked to its summary request, so calibration samples
   exist; load model limits into the catalog; then add OpenCode's trigger to

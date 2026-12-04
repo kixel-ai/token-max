@@ -18,7 +18,8 @@ Seen once at the head of
 so not the culprit) during `nix develop -c just check` on Darwin 25.6. It
 passed alone and in a second full run.
 
-1. Make `run` in `tests/cli.rs` fail with the arguments, the full
+1. Make `run` and `tty_with` in `tests/cli.rs` (every helper that unwraps
+   `status.code()`) fail with the arguments, the full
    `ExitStatus` (`ExitStatusExt::signal()` and core dump on Unix) and the
    captured stderr instead of unwrapping `code()`, keeping Windows working.
 2. Try to reproduce on a Mac by slowing only the code under test (one core,

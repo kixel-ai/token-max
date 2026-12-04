@@ -26,7 +26,3 @@ Steps:
    select 0.1.2, and verify from a clean home that
    `npx @kixel/crabx token-max --version` prints `0.1.2` and
    `npx @kixel/crabx token-max audit slice --help` succeeds.
-
-## Required
-
-- [Release 0.1.1](/quest/m1/release-0.1.1.md) - previous release

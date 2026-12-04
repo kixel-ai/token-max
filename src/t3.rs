@@ -43,7 +43,7 @@ const DEFAULT_DISABLED_DRIVERS: &[&str] = &[
     "opencode",
     "antigravity",
 ];
-const ENVIRONMENT: &[&str] = &[
+pub(crate) const ENVIRONMENT: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "DISABLE_PROMPT_CACHING",
@@ -265,11 +265,22 @@ impl<'de> Deserialize<'de> for Instance {
             .unwrap_or_default();
         let (config_enabled, custom_models) = common_config(raw.config.as_deref());
         if !matches!(driver.as_str(), "claudeAgent" | "codex" | "opencode") {
+            // An Antigravity instance's environment matters only for its compaction
+            // threshold, so a malformed field leaves that alone unread.
+            let environment = if driver == "antigravity" {
+                raw.environment
+                    .as_deref()
+                    .map(agy_environment)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
             return Ok(Self {
                 enabled: raw.enabled.and_then(|v| serde_json::from_str(v.get()).ok()),
                 driver,
                 config_enabled,
                 custom_models,
+                environment,
                 ..Self::default()
             });
         }
@@ -393,6 +404,45 @@ fn launch_flags(args: &str) -> HashSet<String> {
     flags
 }
 
+/// An Antigravity instance's `AGY_CLI_AUTO_COMPACT_OVERRIDE` entries, read leniently: a
+/// secret, sensitive or non-string value keeps its entry with no value, so the threshold it
+/// sets is unresolved rather than failing the scan. Each entry stays raw until its name
+/// matches, so another entry that doesn't decode, such as one holding a lone surrogate,
+/// can't discard it.
+fn agy_environment(raw: &RawValue) -> Vec<Environment> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: Option<Value>,
+    }
+    let entries: Vec<&RawValue> = serde_json::from_str(raw.get()).unwrap_or_default();
+    entries
+        .into_iter()
+        // Only an object names an entry: serde would also read an array as `Named`.
+        .filter(|e| e.get().starts_with('{'))
+        .filter(|e| {
+            serde_json::from_str::<Named>(e.get())
+                .ok()
+                .and_then(|n| n.name)
+                .is_some_and(|n| n.as_str() == Some(crate::antigravity::OVERRIDE))
+        })
+        .map(|e| {
+            // A matching entry that doesn't decode has no value, so its threshold is unresolved.
+            let e: Map<String, Value> = serde_json::from_str(e.get()).unwrap_or_default();
+            // Only an omitted or false `sensitive`, with no `secret` at all, is readable.
+            let readable = matches!(e.get("sensitive"), None | Some(Value::Bool(false)))
+                && !e.contains_key("secret");
+            Environment {
+                name: crate::antigravity::OVERRIDE.into(),
+                value: e
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .filter(|_| readable)
+                    .map(String::from),
+            }
+        })
+        .collect()
+}
+
 /// Unknown environment values and secret references are skipped, not deserialized as strings.
 struct Environment {
     name: String,
@@ -425,7 +475,8 @@ impl<'de> Deserialize<'de> for Environment {
             });
         }
         let allowed = (readable_variable(&entry.name)
-            || OPENCODE_LOCATIONS.contains(&entry.name.as_str()))
+            || OPENCODE_LOCATIONS.contains(&entry.name.as_str())
+            || entry.name == crate::opencode::CONFIG_CONTENT)
             && readable;
         let value = if allowed {
             entry
@@ -630,6 +681,7 @@ pub(crate) fn discover(
                     missing: 0,
                     instances: HashSet::default(),
                     text_generation: None,
+                    unaudited: vec![],
                 });
                 continue;
             }
@@ -639,12 +691,13 @@ pub(crate) fn discover(
             continue;
         }
         let file = path.join("settings.json");
-        let mut settings = match fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
-                .map_err(|_| fail("invalid T3 settings", &file))?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
-            Err(_) => return Err(fail("cannot read T3 settings", &file)),
-        };
+        let mut settings =
+            match crate::safe::read_regular_capped(&file, crate::safe::MAX_CONFIG_BYTES) {
+                Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
+                    .map_err(|_| fail("invalid T3 settings", &file))?,
+                Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
+                Err(_) => return Err(fail("cannot read T3 settings", &file)),
+            };
         let mut instances = std::mem::take(&mut settings.provider_instances);
         for (driver, config) in std::mem::take(&mut settings.providers) {
             let (config_enabled, custom_models) = common_config(Some(&config));
@@ -680,8 +733,9 @@ pub(crate) fn discover(
                 Some(LegacyIdle::Bool(true)) => T3IdleMode::BeforeCacheExpires,
                 _ => T3IdleMode::OnReturn,
             });
-        // Only an instance the settings name counts as a missing history home: T3 adds the
-        // built-ins below even for a user who never set up that provider.
+        // Only an enabled instance the settings name counts as a missing history home: T3 adds
+        // the built-ins below even for a user who never set up that provider, and a disabled
+        // one runs no threads.
         let named: HashSet<String> = instances.keys().cloned().collect();
         // T3 restores these built-in instances even before settings have been saved.
         for driver in ["claudeAgent", "codex"] {
@@ -704,6 +758,7 @@ pub(crate) fn discover(
             missing: 0,
             instances: instances.keys().cloned().collect(),
             text_generation: Some(text_generation(&settings, &instances, &file)),
+            unaudited: vec![],
         };
         // Recorded before any home is probed: policy may have moved a missing home elsewhere.
         if managed_policy_unresolved() {
@@ -714,8 +769,18 @@ pub(crate) fn discover(
             let harness = match instance.driver.as_str() {
                 "claudeAgent" => Harness::Claude,
                 "codex" => Harness::Codex,
-                // The transcript audit reads no OpenCode history.
-                "opencode" if !options.unreplayed => continue,
+                // The transcript audit reads no OpenCode or Antigravity history, and names
+                // what it skipped.
+                "opencode" | "antigravity" if !options.unreplayed => {
+                    let harness = match instance.driver.as_str() {
+                        "opencode" => Harness::OpenCode,
+                        _ => Harness::Antigravity,
+                    };
+                    if enabled && !state.unaudited.contains(&harness) {
+                        state.unaudited.push(harness);
+                    }
+                    continue;
+                }
                 "opencode" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
@@ -724,7 +789,7 @@ pub(crate) fn discover(
                     match found {
                         Ok(profile) => profiles.push(profile),
                         Err(exclusion) => {
-                            if exclusion.missing && named.contains(&id) {
+                            if exclusion.missing && enabled && named.contains(&id) {
                                 state.missing += 1;
                             }
                             if exclusion.unsupported {
@@ -735,15 +800,15 @@ pub(crate) fn discover(
                     }
                     continue;
                 }
-                "antigravity" if !options.unreplayed => continue,
                 "antigravity" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    match antigravity_instance(&state, &id, enabled, &file)? {
+                    let threshold = antigravity_override(&id, &instance, &options.env, &file);
+                    match antigravity_instance(&state, &id, enabled, &file, threshold)? {
                         Ok(profile) => profiles.push(profile),
                         Err(exclusion) => {
-                            if exclusion.missing && named.contains(&id) {
+                            if exclusion.missing && enabled && named.contains(&id) {
                                 state.missing += 1;
                             }
                             state.exclusions.push(exclusion.reason);
@@ -847,7 +912,7 @@ pub(crate) fn discover(
             let root = match fs::canonicalize(&native_root) {
                 Ok(root) => root,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    if named.contains(&id) {
+                    if enabled && named.contains(&id) {
                         state.missing += 1;
                     }
                     state.exclusions.push(format!(
@@ -983,23 +1048,7 @@ pub(crate) fn discover(
             if !options.defaults {
                 speed.resolved = false;
             }
-            let owner = format!("T3 instance {id}: thread model selection");
-            profile.effort = Some(crate::model::EffortControl {
-                model: None,
-                model_owner: owner.clone(),
-                level: None,
-                owner,
-                effective: None,
-                lowered: None,
-                caps: vec![],
-                default: None,
-                unresolved: Some(
-                    "T3 picks the model and effort for each thread, and its current selection is unavailable"
-                        .into(),
-                ),
-                picked: None,
-                provider: None,
-            });
+            profile.effort = Some(thread_effort(&id));
             // These terminal-client features do not run in T3's SDK/app-server client.
             profile.background.clear();
             profile.idle = None;
@@ -1072,8 +1121,29 @@ fn opencode_instance(
         }));
     }
     let mut env = options.env.clone();
+    // The server T3 spawns reads inline config from the instance's environment only, so this
+    // shell's never reaches it.
+    env.remove(crate::opencode::CONFIG_CONTENT);
+    let mut secret = None;
     let mut own_environment = vec![];
     for entry in instance.environment {
+        if entry.name == crate::opencode::CONFIG_CONTENT {
+            match entry.value {
+                Some(value) => {
+                    secret = None;
+                    own_environment.push(entry.name.clone());
+                    env.insert(entry.name, value);
+                }
+                None => {
+                    env.remove(&entry.name);
+                    secret = Some(format!(
+                        "T3 instance {id} sets {} to a secret value",
+                        entry.name
+                    ));
+                }
+            }
+            continue;
+        }
         if !OPENCODE_LOCATIONS.contains(&entry.name.as_str()) {
             continue;
         }
@@ -1112,7 +1182,17 @@ fn opencode_instance(
         ..options.clone()
     };
     let key = profile_key(&state.path, id);
-    let mut profile = crate::opencode::profile(&local, root.clone(), root, &key)?;
+    // The instance's entry in T3's settings owns its inline config.
+    let owner = format!(
+        "{}:providerInstances.{id}.environment.{}",
+        file.display(),
+        crate::opencode::CONFIG_CONTENT
+    );
+    let inline = crate::opencode::Inline {
+        owner: &owner,
+        secret: secret.as_deref(),
+    };
+    let mut profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
     let policy_unresolved = managed_policy_unresolved();
     profile.t3 = Some(T3Instance {
         state: state.path.clone(),
@@ -1135,21 +1215,68 @@ fn opencode_instance(
     Ok(Ok(profile))
 }
 
+/// A T3 instance's main-session default, which T3 picks per thread.
+fn thread_effort(id: &str) -> crate::model::EffortControl {
+    let owner = format!("T3 instance {id}: thread model selection");
+    crate::model::EffortControl {
+        model: None,
+        model_owner: owner.clone(),
+        level: None,
+        owner,
+        effective: None,
+        lowered: None,
+        caps: vec![],
+        default: None,
+        unresolved: Some(
+            "T3 picks the model and effort for each thread, and its current selection is unavailable"
+                .into(),
+        ),
+        picked: None,
+        provider: None,
+    }
+}
+
+/// Where a T3 Antigravity instance's compaction threshold is set: its own environment's
+/// entry, else the environment T3 passes on, which token-max reads as its own.
+fn antigravity_override<'a>(
+    id: &str,
+    instance: &'a Instance,
+    env: &'a Env,
+    file: &Path,
+) -> crate::antigravity::Override<'a> {
+    let key = crate::antigravity::OVERRIDE;
+    match instance.environment.iter().rfind(|e| e.name == key) {
+        Some(entry) => crate::antigravity::Override {
+            owner: format!(
+                "{}:providerInstances.{id}.environment.{key}",
+                file.display()
+            ),
+            value: Some(entry.value.as_deref()),
+        },
+        None => crate::antigravity::Override::shell(env),
+    }
+}
+
+/// The private `GEMINI_HOME` T3 gives the Antigravity instance `id` in the state directory
+/// `state`, named by the ID's SHA-256 as `identity` spells it.
+pub(crate) fn antigravity_home(state: &str, id: &str) -> PathBuf {
+    Path::new(state)
+        .join("providers")
+        .join("antigravity")
+        .join(identity(id))
+}
+
 /// A T3 Antigravity instance's profile: the `antigravity-acp` directory under the private
-/// `GEMINI_HOME` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
+/// `--gemini-dir` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
 fn antigravity_instance(
     state: &T3State,
     id: &str,
     enabled: bool,
     file: &Path,
+    threshold: crate::antigravity::Override<'_>,
 ) -> Result<Result<Profile, Excluded>, ScanError> {
-    // T3 names the directory by the ID's SHA-256, as `identity` spells it.
-    let native_root = Path::new(&state.path)
-        .join("providers")
-        .join("antigravity")
-        .join(identity(id))
-        .join(crate::antigravity::ACP);
+    let native_root = antigravity_home(&state.path, id).join(crate::antigravity::ACP);
     let root = match crate::discovery::realpath(&native_root.to_string_lossy()) {
         Ok(root) => root,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -1165,14 +1292,16 @@ fn antigravity_instance(
         Err(_) => return Err(fail("cannot inspect T3 provider home", &native_root)),
     };
     let key = profile_key(&state.path, id);
-    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key)?;
-    // T3's own path to the root names the GEMINI_HOME it gives the instance, which a
+    let own = threshold.owner != crate::antigravity::OVERRIDE;
+    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
+    // T3's own path to the root names the `--gemini-dir` it gives the instance, which a
     // symlinked root's target would not.
     let native = native_root.to_string_lossy().into_owned();
     if native != root {
         profile.aliases.push(native);
     }
     let policy_unresolved = managed_policy_unresolved();
+    profile.effort = Some(thread_effort(id));
     profile.t3 = Some(T3Instance {
         state: state.path.clone(),
         instance: id.into(),
@@ -1188,7 +1317,10 @@ fn antigravity_instance(
         },
         env: None,
         inherited_window: true,
-        environment: vec![],
+        environment: own
+            .then(|| crate::antigravity::OVERRIDE.to_string())
+            .into_iter()
+            .collect(),
         retained_since: None,
     });
     Ok(Ok(profile))
@@ -2618,11 +2750,7 @@ pub(crate) fn enrich(
             if let Some((_, joined)) = unique {
                 r.t3 = Some(joined.evidence.clone());
                 if joined.evidence.idle_mode.is_some() {
-                    for part in &mut r.parts {
-                        if part.kind == PartKind::Message {
-                            part.kind = PartKind::Compaction;
-                        }
-                    }
+                    r.mark_compaction(true);
                 }
                 if let Some(requested) = &joined.requested {
                     let native = r.requested_speed.get_or_insert_with(|| requested.clone());
@@ -3490,10 +3618,11 @@ mod tests {
         fs::remove_dir_all(w.home.join(".claude")).unwrap();
         state(
             &w,
-            json!({"providerInstances":{"codex":{"driver":"codex","config":{"homePath":w.codex}},"away":{"driver":"codex","config":{"homePath":w.home.join("unmounted")}},"other":{"driver":"grok"}}}),
+            json!({"providerInstances":{"codex":{"driver":"codex","config":{"homePath":w.codex}},"away":{"driver":"codex","config":{"homePath":w.home.join("unmounted")}},"off":{"driver":"codex","enabled":false,"config":{"homePath":w.home.join("retired")}},"other":{"driver":"grok"}}}),
         );
         let scan = scan(&w.scan_options()).unwrap();
-        // The built-in claudeAgent's default home is absent too, but no setting names it.
+        // The built-in claudeAgent's default home is absent too, but no setting names it, and
+        // the disabled instance runs no threads.
         assert!(
             scan.t3[0]
                 .exclusions
@@ -5375,6 +5504,64 @@ mod tests {
     }
 
     #[test]
+    fn an_antigravity_instance_reads_only_its_threshold_and_never_fails_on_it() {
+        // From text, since a `Value` can't hold the lone surrogates tested below.
+        let raw = |environment: &str| -> Vec<(String, Option<String>)> {
+            let instance: Instance = serde_json::from_str(&format!(
+                r#"{{"driver": "antigravity", "enabled": "false", "environment": {environment}}}"#
+            ))
+            .unwrap();
+            instance
+                .environment
+                .into_iter()
+                .map(|e| (e.name, e.value))
+                .collect()
+        };
+        let parse = |environment: serde_json::Value| raw(&environment.to_string());
+        let key = crate::antigravity::OVERRIDE;
+        assert_eq!(
+            parse(json!([
+                {"name": "OTHER", "value": "x"},
+                {"name": key, "value": "300K"},
+            ])),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        // A value token-max can't read leaves the threshold unresolved, not the scan failed.
+        for entry in [
+            json!({"name": key, "value": 700000}),
+            json!({"name": key, "value": "300K", "sensitive": true}),
+            json!({"name": key, "value": "300K", "sensitive": "yes"}),
+            json!({"name": key, "value": "300K", "sensitive": null}),
+            json!({"name": key, "value": "300K", "secret": null}),
+            json!({"name": key, "secret": {"ref": "x"}}),
+        ] {
+            assert_eq!(parse(json!([entry])), [(key.to_string(), None)]);
+        }
+        assert!(parse(json!({"x": 1})).is_empty());
+        // Only an object names an entry, so an array holding the name shadows nothing.
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "{key}", "value": "300K"}}, [ "{key}" ]]"#
+            )),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        // Another entry that doesn't decode leaves this one readable, and this one not
+        // decoding leaves its threshold unresolved.
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "OTHER", "value": "\ud800"}}, {{"name": "{key}", "value": "300K"}}]"#
+            )),
+            [(key.to_string(), Some("300K".to_string()))]
+        );
+        assert_eq!(
+            raw(&format!(
+                r#"[{{"name": "{key}", "value": "300K", "note": "\ud800"}}]"#
+            )),
+            [(key.to_string(), None)]
+        );
+    }
+
+    #[test]
     fn a_t3_opencode_instance_reads_its_own_database() {
         use crate::test_support::opencode_database;
         let w = Workspace::new();
@@ -5412,6 +5599,69 @@ mod tests {
                 "defaults: {defaults}"
             );
         }
+    }
+
+    #[test]
+    fn a_t3_opencode_instance_reads_inline_config_from_its_own_environment() {
+        let w = Workspace::new();
+        // Its own database, so no native session shares its history.
+        let native = crate::test_support::opencode_database(&w.home);
+        let moved = w.home.join("moved.db");
+        std::fs::rename(&native, &moved).unwrap();
+        let ttl = |own: Value| {
+            let mut environment =
+                vec![json!({"name": "OPENCODE_DB", "value": moved.to_str().unwrap()})];
+            environment.extend(own.as_array().unwrap().iter().cloned());
+            state(
+                &w,
+                json!({"providerInstances": {"opencode": {"driver": "opencode", "enabled": true,
+                    "environment": environment}}}),
+            );
+            let mut options = w.scan_options();
+            options.discovery.env.insert(
+                crate::opencode::CONFIG_CONTENT.into(),
+                r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "5m"}}}}}"#.into(),
+            );
+            let scan = scan(&options).unwrap();
+            scan.profiles
+                .iter()
+                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
+                .unwrap()
+                .ttl
+                .main
+                .clone()
+        };
+        // This shell's inline config never reaches the server T3 spawns.
+        let host = ttl(json!([]));
+        assert!(
+            !host.owner.starts_with("OPENCODE_CONFIG_CONTENT"),
+            "{host:?}"
+        );
+        // The instance's own is read after every file.
+        let own = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT",
+            "value": r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "1h"}}}}}"#}]));
+        assert_eq!(own.value, Some(crate::model::Ttl::OneHour), "{own:?}");
+        // Named by the instance's entry in T3's settings, where it is changed, not this shell's.
+        let entry = format!(
+            "{}:providerInstances.opencode.environment.OPENCODE_CONFIG_CONTENT",
+            w.home
+                .join(".t3")
+                .join("userdata")
+                .join("settings.json")
+                .display()
+        );
+        assert_eq!(
+            own.owner,
+            format!("{entry}:providers.anthropic.settings.cache.ttl")
+        );
+        // A secret value may set any lifetime.
+        let secret = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT", "sensitive": true}]));
+        assert_eq!(secret.value, None);
+        assert_eq!(secret.owner, entry);
+        assert_eq!(
+            secret.reason,
+            "T3 instance opencode sets OPENCODE_CONFIG_CONTENT to a secret value, so the cache.ttl it may set is unknown"
+        );
     }
 
     #[test]

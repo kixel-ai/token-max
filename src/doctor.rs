@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collections::{IndexMap, IndexSet};
-use crate::context::{json_value, setting_text, typed_only};
+use crate::context::{json_value, setting_text, toml_value, typed_only};
 use crate::mcp::{Definition, Entry, Lock};
 use crate::model::{
     BackgroundFeature, BashCap, Billing, Bucket, CheckResult, CompactionCheck, ContextKind,
@@ -24,9 +24,10 @@ use crate::report::{
     AT_LEAST, Choice, Listing, Origin, Recommendation, Source, UP_TO, about, approx, capitalize,
     list, plural, recommendations, share_text,
 };
-use crate::safe::{ScanError, terminal_text};
+use crate::safe::{FailureKind, ScanError, terminal_text};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, RED, WrapOptions, YELLOW, paint, wrap_escaped};
-use crate::version::{Needs, Upgrade};
+use crate::totals::{Portion, Rate};
+use crate::version::Needs;
 
 /// Whose spend a share is of, for a host's own changes.
 const THIS_HOST: &str = "this host's";
@@ -69,7 +70,7 @@ pub struct Fix {
     #[serde(deserialize_with = "known")]
     pub verb: Known,
     /// The saving's share of this host's spend every 30 days.
-    pub share: Option<f64>,
+    pub share: Option<Portion>,
     /// What the setting or feature does, from the report line.
     pub what: String,
     /// What was measured and why the change makes sense, from the report line's evidence.
@@ -203,6 +204,17 @@ pub(crate) fn section_value<'a>(
                 .join(", ")
         }
         [(_, _, value), ..] => format!("{} {arrow} {}", members.len(), target(value)),
+    }
+}
+
+/// A section member's tag on the host `label`, None for this host, as a report of several
+/// hosts tags its line, such as `devbox` or `devbox:work`.
+pub(crate) fn hosted_tag(label: Option<&str>, profile: &str) -> String {
+    match (label, profile) {
+        (Some(host), "") => host.into(),
+        (Some(host), profile) => format!("{host}:{profile}"),
+        (None, "") => "this host".into(),
+        (None, profile) => profile.into(),
     }
 }
 
@@ -553,7 +565,13 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
                 Definition::Deny(deny) if !whole => {
                     deny.by_hand("its tools' names do not show where its name ends")
                 }
-                d => gate(d, &members, &report.scan.requests, &patch.file),
+                d => gate(
+                    d,
+                    &members,
+                    crate::version::history(&report.scan),
+                    &report.scan.sessions,
+                    &patch.file,
+                ),
             })
             .collect();
     }
@@ -601,33 +619,24 @@ fn holds_its_tools(server: &str) -> bool {
 
 /// A `deniedMcpServers` entry where the latest Claude Code of every one of `members` matches
 /// it by name, else its step by hand, or an upgrade and the entry to add to `file` after it.
-fn gate(
+fn gate<'a>(
     definition: Definition,
-    members: &[&Profile],
-    requests: &[crate::model::Request],
+    members: &[&'a Profile],
+    requests: impl IntoIterator<Item = &'a crate::model::Request>,
+    sessions: &crate::sessions::Sessions,
     file: &str,
 ) -> Definition {
     let Definition::Deny(deny) = definition else {
         return definition;
     };
-    let versions = crate::version::latest(members, requests);
     let (minor, patch) = deny.since;
-    let needs = Needs::claude(minor, patch);
-    // With no recorded session, the version is unrecorded.
-    let upgrade = match versions.first() {
-        Some(_) => needs.unmet(versions.iter().copied()),
-        None => Some(Upgrade {
-            needs,
-            ran: None,
-            command: None,
-            several: false,
-        }),
-    };
-    let Some(upgrade) = upgrade else {
+    let gate =
+        Needs::claude(minor, patch).gate(&crate::version::installs(members, requests, sessions));
+    let Some(upgrade) = gate.held else {
         return Definition::Deny(deny);
     };
     // Only an old interactive install is worth upgrading; an SDK app pins its own.
-    let advice = needs.advice(members, requests);
+    let advice = gate.advice;
     let what = "blocking just this server by name with a deniedMcpServers entry";
     let Some(upgrade) = advice else {
         return deny.by_hand(&upgrade.why(what));
@@ -1021,7 +1030,7 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
     if crate::effort::accepted(control, profile.harness) {
         return None;
     }
-    let ((model, effort), _) = crate::effort::pick(profile.harness);
+    let ((model, effort), _) = crate::effort::pick(profile.harness)?;
     let file = profile.settings_file.as_str();
     // Each change: the setting that decides it, its edit when it is in `file`, and its step.
     let mut changes: Vec<(&str, Option<Edit>, String)> = vec![];
@@ -1392,6 +1401,14 @@ pub(crate) fn window_by_hand(
     profile: &Profile,
     reason: &str,
 ) -> How {
+    if profile.harness == Harness::Antigravity
+        && let How::Manual { step, .. } = agy_window(profile, window)
+    {
+        return How::Manual {
+            step,
+            reason: reason.into(),
+        };
+    }
     if reowned.is_none() || c.base.current == Some(window) {
         return How::Manual {
             step: format!("set {} to {window}", c.base.owner),
@@ -1410,12 +1427,36 @@ pub(crate) fn window_by_hand(
     }
 }
 
+/// Antigravity's threshold moved to `window`, always by hand: only the environment holds it,
+/// a T3 instance's own or the shell's that starts agy, and token-max edits neither.
+fn agy_window(profile: &Profile, window: i64) -> How {
+    let key = crate::antigravity::OVERRIDE;
+    match &profile.t3 {
+        Some(t3) => How::Manual {
+            step: format!(
+                "set the {key} entry's value in {}.environment to the string \"{window}\"",
+                t3.idle_owner
+            ),
+            reason: "T3 holds the instance's environment, whose values are strings, and token-max does not edit T3 settings"
+                .into(),
+        },
+        None => How::Manual {
+            step: format!("export {key}={window} in the shell that starts agy"),
+            reason: "only the environment sets Antigravity's threshold, and token-max does not edit a shell profile"
+                .into(),
+        },
+    }
+}
+
 /// The edit that sets a compaction window where its owner holds it.
 fn window_how(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
     let file = profile.settings_file.as_str();
     let owner = &c.base.owner;
 
     let step = format!("set {owner} to {window}");
+    if profile.harness == Harness::Antigravity {
+        return agy_window(profile, window);
+    }
     if profile.harness == Harness::Codex {
         let key = "model_auto_compact_token_limit";
         return owned(
@@ -1641,6 +1682,37 @@ impl Remaining {
         remaining
     }
 
+    /// Each of `fixes`' edits or step apart, with the report lines it comes from, by which
+    /// `--check` selects it.
+    pub fn each(fixes: &[Fix], style: &Style) -> Vec<(Vec<Origin>, Remaining)> {
+        fixes
+            .iter()
+            .map(|fix| (fix.origins.clone(), Remaining::of([fix], style)))
+            .collect()
+    }
+
+    /// Add `other`'s edits and steps after these, each edit once, as [`Remaining::of`]
+    /// would list both's changes.
+    pub fn merge(&mut self, other: &Remaining) {
+        if self.host.is_none() {
+            self.host.clone_from(&other.host);
+        }
+        for theirs in &other.files {
+            let unmade = self.file(&theirs.file, theirs.harness);
+            for edit in &theirs.edits {
+                if !unmade.edits.contains(edit) {
+                    unmade.edits.push(edit.clone());
+                }
+            }
+            for removal in &theirs.removals {
+                if !unmade.removals.contains(removal) {
+                    unmade.removals.push(removal.clone());
+                }
+            }
+        }
+        self.steps.extend(other.steps.iter().cloned());
+    }
+
     /// Add the step by hand `name` takes, and why the doctor cannot take it.
     fn step(&mut self, name: &str, step: &str, reason: &str, style: &Style) {
         self.steps.push((
@@ -1749,9 +1821,7 @@ fn keys(harness: Harness, edits: &[Edit]) -> Vec<String> {
     let value = |value: &Value| -> String {
         match harness {
             Harness::Claude | Harness::OpenCode | Harness::Antigravity => value.to_string(),
-            Harness::Codex => toml::Value::try_from(value)
-                .expect("settings values are TOML values")
-                .to_string(),
+            Harness::Codex => toml_value(value).to_string(),
         }
     };
     // A string member reads as its text; any other keeps its shape, such as a denied server's
@@ -2044,7 +2114,7 @@ fn saving(
     verb: &str,
     usd: Option<f64>,
     margin: Option<Margin>,
-    share: Option<f64>,
+    share: Option<Portion>,
 ) -> Option<(String, String)> {
     usd.map(|usd| {
         (
@@ -2080,7 +2150,7 @@ pub(crate) fn home_in(text: &str, home: Option<&str>) -> String {
 
 /// ", 3% of this host's spend", or nothing when the spend is unknown; `whose` names the
 /// host or hosts, such as "this host's".
-fn share_of(share: Option<f64>, whose: &str) -> String {
+fn share_of(share: Option<Portion>, whose: &str) -> String {
     share
         .and_then(share_text)
         .map_or_else(String::new, |s| format!(", {s} of {whose} spend"))
@@ -2098,8 +2168,9 @@ struct Target {
     harness: Harness,
     /// Its text when the walk began; None when it did not exist.
     before: Option<String>,
-    /// Whether it is written under Claude Code's lock, re-read first, since Claude Code
-    /// rewrites it while it runs.
+    /// Whether it is a profile's Claude Code state file: read up to
+    /// [`crate::safe::MAX_STATE_BYTES`] and written under Claude Code's lock, re-read
+    /// first, since Claude Code rewrites it while it runs.
     lock: bool,
 }
 
@@ -2112,8 +2183,9 @@ struct Refused {
 }
 
 impl Target {
-    /// The file as it is now, or why the doctor cannot write it.
-    fn open(file: &str, harness: Harness) -> Result<Target, Refused> {
+    /// The file as it is now, or why the doctor cannot write it. `state` says whether it
+    /// is a profile's Claude Code state file, which its MCP server entries name.
+    fn open(file: &str, harness: Harness, state: bool) -> Result<Target, Refused> {
         let path = Path::new(file);
         let link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
         let resolved = if link {
@@ -2132,7 +2204,7 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match fs::read(&resolved) {
+        let before = match crate::safe::read_regular_capped(&resolved, Self::budget(state)) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes)
                     .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
@@ -2151,25 +2223,27 @@ impl Target {
             resolved,
             harness,
             before,
-            lock: false,
+            lock: state,
         })
     }
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before = match fs::read(&self.resolved) {
-            Ok(bytes) => Some(
-                String::from_utf8(bytes).map_err(|_| io::Error::other("it is not UTF-8 text"))?,
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        self.before =
+            match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
+                Ok(bytes) => Some(
+                    String::from_utf8(bytes)
+                        .map_err(|_| io::Error::other("it is not UTF-8 text"))?,
+                ),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
         Ok(())
     }
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match fs::read(&self.resolved) {
+        let now = match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -2177,23 +2251,25 @@ impl Target {
         Ok(now.as_deref() == self.before.as_deref().map(str::as_bytes))
     }
 
+    /// The most of the file the doctor reads: a profile's Claude Code state file may grow
+    /// far past any settings file.
+    fn budget(state: bool) -> u64 {
+        if state {
+            crate::safe::MAX_STATE_BYTES
+        } else {
+            crate::safe::MAX_CONFIG_BYTES
+        }
+    }
+
     /// Where the backup of this file goes, when doctor is to make one: beside the file
     /// itself, as it was before the change. A file that does not exist yet has nothing to
-    /// keep, and one git tracks with no uncommitted changes is kept by git.
+    /// keep. Even a file git keeps is backed up: asking git would run whatever the
+    /// repository configures, such as `core.fsmonitor`, before the person said yes.
     fn backup(&self) -> Option<PathBuf> {
         self.before.as_ref()?;
-        if git_keeps(&self.resolved) {
-            return None;
-        }
         let mut name = self.resolved.file_name()?.to_os_string();
         name.push(".token-max.bak");
         Some(self.resolved.with_file_name(name))
-    }
-
-    /// Whether git holds this file's text as it is now, so a backup would only clutter the
-    /// repository with a file to commit.
-    fn kept_by_git(&self) -> bool {
-        self.before.is_some() && git_keeps(&self.resolved)
     }
 
     /// Copy the file as the walk read it to a temporary sibling, to become its backup once
@@ -2203,9 +2279,9 @@ impl Target {
             return Ok(None);
         };
         let name = bak.file_name().unwrap_or_default().to_string_lossy();
-        let temp = bak.with_file_name(format!(".{name}-{}", std::process::id()));
+        let temp = bak.with_file_name(format!(".{name}-{}", crate::safe::unique()));
         let existing = fs::metadata(&self.resolved).ok();
-        create_copy(&temp, existing.as_ref(), before.as_bytes())?;
+        create_copy(&temp, existing.as_ref(), before.as_bytes(), Purpose::Backup)?;
         Ok(Some(Staged {
             temp,
             bak,
@@ -2223,9 +2299,14 @@ impl Target {
             .unwrap_or_default();
         let temp = self
             .resolved
-            .with_file_name(format!(".{name}.token-max-{}", std::process::id()));
+            .with_file_name(format!(".{name}.token-max-{}", crate::safe::unique()));
         let existing = fs::metadata(&self.resolved).ok();
-        create_copy(&temp, existing.as_ref(), text.as_bytes())?;
+        create_copy(
+            &temp,
+            existing.as_ref(),
+            text.as_bytes(),
+            Purpose::Replacement,
+        )?;
         let result = (|| {
             // Check again just before replacing it, so a write by another tool since the
             // walk's check is kept rather than overwritten.
@@ -2275,12 +2356,27 @@ impl Drop for Staged {
     }
 }
 
+/// What a copy [`create_copy`] makes is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Purpose {
+    /// The file's new contents, which take its permissions.
+    Replacement,
+    /// The file as it was, which only its owner may read or write, since nothing else needs
+    /// a stale copy of what may hold credentials.
+    Backup,
+}
+
 /// Create `temp`, which must not exist, holding `bytes`, with the owner and permissions of
 /// `existing` when given. A failure leaves no `temp` that this call made.
 /// Settings can hold credentials, so the copy starts readable by its owner alone and takes
 /// the replaced file's owner and group before its permissions: group bits copied onto
 /// another group would widen who can read it.
-fn create_copy(temp: &Path, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io::Result<()> {
+fn create_copy(
+    temp: &Path,
+    existing: Option<&fs::Metadata>,
+    bytes: &[u8],
+    purpose: Purpose,
+) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -2289,17 +2385,23 @@ fn create_copy(temp: &Path, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io
         options.mode(0o600);
     }
     let file = options.open(temp)?;
-    fill(file, existing, bytes).inspect_err(|_| {
+    fill(file, existing, bytes, purpose).inspect_err(|_| {
         let _ = fs::remove_file(temp);
     })
 }
 
 /// Give `file` its owner and permissions, then its contents.
-fn fill(mut file: fs::File, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io::Result<()> {
+fn fill(
+    mut file: fs::File,
+    existing: Option<&fs::Metadata>,
+    bytes: &[u8],
+    purpose: Purpose,
+) -> io::Result<()> {
     if let Some(metadata) = existing {
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
+        let permissions = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mut permissions = metadata.permissions();
             let made = file.metadata()?;
             if (made.uid(), made.gid()) != (metadata.uid(), metadata.gid()) {
                 std::os::unix::fs::fchown(&file, Some(metadata.uid()), Some(metadata.gid()))
@@ -2307,44 +2409,20 @@ fn fill(mut file: fs::File, existing: Option<&fs::Metadata>, bytes: &[u8]) -> io
                         io::Error::new(e.kind(), format!("cannot keep its owner and group: {e}"))
                     })?;
             }
-        }
-        file.set_permissions(metadata.permissions())?;
+            if purpose == Purpose::Backup {
+                permissions.set_mode(permissions.mode() & 0o600);
+            }
+            permissions
+        };
+        #[cfg(not(unix))]
+        let permissions = {
+            let _ = purpose;
+            metadata.permissions()
+        };
+        file.set_permissions(permissions)?;
     }
     file.write_all(bytes)?;
     file.sync_all()
-}
-
-/// Whether git tracks `file` and holds its text as it is now, with no uncommitted change.
-/// Without git, or outside a repository, it keeps nothing.
-fn git_keeps(file: &Path) -> bool {
-    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
-        return false;
-    };
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
-    let git = |args: &[&str]| {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .args(["--"])
-            .arg(name)
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            // The file's name is a path, not a glob: `a[1].json` must not match `a1.json`.
-            .env("GIT_LITERAL_PATHSPECS", "1")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-    };
-    // `H` marks a tracked file git compares with its index; `assume-unchanged` and
-    // `skip-worktree` files carry other marks, and `status` would not show their changes.
-    git(&["ls-files", "-v", "--error-unmatch"]).is_some_and(|o| o.stdout.starts_with(b"H "))
-        && git(&["status", "--porcelain"]).is_some_and(|o| o.stdout.is_empty())
 }
 
 /// Whether this process may write `path`.
@@ -2365,14 +2443,14 @@ fn writable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir() || !m.permissions().readonly())
 }
 
-/// A question saving less than this every 30 days in total is not asked.
+/// Minimum saving every 30 days to ask a question or unfold a checklist entry by default.
 pub(crate) const ASKED_USD: f64 = 1.0;
 
 /// Whether the walk offers `fix` as an edit: a member whose file refuses its edit becomes a
 /// step by hand, outside its section's question.
 pub(crate) fn offered(fix: &Fix) -> bool {
     match &fix.how {
-        How::Edit(patch) => Target::open(&patch.file, patch.harness)
+        How::Edit(patch) => Target::open(&patch.file, patch.harness, false)
             .is_ok_and(|target| apply(&target, &patch.edits, &[]).is_ok()),
         How::Manual { .. } => false,
     }
@@ -2399,14 +2477,19 @@ pub(crate) fn section_total(fix: &Fix, fixes: &[Fix]) -> Option<Total> {
 /// A file's accepted changes: settings to set, and MCP server entries to remove.
 #[derive(Debug)]
 struct Pending {
+    /// The target's index among the host's, which a failed write names.
+    index: usize,
     target: Target,
     edits: Vec<Edit>,
     removals: Vec<Entry>,
 }
 
 impl Pending {
+    /// Each removal, and each edit not under one: a server's removal deletes the table its
+    /// own `enabled = false` edit lands in, so the two write as one change.
     fn changes(&self) -> usize {
-        self.edits.len() + self.removals.len()
+        let removed = |e: &&Edit| self.removals.iter().any(|r| e.path.starts_with(&r.path));
+        self.edits.iter().filter(|e| !removed(e)).count() + self.removals.len()
     }
 }
 
@@ -2465,18 +2548,18 @@ struct Sum {
     usd: f64,
     /// How far `usd` may be off, from the changes extrapolated over unpriced requests.
     margin: Option<Margin>,
-    share: f64,
+    share: Portion,
     /// Whether some change's share of the host's spend is unknown.
     unknown_share: bool,
 }
 
 impl Sum {
-    fn add(&mut self, usd: f64, margin: Option<Margin>, share: Option<f64>) {
+    fn add(&mut self, usd: f64, margin: Option<Margin>, share: Option<Portion>) {
         self.changes += 1;
         self.usd += usd;
         self.margin = Margin::plus(self.margin, margin);
         match share {
-            Some(share) => self.share += share,
+            Some(share) => self.share = self.share + share,
             None => self.unknown_share = true,
         }
     }
@@ -2532,14 +2615,11 @@ impl Total {
 
     /// Set each saving's share to its part of `monthly`, the spend every 30 days of the hosts
     /// merged; unknown when it is none.
-    pub(crate) fn set_share(&mut self, monthly: f64) {
+    pub(crate) fn set_share(&mut self, monthly: Rate) {
         for sum in [&mut self.measured, &mut self.up_to] {
-            sum.unknown_share = monthly <= 0.0;
-            sum.share = if monthly > 0.0 {
-                sum.usd / monthly
-            } else {
-                0.0
-            };
+            let share = monthly.share(sum.usd);
+            sum.unknown_share = share.is_none();
+            sum.share = share.unwrap_or_default();
         }
     }
 
@@ -2569,7 +2649,7 @@ impl Total {
         self.put(found, None);
     }
 
-    fn put(&mut self, found: &Saved, share: Option<f64>) {
+    fn put(&mut self, found: &Saved, share: Option<Portion>) {
         let Some(usd) = found.saving else {
             self.unmeasured += 1;
             return;
@@ -2794,7 +2874,7 @@ const WORDMARK: [(&str, &str); 2] = [
 /// do, the transcripts it found on this host, and the SSH destinations it adds, or how to
 /// add one.
 pub fn opening(found: &[Found], destinations: &[String], style: &Style) -> String {
-    let version = crate::upgrade::VERSION;
+    let version = crate::build_info::VERSION;
     let mut out = String::from("\n");
     let art = crate::terminal::cells(WORDMARK[0].0) + crate::terminal::cells(WORDMARK[0].1);
     let fits = style
@@ -2891,53 +2971,6 @@ pub fn opening(found: &[Found], destinations: &[String], style: &Style) -> Strin
     out
 }
 
-/// Say that release `latest` is out, then ask whether to upgrade to it and rerun; end of input
-/// is a no. Nothing is stored: the next run asks again.
-pub fn ask_upgrade(
-    latest: &str,
-    style: &Style,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> io::Result<bool> {
-    write!(
-        output,
-        "\n{}",
-        style.line(&format!("token-max {}", stale(latest)))
-    )?;
-    let prompt = style.ask(&format!("Upgrade to {latest} and rerun?"), "[y]es, [n]o");
-    loop {
-        write!(output, "{prompt}")?;
-        output.flush()?;
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
-            writeln!(output)?;
-            return Ok(false);
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => return Ok(true),
-            "n" | "no" => return Ok(false),
-            _ => {}
-        }
-    }
-}
-
-/// That release `latest` is newer than this build, whose advice may have gone stale.
-pub fn stale(latest: &str) -> String {
-    format!(
-        "{latest} is out; this is v{}, and its advice may be out of date.",
-        crate::upgrade::VERSION
-    )
-}
-
-/// A line about the release check or the upgrade, dim when it is only a `note`.
-pub fn upgrade_line(text: &str, note: bool, style: &Style) -> String {
-    if note {
-        style.dim(text)
-    } else {
-        style.line(text)
-    }
-}
-
 /// Asks how each Claude profile pays, one at a time across hosts, before the report, so its
 /// main conversation's cache TTL is priced against the one default that applies. A skip
 /// leaves a profile naming both defaults, and end of input skips the rest, on every host.
@@ -2982,6 +3015,22 @@ impl BillingQuestions {
                 _ => {}
             }
         }
+    }
+
+    /// Count a question asked outside [`BillingQuestions::ask`], so the report still follows
+    /// as its own section.
+    pub fn asked(&mut self) {
+        self.asked = true;
+    }
+
+    /// Whether input ended, which skips every later question, on every host.
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    /// Record that input ended at a question asked outside [`BillingQuestions::ask`].
+    pub fn end(&mut self) {
+        self.ended = true;
     }
 
     /// End the questions, so the report follows as its own section.
@@ -3106,15 +3155,21 @@ impl Selection {
         }
     }
 
+    /// Each target with accepted changes, by its index among the host's targets.
+    pub fn targets(&self) -> Vec<usize> {
+        self.accepted.iter().map(|(t, _, _)| *t).collect()
+    }
+
     /// The edits and steps the walk left to make on the host whose changes are `offers`:
-    /// each offer not accepted, every accepted one too unless `wrote`, and each step by hand.
-    pub fn unwritten(&self, offers: &Offers, wrote: bool, style: &Style) -> Remaining {
+    /// each offer not accepted, each accepted one in a target `landed` names neither written
+    /// nor unknown, and each step by hand.
+    pub fn unwritten(&self, offers: &Offers, landed: &Landed, style: &Style) -> Remaining {
         let mut remaining = Remaining::of(&offers.by_hand, style);
-        // What the walk wrote to a target, if anything.
+        // What the walk wrote to a target, or may have, if anything.
         let written = |target: usize| {
             self.accepted
                 .iter()
-                .find(|(t, _, _)| wrote && *t == target)
+                .find(|(t, _, _)| *t == target && landed.touched(target))
                 .map(|(_, edits, removals)| (edits, removals))
         };
         // Each edit not written, leaving out one a declined change shares with a written one.
@@ -3169,6 +3224,42 @@ impl Selection {
         }
         for (step, reason) in &offers.cleanup_by_hand {
             remaining.step(CLEANUP, step, reason, style);
+        }
+        remaining
+    }
+
+    /// The accepted edits and removals on the host whose changes are `offers` in each target
+    /// `landed` names unknown, which a failed write may or may not have made.
+    pub fn unconfirmed(&self, offers: &Offers, landed: &Landed, style: &Style) -> Remaining {
+        let mut remaining = Remaining {
+            host: style.host.clone(),
+            ..Remaining::default()
+        };
+        for (target, edits, removals) in &self.accepted {
+            if !landed.unknown.contains(target) {
+                continue;
+            }
+            // An edit lands in its offer's own target, so one of its offers names the file.
+            let patch = offers.offers.iter().find_map(|o| match &o.fix.how {
+                How::Edit(patch) if o.target == *target => Some(patch),
+                _ => None,
+            });
+            // A removal deletes the table an edit under it lands in, so only it is named.
+            let made: Vec<&Edit> = edits
+                .iter()
+                .filter(|e| !removals.iter().any(|r| e.path.starts_with(&r.path)))
+                .collect();
+            if let Some(patch) = patch.filter(|_| !made.is_empty()) {
+                let unmade = remaining.file(&style.file(&patch.file), patch.harness);
+                for edit in made {
+                    if !unmade.edits.contains(edit) {
+                        unmade.edits.push(edit.clone());
+                    }
+                }
+            }
+            for entry in removals {
+                remaining.remove(entry, style);
+            }
         }
         remaining
     }
@@ -3230,6 +3321,21 @@ impl Summary {
     }
 }
 
+/// What a host's write came to, by its targets' indices: those it wrote, and those it may
+/// have, such as a destination's whose reply was lost. Every other target is unwritten.
+#[derive(Debug, Default)]
+pub struct Landed {
+    pub written: Vec<usize>,
+    pub unknown: Vec<usize>,
+}
+
+impl Landed {
+    /// Whether the write made `target`'s changes, or may have.
+    fn touched(&self, target: usize) -> bool {
+        self.written.contains(&target) || self.unknown.contains(&target)
+    }
+}
+
 /// The files the walk may write: each as a profile names it, and its target. Names that
 /// resolve to one file, such as two profiles' symlinks to one dotfile, share a target, so
 /// each accepted edit lands in the one text written.
@@ -3240,12 +3346,13 @@ struct Targets {
 }
 
 impl Targets {
-    /// The index of `file`'s target, opening it the first time.
-    fn open(&mut self, file: &str, harness: Harness) -> usize {
+    /// The index of `file`'s target, opening it the first time, as a Claude Code state file
+    /// when `state`.
+    fn open(&mut self, file: &str, harness: Harness, state: bool) -> usize {
         if let Some((_, index)) = self.files.iter().find(|(f, _)| f == file) {
             return *index;
         }
-        let target = Target::open(file, harness);
+        let target = Target::open(file, harness, state);
         let shared = target.as_ref().ok().and_then(|t| {
             self.all.iter().position(|o| {
                 o.as_ref()
@@ -3263,10 +3370,11 @@ impl Targets {
     /// The target of an MCP server's entry, or the step by hand when the doctor cannot
     /// remove it there.
     fn entry(&mut self, entry: &Entry) -> Result<usize, Definition> {
-        let index = self.open(&entry.file, entry.harness);
+        let index = self.open(&entry.file, entry.harness, entry.live());
         let refused = match &mut self.all[index] {
             Err(refused) => Some((refused.reason.clone(), refused.file.clone())),
             Ok(target) => {
+                // One a settings edit opened first is still Claude Code's to rewrite.
                 target.lock |= entry.live();
                 apply(target, &[], std::slice::from_ref(entry))
                     .err()
@@ -3318,7 +3426,7 @@ pub struct Offers {
     /// The host's home directory, which its paths are shown from as `~`.
     pub home: Option<String>,
     /// The host's spend every 30 days, which a share of several hosts' spend adds up.
-    pub(crate) monthly: f64,
+    pub(crate) monthly: Rate,
 }
 
 /// What a host's walk does about one line: offers its edit, or names the step by hand.
@@ -3384,7 +3492,7 @@ impl Owner {
         fixes: Vec<Fix>,
         turned_off: Vec<Definition>,
         home: Option<String>,
-        monthly: f64,
+        monthly: Rate,
     ) -> Owner {
         let mut targets = Targets::default();
         let mut offers = vec![];
@@ -3415,7 +3523,7 @@ impl Owner {
                 manual_fixes.push(fix);
                 continue;
             };
-            let index = targets.open(&patch.file, patch.harness);
+            let index = targets.open(&patch.file, patch.harness, false);
             // Check the edit applies before offering it.
             let refused = match &targets.all[index] {
                 Err(refused) => Some((refused.reason.clone(), refused.file.clone())),
@@ -3544,6 +3652,7 @@ impl Owner {
                     .as_ref()
                     .expect("offered targets opened");
                 Pending {
+                    index,
                     target: target.clone(),
                     edits,
                     removals,
@@ -3575,7 +3684,7 @@ struct Question<'a> {
     members: Vec<Member<'a>>,
     /// Every host's spend every 30 days together, which a walk of several hosts' percents
     /// are of; None for one host's, whose changes carry their own.
-    monthly: Option<f64>,
+    monthly: Option<Rate>,
 }
 
 impl Question<'_> {
@@ -3612,10 +3721,7 @@ impl Question<'_> {
     fn fix(&self, member: &Member<'_>) -> Fix {
         let mut fix = member.offer.fix.clone();
         if let Some(monthly) = self.monthly {
-            fix.share = fix
-                .saving
-                .filter(|_| monthly > 0.0)
-                .map(|usd| usd / monthly);
+            fix.share = fix.saving.and_then(|usd| monthly.share(usd));
         }
         fix
     }
@@ -3673,11 +3779,26 @@ impl Question<'_> {
         }
         rows.push(("What", section_what(&first.section, &first.what)));
         rows.push(("Which", which(&fixes)));
+        // Members on several hosts name their host, as a report of several hosts tags lines.
+        let spans = fixes
+            .iter()
+            .map(|(_, h, _)| *h)
+            .collect::<IndexSet<_>>()
+            .len()
+            > 1;
+        let tags: Vec<String> = fixes
+            .iter()
+            .map(|(f, host, _)| match spans {
+                true => hosted_tag(*host, &f.profile),
+                false => f.profile.clone(),
+            })
+            .collect();
         let fixes: Vec<&Fix> = fixes.into_iter().map(|(f, ..)| f).collect();
         let value = section_value(
             fixes
                 .iter()
-                .map(|f| (&f.section, f.profile.as_str(), f.value.as_str())),
+                .zip(&tags)
+                .map(|(f, tag)| (&f.section, tag.as_str(), f.value.as_str())),
             style.arrow(),
         );
         style.card(&Card {
@@ -4031,10 +4152,10 @@ pub fn accepted(hosts: &[(&Selection, &Offers)], label: &str) -> String {
         return selection.total.text(label, THIS_HOST);
     }
     let mut total = Total::default();
-    let mut monthly = 0.0;
+    let mut monthly = Rate::default();
     for (selection, offers) in hosts {
         total.merge(&selection.total);
-        monthly += offers.monthly;
+        monthly = monthly + offers.monthly;
     }
     total.set_share(monthly);
     total.text(label, "these hosts'")
@@ -4222,36 +4343,41 @@ pub fn ask(
 /// Each file's text as `plan` would change it, then where each is backed up first, for the
 /// confirm to show before anything is written.
 pub fn preview(plan: &Plan, style: &Style) -> String {
+    let mut text = changed(plan, style, "");
+    // Each file's backup, so nothing is written that the person wasn't told would be.
+    let mut kept = String::new();
+    for pending in &plan.files {
+        let target = &pending.target;
+        let Some(bak) = target.backup() else {
+            continue;
+        };
+        let line = format!(
+            "Backs up {} to {} first.",
+            style.file(&target.file),
+            style.file(&bak.display().to_string())
+        );
+        kept += &style.line(&line);
+    }
+    if !kept.is_empty() {
+        text += &format!("\n{kept}");
+    }
+    text
+}
+
+/// Each file's text as `plan` would change it, as `doctor --diff` ends its report: a section
+/// for each file, as the report's edits have, which nothing will write.
+pub fn diffs(plan: &Plan, style: &Style) -> String {
+    changed(plan, style, "DIFF  ")
+}
+
+/// Each file's text as `plan` would change it, after `title` and the file's name.
+fn changed(plan: &Plan, style: &Style, title: &str) -> String {
     let mut text = String::new();
     for pending in &plan.files {
         // Every accepted edit was checked to apply when it was offered.
         let after = apply(&pending.target, &pending.edits, &pending.removals)
             .expect("accepted changes apply");
-        text += &diff(pending, &after, style);
-    }
-    // Each file's backup, or why it has none, so nothing is written that the person
-    // wasn't told would be.
-    let mut kept = String::new();
-    for pending in &plan.files {
-        let target = &pending.target;
-        let line = if let Some(bak) = target.backup() {
-            format!(
-                "Backs up {} to {} first.",
-                style.file(&target.file),
-                style.file(&bak.display().to_string())
-            )
-        } else if target.kept_by_git() {
-            format!(
-                "Git keeps the previous version of {}, so it gets no backup.",
-                style.file(&target.file)
-            )
-        } else {
-            continue;
-        };
-        kept += &style.line(&line);
-    }
-    if !kept.is_empty() {
-        text += &format!("\n{kept}");
+        text += &diff(pending, &after, style, title);
     }
     text
 }
@@ -4340,7 +4466,7 @@ fn shown(edits: &[Edit]) -> Vec<&[String]> {
 /// How `target`'s text would change to `after`: its name, then each changed line with a
 /// line of context on either side, removed lines red and added ones green.
 /// Secret values show masked, as `mask` describes.
-fn diff(pending: &Pending, after: &str, style: &Style) -> String {
+fn diff(pending: &Pending, after: &str, style: &Style, title: &str) -> String {
     let target = &pending.target;
     let mask = if style.unicode {
         "••••"
@@ -4355,7 +4481,7 @@ fn diff(pending: &Pending, after: &str, style: &Style) -> String {
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     };
     let (before, after) = (hide(target.before.as_deref().unwrap_or("")), hide(after));
-    let path = style.file(&target.file);
+    let path = format!("{title}{}", style.file(&target.file));
     let mut text = format!(
         "\n{}",
         style.spans(&[(&path, BOLD)], style.width, MARGIN, None)
@@ -4380,10 +4506,22 @@ fn diff(pending: &Pending, after: &str, style: &Style) -> String {
 }
 
 /// Whether the JSON value at `path` may hold a secret, so the confirm masks it: a variable
-/// or header of an MCP server, or a variable in a settings file's `env` block that no edit
-/// in `edited` sets.
+/// or header of an MCP server, a credential helper or the signed-in account, or a variable
+/// in a settings file's `env` block that no edit in `edited` sets.
 fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
     match path {
+        // A helper's command line may hold a credential inline.
+        [
+            Some(
+                "apiKeyHelper"
+                | "oauthAccount"
+                | "otelHeadersHelper"
+                | "awsAuthRefresh"
+                | "awsCredentialExport"
+                | "gcpAuthRefresh",
+            ),
+            ..,
+        ] => true,
         [
             ..,
             Some("mcpServers"),
@@ -4391,6 +4529,8 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
             Some("env" | "headers"),
             Some(_),
         ] => true,
+        // A server's launch arguments may carry a credential inline.
+        [.., Some("mcpServers"), Some(_), Some("args"), None] => true,
         [Some("env"), Some(key)] => !edited
             .iter()
             .any(|p| matches!(p, [env, k] if env == "env" && k == key)),
@@ -4400,14 +4540,15 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
 
 /// Whether the OpenCode config value at `path` may hold a secret: anything under a key
 /// that holds variables, headers, OAuth settings or an API key, wherever it sits, such as
-/// an MCP server's, a provider's or an agent's request headers.
+/// an MCP server's, a provider's or an agent's request headers, and each part of an MCP
+/// server's command line, under `mcp` or OpenCode 2's `mcp.servers`.
 fn secret_opencode(path: &[Option<&str>]) -> bool {
     path.iter().any(|key| {
         matches!(
             key,
             Some("environment" | "env" | "headers" | "oauth" | "apiKey" | "api_key")
         )
-    })
+    }) || matches!(path, [.., Some("command"), None]) && path.contains(&Some("mcp"))
 }
 
 /// `text` with each scalar value that `secret` names by its path replaced by `mask` in
@@ -4488,53 +4629,173 @@ fn mask_json(text: &str, mask: &str, secret: impl Fn(&[Option<&str>]) -> bool) -
             out.push_str(&text[copied..start]);
             out.push_str(&format!("\"{mask}\""));
             copied = i;
+        } else if b[start] == b'"'
+            && let Ok(value) = serde_json::from_str::<String>(&text[start..i])
+            && let Some(masked) = mask_urls(&value, mask)
+        {
+            out.push_str(&text[copied..start]);
+            out.push_str(&serde_json::to_string(&masked).expect("strings serialize"));
+            copied = i;
         }
     }
     out.push_str(&text[copied..]);
     out
 }
 
-/// A config.toml with each MCP server's `env` and `http_headers` values, and each variable
-/// `shell_environment_policy.set` sets, replaced by `mask`, keeping the rest as written.
+/// `text` with each URL in it losing its userinfo, each query parameter's value and its
+/// fragment to `mask`, since any of them can carry a token, such as a remote MCP server's
+/// `?api_key=`; None when it holds no URL with any of them. A URL runs to the next
+/// whitespace, and one that can't be split safely (see [`crate::safe::url_parts`]) or runs
+/// into another is masked whole after its scheme.
+fn mask_urls(text: &str, mask: &str) -> Option<String> {
+    let scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let (mut rest, mut changed) = (text, false);
+    while let Some(at) = rest.find("://") {
+        let start = rest[..at].trim_end_matches(scheme).len();
+        let end = rest[at + 3..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |e| at + 3 + e);
+        out.push_str(&rest[..at + 3]);
+        let url = &rest[at + 3..end];
+        rest = &rest[end..];
+        if start == at {
+            // No scheme, so no URL.
+            out.push_str(url);
+            continue;
+        }
+        // Another URL run on without a space, as in a compact JSON list, leaves no telling
+        // where either ends.
+        let Some(parts) = crate::safe::url_parts(url).filter(|_| !url.contains("://")) else {
+            out.push_str(mask);
+            changed = true;
+            continue;
+        };
+        if parts.userinfo {
+            out.push_str(&format!("{mask}@"));
+        }
+        out.push_str(parts.path);
+        if let Some(query) = parts.query {
+            let query: Vec<String> = query
+                .split('&')
+                .map(|pair| match pair.split_once('=') {
+                    Some((name, _)) => format!("{name}={mask}"),
+                    // A bare parameter may be the token itself.
+                    None => mask.to_string(),
+                })
+                .collect();
+            out.push_str(&format!("?{}", query.join("&")));
+        }
+        if parts.fragment.is_some() {
+            out.push_str(&format!("#{mask}"));
+        }
+        changed |= parts.userinfo || parts.query.is_some() || parts.fragment.is_some();
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// A config.toml with each MCP server's `env` and `http_headers` values, a profile's
+/// servers' too, each model provider's `http_headers` and `query_params`, and each variable
+/// `shell_environment_policy.set` sets, replaced by `mask`, and every URL masked as
+/// [`mask_urls`] does, keeping the rest as written. A file that does not parse shows each
+/// line masked, since what holds a secret in it can't be told.
 fn mask_toml(text: &str, mask: &str) -> String {
-    use toml_edit::{DocumentMut, Item, TableLike};
+    use toml_edit::{DocumentMut, Item, TableLike, Value};
     fn table(item: Option<&mut Item>) -> Option<&mut dyn TableLike> {
         item.and_then(Item::as_table_like_mut)
     }
+    /// Replace `value` with `masked`, or with `mask` alone when it spans lines: a value over
+    /// several lines keeps its line breaks in a multi-line literal, so the lines after it
+    /// keep their numbers.
+    fn replace(value: &mut Value, masked: &str, mask: &str) {
+        let decor = value.decor().clone();
+        let mut bare = value.clone();
+        bare.decor_mut().clear();
+        let breaks = bare.to_string().matches('\n').count();
+        *value = if breaks == 0 {
+            masked.into()
+        } else {
+            format!("'''{mask}{}'''", "\n".repeat(breaks))
+                .parse()
+                .unwrap_or_else(|_| mask.into())
+        };
+        *value.decor_mut() = decor;
+    }
+    fn urls(value: &mut Value, mask: &str) {
+        match value {
+            Value::String(text) => {
+                if let Some(masked) = mask_urls(text.value(), mask) {
+                    replace(value, &masked, mask);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| urls(v, mask)),
+            Value::InlineTable(t) => t.iter_mut().for_each(|(_, v)| urls(v, mask)),
+            _ => {}
+        }
+    }
+    fn every_url(item: &mut Item, mask: &str) {
+        match item {
+            Item::Value(value) => urls(value, mask),
+            Item::Table(t) => t.iter_mut().for_each(|(_, i)| every_url(i, mask)),
+            Item::ArrayOfTables(tables) => tables
+                .iter_mut()
+                .flat_map(|t| t.iter_mut())
+                .for_each(|(_, i)| every_url(i, mask)),
+            Item::None => {}
+        }
+    }
     let Ok(mut doc) = text.parse::<DocumentMut>() else {
-        return text.into();
+        return text
+            .split_inclusive('\n')
+            .map(|line| match line.strip_suffix('\n') {
+                Some(_) => format!("{mask}\n"),
+                None => mask.to_string(),
+            })
+            .collect();
     };
     let hide = |table: Option<&mut dyn TableLike>| {
         for (_, item) in table.into_iter().flat_map(|t| t.iter_mut()) {
             if let Some(value) = item.as_value_mut() {
-                let decor = value.decor().clone();
-                // A value over several lines keeps its line breaks in a multi-line literal,
-                // so the lines after it keep their numbers.
-                let mut bare = value.clone();
-                bare.decor_mut().clear();
-                let breaks = bare.to_string().matches('\n').count();
-                *value = if breaks == 0 {
-                    mask.into()
-                } else {
-                    format!("'''{mask}{}'''", "\n".repeat(breaks))
-                        .parse()
-                        .unwrap_or_else(|_| mask.into())
-                };
-                *value.decor_mut() = decor;
+                replace(value, mask, mask);
             }
         }
     };
-    if let Some(servers) = table(doc.get_mut("mcp_servers")) {
-        for (_, server) in servers.iter_mut() {
-            if let Some(server) = server.as_table_like_mut() {
-                hide(table(server.get_mut("env")));
-                hide(table(server.get_mut("http_headers")));
+    // `table.*.key` for each `key`, under `parent` when it is a table: each value of a
+    // table, or the value itself.
+    let each = |parent: Option<&mut dyn TableLike>, keys: &[&str]| {
+        for (_, entry) in parent.into_iter().flat_map(|t| t.iter_mut()) {
+            if let Some(entry) = entry.as_table_like_mut() {
+                for key in keys {
+                    match entry.get_mut(key) {
+                        Some(Item::Value(value)) if !value.is_inline_table() => {
+                            replace(value, mask, mask);
+                        }
+                        item => hide(table(item)),
+                    }
+                }
             }
         }
+    };
+    // A server's launch arguments may carry a credential inline, as its command line can.
+    let servers = ["env", "http_headers", "bearer_token", "args"];
+    each(table(doc.get_mut("mcp_servers")), &servers);
+    for (_, profile) in table(doc.get_mut("profiles"))
+        .into_iter()
+        .flat_map(|t| t.iter_mut())
+    {
+        if let Some(profile) = profile.as_table_like_mut() {
+            each(table(profile.get_mut("mcp_servers")), &servers);
+        }
     }
+    each(
+        table(doc.get_mut("model_providers")),
+        &["http_headers", "query_params", "experimental_bearer_token"],
+    );
     if let Some(policy) = table(doc.get_mut("shell_environment_policy")) {
         hide(table(policy.get_mut("set")));
     }
+    every_url(doc.as_item_mut(), mask);
     doc.to_string()
 }
 
@@ -4553,11 +4814,27 @@ pub struct Written {
 fn apply(target: &Target, edits: &[Edit], removals: &[Entry]) -> Result<String, String> {
     let shown = target.resolved.display();
     let text = target.before.as_deref().unwrap_or("");
-    let paths: Vec<&[String]> = removals.iter().map(|e| e.path.as_slice()).collect();
     match target.harness {
-        Harness::Claude => apply_json(text, edits).and_then(|t| remove_json(&t, &paths)),
-        Harness::Codex => apply_toml(text, edits).and_then(|t| remove_toml(&t, &paths)),
-        Harness::OpenCode => crate::opencode::edit(text, edits, &paths),
+        Harness::Claude | Harness::Codex => {
+            let removals: Vec<_> = removals
+                .iter()
+                .map(|entry| Edit {
+                    path: entry.path.clone(),
+                    value: Value::Null,
+                    op: Op::Remove,
+                })
+                .collect();
+            let edits = edits.iter().chain(&removals);
+            if target.harness == Harness::Claude {
+                apply_json(text, edits)
+            } else {
+                apply_toml(text, edits)
+            }
+        }
+        Harness::OpenCode => {
+            let paths: Vec<&[String]> = removals.iter().map(|e| e.path.as_slice()).collect();
+            crate::opencode::edit(text, edits, &paths)
+        }
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     }
     .map_err(|reason| format!("{reason} in {shown}"))
@@ -4605,8 +4882,65 @@ struct Step<'a> {
 /// locked and read again first, so its removals are made to what it holds then, and stays
 /// locked until it is written. Every backup is staged beside its file before any file is
 /// written, so a failure to back one up writes nothing; each replaces its earlier backup
-/// only once its own file is written.
-pub fn write(plan: &Plan) -> Result<Vec<Written>, ScanError> {
+/// only once its own file is written. A failure names the files written before it, which
+/// stay written.
+pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
+    let mut written: Vec<Written> = vec![];
+    let mut targets = vec![];
+    for step in prepare(plan)? {
+        let index = step.pending.index;
+        let (wrote, error) = commit(step, &written);
+        if let Some(wrote) = wrote {
+            written.push(wrote);
+            targets.push(index);
+        }
+        if let Some(error) = error {
+            return Err(Failed {
+                error,
+                written,
+                targets: Some(targets),
+            });
+        }
+    }
+    Ok(written)
+}
+
+/// A write that failed after writing the files it names.
+#[derive(Debug)]
+pub struct Failed {
+    pub error: ScanError,
+    /// Each file written before the failure, which stays written.
+    pub written: Vec<Written>,
+    /// Their targets' indices among the host's, every other target left unwritten; None when
+    /// the write may have made any change it was asked to, such as one cut short.
+    pub targets: Option<Vec<usize>>,
+}
+
+impl Failed {
+    /// A write cut short, which may have made any change it was asked to.
+    pub fn unknown(error: ScanError) -> Self {
+        Failed {
+            error,
+            written: vec![],
+            targets: None,
+        }
+    }
+}
+
+/// A failure that wrote nothing.
+impl From<ScanError> for Failed {
+    fn from(error: ScanError) -> Self {
+        Failed {
+            error,
+            written: vec![],
+            targets: Some(vec![]),
+        }
+    }
+}
+
+/// Each file of `plan` checked, locked when Claude Code rewrites it, and its backup staged,
+/// ready to write; nothing is written yet.
+fn prepare(plan: &Plan) -> Result<Vec<Step<'_>>, ScanError> {
     let mut checked = vec![];
     for pending in &plan.files {
         let mut target = pending.target.clone();
@@ -4623,7 +4957,8 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, ScanError> {
             Ok(false) => {
                 return Err(ScanError::new(format!(
                     "{shown} changed while token-max was running; nothing was written, so run it again"
-                )));
+                ))
+                .with_kind(FailureKind::SettingsChanged));
             }
             Err(e) => {
                 return Err(ScanError::new(format!(
@@ -4649,7 +4984,8 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, ScanError> {
             if !removals_unchanged(&pending.target, &target, &pending.removals) {
                 return Err(ScanError::new(format!(
                     "{shown} changed while token-max was running; nothing was written, so run it again"
-                )));
+                ))
+                .with_kind(FailureKind::SettingsChanged));
             }
             text = apply(&target, &pending.edits, &pending.removals)
                 .map_err(|e| ScanError::new(format!("{e}; nothing was written")))?;
@@ -4673,52 +5009,55 @@ pub fn write(plan: &Plan) -> Result<Vec<Written>, ScanError> {
             ))
         })?;
     }
-    let mut written: Vec<Written> = vec![];
-    for step in steps {
-        let Step {
-            target,
-            text,
-            pending,
-            lock,
-            staged,
-        } = step;
-        let done = |written: &[Written]| {
-            let done: Vec<&str> = written.iter().map(|w| w.file.as_str()).collect();
-            if done.is_empty() {
-                "nothing else was written".to_string()
-            } else {
-                format!("already wrote {}", done.join(", "))
-            }
-        };
-        let shown = target.resolved.display().to_string();
-        if let Err(e) = target.write(&text, lock.as_ref()) {
-            return Err(ScanError::new(format!(
-                "cannot write {shown} ({e}); {}",
-                done(&written)
+    Ok(steps)
+}
+
+/// Write one prepared file, after the files `written` before it: the file, if it was
+/// written, and the failure, if any. A backup that cannot replace the earlier one fails
+/// after its file is written, which then names the copy kept instead.
+fn commit(step: Step<'_>, written: &[Written]) -> (Option<Written>, Option<ScanError>) {
+    let Step {
+        target,
+        text,
+        pending,
+        lock,
+        staged,
+    } = step;
+    let done = || {
+        let done: Vec<&str> = written.iter().map(|w| w.file.as_str()).collect();
+        if done.is_empty() {
+            "nothing else was written".to_string()
+        } else {
+            format!("already wrote {}", done.join(", "))
+        }
+    };
+    let shown = target.resolved.display().to_string();
+    if let Err(e) = target.write(&text, lock.as_ref()) {
+        let error = format!("cannot write {shown} ({e}); {}", done());
+        return (None, Some(ScanError::new(error)));
+    }
+    let mut backup = staged.as_ref().map(|s| s.bak.display().to_string());
+    let mut error = None;
+    if let Some(staged) = staged {
+        let temp = staged.temp.display().to_string();
+        if let Err(e) = staged.commit() {
+            let bak = backup.replace(temp.clone()).unwrap_or_default();
+            error = Some(ScanError::new(format!(
+                "wrote {shown}, but cannot replace its backup {bak} ({e}); its previous text is kept in {temp}; {}",
+                done()
             )));
         }
-        let backup = staged.as_ref().map(|s| s.bak.display().to_string());
-        if let Some(staged) = staged {
-            let temp = staged.temp.display().to_string();
-            staged.commit().map_err(|e| {
-                let bak = backup.as_deref().unwrap_or_default();
-                ScanError::new(format!(
-                    "wrote {shown}, but cannot replace its backup {bak} ({e}); its previous text is kept in {temp}; {}",
-                    done(&written)
-                ))
-            })?;
-        }
-        // Held through the backup's commit too, so a run that waited for the lock never has
-        // its backup replaced by an earlier run's older copy.
-        drop(lock);
-        written.push(Written {
-            file: target.file.clone(),
-            resolved: (shown != target.file).then_some(shown),
-            backup,
-            edits: pending.changes(),
-        });
     }
-    Ok(written)
+    // Held through the backup's commit too, so a run that waited for the lock never has
+    // its backup replaced by an earlier run's older copy.
+    drop(lock);
+    let wrote = Written {
+        file: target.file.clone(),
+        resolved: (shown != target.file).then_some(shown),
+        backup,
+        edits: pending.changes(),
+    };
+    (Some(wrote), error)
 }
 
 /// The closing lines for one host: each file it wrote.
@@ -4769,7 +5108,7 @@ pub fn finish(hosts: &[(&Summary, &[Written], &Style)], style: &Style) -> String
 }
 
 /// A settings.json with `edits` applied, keeping its key order and indentation.
-fn apply_json(text: &str, edits: &[Edit]) -> Result<String, String> {
+fn apply_json<'a>(text: &str, edits: impl IntoIterator<Item = &'a Edit>) -> Result<String, String> {
     let mut root = if text.trim().is_empty() {
         Value::Object(Map::new())
     } else {
@@ -4844,7 +5183,10 @@ fn indentation(text: &str) -> String {
 }
 
 /// A config.toml with `edits` applied, keeping its comments, order and formatting.
-pub(crate) fn apply_toml(text: &str, edits: &[Edit]) -> Result<String, String> {
+pub(crate) fn apply_toml<'a>(
+    text: &str,
+    edits: impl IntoIterator<Item = &'a Edit>,
+) -> Result<String, String> {
     use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
     let mut doc: DocumentMut = text
         .parse()
@@ -4959,86 +5301,6 @@ pub(crate) fn apply_toml(text: &str, edits: &[Edit]) -> Result<String, String> {
         }
     }
     Ok(doc.to_string())
-}
-
-/// A Claude Code state file without the keys at `paths`, keeping its key order and
-/// indentation. A key already gone is left so.
-fn remove_json(text: &str, paths: &[&[String]]) -> Result<String, String> {
-    if paths.is_empty() {
-        return Ok(text.into());
-    }
-    let mut root: Value =
-        serde_json::from_str(text).map_err(|_| "the file is not valid JSON".to_string())?;
-    for path in paths {
-        let (last, parents) = path.split_last().expect("entries name a key");
-        let mut node = root.as_object_mut();
-        for key in parents {
-            node = node
-                .and_then(|n| n.get_mut(key))
-                .and_then(Value::as_object_mut);
-        }
-        if let Some(node) = node {
-            node.shift_remove(last);
-        }
-    }
-    let mut out = Vec::new();
-    let indent = indentation(text);
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
-    root.serialize(&mut serde_json::Serializer::with_formatter(
-        &mut out, formatter,
-    ))
-    .expect("JSON values serialize");
-    let mut out = String::from_utf8(out).expect("JSON is UTF-8");
-    if text.ends_with('\n') {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-/// A config.toml without the tables at `paths`, keeping its comments and formatting. A
-/// table already gone is left so.
-fn remove_toml(text: &str, paths: &[&[String]]) -> Result<String, String> {
-    use toml_edit::{DocumentMut, Item};
-    if paths.is_empty() {
-        return Ok(text.into());
-    }
-    let mut doc: DocumentMut = text
-        .parse()
-        .map_err(|_| "the file is not valid TOML".to_string())?;
-    for path in paths {
-        let (last, parents) = path.split_last().expect("entries name a key");
-        let mut table = Some(doc.as_table_mut() as &mut dyn toml_edit::TableLike);
-        for key in parents {
-            table = table
-                .and_then(|t| t.get_mut(key))
-                .and_then(Item::as_table_like_mut);
-        }
-        if let Some(table) = table {
-            table.remove(last);
-        }
-    }
-    Ok(doc.to_string())
-}
-
-/// A JSON setting value as TOML.
-fn toml_value(value: &Value) -> toml_edit::Value {
-    match value {
-        Value::Bool(b) => (*b).into(),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => i.into(),
-            None => n.as_f64().unwrap_or(f64::NAN).into(),
-        },
-        Value::String(s) => s.as_str().into(),
-        Value::Array(items) => toml_edit::Value::Array(items.iter().map(toml_value).collect()),
-        Value::Object(fields) => {
-            let mut table = toml_edit::InlineTable::new();
-            for (key, v) in fields {
-                table.insert(key, toml_value(v));
-            }
-            toml_edit::Value::InlineTable(table)
-        }
-        Value::Null => "".into(),
-    }
 }
 
 /// Whether a TOML scalar equals a JSON one.
@@ -5165,7 +5427,7 @@ mod tests {
             saving: Some(10.0),
             margin: None,
             verb: "saves",
-            share: Some(0.1),
+            share: Some(0.1.into()),
             what: String::new(),
             evidence: String::new(),
             origins: vec![Origin::Check(usize::from(name.as_bytes()[0]))],
@@ -5357,7 +5619,7 @@ mod tests {
                 ..change("C", &settings, Harness::Claude, vec![])
             },
         ];
-        let owner = Owner::new(fixes, vec![], None, 0.0);
+        let owner = Owner::new(fixes, vec![], None, 0.0.into());
         let mut selection = Selection::default();
         // A is accepted, B declined.
         for (offer, yes) in [(0, true), (1, false)] {
@@ -5367,7 +5629,7 @@ mod tests {
         }
         let style = style(&w);
         let left = |wrote| {
-            let remaining = selection.unwritten(owner.offers(), wrote, &style);
+            let remaining = selection.unwritten(owner.offers(), &landed(&selection, wrote), &style);
             let lines: Vec<String> = remaining.files(false).flat_map(|(_, l)| l).collect();
             let steps: Vec<String> = remaining
                 .steps()
@@ -5422,7 +5684,7 @@ mod tests {
             fixes,
             vec![Definition::Entry(off), plugin("off")],
             None,
-            0.0,
+            0.0.into(),
         );
         let mut selection = Selection::default();
         // A and the removal of its entry are accepted, not its block; B is declined, and so
@@ -5443,7 +5705,7 @@ mod tests {
         let style = style(&w);
         let left = |wrote| -> Vec<Vec<String>> {
             selection
-                .unwritten(owner.offers(), wrote, &style)
+                .unwritten(owner.offers(), &landed(&selection, wrote), &style)
                 .files(false)
                 .map(|(_, lines)| lines)
                 .collect()
@@ -5480,7 +5742,7 @@ mod tests {
         // The accepted change's step by hand and the cleanup's are left; the declined B's is
         // moot.
         let steps: Vec<(String, String)> = selection
-            .unwritten(owner.offers(), true, &style)
+            .unwritten(owner.offers(), &landed(&selection, true), &style)
             .steps()
             .iter()
             .map(|(name, step, _)| (name.clone(), step.clone()))
@@ -5492,6 +5754,49 @@ mod tests {
                 (CLEANUP.into(), "uninstall plugin off".into()),
             ]
         );
+        // A write that failed after the settings file, and lost word of the state file,
+        // leaves A's own setting written and its removal unknown, so neither reads as unwritten.
+        let targets = selection.targets();
+        let files = |remaining: Remaining| -> Vec<Vec<String>> {
+            remaining.files(false).map(|(_, lines)| lines).collect()
+        };
+        let partial = Landed {
+            written: vec![targets[0]],
+            unknown: vec![targets[1]],
+        };
+        assert_eq!(
+            files(selection.unwritten(owner.offers(), &partial, &style)),
+            left(true)
+        );
+        assert_eq!(
+            files(selection.unconfirmed(owner.offers(), &partial, &style)),
+            [vec!["remove mcpServers.A".to_string()]]
+        );
+        // The settings file alone unknown names A's own setting, not the block it declined.
+        let partial = Landed {
+            written: vec![targets[1]],
+            unknown: vec![targets[0]],
+        };
+        assert_eq!(
+            files(selection.unconfirmed(owner.offers(), &partial, &style)),
+            [vec!["permissions.deny += mcp__A".to_string()]]
+        );
+        assert_eq!(
+            files(selection.unwritten(owner.offers(), &partial, &style))[0],
+            [
+                "permissions.deny += mcp__B".to_string(),
+                r#"deniedMcpServers += {"serverName":"Gmail"}"#.into()
+            ]
+        );
+    }
+
+    /// What a write of every target `selection` accepted changes in came to: all written
+    /// when `wrote`, else none.
+    fn landed(selection: &Selection, wrote: bool) -> Landed {
+        Landed {
+            written: if wrote { selection.targets() } else { vec![] },
+            unknown: vec![],
+        }
     }
 
     #[cfg(unix)]
@@ -5504,20 +5809,71 @@ mod tests {
         std::os::unix::fs::symlink(&config, &link).unwrap();
         let turned_off = [&config, &link]
             .map(|f| Definition::Entry(entry(f, Harness::Codex, &["mcp_servers", "off"])));
-        let owner = Owner::new(vec![], turned_off.to_vec(), None, 0.0);
+        let owner = Owner::new(vec![], turned_off.to_vec(), None, 0.0.into());
         let mut selection = Selection::default();
         selection
             .apply(owner.offers(), Event::Cleanup { entry: 0 })
             .unwrap();
         let left = |wrote| {
             selection
-                .unwritten(owner.offers(), wrote, &style(&w))
+                .unwritten(owner.offers(), &landed(&selection, wrote), &style(&w))
                 .files(false)
                 .count()
         };
         // One file under two names: removing the table under one removes it under both.
         assert_eq!(left(true), 0);
         assert_eq!(left(false), 2);
+    }
+
+    #[test]
+    fn a_codex_server_turned_off_and_removed_counts_as_one_change() {
+        let w = Workspace::new();
+        let config = w.codex.join("config.toml");
+        std::fs::write(
+            &config,
+            "model = \"m\"\n\n[mcp_servers.x]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        let fix = Fix {
+            removal: vec![Definition::Entry(entry(
+                &config,
+                Harness::Codex,
+                &["mcp_servers", "x"],
+            ))],
+            ..change(
+                "X",
+                &config,
+                Harness::Codex,
+                vec![edit("mcp_servers.x.enabled", false, false)],
+            )
+        };
+        let owner = Owner::new(vec![fix], vec![], None, 0.0.into());
+        let events = [
+            Event::Choose {
+                offer: 0,
+                yes: true,
+            },
+            Event::Remove { offer: 0, entry: 0 },
+        ];
+        let plan = owner.plan(&events).unwrap();
+        // The removal deletes the table the edit sets `enabled` in: one change to the file.
+        assert_eq!(plan.change_count(), 1);
+        // A write whose result was lost names only the removal to check.
+        let mut selection = Selection::default();
+        for event in events {
+            selection.apply(owner.offers(), event).unwrap();
+        }
+        let unknown = Landed {
+            written: vec![],
+            unknown: selection.targets(),
+        };
+        let style = style(&w);
+        let unconfirmed = selection.unconfirmed(owner.offers(), &unknown, &style);
+        let lines: Vec<Vec<String>> = unconfirmed.files(false).map(|(_, l)| l).collect();
+        assert_eq!(lines, [vec!["remove [mcp_servers.x]".to_string()]]);
+        let written = write(&plan).unwrap();
+        assert_eq!(written[0].edits, 1);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"m\"\n");
     }
 
     /// What became of the change named `name`.
@@ -5552,7 +5908,7 @@ mod tests {
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> io::Result<Asked> {
-        let owner = Owner::new(fixes, turned_off, style.home.clone(), 100.0);
+        let owner = Owner::new(fixes, turned_off, style.home.clone(), 100.0.into());
         let hosts = [Walking {
             label: None,
             offers: owner.offers(),
@@ -5836,9 +6192,9 @@ mod tests {
         ] {
             assert!(edited.contains(kept), "{kept:?} in {edited}");
         }
-        let parsed: toml::Table = toml::from_str(&edited).unwrap();
+        let parsed = crate::discovery::parse_toml(&edited).unwrap();
         assert_eq!(
-            serde_json::to_value(&parsed).unwrap(),
+            parsed,
             serde_json::json!({
                 "model": "gpt",
                 "model_auto_compact_token_limit": 200_000,
@@ -5869,7 +6225,7 @@ mod tests {
             Harness::Claude,
             vec![edit("a", true, false)],
         );
-        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0.into());
         // As another host's walk reads them.
         let json = serde_json::to_string(owner.offers()).unwrap();
         let offers: Offers = serde_json::from_str(&json).unwrap();
@@ -6056,7 +6412,7 @@ mod tests {
         let settings = w.claude.join("settings.json");
         let fix = |name: &str, saving: Option<f64>| Fix {
             saving,
-            share: saving.map(|usd| usd / 100.0),
+            share: saving.map(|usd| (usd / 100.0).into()),
             ..change(name, &settings, Harness::Claude, vec![edit(name, 1, false)])
         };
         let member = |name: &str, saving, reason, label: &str| Fix {
@@ -6217,7 +6573,7 @@ mod tests {
         let there = Workspace::new();
         let skill = |w: &Workspace, name: &str, usd: f64| Fix {
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             section: Section {
                 kind: Kind::Feature(ContextKind::Skill, Reason::Unused),
                 label: "Never-used skills".into(),
@@ -6236,13 +6592,13 @@ mod tests {
                 vec![skill(&here, "dataviz", 0.6), skill(&here, "run", 0.2)],
                 vec![],
                 style(&here).home,
-                100.0,
+                100.0.into(),
             ),
             Owner::new(
                 vec![skill(&there, "dataviz", 0.5)],
                 vec![],
                 style(&there).home,
-                100.0,
+                100.0.into(),
             ),
         ];
         let styles = [
@@ -6321,6 +6677,53 @@ mod tests {
                 "Accepted"
             ),
             "Accepted: about $1.10/mo, 1% of these hosts' spend; overlapping changes may save less."
+        );
+    }
+
+    #[test]
+    fn a_cache_ttl_section_spanning_hosts_names_each_changes_host() {
+        let (here, there) = (Workspace::new(), Workspace::new());
+        // Each host has one profile, which its fixes leave untagged.
+        let ttl = |w: &Workspace, value: &str| Fix {
+            value: value.into(),
+            section: Section {
+                kind: Kind::CacheTtl,
+                label: "Prompt cache TTL".into(),
+                member: "main".into(),
+                location: None,
+            },
+            ..change(
+                "M",
+                &w.claude.join("settings.json"),
+                Harness::Claude,
+                vec![edit("promptCacheTtl", "1h", false)],
+            )
+        };
+        let owners = [(&here, "5m (default) -> 1h"), (&there, "unset -> 1h")]
+            .map(|(w, value)| Owner::new(vec![ttl(w, value)], vec![], style(w).home, 100.0.into()));
+        let styles = [
+            style(&here),
+            Style {
+                host: Some("devbox".into()),
+                ..style(&there)
+            },
+        ];
+        let labels = [None, Some("devbox")];
+        let hosts: Vec<Walking> = (0..2)
+            .map(|i| Walking {
+                label: labels[i],
+                offers: owners[i].offers(),
+                style: &styles[i],
+            })
+            .collect();
+        let mut printed = vec![];
+        super::ask(&hosts, &styles[0], &mut "n\n".as_bytes(), &mut printed).unwrap();
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(
+            printed.contains(
+                "\n        main (this host) 5m (default) -> 1h, main (devbox) unset -> 1h  Recommended\n"
+            ),
+            "{printed}"
         );
     }
 
@@ -6551,9 +6954,9 @@ mod tests {
             ..change("A", file, Harness::Claude, vec![])
         };
         // Each host's own changes add their margins, since they may share requests.
-        let host = |fixes: &[Fix], monthly| {
+        let host = |fixes: &[Fix], monthly: f64| {
             let mut total = Total::of(fixes);
-            total.set_share(monthly);
+            total.set_share(monthly.into());
             total
         };
         let mut total = host(
@@ -6567,7 +6970,7 @@ mod tests {
             &[fix(Some(60.0), Some(Margin::Usd(3.0))), fix(None, None)],
             600.0,
         ));
-        total.set_share(1000.0);
+        total.set_share(1000.0.into());
         // 4 and 3 combine in quadrature; the share is of both hosts' spend together.
         assert_eq!(
             total.text("Changes offered", "these hosts'"),
@@ -6582,7 +6985,7 @@ mod tests {
         let fix = |verb: &'static str, usd: f64| Fix {
             verb,
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             ..change("A", file, Harness::Claude, vec![])
         };
         let total = |fixes: &[Fix]| {
@@ -6637,7 +7040,7 @@ mod tests {
         let small = |name: &str, verb, usd| Fix {
             verb,
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             section: Section {
                 kind: Kind::Feature(ContextKind::Tool, Reason::Unused),
                 label: "Never-used tools".into(),
@@ -6753,7 +7156,7 @@ mod tests {
         std::fs::write(&settings, "{}").unwrap();
         let (plan, _) = walk(vec![deny], &w, "y\n");
         std::fs::write(&settings, r#"{"theirs": 1}"#).unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let error = write(&plan).unwrap_err().error.message;
         assert!(
             error.contains("changed while token-max was running"),
             "{error}"
@@ -6794,12 +7197,12 @@ mod tests {
         assert!(finish(&plan, &written, &style(&w)).starts_with(
             "\n  Wrote 1 edit to ~/.claude/settings.json, through its symlink to ~/dotfiles/settings.json. Backed up the old file to ~/dotfiles/settings.json.token-max.bak.\n"
         ));
-        // The backup sits beside the target, with its permissions, and not beside the link.
+        // The backup sits beside the target, readable by its owner alone, and not beside the link.
         let bak = dotfiles.join("settings.json.token-max.bak");
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{}\n");
         assert_eq!(
             std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777,
-            0o640
+            0o600
         );
         assert!(!w.claude.join("settings.json.token-max.bak").exists());
         // Root can write anything, so only another user sees a read-only target.
@@ -6878,7 +7281,7 @@ mod tests {
     fn server(name: &str, usd: f64, settings: &Path, removal: Vec<Definition>) -> Fix {
         Fix {
             saving: Some(usd),
-            share: Some(usd / 100.0),
+            share: Some((usd / 100.0).into()),
             section: Section {
                 kind: Kind::Feature(ContextKind::McpServer, Reason::Unused),
                 label: "Never-used MCP servers".into(),
@@ -7036,7 +7439,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = write(&plan).unwrap_err().to_string();
+        let err = write(&plan).unwrap_err().error.to_string();
         assert!(
             err.contains("changed while token-max was running; nothing was written"),
             "{err}"
@@ -7128,16 +7531,21 @@ mod tests {
                 .collect()
         };
         let both = [&native, &other];
+        let none = crate::sessions::Sessions::default();
         // Every profile's latest Claude Code must match it by name.
         let new = ran(&[
             ("native", "cli", Some("2.1.182")),
             ("other", "cli", Some("2.1.331")),
         ]);
-        assert_eq!(gate(blocked("p"), &both, &new, "s.json"), blocked("p"));
+        assert_eq!(
+            gate(blocked("p"), &both, &new, &none, "s.json"),
+            blocked("p")
+        );
         let Definition::Manual { step, reason } = gate(
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.90")), ("other", "cli", None)]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7156,6 +7564,7 @@ mod tests {
                 ("other", "cli", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7170,6 +7579,7 @@ mod tests {
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.331")), ("other", "cli", None)]),
+            &none,
             "s.json",
         ) else {
             panic!("an unrecorded Claude Code is a step by hand")
@@ -7180,29 +7590,31 @@ mod tests {
             "{reason}"
         );
         assert!(matches!(
-            gate(blocked("p"), &both, &[], "s.json"),
+            gate(blocked("p"), &both, &[], &none, "s.json"),
             Definition::Manual { .. }
         ));
         // An Agent SDK app pinned to an old Claude Code on the same file holds the entry back,
-        // and names no upgrade, both when the interactive install already matches it and when
-        // it is old too, since upgrading the install alone would still hold the entry back.
-        for cli in ["2.1.331", "2.1.90"] {
-            let Definition::Manual { step, reason } = gate(
-                blocked("p"),
-                &[&native],
-                &ran(&[
-                    ("native", "cli", Some(cli)),
-                    ("native", "sdk-ts", Some("2.1.90")),
-                ]),
-                "s.json",
-            ) else {
-                panic!("an older SDK's Claude Code is a step by hand")
-            };
-            assert_eq!(step, "uninstall the plugin");
-            assert!(
-                reason.ends_with("but its latest session ran 2.1.90"),
-                "{reason}"
-            );
+        // and names no upgrade, whether it ran before or after the interactive install, and
+        // both when the install already matches it and when it is old too, since upgrading
+        // the install alone would still hold the entry back.
+        for (cli, ends) in [
+            (
+                "2.1.331",
+                "but a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.90",
+            ),
+            ("2.1.90", "but its latest session ran 2.1.90"),
+        ] {
+            let cli = ("native", "cli", Some(cli));
+            let sdk = ("native", "sdk-ts", Some("2.1.90"));
+            for order in [[cli, sdk], [sdk, cli]] {
+                let Definition::Manual { step, reason } =
+                    gate(blocked("p"), &[&native], &ran(&order), &none, "s.json")
+                else {
+                    panic!("an older SDK's Claude Code is a step by hand")
+                };
+                assert_eq!(step, "uninstall the plugin");
+                assert!(reason.ends_with(ends), "{reason}");
+            }
         }
         // When only the interactive install is old, upgrading it unlocks the entry.
         let Definition::Manual { step, .. } = gate(
@@ -7212,6 +7624,7 @@ mod tests {
                 ("native", "sdk-ts", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
+            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7245,12 +7658,12 @@ mod tests {
             &settings,
             vec![blocked("old"), blocked("new"), blocked("new")],
         );
-        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix.clone()], vec![], None, 0.0.into());
         let offer = &owner.offers().offers[0];
         assert_eq!(offer.denials, ["new"]);
         assert!(offer.manual.is_empty());
         std::fs::write(&settings, r#"{"deniedMcpServers": {}}"#).unwrap();
-        let owner = Owner::new(vec![fix], vec![], None, 0.0);
+        let owner = Owner::new(vec![fix], vec![], None, 0.0.into());
         let offer = &owner.offers().offers[0];
         assert!(offer.denials.is_empty());
         assert_eq!(offer.manual.len(), 2);
@@ -7329,11 +7742,12 @@ mod tests {
             &[(&settings, Harness::Claude), (&config, Harness::Codex)],
         );
         // Something already sits where the second file's backup is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max.bak-staged");
         std::fs::write(&blocker, "theirs").unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let failed = write(&plan).unwrap_err();
+        assert!(failed.written.is_empty() && failed.targets == Some(vec![]));
+        let error = failed.error.message;
         assert!(
             error.contains("cannot back up") && error.contains("nothing was written"),
             "{error}"
@@ -7357,17 +7771,23 @@ mod tests {
         let bak = w.codex.join("config.toml.token-max.bak");
         std::fs::create_dir(&bak).unwrap();
         std::fs::write(bak.join("x"), "").unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let failed = write(&plan).unwrap_err();
+        // Both files are written, the second naming the copy kept in place of its backup.
+        assert_eq!(
+            failed.targets,
+            Some(plan.files.iter().map(|p| p.index).collect())
+        );
+        let backups: Vec<_> = failed.written.iter().map(|w| w.backup.clone()).collect();
+        let error = failed.error.message;
         assert!(
             error.contains("cannot replace its backup") && error.contains("already wrote"),
             "{error}"
         );
         // The file as it was survives in the staged copy the error names.
-        let kept = w
-            .codex
-            .join(format!(".config.toml.token-max.bak-{}", std::process::id()));
+        let kept = w.codex.join(".config.toml.token-max.bak-staged");
         assert!(error.contains(&kept.display().to_string()), "{error}");
         assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a = 1\n");
+        assert_eq!(backups[1], Some(kept.display().to_string()));
         assert_eq!(
             std::fs::read_to_string(w.claude.join("settings.json.token-max.bak")).unwrap(),
             "{}\n"
@@ -7389,11 +7809,15 @@ mod tests {
             &[(&settings, Harness::Claude), (&config, Harness::Codex)],
         );
         // Something already sits where the second file's new text is staged.
-        let blocker = w
-            .codex
-            .join(format!(".config.toml.token-max-{}", std::process::id()));
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
         std::fs::write(&blocker, "theirs").unwrap();
-        let error = write(&plan).unwrap_err().message;
+        let failed = write(&plan).unwrap_err();
+        // Only the first file stays written, and the failure names it.
+        assert_eq!(failed.targets, Some(vec![plan.files[0].index]));
+        assert_eq!(failed.written.len(), 1);
+        assert_eq!(failed.written[0].file, settings.display().to_string());
+        let error = failed.error.message;
         let shown = |file: &Path| file.display().to_string();
         assert!(
             error.starts_with(&format!("cannot write {} (", shown(&config)))
@@ -7448,9 +7872,9 @@ mod tests {
         };
         // The servers left configured.
         let servers = |text: &str| -> Vec<String> {
-            let table: toml::Table = toml::from_str(text).unwrap();
+            let table = crate::discovery::parse_toml(text).unwrap();
             table["mcp_servers"]
-                .as_table()
+                .as_object()
                 .unwrap()
                 .keys()
                 .cloned()
@@ -7477,91 +7901,6 @@ mod tests {
         assert_eq!(servers(&after), ["b", "c", "on"]);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_file_git_tracks_with_no_uncommitted_changes_gets_no_backup() {
-        use std::process::Command;
-        let w = Workspace::new();
-        let repo = w.home.join("project");
-        std::fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let ok = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@t",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .status()
-                .unwrap()
-                .success();
-            assert!(ok, "git {args:?}");
-        };
-        git(&["init", "-q"]);
-        let settings = repo.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "x"]);
-        let confirm_text = |plan: &Asked| {
-            let mut printed = vec![];
-            confirm(plan, &style(&w), &mut "y\n".as_bytes(), &mut printed).unwrap();
-            String::from_utf8(printed).unwrap()
-        };
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        let printed = confirm_text(&plan);
-        assert!(
-            printed.contains(
-                "Git keeps the previous version of ~/project/settings.json, so it gets no backup."
-            ),
-            "{printed}"
-        );
-        let written = write(&plan).unwrap();
-        assert!(written[0].backup.is_none());
-        assert!(!repo.join("settings.json.token-max.bak").exists());
-        // Uncommitted changes are not in git, so the file is backed up.
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        let printed = confirm_text(&plan);
-        assert!(
-            printed.contains(
-                "Backs up ~/project/settings.json to ~/project/settings.json.token-max.bak first."
-            ),
-            "{printed}"
-        );
-        write(&plan).unwrap();
-        assert!(repo.join("settings.json.token-max.bak").exists());
-        // Git status hides changes to a file marked skip-worktree or assume-unchanged.
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "y", "--allow-empty"]);
-        git(&["update-index", "--skip-worktree", "settings.json"]);
-        std::fs::write(&settings, "{\"mine\": 1}\n").unwrap();
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        assert!(confirm_text(&plan).contains("Backs up"));
-        git(&["update-index", "--no-skip-worktree", "settings.json"]);
-        git(&["update-index", "--assume-unchanged", "settings.json"]);
-        let plan = accepted(&w, &[(&settings, Harness::Claude)]);
-        assert!(confirm_text(&plan).contains("Backs up"));
-        // A name with glob characters is matched literally: this ignored file is not the
-        // tracked `a1.json` beside it.
-        std::fs::write(repo.join("a1.json"), "{}\n").unwrap();
-        git(&["add", "a1.json"]);
-        git(&["commit", "-q", "-m", "z"]);
-        std::fs::write(repo.join(".git/info/exclude"), "a[[]1].json\n").unwrap();
-        let globbed = repo.join("a[1].json");
-        std::fs::write(&globbed, "{}\n").unwrap();
-        let written = write(&accepted(&w, &[(&globbed, Harness::Claude)])).unwrap();
-        assert!(written[0].backup.is_some());
-        // So is a file git does not track.
-        let loose = repo.join("local.json");
-        std::fs::write(&loose, "{}\n").unwrap();
-        let written = write(&accepted(&w, &[(&loose, Harness::Claude)])).unwrap();
-        assert!(written[0].backup.is_some());
-    }
-
     #[test]
     fn the_confirm_keeps_a_removed_value_masked() {
         let edits = [
@@ -7582,7 +7921,7 @@ mod tests {
         let edited: Vec<&[String]> = edited.iter().map(Vec::as_slice).collect();
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &edited)),
-            "{\n  \"env\": {\"API_KEY\": \"****\", \"DISABLE_X\": \"1\"},\n  \"mcpServers\": {\n    \"gh\": {\n      \"command\": \"gh\", \"args\": [\"a\"],\n      \"env\": {\"GITHUB_TOKEN\": \"****\", \"N\": \"****\"}\n    }\n  },\n  \"projects\": {\"/p\": {\"mcpServers\": {\"web\": {\"headers\": {\"Authorization\": \"****\"}, \"url\": \"https://x\"}}}}\n}\n"
+            "{\n  \"env\": {\"API_KEY\": \"****\", \"DISABLE_X\": \"1\"},\n  \"mcpServers\": {\n    \"gh\": {\n      \"command\": \"gh\", \"args\": [\"****\"],\n      \"env\": {\"GITHUB_TOKEN\": \"****\", \"N\": \"****\"}\n    }\n  },\n  \"projects\": {\"/p\": {\"mcpServers\": {\"web\": {\"headers\": {\"Authorization\": \"****\"}, \"url\": \"https://x\"}}}}\n}\n"
         );
     }
 
@@ -7605,6 +7944,55 @@ mod tests {
         );
         // A value over several lines keeps them, so the diff's line numbers match the file.
         assert_eq!(masked.lines().count(), text.lines().count());
+
+        // A profile's servers, a provider's headers and query, and every URL's credentials.
+        let text = "[profiles.p.mcp_servers.s]\nenv = { K = \"v\" }\nhttp_headers = { A = \"b\" }\n\n[model_providers.m]\nbase_url = \"https://u:p@host/v1?key=k&x\"\nhttp_headers = { A = \"b\" }\nquery_params = { \"api-version\" = \"1\" }\nexperimental_bearer_token = \"sk\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#t\" # kept\nbearer_token = \"t\"\nargs = [\"--to\", \"see https://host/a?token=t now\"]\n";
+        assert_eq!(
+            mask_toml(text, "****"),
+            "[profiles.p.mcp_servers.s]\nenv = { K = \"****\" }\nhttp_headers = { A = \"****\" }\n\n[model_providers.m]\nbase_url = \"https://****@host/v1?key=****&****\"\nhttp_headers = { A = \"****\" }\nquery_params = { \"api-version\" = \"****\" }\nexperimental_bearer_token = \"****\"\n\n[mcp_servers.r]\nurl = \"https://host/mcp#****\" # kept\nbearer_token = \"****\"\nargs = \"****\"\n"
+        );
+        // A file that does not parse can't say where its secrets are, so none of it shows.
+        assert_eq!(mask_toml("a = \"sk\"\n[b\nc", "****"), "****\n****\n****");
+    }
+
+    #[test]
+    fn the_confirm_masks_credential_helpers_the_account_and_url_tokens() {
+        let text = "{\n  \"apiKeyHelper\": \"echo sk-1\",\n  \"awsAuthRefresh\": \"x\", \"awsCredentialExport\": \"x\", \"gcpAuthRefresh\": \"x\", \"otelHeadersHelper\": \"x\",\n  \"oauthAccount\": {\"emailAddress\": \"a@b\", \"orgs\": [\"o\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://user:pw@mcp.host/v1?api_key=k#f\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n";
+        let masked = "{\n  \"apiKeyHelper\": \"****\",\n  \"awsAuthRefresh\": \"****\", \"awsCredentialExport\": \"****\", \"gcpAuthRefresh\": \"****\", \"otelHeadersHelper\": \"****\",\n  \"oauthAccount\": {\"emailAddress\": \"****\", \"orgs\": [\"****\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://****@mcp.host/v1?api_key=****#****\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n"; // slash ok: URLs, not file paths
+        assert_eq!(
+            mask_json(text, "****", |path| secret_json(path, &[])),
+            masked
+        );
+        // An OpenCode local server's command line may carry a credential, as an argument.
+        assert_eq!(
+            mask_json(
+                r#"{"mcp": {"l": {"command": ["npx", "--key", "k"]}, "servers": {"n": {"command": ["k2"]}}}, "command": {"c": {"template": "t"}}}"#,
+                "****",
+                secret_opencode
+            ),
+            r#"{"mcp": {"l": {"command": ["****", "****", "****"]}, "servers": {"n": {"command": ["****"]}}}, "command": {"c": {"template": "t"}}}"#
+        );
+        // OpenCode's remote servers take the same URL masking.
+        let text =
+            "{ \"mcp\": { \"r\": { \"type\": \"remote\", \"url\": \"https://h/mcp?token=t\" } } }";
+        assert_eq!(
+            mask_json(text, "****", secret_opencode),
+            "{ \"mcp\": { \"r\": { \"type\": \"remote\", \"url\": \"https://h/mcp?token=****\" } } }"
+        );
+        // Text that only looks like part of a URL is kept.
+        assert_eq!(mask_urls("a://b", "*"), None);
+        assert_eq!(mask_urls("://x?y=1", "*"), None);
+        assert_eq!(mask_urls("ftp://h/p", "*"), None);
+        // An `@` past a `?` before the path could end a password, so the URL is hidden whole.
+        assert_eq!(
+            mask_urls("at https://h?x=a@b/p 'q'", "*").as_deref(),
+            Some("at https://* 'q'")
+        );
+        // A URL run into another hides the second's credentials, so both are masked whole.
+        assert_eq!(
+            mask_urls(r#"["https://a/b","https://u:p@h/c"]"#, "*").as_deref(),
+            Some(r#"["https://*"#)
+        );
     }
 
     /// The main-session default `file` gives on `harness`, resolved as discovery does.
@@ -7649,7 +8037,7 @@ mod tests {
             after: vec![],
             defers: None,
         };
-        let owner = crate::vibes::owner(&[item], None, 100.0);
+        let owner = crate::vibes::owner(&[item], None, 100.0.into());
         let plan = owner
             .plan(&[Event::Choose {
                 offer: 0,

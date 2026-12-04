@@ -2,7 +2,6 @@
 
 mod support;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +31,11 @@ impl Workspace {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        std::fs::create_dir_all(&home).unwrap();
+        // Match the CLI's resolved paths through a symlinked target. On Windows,
+        // canonicalize adds a verbatim prefix the CLI strips from its output.
+        #[cfg(unix)]
+        let home = home.canonicalize().unwrap();
         let claude = home.join(".claude");
         let codex = home.join(".codex");
         std::fs::create_dir_all(claude.join("projects/project")).unwrap();
@@ -117,7 +121,6 @@ fn command_at(bin: &Path, w: &Workspace, args: &[&str]) -> Command {
         // Windows resolves the home from USERPROFILE and ignores HOME.
         .env("USERPROFILE", &w.home)
         .env("TERM", "xterm-256color")
-        .env("TOKEN_MAX_RELEASES", support::current())
         .stdin(Stdio::null());
     command
 }
@@ -238,8 +241,8 @@ fn analysis(
 ) -> token_max::Report {
     use token_max::DiscoveryOptions;
     use token_max::Env;
+    use token_max::load_prices;
     use token_max::{AnalyzeOptions, analyze};
-    use token_max::{PriceOptions, load_prices};
     use token_max::{Reach, ScanOptions, scan};
 
     let mut discovery = DiscoveryOptions {
@@ -254,16 +257,12 @@ fn analysis(
         managed_settings_file: native_path(w.home.join("managed-settings.json")),
         codex_system_config_file: native_path(w.home.join("system.toml")),
         codex_requirements_file: native_path(w.home.join("requirements.toml")),
+        skills: true,
         defaults: false,
         billing: Default::default(),
     };
     select(&mut discovery);
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
             cache: None,
@@ -463,7 +462,7 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
     assert_eq!(
         skill,
         format!(
-            "\n  [6/6] Token audit skill  not measured\n        What    An agent skill for Claude Code and Codex that audits their transcripts for token waste beyond settings.\n        Advice  Missing or out of date for Claude Code in {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.\n        Source  Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill\n        Change  by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install --claude-dir {}`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.\n",
+            "\n  [6/6] Token audit skill  not measured\n        What    An agent skill for Claude Code, Codex, OpenCode and Antigravity that audits Claude Code's and Codex's transcripts for token waste beyond settings.\n        Advice  Missing or out of date for Claude Code in {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.\n        Source  Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill\n        Change  by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install --claude-dir {}`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.\n",
             support::native_path("~/.claude"),
             support::native_path("~/.claude")
         )
@@ -516,14 +515,13 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
         &["--defaults"],
         &["--max-cost-per-use", "2"],
         &["--ssh-scan"],
-        &["-v"],
         &["--bogus"],
     ] {
         let (status, stdout, stderr) = invoke("vibes", extra);
         assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
-        assert_eq!(
-            stderr, "token-max: invalid arguments; use token-max vibes --help\n",
-            "{extra:?}"
+        assert!(
+            stderr.contains(extra[0]) && stderr.contains("token-max vibes --help"),
+            "{extra:?}: {stderr}"
         );
     }
     let (status, help, _) = invoke("vibes", &["--help"]);
@@ -740,6 +738,14 @@ fn a_tool_only_recommendation_sets_exit_one() {
     ));
     assert_eq!(status, 1, "{stderr}\n{stdout}");
     assert!(stdout.contains("mcp__docs__write"), "{stdout}");
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let closed = command(&w, &args(&base, &["--max-cost-per-use", "0.001"]))
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert_eq!(closed.status.code(), Some(1), "{closed:?}");
+    assert!(closed.stderr.is_empty(), "{closed:?}");
     let report = analysis(&w, |d| d.claude_dirs = vec![native_path(&w.claude)], 0.001);
     assert!(report.checks.iter().all(|c| c.action() != Action::Change));
     let server = report.context.iter().find(|c| c.name == "docs").unwrap();
@@ -864,7 +870,7 @@ fn description_column(row: &str) -> Option<usize> {
 }
 
 #[test]
-fn text_handles_all_clear_empty_windows_missing_histories_offline_prices_and_help() {
+fn text_handles_all_clear_empty_windows_missing_histories_bundled_and_file_prices_and_help() {
     let w = Workspace::new();
     let base = prices_args(&w);
     let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
@@ -886,36 +892,25 @@ fn text_handles_all_clear_empty_windows_missing_histories_offline_prices_and_hel
     assert_eq!(status, 0, "{stderr}");
     assert!(stdout.contains("No requests found"));
     assert!(stdout.contains("earlier --since"));
-    let cache = native_path(fixture("prices.json"));
     let claude = native_path(&w.claude);
-    let (status, stdout, stderr) = run(&mut command(
-        &w,
-        &[
-            "doctor",
-            "--claude-dir",
-            &claude,
-            "--offline",
-            "--price-cache",
-            &cache,
-        ],
-    ));
-    assert_eq!(status, 0, "{stderr}");
-    assert!(stdout.contains("Prices: cached from"));
+    let (status, stdout, stderr) = run(&mut command(&w, &["doctor", "--claude-dir", &claude]));
+    assert!(status < 2, "{stderr}");
+    assert!(stdout.contains("Prices: bundled from https://models.dev/api.json ("));
+    assert!(invoke(&[]).1.contains("Prices: read from "));
     let absent = native_path(w.home.join("absent-prices"));
     let (status, stdout, stderr) = run(&mut command(
         &w,
-        &[
-            "doctor",
-            "--claude-dir",
-            &claude,
-            "--offline",
-            "--price-cache",
-            &absent,
-        ],
+        &["doctor", "--claude-dir", &claude, "--prices-file", &absent],
     ));
     assert_eq!(status, 2);
     assert_eq!(stdout, "");
-    assert!(stderr.contains("fetch prices once"));
+    assert!(stderr.contains("cannot read price file"));
+    // The price cache and the release check are gone, and so are the flags that skipped them.
+    for gone in [&["--offline"][..], &["--price-cache", &absent]] {
+        let (status, _, stderr) = invoke(gone);
+        assert_eq!(status, 2);
+        assert!(stderr.contains("unknown option"), "{stderr}");
+    }
     let (status, help, stderr) = invoke(&["--help"]);
     assert_eq!(status, 0, "{stderr}");
     assert!(help.lines().any(|l| l.starts_with("  --since ")));
@@ -931,7 +926,7 @@ fn text_handles_all_clear_empty_windows_missing_histories_offline_prices_and_hel
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        "token-max: invalid arguments; use token-max doctor --help\n"
+        "token-max: unknown option \"--bogus\"; use token-max doctor --help\n"
     );
     let (status, _, stderr) = invoke(&["--max-cost-per-use", "lots"]);
     assert_eq!(status, 2);
@@ -958,27 +953,69 @@ fn arguments_follow_strict_parse_args() {
     let w = Workspace::new();
     let base = prices_args(&w);
     let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
-    for extra in [
-        &["positional"][..],
-        &["--json"],
-        &["--plain=1"],
-        &["--since"],
-        &["--since", "-x"],
-        &["-x"],
-        &["-vx"],
-        &["--", "positional"],
-        &["--no-json"],
+    for (extra, message) in [
+        (
+            &["positional"][..],
+            "unexpected positional argument at position 5",
+        ),
+        (
+            &["--json"],
+            "--json is unavailable. Use token-max sessions or token-max audit for JSON",
+        ),
+        (&["--plain=1"], "--plain does not take a value"),
+        (&["--since"], "--since requires a value"),
+        (&["--since", "-x"], "--since requires a value"),
+        (&["-x"], "unknown option \"-x\""),
+        (&["-vx"], "unknown option \"-x\""),
+        (
+            &["--", "positional"],
+            "unexpected positional argument at position 6",
+        ),
+        (&["--no-json"], "unknown option \"--no-json\""),
+        (
+            &["--harness", "codex"],
+            "--harness goes after token-max sessions",
+        ),
+        (&["--ssh-scan"], "--ssh-scan conflicts with --claude-dir"),
+        (&["--diff=1"], "--diff does not take a value"),
+        (
+            &["--diff", "--defaults"],
+            "--diff conflicts with --defaults",
+        ),
+        (&["--check="], "--check requires a name"),
+        (&["--check"], "--check requires a value"),
+        (
+            &["--billing", "monthly"],
+            "--billing takes plan, api, PROFILE=plan or PROFILE=api, not \"monthly\"",
+        ),
+        (
+            &["--billing", "plan", "--billing", "api"],
+            "--billing answers for every profile more than once",
+        ),
+        (
+            &["--billing", "~/.claude=plan", "--billing", "~/.claude/=api"],
+            "--billing answers for \"~/.claude\" more than once",
+        ),
+        (
+            &["--billing", "=plan"],
+            "--billing requires a profile before =",
+        ),
+        (&["--billing"], "--billing requires a value"),
     ] {
         let (status, stdout, stderr) = invoke(extra);
-        assert_eq!(status, 2, "{extra:?}");
-        assert_eq!(stdout, "");
+        assert_eq!((status, stdout.as_str()), (2, ""), "{extra:?}");
         assert_eq!(
-            stderr, "token-max: invalid arguments; use token-max doctor --help\n",
-            "{extra:?}"
+            stderr,
+            format!("token-max: {message}; use token-max doctor --help\n")
         );
     }
-    // The version and the command list belong to the bare command.
+    // Help wins over version at the top level, including in a short group.
     let top = |args: &[&str]| run(&mut command(&w, args));
+    let opaque = "https://user:SYNTHETIC_PRIVATE_TOKEN@host/o/r";
+    assert_eq!(
+        top(&["audit", "--all", "--", opaque]),
+        (2, String::new(), "{\"error\":\"unexpected positional argument at position 3; use token-max audit --help\"}\n".into())
+    );
     let (status, stdout, _) = top(&["-hv"]);
     assert_eq!(
         (status, stdout.starts_with("token-max: agent settings")),
@@ -989,10 +1026,50 @@ fn arguments_follow_strict_parse_args() {
         (status, stdout),
         (0, format!("{}\n", env!("CARGO_PKG_VERSION")))
     );
-    assert_eq!(
-        invoke(&["-v"]),
-        (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new())
-    );
+    for prefix in [
+        &[][..],
+        &["doctor"],
+        &["vibes"],
+        &["sessions"],
+        &["audit"],
+        &["skill"],
+        &["skill", "audit"],
+        &["skill", "install"],
+        &["audit", "slice"],
+    ] {
+        for flag in ["-v", "--version"] {
+            let args = [prefix, &[flag]].concat();
+            assert_eq!(
+                top(&args),
+                (0, format!("{}\n", env!("CARGO_PKG_VERSION")), String::new()),
+                "{args:?}"
+            );
+        }
+    }
+    // `vibes` takes the questions' flags, and none of the report's.
+    for flag in ["--diff", "--changes-only"] {
+        assert_eq!(
+            top(&["vibes", flag]),
+            (
+                2,
+                String::new(),
+                format!(
+                    "token-max: {flag} goes after token-max doctor; use token-max vibes --help\n"
+                )
+            )
+        );
+    }
+    for args in [
+        &["sessions", "--no-interactive"][..],
+        &["audit", "--billing", "plan"],
+    ] {
+        let (status, _, stderr) = top(args);
+        assert_eq!(status, 2, "{args:?}");
+        assert!(
+            stderr.contains("goes after token-max doctor or vibes"),
+            "{stderr}"
+        );
+    }
     let (status, stdout, stderr) = top(&[]);
     assert_eq!((status, &*stdout), (2, ""));
     assert!(stderr.starts_with("token-max: agent settings") && stderr.contains("\n  doctor "));
@@ -1000,14 +1077,19 @@ fn arguments_follow_strict_parse_args() {
     assert_eq!(status, 2);
     assert_eq!(
         stderr,
-        "token-max: options follow a command, such as token-max doctor --since 2026-11-01; use --help\n"
+        "token-max: --since goes after token-max doctor, vibes, sessions or audit; use --help\n"
     );
-    for args in [&["report"][..], &["--bogus"], &["-x"]] {
-        let (status, _, stderr) = top(args);
-        assert_eq!(status, 2, "{args:?}");
+    for (arg, message) in [
+        ("report", "unknown command at position 1"),
+        ("--bogus", "unknown option \"--bogus\""),
+        ("-x", "unknown option \"-x\""),
+    ] {
+        let (status, _, stderr) = top(&[arg]);
+        assert_eq!(status, 2, "{arg}");
         assert_eq!(
-            stderr, "token-max: invalid arguments; use --help\n",
-            "{args:?}"
+            stderr,
+            format!("token-max: {message}; use --help\n"),
+            "{arg}"
         );
     }
     for (value, message) in [
@@ -1028,6 +1110,114 @@ fn arguments_follow_strict_parse_args() {
         assert_eq!(status, 2, "{value}");
         assert!(stderr.contains("requires a dollar amount"), "{value}");
     }
+}
+
+#[test]
+fn doctor_selects_lines_shows_masked_diffs_and_takes_billing_answers() {
+    // One line, so the diff's context holds the variable beside the edited TTL.
+    const SETTINGS: &str =
+        r#"{"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"SYNTHETIC_SECRET_VALUE"}}"#;
+    let w = Workspace::new();
+    w.fixture();
+    w.settings(SETTINGS);
+    let base = prices_args(&w);
+    let invoke = |extra: &[&str]| run(&mut command(&w, &args(&base, extra)));
+    let (status, whole, stderr) = invoke(&[]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(!whole.contains("DIFF") && !whole.contains("Showing only"));
+
+    let (status, stdout, stderr) = invoke(&["--diff"]);
+    assert_eq!(status, 1, "{stderr}");
+    // The report is the same, ending with the diff.
+    let (report, diff) = stdout
+        .split_once(&format!(
+            "\n  DIFF  {}\n",
+            native_path("~/.claude/settings.json")
+        ))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert_eq!(whole.split_once("\n  token-max vibes").unwrap().0, report);
+    assert!(
+        diff.contains(r#"  - {"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"****"}}"#),
+        "{diff}"
+    );
+    assert!(diff.contains(r#"  +   "promptCacheTtl": "1h","#), "{diff}");
+    assert!(
+        diff.contains(r#"  +     "SYNTHETIC_TOKEN": "****""#),
+        "{diff}"
+    );
+    assert!(!format!("{stdout}{stderr}").contains("SYNTHETIC_SECRET_VALUE"));
+    let settings = std::fs::read_to_string(w.claude.join("settings.json")).unwrap();
+    assert_eq!(settings, SETTINGS);
+
+    // A check keeps the lines it names and their edits, under the whole report's headline,
+    // and the exit code follows them.
+    let (status, stdout, stderr) = invoke(&["--check", "PROMPT CACHE"]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(stdout.contains("\n  1 change recommended.\n"), "{stdout}");
+    assert!(
+        stdout.contains("Showing only the lines matching --check PROMPT CACHE;"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  change   Main-agent prompt cache TTL "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  unknown  Subagent prompt cache TTL "),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Fast mode") && !stdout.contains("Auto memory"));
+    let edits = format!(
+        "  EDITS  {}\n    promptCacheTtl = \"1h\"\n",
+        native_path("~/.claude/settings.json")
+    );
+    assert!(stdout.contains(&edits), "{stdout}");
+    let (status, stdout, stderr) = invoke(&["--check", "fast mode", "--check", "auto memory"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stdout.contains("  keep     Fast mode "), "{stdout}");
+    assert!(
+        !stdout.contains("CHANGES") && !stdout.contains("EDITS"),
+        "{stdout}"
+    );
+    let (status, stdout, stderr) = invoke(&["--changes-only", "--diff"]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(stdout.contains("Showing only the changes;") && stdout.contains("  DIFF  "));
+    assert!(!stdout.contains("EVERYTHING ELSE") && !stdout.contains("Fast mode"));
+    // A check whose line has no change shows no diff.
+    let (_, stdout, _) = invoke(&["--diff", "--check", "fast mode"]);
+    assert!(!stdout.contains("DIFF"), "{stdout}");
+    let (status, stdout, stderr) = invoke(&["--check", "nope"]);
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert_eq!(
+        stderr,
+        "token-max: --check \"nope\" matches no line of the report; use token-max doctor --help\n"
+    );
+
+    // How the profile pays picks its main TTL's default; the profile is named as the
+    // question names it, or by its path.
+    let unknown = "default 1h on a Claude plan, 5m on usage credits or an API key";
+    assert!(whole.contains(unknown), "{whole}");
+    let claude = native_path(&w.claude);
+    for (answer, default) in [
+        ("plan", "default 1h, "),
+        // On the API, 5m is the main TTL's default, so the setting differs from none.
+        ("~/.claude=api", "No setting was found to differ"),
+        (&format!("{claude}=plan"), "default 1h, "),
+    ] {
+        let (status, stdout, stderr) = invoke(&["--billing", answer]);
+        assert!(status < 2, "{answer}: {stderr}");
+        assert!(
+            stdout.contains(default) && !stdout.contains(unknown),
+            "{answer}: {stdout}"
+        );
+    }
+    let (status, stdout, stderr) = invoke(&["--billing", "~/.claude-work=plan"]);
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert_eq!(
+        stderr,
+        // slash ok: the profile as given
+        "token-max: --billing names \"~/.claude-work\", which is not a Claude profile on the Anthropic API with transcripts on any host read; no report produced\n"
+    );
 }
 
 #[test]
@@ -1063,23 +1253,81 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
         invoke(&["--since", "2030-01-01"]),
         (0, String::new(), String::new())
     );
-    for extra in [
-        &["--json"][..],
-        &["--details"],
-        &["--max-cost-per-use", "1"],
-        &["-v"],
+    for (extra, message) in [
+        (
+            &["--json"][..],
+            "--json is unnecessary here because this command already writes JSON",
+        ),
+        (&["--details"], "--details goes after token-max doctor"),
+        (
+            &["--max-cost-per-use", "1"],
+            "--max-cost-per-use goes after token-max doctor",
+        ),
+        (
+            &["--harness", "t3"],
+            "--harness requires claude, codex, opencode or antigravity",
+        ),
+        (
+            &["--limit", "0"],
+            "--limit requires a whole number above zero",
+        ),
     ] {
         let (status, stdout, stderr) = invoke(extra);
         assert_eq!((status, &*stdout), (2, ""), "{extra:?}");
-        assert_eq!(
-            stderr,
-            "{\"error\":\"invalid arguments; use token-max sessions --help\"}\n"
+        let error: Value = serde_json::from_str(&stderr).unwrap();
+        assert!(
+            error["error"].as_str().unwrap().starts_with(message),
+            "{stderr}"
         );
     }
+    assert_eq!(invoke(&["--harness", "claude", "--limit", "1"]).1, stdout);
+    assert_eq!(
+        invoke(&["--harness", "codex"]),
+        (0, String::new(), String::new())
+    );
     let (status, help, _) = invoke(&["--help"]);
     assert!(status == 0 && help.starts_with("token-max sessions:"));
     let (_, help, _) = run(&mut command(&w, &["--help"]));
     assert!(help.contains("\n  sessions "), "{help}");
+}
+
+#[test]
+fn closing_stdout_exits_cleanly_for_reports_and_machine_output() {
+    let w = Workspace::new();
+    w.fixture();
+    w.settings(r#"{"promptCacheTtl":"1h"}"#);
+    let base = prices_args(&w);
+    for name in ["doctor", "sessions"] {
+        let mut args = vec![name];
+        args.extend(base.iter().map(String::as_str));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = command(&w, &args)
+            .stdout(Stdio::from(writer))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert!(output.stderr.is_empty(), "{name}: {output:?}");
+    }
+}
+
+#[test]
+fn relative_since_reaches_all_scan_commands() {
+    let w = Workspace::new();
+    w.fixture();
+    let base = prices_args(&w);
+    for name in ["doctor", "vibes", "sessions", "audit"] {
+        let mut args = vec![name, "--since", "24h"];
+        args.extend(base.iter().map(String::as_str));
+        if name == "audit" {
+            args.push("--all");
+        }
+        let (status, _, stderr) = run(&mut command(&w, &args));
+        assert!(
+            status < 2 && stderr.is_empty(),
+            "{name}: {status}: {stderr}"
+        );
+    }
 }
 
 /// `--opencode-dir` selects an OpenCode data directory alone, whose database it reads
@@ -1186,6 +1434,50 @@ fn sessions_exports_antigravity_conversations_the_directory_flag_selects() {
     assert_eq!((status, &*stderr), (0, ""));
     let line: Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(line["complete"], false);
+}
+
+/// An Antigravity profile's `Main-session effort` line reads the label `/model` saved in
+/// its `settings.json`, byte order mark and all, with no verdict, and `vibes` has no pick
+/// for it.
+#[test]
+fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
+    let w = Workspace::new();
+    let root = w.home.join("agy");
+    let logs = root.join("brain/conv-1/.system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let step = json!({"step_index": 1, "type": "PLANNER_RESPONSE",
+        "created_at": "2026-01-01T00:00:01Z", "model": "gemini-4-neon-medium",
+        "input_tokens": 1000, "cache_read_tokens": 0, "output_tokens": 10});
+    std::fs::write(logs.join("transcript.jsonl"), format!("{step}\n")).unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        "\u{feff}{\"model\": \"Gemini 4 Neon (High)\"}",
+    )
+    .unwrap();
+    w.fixture();
+    let prices = native_path(fixture("prices.json"));
+    let dir = native_path(&root);
+    let invoke = |extra: &[&str]| {
+        let mut args = extra.to_vec();
+        args.extend(["--antigravity-dir", &dir, "--prices-file", &prices]);
+        run(&mut command(&w, &args))
+    };
+    let (status, report, stderr) = invoke(&["doctor", "--details"]);
+    assert_eq!((status, &*stderr), (0, ""), "{report}");
+    let line = report
+        .lines()
+        .find(|l| l.contains("The default is set to"))
+        .expect(&report);
+    assert!(
+        line.contains(
+            "The default is set to high on gemini-4-neon. Ran gemini-4-neon at medium 1 time"
+        ),
+        "{line}"
+    );
+    assert!(line.contains("settings.json:model."), "{line}");
+    let (status, vibes, stderr) = invoke(&["vibes"]);
+    assert_eq!((status, &*stderr), (0, ""), "{vibes}");
+    assert!(!vibes.contains("Main-session default"), "{vibes}");
 }
 
 /// `vibes` advises an OpenCode upgrade only when a plain version before 2.3.2 created the
@@ -1324,9 +1616,9 @@ fn session_numbers_print_like_javascript() {
 fn explicit_windows_match_the_library_replay() {
     use token_max::DiscoveryOptions;
     use token_max::Env;
+    use token_max::load_prices;
     use token_max::{Action, CheckResult};
     use token_max::{AnalyzeOptions, analyze};
-    use token_max::{PriceOptions, load_prices};
     use token_max::{Reach, ScanOptions, scan};
     use token_max::{ReportOptions, format_report};
 
@@ -1372,12 +1664,7 @@ fn explicit_windows_match_the_library_replay() {
         r["params"] = json!({"model": "claude-opus-5-5"});
         r
     };
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     for mode in ["known", "unsupported", "estimated"] {
         let w = Workspace::new();
         w.settings(r#"{"promptCacheTtl":"5m"}"#);
@@ -1407,6 +1694,7 @@ fn explicit_windows_match_the_library_replay() {
                 managed_settings_file: native_path(w.home.join("managed-settings.json")),
                 codex_system_config_file: native_path(w.home.join("system.toml")),
                 codex_requirements_file: native_path(w.home.join("requirements.toml")),
+                skills: true,
                 defaults: false,
                 billing: Default::default(),
             },
@@ -1515,7 +1803,6 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
             // Windows resolves the home from USERPROFILE and ignores HOME.
             .env("USERPROFILE", &w.home)
             .env("NO_COLOR", "1")
-            .env("TOKEN_MAX_RELEASES", support::current())
             .stdin(Stdio::null());
         run(&mut c)
     };
@@ -1559,7 +1846,7 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     let (status, stdout, stderr) = invoke(&["--bogus"]);
     assert_eq!(status, 2, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(stderr.contains("invalid arguments"), "{stderr}");
+    assert!(stderr.contains("unknown option"), "{stderr}");
 
     std::fs::write(
         &transcript,
@@ -1572,128 +1859,6 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     assert_eq!(stdout, "");
     assert!(stderr.ends_with(":1\n"), "{stderr}");
     assert!(!stderr.contains("SYNTHETIC_PRIVATE"));
-}
-
-/// Piped, a newer release is a line on stderr naming how to upgrade, and the run goes on with
-/// this build and its exit code; offline, nothing is asked.
-#[test]
-// Only a platform with a release has one to offer.
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ),
-    target_os = "macos",
-    windows
-))]
-fn without_a_terminal_a_newer_release_or_a_failed_check_is_one_line_on_stderr() {
-    let w = Workspace::new();
-    w.fixture();
-    w.settings(r#"{"promptCacheTtl":"5m"}"#);
-    let base = prices_args(&w);
-    let doctor = args(&base, &["--plain"]);
-    let (status, report, stderr) = run(&mut command(&w, &doctor));
-    assert_eq!((status, stderr.as_str()), (1, ""));
-    let releases = support::Releases::new();
-    releases.latest("v99.0.0");
-    let mut c = command(&w, &doctor);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    let ours = env!("CARGO_PKG_VERSION");
-    let stale =
-        format!("token-max: v99.0.0 is out; this is v{ours}, and its advice may be out of date.");
-    assert_eq!(
-        run(&mut c),
-        (
-            1,
-            report.clone(),
-            format!("{stale} Run token-max doctor on a terminal to upgrade.\n")
-        )
-    );
-    assert_eq!(releases.checks(), 1);
-    // Only `doctor` checks: `vibes` asks nothing of the release server.
-    let mut vibes = doctor.clone();
-    vibes[0] = "vibes";
-    let mut c = command(&w, &vibes);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    let (status, _, stderr) = run(&mut c);
-    assert_eq!((status, stderr.as_str(), releases.checks()), (0, "", 1));
-    // A binary Cargo installed is Cargo's to upgrade.
-    let cargo = w.home.join(".cargo/bin");
-    std::fs::create_dir_all(&cargo).unwrap();
-    let bin = cargo.join(format!("token-max{}", std::env::consts::EXE_SUFFIX));
-    std::fs::hard_link(BIN, &bin).unwrap();
-    let mut c = command_at(&bin, &w, &doctor);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    assert_eq!(
-        run(&mut c),
-        (
-            1,
-            report.clone(),
-            format!(
-                "{stale} Upgrade with cargo binstall token-max or cargo install --locked token-max.\n"
-            )
-        )
-    );
-    // A binary in crabx's cache is crabx's to move to a new release.
-    let crabx = w
-        .home
-        .join(".cache/crabx/v1/x86_64-unknown-linux-musl/author/token-max/0.1.0/bin");
-    std::fs::create_dir_all(&crabx).unwrap();
-    let bin = crabx.join(format!("token-max{}", std::env::consts::EXE_SUFFIX));
-    std::fs::hard_link(BIN, &bin).unwrap();
-    let mut c = command_at(&bin, &w, &doctor);
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    assert_eq!(
-        run(&mut c),
-        (
-            1,
-            report.clone(),
-            format!(
-                "{stale} crabx manages this binary: an unpinned crabx token-max picks up the new release on its own, and a pinned one stays on its version.\n"
-            )
-        )
-    );
-    // A run without a terminal never probes the directory, which writes beside the binary, so
-    // even one this user cannot write only hears that a terminal run upgrades.
-    #[cfg(unix)]
-    // SAFETY: geteuid has no preconditions. Root can write anything.
-    if unsafe { libc::geteuid() } != 0 {
-        use std::os::unix::fs::PermissionsExt;
-        let locked = w.home.join("locked");
-        std::fs::create_dir_all(&locked).unwrap();
-        let bin = locked.join("token-max");
-        std::fs::hard_link(BIN, &bin).unwrap();
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let mut c = command_at(&bin, &w, &doctor);
-        c.env("TOKEN_MAX_RELEASES", &releases.url);
-        let ran = run(&mut c);
-        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            ran,
-            (
-                1,
-                report.clone(),
-                format!("{stale} Run token-max doctor on a terminal to upgrade.\n")
-            )
-        );
-    }
-    // Offline asks nothing.
-    let checked = releases.checks();
-    let mut c = command(&w, &args(&base, &["--plain", "--offline"]));
-    c.env("TOKEN_MAX_RELEASES", &releases.url);
-    assert_eq!(run(&mut c), (1, report.clone(), String::new()));
-    assert_eq!(releases.checks(), checked);
-    // Unreachable releases are one line, and the run goes on.
-    let mut c = command(&w, &doctor);
-    let nowhere = "http://127.0.0.1:1/releases";
-    c.env("TOKEN_MAX_RELEASES", nowhere);
-    let (status, stdout, stderr) = run(&mut c);
-    assert_eq!((status, stdout), (1, report));
-    // The cause is the platform's own wording.
-    let failed =
-        format!("token-max: could not check for a newer release: could not reach {nowhere}: ");
-    assert!(stderr.starts_with(&failed), "{stderr}");
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
 // Built CLI warns from current settings alone, remains read-only and skips unreadable lines.
@@ -1746,9 +1911,10 @@ fn a_fast_setting_with_no_recorded_usage_has_no_verdict_and_skips_unreadable_lin
 #[cfg(unix)]
 mod unix {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -1819,14 +1985,32 @@ mod unix {
 
     /// Run with stdout and stderr on separate terminals of `columns` cells.
     fn tty(command: &mut Command, columns: u16) -> (i32, String, String) {
-        let (stdout, out) = Pty::new(columns).drain();
-        let (stderr, err) = Pty::new(columns).drain();
+        tty_with(command, Some(columns), columns)
+    }
+
+    fn tty_with(
+        command: &mut Command,
+        stdout_cols: Option<u16>,
+        stderr_cols: u16,
+    ) -> (i32, String, String) {
+        let (stdout, out) = match stdout_cols {
+            Some(cols) => {
+                let (stdout, reader) = Pty::new(cols).drain();
+                (stdout, Some(reader))
+            }
+            None => (Stdio::piped(), None),
+        };
+        let (stderr, err) = Pty::new(stderr_cols).drain();
         command.stdout(stdout).stderr(stderr);
-        let mut child = command.spawn().unwrap();
+        let child = command.spawn().unwrap();
         // Close this process's copies of the slaves, so readers end when the child exits.
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        let status = child.wait().unwrap().code().unwrap();
-        (status, out.join().unwrap(), err.join().unwrap())
+        let output = child.wait_with_output().unwrap();
+        let stdout = out.map_or_else(
+            || String::from_utf8(output.stdout).unwrap(),
+            |reader| reader.join().unwrap(),
+        );
+        (output.status.code().unwrap(), stdout, err.join().unwrap())
     }
 
     #[test]
@@ -1872,6 +2056,19 @@ mod unix {
             stderr.contains(&format!("found {amount} more")),
             "{amount}: {stderr}"
         );
+        let mut c = command(&w, &args(&base, &["--plain"]));
+        let (status, _, narrow_stderr) = tty_with(&mut c, Some(200), 40);
+        assert_eq!(status, 1);
+        assert!(
+            narrow_stderr.contains("Checking settings"),
+            "{narrow_stderr}"
+        );
+        assert!(
+            narrow_stderr
+                .split(['\r', '\n'])
+                .all(|line| line.len() < 40),
+            "{narrow_stderr}"
+        );
         let (status, stdout, stderr) = invoke(&[], &[("NO_COLOR", "1")]);
         assert_eq!(status, 1, "{stderr}");
         assert!(!stdout.contains('\x1b'));
@@ -1896,7 +2093,8 @@ mod unix {
         assert!(!both.contains('\x1b') && !both.contains('→'));
         assert!(stdout.contains("Uncertainty:"));
         // Piped evidence is not wrapped, so the path in it stays whole.
-        let (_, stdout, stderr) = run(&mut command(&w, &args(&base, &["--details"])));
+        let (_, stdout, stderr) =
+            tty_with(&mut command(&w, &args(&base, &["--details"])), None, 40);
         assert_eq!(stderr, "");
         assert!(!stdout.contains('\x1b') && !stdout.contains('→'));
         assert!(
@@ -1962,34 +2160,8 @@ mod unix {
         w.recent_fixture(15);
         w.settings(SETTINGS);
         w.skill(&w.claude);
-        // Prices ten thousand times the fixture's, so the TTL saves enough to be asked: the
-        // walk leaves out a change saving under $1/mo.
-        let mut prices: Value =
-            serde_json::from_str(&std::fs::read_to_string(fixture("prices.json")).unwrap())
-                .unwrap();
-        fn scale(value: &mut Value) {
-            match value {
-                Value::Object(map) => {
-                    for (key, value) in map.iter_mut() {
-                        match value {
-                            Value::Number(n) if key != "size" => {
-                                *value = json!(n.as_f64().unwrap() * 1e4);
-                            }
-                            _ => scale(value),
-                        }
-                    }
-                }
-                Value::Array(items) => items.iter_mut().for_each(scale),
-                _ => {}
-            }
-        }
-        for provider in prices.as_object_mut().unwrap().values_mut() {
-            for model in provider["models"].as_object_mut().unwrap().values_mut() {
-                scale(&mut model["cost"]);
-            }
-        }
-        let costly = w.home.join("costly-prices.json");
-        std::fs::write(&costly, prices.to_string()).unwrap();
+        // Prices ten thousand times the fixture's, so the TTL saves enough to be asked.
+        let costly = support::costly_prices(&fixture("prices.json"), &w.home);
         let base = [
             "--claude-dir".to_string(),
             native_path(&w.claude),
@@ -2223,14 +2395,7 @@ mod unix {
             lines.push('\n');
         }
         std::fs::write(project.join("tui-session.jsonl"), lines).unwrap();
-        let args = [
-            "doctor",
-            "--since",
-            base,
-            "--offline",
-            "--prices-file",
-            &prices,
-        ];
+        let args = ["doctor", "--since", base, "--prices-file", &prices];
         // The checklist follows the billing question, read a line at a time, so its keys wait
         // for its first frame. A doubled Enter opens the diff and writes nothing; `q` then
         // leaves, and `n` declines vibes' advice.
@@ -2283,7 +2448,6 @@ mod unix {
                 "--defaults",
                 "--since",
                 base,
-                "--offline",
                 "--prices-file",
                 &prices,
             ],
@@ -2299,15 +2463,6 @@ mod unix {
             std::fs::read_to_string(w.claude.join("settings.json")).unwrap(),
             written
         );
-    }
-
-    /// The binary hard-linked into its own directory, so an upgrade replaces only the link.
-    fn installed(w: &Workspace) -> PathBuf {
-        let dir = w.home.join("bin");
-        std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("token-max");
-        std::fs::hard_link(BIN, &bin).unwrap();
-        bin
     }
 
     /// Run `command` with stdin, stdout and stderr on terminals, typing each step's keys once
@@ -2440,202 +2595,140 @@ mod unix {
         );
     }
 
-    /// Every name in `dir`.
-    fn names(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        names
-    }
-
+    /// On a terminal, `--no-interactive`, CI and a dumb terminal print the report as a pipe
+    /// would get it, asking nothing and drawing no progress, and `--billing` answers the
+    /// billing question a terminal would ask.
     #[test]
-    // Only a platform with a release has one to offer.
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
-    fn a_newer_release_is_offered_first_and_a_yes_replaces_the_binary_and_reruns() {
+    fn a_terminal_run_can_ask_nothing() {
         let w = Workspace::new();
         w.fixture();
-        let bin = installed(&w);
-        let releases = support::Releases::new();
-        releases.publish("v99.0.0", false);
+        w.settings(r#"{"promptCacheTtl":"5m"}"#);
         let base = prices_args(&w);
-        let doctor = args(&base, &["--plain"]);
-        let mut c = command_at(&bin, &w, &doctor);
-        // The upgrade unpacks with the host's tar.
-        c.env("TOKEN_MAX_RELEASES", &releases.url)
-            .env("PATH", std::env::var_os("PATH").unwrap());
-        let (status, stdout, stderr) = typed(&mut c, b"y\n");
-        assert_eq!(status, 0, "{stderr}");
-        let ours = env!("CARGO_PKG_VERSION");
-        // Before the opening, then the release's own run with the same arguments. The answer
-        // echoes on the input terminal, so a separate stdout shows none.
-        assert_eq!(
-            stdout,
-            format!(
-                "\n  token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date.\n  Upgrade to v99.0.0 and rerun? [y]es, [n]o:   Downloading v99.0.0...\n  Upgraded to v99.0.0; rerunning.\nran {}\n",
-                doctor.join(" ")
-            )
-        );
-        assert_eq!(stderr, "");
-        assert!(
-            std::fs::read_to_string(&bin)
-                .unwrap()
-                .starts_with("#!/bin/sh\n")
-        );
-        // Executable as the binary it replaced was, and nothing left beside it.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode,
-            std::fs::metadata(BIN).unwrap().permissions().mode() & 0o777
-        );
-        assert_eq!(names(bin.parent().unwrap()), ["token-max"]);
-    }
-
-    #[test]
-    // Only a platform with a release has one to offer.
-    #[cfg(any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos"
-    ))]
-    fn a_declined_or_failed_upgrade_runs_this_build_and_leaves_it_in_place() {
-        let w = Workspace::new();
-        w.fixture();
-        let bin = installed(&w);
-        let releases = support::Releases::new();
-        // The archive is cut short, so only a yes downloads anything and nothing is replaced.
-        releases.publish("v99.0.0", true);
-        let base = prices_args(&w);
-        let doctor = args(&base, &["--plain"]);
-        let ours = env!("CARGO_PKG_VERSION");
-        let offer = format!(
-            "\n  token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date.\n  Upgrade to v99.0.0 and rerun? [y]es, [n]o: "
-        );
-        let (code, _, stderr) = typed(&mut command_at(&bin, &w, &doctor), b"s\nq\nn\n");
-        assert_ne!(code, 2, "{stderr}");
-        let opening = format!("\n  token-max {ours}\n");
-        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let failed = format!(
-            "Downloading v99.0.0... Could not upgrade: could not unpack token-max-{}-v99.0.0.tgz. Continuing with v{ours}.",
-            support::TARGET
-        );
-        for (keys, said) in [
-            // An unknown answer asks again; then no, skip how the profile pays, quit the walk and decline the advice.
-            (
-                &b"maybe\nn\ns\nq\nn\n"[..],
-                "Upgrade to v99.0.0 and rerun? [y]es, [n]o:".to_string(),
-            ),
-            (&b"y\ns\nq\nn\n"[..], failed),
+        for (extra, env) in [
+            (&["--no-interactive"][..], None),
+            (&[], Some(("CI", "true"))),
+            (&["--plain"], Some(("TERM", "dumb"))),
         ] {
-            let before = releases.downloads();
-            let mut c = command_at(&bin, &w, &doctor);
-            c.env("TOKEN_MAX_RELEASES", &releases.url)
-                .env("PATH", std::env::var_os("PATH").unwrap());
-            let (status, stdout, stderr) = typed(&mut c, keys);
-            // The exit code a run with no newer release gets.
-            assert_eq!(status, code, "{stderr}");
-            let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-            assert!(before_opening.starts_with(&offer), "{stdout}");
-            assert_eq!(words(&before_opening[offer.len()..]), said, "{stdout}");
-            assert!(stdout.contains("How is ~/.claude paid for?"), "{stdout}");
-            assert_eq!(
-                releases.downloads() - before,
-                if keys[0] == b'y' { 1 } else { 0 }
-            );
-            assert_eq!(std::fs::read(&bin).unwrap(), std::fs::read(BIN).unwrap());
-            assert_eq!(names(bin.parent().unwrap()), ["token-max"]);
+            let mut c = command(&w, &args(&base, extra));
+            c.envs(env).env("NO_COLOR", "1");
+            // No input arrives, so a question would wait until the test times out.
+            let (status, stdout, stderr) = typed(&mut c, b"");
+            assert_eq!(status, 1, "{extra:?} {env:?}: {stderr}");
+            assert_eq!(stderr, "", "{extra:?} {env:?}");
+            assert!(!stdout.contains("paid for?"), "{extra:?} {env:?}: {stdout}");
+            assert!(stdout.contains("1 change recommended."), "{stdout}");
+            assert!(stdout.contains("EDITS"), "{stdout}");
         }
-        // Reporting as a default user would, it changes nothing, so it only says how.
-        let before = releases.downloads();
-        let mut c = command_at(&bin, &w, &args(&base, &["--plain", "--defaults"]));
-        c.env("TOKEN_MAX_RELEASES", &releases.url);
-        let (status, stdout, stderr) = typed(&mut c, b"s\n");
-        assert_ne!(status, 2, "{stderr}");
-        let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-        assert_eq!(
-            words(before_opening),
-            format!(
-                "token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date. Run token-max doctor without --defaults to upgrade."
-            )
+        // CI set to false is no CI, so the terminal is asked how the profile pays; --diff
+        // prints the report after it rather than walking.
+        let mut c = command(&w, &args(&base, &["--diff"]));
+        c.env("CI", "false").env("NO_COLOR", "1");
+        let (status, stdout, stderr) = typed(&mut c, b"p\n");
+        assert_eq!(status, 1, "{stderr}");
+        assert!(
+            stdout.contains("paid for?") && stdout.contains("  DIFF  "),
+            "{stdout}"
         );
-        assert_eq!(releases.downloads(), before);
-        // A check that cannot run is one diagnostic line on stderr, and the run goes on.
-        let mut c = command_at(&bin, &w, &doctor);
-        let nowhere = "http://127.0.0.1:1/releases";
-        c.env("TOKEN_MAX_RELEASES", nowhere);
-        let (status, stdout, stderr) = typed(&mut c, b"s\nq\nn\n");
-        assert_eq!(status, code, "{stderr}");
-        assert!(stdout.starts_with(&opening), "{stdout}");
-        let failed =
-            format!("token-max: could not check for a newer release: could not reach {nowhere}: ");
-        assert!(words(&stderr).contains(&words(&failed)), "{stderr}");
-        // A directory this user cannot write keeps its binary, and gets the install link
-        // instead of the question.
-        // SAFETY: geteuid has no preconditions. Root can write anything.
-        if unsafe { libc::geteuid() } != 0 {
-            use std::os::unix::fs::PermissionsExt;
-            let locked = w.home.join("locked");
-            std::fs::create_dir_all(&locked).unwrap();
-            let bin = locked.join("token-max");
-            std::fs::hard_link(BIN, &bin).unwrap();
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let mut c = command_at(&bin, &w, &doctor);
-            c.env("TOKEN_MAX_RELEASES", &releases.url);
-            let (status, stdout, stderr) = typed(&mut c, b"s\nq\nn\n");
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(status, code, "{stderr}");
-            let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-            // The line wraps inside the path, so compare without whitespace.
-            let bare = |text: &str| text.split_whitespace().collect::<String>();
-            let said = format!(
-                "token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date. This user cannot write to {}, so install it again as https://github.com/kixel-ai/token-max#install describes.",
-                locked.canonicalize().unwrap().display()
+        assert!(stdout.contains("default 1h, "), "{stdout}");
+        // --billing answers it instead.
+        let mut c = command(&w, &args(&base, &["--diff", "--billing", "plan"]));
+        c.env("NO_COLOR", "1");
+        let (status, stdout, stderr) = typed(&mut c, b"");
+        assert_eq!(status, 1, "{stderr}");
+        assert!(
+            !stdout.contains("paid for?") && stdout.contains("default 1h, "),
+            "{stdout}"
+        );
+    }
+
+    /// Progress redraws rows above the cursor, as the piggy-bank panel does, only while
+    /// stdin is a terminal too, since a run whose input is piped is likely being captured.
+    #[test]
+    fn piped_stdin_keeps_progress_to_one_line() {
+        let w = Workspace::new();
+        w.fixture();
+        let pipe = w.home.join("prices.json");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo creates a named pipe at a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let prices = std::fs::read(fixture("prices.json")).unwrap();
+        let claude = native_path(&w.claude);
+        let pipe = native_path(&pipe);
+        // The cursor moving up, which only the panel does.
+        let up = |text: &str| {
+            text.match_indices("\x1b[").any(|(at, _)| {
+                text[at + 2..]
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .starts_with('A')
+            })
+        };
+        for terminal_stdin in [false, true] {
+            let args = [
+                "doctor",
+                "--claude-dir",
+                &claude,
+                "--prices-file",
+                &pipe,
+                "--billing",
+                "plan",
+            ];
+            let mut c = command(&w, &args);
+            c.env("LANG", "C.UTF-8");
+            let keyboard = Pty::new(100);
+            let (shown, screen) = Pty::new(100).drain();
+            let Pty {
+                master: progress,
+                slave: drawn,
+            } = Pty::new(100);
+            if terminal_stdin {
+                c.stdin(Stdio::from(keyboard.slave.try_clone().unwrap()));
+            }
+            c.stdout(shown).stderr(Stdio::from(drawn));
+            let mut child = c.spawn().unwrap();
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // The prices wait until progress has drawn for a second, the panel's first
+            // redraws included, then end the wait.
+            let mut stderr = std::fs::File::from(progress);
+            let (mut seen, mut buf) = (vec![], [0; 4096]);
+            // A second of the line's spinner, or the panel, whichever comes first.
+            while !String::from_utf8_lossy(&seen).contains(" 1s")
+                && !up(&String::from_utf8_lossy(&seen))
+            {
+                match stderr.read(&mut buf) {
+                    Ok(n @ 1..) => seen.extend_from_slice(&buf[..n]),
+                    _ => panic!("stderr ended: {}", String::from_utf8_lossy(&seen)),
+                }
+            }
+            let text = String::from_utf8_lossy(&seen).into_owned();
+            // The rest is read too, so a full terminal never blocks the child's progress.
+            let rest = std::thread::spawn(move || {
+                let mut rest = vec![];
+                let _ = stderr.read_to_end(&mut rest);
+                rest
+            });
+            if terminal_stdin {
+                // On a terminal, the panel draws; the walk that follows needs no test here.
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(keyboard);
+                let _ = screen.join();
+                let _ = rest.join();
+                assert!(up(&text), "{text}");
+                continue;
+            }
+            std::fs::write(&pipe, &prices).unwrap();
+            // On a plan, the unset main TTL is the 1h it would recommend.
+            assert_eq!(child.wait().unwrap().code(), Some(0));
+            assert!(screen.join().unwrap().contains("EVERYTHING ELSE"));
+            let text = text + &String::from_utf8_lossy(&rest.join().unwrap());
+            assert!(!up(&text), "{text}");
+            assert!(
+                text.contains("token-max: Loading public prices..."),
+                "{text}"
             );
-            assert_eq!(bare(before_opening), bare(&said));
-            assert_eq!(releases.downloads(), before);
-            assert_eq!(names(&locked), ["token-max"]);
         }
-        // A binary in crabx's cache is crabx's: no question, no probe, the same bytes. Its entry
-        // is moved and symlinked back, so the binary resolves to a path naming no crabx.
-        let moved = w.home.join("moved");
-        std::fs::create_dir_all(moved.join("bin")).unwrap();
-        std::fs::write(
-            moved.join("record.json"),
-            r#"{"version":"0.1.0","bins":["token-max"],"source":"crates.io"}"#,
-        )
-        .unwrap();
-        let versions = w
-            .home
-            .join(".cache/crabx/v1/x86_64-unknown-linux-musl/author/token-max");
-        std::fs::create_dir_all(&versions).unwrap();
-        std::os::unix::fs::symlink(&moved, versions.join("0.1.0")).unwrap();
-        let bin = versions.join("0.1.0/bin/token-max");
-        std::fs::hard_link(BIN, &bin).unwrap();
-        let mut c = command_at(&bin, &w, &doctor);
-        c.env("TOKEN_MAX_RELEASES", &releases.url);
-        // Enough answers to finish even if it asks, which then fails below instead of hanging.
-        let (status, stdout, stderr) = typed(&mut c, b"s\nq\nn\ns\nq\nn\n");
-        assert_eq!(status, code, "{stderr}");
-        let (before_opening, _) = stdout.split_once(&opening).expect(&stdout);
-        assert_eq!(
-            words(before_opening),
-            format!(
-                "token-max v99.0.0 is out; this is v{ours}, and its advice may be out of date. crabx manages this binary: an unpinned crabx token-max picks up the new release on its own, and a pinned one stays on its version."
-            )
-        );
-        assert_eq!(releases.downloads(), before);
-        assert_eq!(std::fs::read(&bin).unwrap(), std::fs::read(BIN).unwrap());
-        assert_eq!(names(bin.parent().unwrap()), ["token-max"]);
     }
 
     fn signal(pid: u32, signal: libc::c_int) {
@@ -2643,48 +2736,72 @@ mod unix {
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
     }
 
-    /// A price fetch held pending by a local proxy that accepts and never answers.
+    /// A price read held pending by a pipe that never sends a catalog.
     #[test]
-    fn sigint_and_sigterm_cancel_a_pending_price_fetch_atomically() {
+    fn sigint_and_sigterm_cancel_a_pending_price_read() {
         let w = Workspace::new();
         w.fixture();
         let claude = native_path(&w.claude);
-        let cache = native_path(w.home.join("prices.json"));
+        let pipe = w.home.join("prices.json");
+        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo creates a named pipe at a path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let prices = native_path(&pipe);
         for sig in [libc::SIGINT, libc::SIGTERM] {
-            {
-                let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
-                let args = ["doctor", "--claude-dir", &claude, "--price-cache", &cache];
-                let mut c = command(&w, &args);
-                c.env(
-                    "ALL_PROXY",
-                    format!("http://{}", proxy.local_addr().unwrap()),
-                )
-                // The release check goes straight to its local server, so the proxy holds only the
-                // price fetch.
-                .env("NO_PROXY", "127.0.0.1")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-                let child = c.spawn().unwrap();
-                // The fetch is pending once the proxy has its connection.
-                let (_connection, _) = proxy.accept().unwrap();
-                signal(child.id(), sig);
-                let output = child.wait_with_output().unwrap();
-                let stdout = String::from_utf8(output.stdout).unwrap();
-                let stderr = String::from_utf8(output.stderr).unwrap();
-                assert_eq!(output.status.code(), Some(2), "{stderr}");
-                assert_eq!(stdout, "");
-                for leak in ["SYNTHETIC_PRIVATE", "recommended"] {
-                    assert!(!stderr.contains(leak), "{leak}");
+            let args = ["doctor", "--claude-dir", &claude, "--prices-file", &prices];
+            let mut c = command(&w, &args);
+            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = c.spawn().unwrap();
+            // Each wait is bounded, so a child that exits before reading its prices, or
+            // ignores the signal, fails the test instead of hanging it.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let past = |child: &mut std::process::Child, what: &str| {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{what}");
                 }
-                assert_eq!(stderr, "token-max: cancelled; no report produced\n");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // The read is pending once the pipe has its reader; until then a nonblocking
+            // open to write fails with ENXIO.
+            let writer = loop {
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).custom_flags(libc::O_NONBLOCK);
+                match options.open(&pipe) {
+                    Ok(writer) => break writer,
+                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                        if let Some(status) = child.try_wait().unwrap() {
+                            let mut stderr = String::new();
+                            child
+                                .stderr
+                                .take()
+                                .unwrap()
+                                .read_to_string(&mut stderr)
+                                .unwrap();
+                            panic!("exited {status} before reading its prices: {stderr}");
+                        }
+                        past(&mut child, "never read its prices");
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            signal(child.id(), sig);
+            // The writer stays open, so only cancellation can end the pending read.
+            while child.try_wait().unwrap().is_none() {
+                past(&mut child, "did not exit after the signal");
             }
+            let output = child.wait_with_output().unwrap();
+            drop(writer);
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{stderr}");
+            assert_eq!(stdout, "");
+            for leak in ["SYNTHETIC_PRIVATE", "recommended"] {
+                assert!(!stderr.contains(leak), "{leak}");
+            }
+            assert_eq!(stderr, "token-max: cancelled; no report produced\n");
         }
-        assert!(!std::fs::read_dir(&w.home).unwrap().any(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("prices.json")
-        }));
     }
 }
 
@@ -2868,6 +2985,92 @@ fn t3_cli_keeps_native_usage_and_reports_optional_and_auxiliary_gaps() {
         assert!(!output.contains("SYNTHETIC_PRIVATE") && !output.contains("PRIVATE_CONFIG"));
     }
     assert!(!Path::new(&state).join("statev2.sqlite").exists());
+}
+
+#[test]
+fn a_broken_project_settings_file_is_left_out_and_the_scan_carries_on() {
+    let w = Workspace::new();
+    w.settings(r#"{"promptCacheTtl":"1h"}"#);
+    // A checkout left mid-merge, beside one whose settings read.
+    let broken = w.home.join("broken");
+    let fine = w.home.join("fine");
+    std::fs::create_dir_all(broken.join(".claude")).unwrap();
+    std::fs::create_dir_all(fine.join(".claude")).unwrap();
+    let file = broken.join(".claude/settings.json");
+    std::fs::write(
+        &file,
+        "<<<<<<< HEAD\n{\"promptCacheTtl\":\"5m\"}\n=======\n{}\n>>>>>>> branch\n",
+    )
+    .unwrap();
+    std::fs::write(fine.join(".claude/settings.json"), "{}").unwrap();
+    let tool = |name: &str| json!({"name": name, "description": "synthetic schema ".repeat(50), "input_schema": {"type": "object"}});
+    // WebFetch is called only in the broken project, and Glob, carried only in the fine
+    // one, is never called.
+    let mut records = vec![];
+    for (i, (cwd, extra, called)) in [
+        (&fine, Some("Glob"), "Bash"),
+        (&broken, None, "WebFetch"),
+        (&fine, Some("Glob"), "Bash"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tools: Vec<Value> = ["Bash", "WebFetch"]
+            .into_iter()
+            .chain(extra)
+            .map(tool)
+            .collect();
+        let input = 1000 * tools.len();
+        records.push(json!({"type": "api-request", "id": format!("api-{i}"), "cwd": native_path(cwd), "sessionId": format!("session-{i}"), "timestamp": format!("2026-11-0{}T00:00:00Z", i + 1), "params": {
+            "model": "claude-opus-5-5", "system": "synthetic system", "messages": [], "tools": tools
+        }}));
+        records.push(json!({"type": "assistant", "uuid": format!("block-{i}"), "cwd": native_path(cwd), "sessionId": format!("session-{i}"), "timestamp": format!("2026-11-0{}T00:00:01Z", i + 1), "entrypoint": "sdk-ts", "requestRef": format!("api-{i}"), "message": {
+            "id": format!("message-{i}"), "model": "claude-opus-5-5", "content": [{"type": "tool_use", "id": format!("call-{i}"), "name": called, "input": {}}], "usage": {
+                "input_tokens": input, "output_tokens": 100, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}, "service_tier": "standard", "speed": "standard", "inference_geo": "global"
+            }
+        }}));
+    }
+    let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+    std::fs::write(w.transcript(), lines.join("\n") + "\n").unwrap();
+    let base = prices_args(&w);
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let left_out = "Left out or assumed: 1 unreadable project settings file.";
+    let limit = format!(
+        "Coverage limit: Claude Code project settings {} could not be read or parsed",
+        native_path(&file)
+    );
+
+    let (status, stdout, stderr) = run(&mut command(&w, &args(&base, &[])));
+    // 1 is the never-used Glob line's verdict; a scan that fails exits 2.
+    assert_eq!(status, 1, "{stderr}{stdout}");
+    assert!(words(&stdout).contains(left_out), "{stdout}");
+    // The other project's switch is still offered.
+    let (word, heading, _) = report_line(&stdout, "Glob tool");
+    assert_eq!(word, "change", "{heading}");
+    // WebFetch, called only where the settings can't be read, still counts as used.
+    let (word, heading, _) = report_line(&stdout, "WebFetch tool");
+    assert_eq!(word, "keep", "{heading}");
+
+    let (status, details, stderr) = run(&mut command(&w, &args(&base, &["--details"])));
+    assert_eq!(status, 1, "{stderr}{details}");
+    assert!(words(&details).contains(&words(&limit)), "{details}");
+    // Every request is priced, the broken project's two among them.
+    let report = analysis(&w, |d| d.claude_dirs = vec![native_path(&w.claude)], 1.0);
+    assert_eq!(report.scan.coverage.unreadable_project_files, 1);
+    assert_eq!(report.scan.requests.len(), 3);
+    // The broken project's cache lifetime is unknown, so the user file's 1h holds for no
+    // one value across the profile.
+    assert!(report.scan.profiles[0].ttl.main.varies);
+
+    let (status, stdout, stderr) = run(&mut command(&w, &args(&base, &["--defaults"])));
+    assert_eq!(status, 1, "{stderr}{stdout}");
+    assert!(words(&stdout).contains(left_out), "{stdout}");
+
+    // A broken user file still fails the scan.
+    w.settings("<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> branch\n");
+    let (status, _, stderr) = run(&mut command(&w, &args(&base, &[])));
+    assert_eq!(status, 2, "{stderr}");
 }
 
 #[test]
@@ -3107,10 +3310,64 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
         parse(invoke(&elsewhere, &["--repo", &native_path(&checkout)])),
         here
     );
+    let mut args = vec!["sessions", "--since", "2026-11-01", "--repo", ".."];
+    args.extend(base.iter().map(String::as_str));
+    let (status, stdout, stderr) = run(command(&w, &args).current_dir(checkout.join("sub")));
+    let exported = parse((status, stdout, stderr));
+    assert_eq!(exported["session"], "in");
+    assert_eq!(exported["repositories"], json!(["https://Host/o/r.git"]));
+    assert_eq!(exported["repositoriesSource"], "checkout");
     let all = parse(invoke(&elsewhere, &["--all", "--limit", "1"]));
     assert_eq!(all["totals"]["sessions"], 2);
     assert_eq!(all["scope"]["all"], true);
     assert_eq!(all["sessions"]["costliest"].as_array().unwrap().len(), 1);
+    // OpenCode's and Antigravity's sessions are not audited, which it says when they have
+    // profiles here, unless directory flags select the profiles, as `invoke`'s do.
+    let skipped = |found: &Value| -> Vec<String> {
+        found["assumptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_string())
+            .filter(|a| a.contains("not audited"))
+            .collect()
+    };
+    std::fs::create_dir_all(w.home.join(".local/share/opencode")).unwrap();
+    std::fs::create_dir_all(w.home.join(".gemini/antigravity-cli")).unwrap();
+    assert!(skipped(&parse(invoke(&elsewhere, &["--all"]))).is_empty());
+    let prices = native_path(fixture("prices.json"));
+    let discovered = [
+        "audit",
+        "--since",
+        "2026-11-01",
+        "--all",
+        "--prices-file",
+        &prices,
+    ];
+    assert_eq!(
+        skipped(&parse(
+            run(command(&w, &discovered).current_dir(&elsewhere))
+        )),
+        [
+            "OpenCode and Antigravity sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
+        ]
+    );
+    // So is a selected T3 state's enabled OpenCode instance, but not a disabled one's.
+    let state = w.home.join("t3-state");
+    std::fs::create_dir_all(&state).unwrap();
+    let instances = |enabled: bool| {
+        json!({"providerInstances": {"oc": {"driver": "opencode", "enabled": enabled}}}).to_string()
+    };
+    let t3 = native_path(&state);
+    std::fs::write(state.join("settings.json"), instances(true)).unwrap();
+    assert_eq!(
+        skipped(&parse(invoke(&elsewhere, &["--all", "--t3-dir", &t3]))),
+        [
+            "OpenCode sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
+        ]
+    );
+    std::fs::write(state.join("settings.json"), instances(false)).unwrap();
+    assert!(skipped(&parse(invoke(&elsewhere, &["--all", "--t3-dir", &t3]))).is_empty());
 
     // Outside any checkout, it says how to choose.
     let outside = std::env::temp_dir();
@@ -3142,17 +3399,15 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
 }
 
 #[test]
-fn skill_audit_prints_the_instructions_and_a_filter_that_drops_transcript_text() {
+fn skill_audit_prints_the_instructions() {
     let w = Workspace::new();
     let (status, prompt, stderr) = run(&mut command(&w, &["skill", "audit"]));
     assert_eq!((status, &*stderr), (0, ""));
     assert!(prompt.starts_with("# Token audit\n"));
-    assert!(prompt.contains("f=$(token-max skill filter) && test -n \"$f\" && sed -n"));
-    let (status, filter, stderr) = run(&mut command(&w, &["skill", "filter"]));
-    assert_eq!((status, &*stderr), (0, ""));
+    assert!(prompt.contains("token-max audit slice 'FILE' --lines '120-140,300-310'"));
     for args in [
         &["skill", "audit", "--all"][..],
-        &["skill", "filter", "--force"],
+        &["skill", "filter"],
         &["skill", "audit", "extra"],
         &["skill"],
         &["skill", "install", "--codex-dir", "."],
@@ -3162,127 +3417,167 @@ fn skill_audit_prints_the_instructions_and_a_filter_that_drops_transcript_text()
     }
     let (_, help, _) = run(&mut command(&w, &["--help"]));
     assert!(help.contains("\n  skill "), "{help}");
+}
 
-    let codex = json!({"timestamp": "2026-11-02T00:00:00Z", "type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": json!({"command": ["bash", "-lc", "SECRET=SYNTHETIC_PRIVATE_TOKEN cargo test --release --features=SYNTHETIC_PRIVATE_ARGS SYNTHETIC_PRIVATE_ARGS && git commit -m \"synthetic_private; prose words\" && claude synthetic-private-prompt && cat <<EOF\nsynthetic_private prose\nEOF"], "workdir": "/w"}).to_string()}});
-    let codex_output = json!({"type": "response_item", "payload": {"type": "function_call_output", "output": "SYNTHETIC_PRIVATE_OUTPUT"}});
-    // A tool's own input keeps only its paths and command shape, whatever its keys are named.
-    let mcp = json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__notes__save", "input": {"name": "SYNTHETIC_PRIVATE_NAME", "status": "SYNTHETIC_PRIVATE_STATUS", "file_path": "/notes.md", "tags": {"synthetic_private_tag": true}, "command": "echo synthetic-private-note A=1 B=2; NOTE=x\\ synthetic-private-word cat; RUST_LOG=debug \\\ncargo test --release; TOKEN=demo\\\nsynthetic-private-token rg -n"}}]}});
-    // An escaped separator is no program name.
-    let escaped = json!({"command": "api_key\\=synthetic-private-key; api_key\\=synthetic-private/git status; KEY=$(echo synthetic-private-sub x) cargo build; printf % 'literal $(' \"x); synthetic-private-word; y\""});
-    let answers = json!({"type": "user", "toolUseResult": {"answers": {"SYNTHETIC_PRIVATE_QUESTION text?": "SYNTHETIC_PRIVATE_ANSWER", "SYNTHETIC_PRIVATE_WORD": "yes"}}});
-    // A comment's apostrophe opens no quote, and a heredoc's body is data, even in `$(...)`,
-    // as are a PowerShell here-string's, even with spaces or tabs after its opener, and a block
-    // comment's.
-    let comment = json!({"command": "# don't\ngit commit -m 'fix; synthetic-private word'\n$t = @' \t\nit's synthetic-private\nsynthetic-private words\n'@"});
-    let heredoc = json!({"command": "v=$(cat <<'EOF'\n)\nsynthetic-private-word\nEOF\n)"});
-    // An arithmetic command's operands are no commands, neither a character class's `]]` nor
-    // one a word goes on past ends a conditional, and a short option's attached value is no flag.
-    let class = json!({"command": "(( x == 0 || synthetic_private == x )) && [[ $x =~ ^[[:digit:]]+$ || $x == ]]a || synthetic-private == $x ]] && git status -sb && mysql -psyntheticprivate -u"});
-    let inner = json!({"command": "KEY=$(# a key\nprintf x) cargo build; printf x release\\ #1 && cargo test\n<#\nsynthetic-private\n#>"});
-    // `$'...'` ends at an unescaped quote, and an array's or a process substitution's lines, or
-    // a conditional's operands, are no commands.
-    let ansi = json!({"command": "echo $'it\\'s; synthetic-private word'\nlist=(\n  synthetic-private\n)\ndiff <(\nsynthetic-private\n) b\n[[ $x == a || synthetic-private == $x ]] && cargo build"});
-    // A torn line hides none after it; a server's result keeps no text, even under a field
-    // the records use; a script's argument is no command, and a value keeps none of its lines.
-    let torn = r#"{"type": "user", "message": {"content": "synthetic-private"#;
-    let mcp_meta = json!({"type": "user", "mcpMeta": {"structuredContent": {"name": "SYNTHETIC_PRIVATE_NAME", "path": "/synthetic-private", "command": "synthetic-private-cmd x"}}});
-    let codex_mcp = json!({"type": "event_msg", "payload": {"type": "mcp_tool_call_end", "invocation": {"server": "notes", "tool": "save", "arguments": {"file_path": "/n.md"}}, "result": {"Ok": {"structuredContent": {"name": "SYNTHETIC_PRIVATE_NAME", "status": "SYNTHETIC_PRIVATE_STATUS"}}}}});
-    let script = json!({"type": "response_item", "payload": {"type": "function_call", "name": "shell", "arguments": json!({"command": ["bash", "run.sh", "synthetic-private-arg"], "cmd": ["KEY=x\nsynthetic-private", "upload", "--payload=x\nsynthetic-private"]}).to_string()}});
-    // `@"` opens a PowerShell here-string only at its line's end, and a PowerShell path's
-    // trailing backslash, read as an escape, leaves no here-string body exposed.
-    let powershell = json!({"command": "scp f user@\"$host\":d && git status\n$p = \"C:\\dir\\\"; $t = @\"\nit\"s synthetic-private\nsynthetic-private words\n\"@"});
-    let lines = format!(
-        "{}{codex}\n{codex_output}\n{mcp}\n{escaped}\n{answers}\n{comment}\n{heredoc}\n{inner}\n{ansi}\n{class}\n{torn}\n{mcp_meta}\n{codex_mcp}\n{script}\n{powershell}\n",
-        audited_session("s", &w.home)
-    );
-    let mut jq = Command::new("jq")
-        .args(["-cR", &filter])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("the filter test needs jq on PATH");
-    jq.stdin
-        .take()
-        .unwrap()
-        .write_all(lines.as_bytes())
-        .unwrap();
-    let out = jq.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let out = String::from_utf8(out.stdout).unwrap();
-    let lower = out.to_lowercase();
-    assert!(
-        !lower.contains("synthetic_private") && !lower.contains("synthetic-private"),
-        "{out}"
-    );
-    let records: Vec<Value> = out
+/// `audit slice` in `w`, returning its exit code, its lines parsed, and stderr.
+fn slice(w: &Workspace, args: &[&str]) -> (i32, Vec<Value>, String) {
+    let (status, stdout, stderr) = run(&mut command(w, &[&["audit", "slice"], args].concat()));
+    assert!(!stdout.contains("SYNTHETIC_PRIVATE"), "{stdout}");
+    let lines = stdout
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(records.len(), 19);
+    (status, lines, stderr)
+}
+
+#[test]
+fn audit_slice_prints_the_selected_lines_without_their_text() {
+    let w = Workspace::new();
+    let file = w.transcript();
+    let torn = r#"{"type": "user", "message": {"content": "SYNTHETIC_PRIVATE"#;
+    std::fs::write(&file, format!("{}{torn}\n", audited_session("s", &w.home))).unwrap();
+    let path = native_path(&file);
+    let path = path.as_str();
+    let (status, lines, stderr) = slice(&w, &[path, "--lines", "4-5,1,2"]);
+    assert_eq!((status, &*stderr), (0, ""));
+    let numbers: Vec<u64> = lines.iter().map(|l| l["line"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, [1, 2, 4, 5]);
+    // What the audit needs survives: models, tool names, sizes, the command's shape.
+    let reply = &lines[1]["record"];
+    assert_eq!(reply["message"]["model"], "claude-opus-5-5");
+    assert_eq!(reply["message"]["content"][1]["name"], "Bash");
     assert_eq!(
-        records[18],
-        json!({"command": [["scp"], ["git", "status"], ["?"]]})
-    );
-    assert_eq!(
-        records[12],
-        json!({"command": [["echo"], ["list="], ["diff"], ["?"]]})
-    );
-    assert_eq!(
-        records[13],
-        json!({"command": [["?"], ["?"], ["git", "status", "-sb"], ["mysql", "-p", "-u"]]})
-    );
-    assert_eq!(records[14], json!({"unparsed": 58}));
-    assert_eq!(
-        records[15]["mcpMeta"],
-        json!({"<17 chars, #0>": {"<4 chars, #0>": "<22 chars>", "<4 chars, #1>": "<18 chars>", "<7 chars, #2>": "<23 chars>"}})
-    );
-    assert_eq!(
-        records[16]["payload"]["invocation"],
-        json!({"server": "<5 chars>", "tool": "save", "arguments": {"file_path": "/n.md"}})
-    );
-    assert_eq!(
-        records[16]["payload"]["result"],
-        json!({"<2 chars, #0>": {"<17 chars, #0>": {"<4 chars, #0>": "<22 chars>", "<6 chars, #1>": "<24 chars>"}}})
-    );
-    assert_eq!(
-        records[17]["payload"]["arguments"],
-        json!({"command": ["bash"], "cmd": ["KEY=", "upload", "--payload="]})
-    );
-    assert_eq!(
-        records[11],
-        json!({"command": [["KEY=", "cargo", "build"], ["printf"], ["cargo", "test"], ["?"]]})
-    );
-    assert_eq!(
-        records[9],
-        json!({"command": [["git", "commit", "-m"], ["?"]]})
-    );
-    assert_eq!(records[10], json!({"command": [["v="]]}));
-    assert_eq!(
-        records[7],
-        json!({"command": [["?"], ["?"], ["KEY=", "cargo", "build"], ["printf"]]})
-    );
-    // AskUserQuestion keys its answers by the question's text.
-    assert_eq!(
-        records[8]["toolUseResult"],
-        json!({"<7 chars, #0>": {"<32 chars, #0>": "<24 chars>", "<22 chars, #1>": "<3 chars>"}})
-    );
-    // What the audit needs survives: models, tool names, commands' shape, sizes.
-    assert_eq!(records[1]["message"]["model"], "claude-opus-5-5");
-    assert_eq!(records[1]["message"]["content"][1]["name"], "Bash");
-    assert_eq!(
-        records[1]["message"]["content"][1]["input"]["command"],
+        reply["message"]["content"][1]["input"]["command"],
         json!([["?"]])
     );
-    assert_eq!(records[0]["message"]["content"], "<24 chars>");
-    assert_eq!(
-        records[4]["payload"]["arguments"],
-        json!({"command": [["SECRET=", "cargo", "test", "--release", "--features="], ["git", "commit", "-m"], ["claude"], ["cat"]], "workdir": "/w"})
+    assert_eq!(lines[0]["record"]["message"]["content"], "<24 chars>");
+    assert_eq!(lines[3]["record"], json!({"unparsed": 58}));
+    // `--` ends the options, so a file may follow it; `..` that resolves inside is the file.
+    let parent = native_path(file.parent().unwrap().join("../project/main.jsonl"));
+    let (status, lines, _) = slice(&w, &["--lines", "3", "--", &parent]);
+    assert_eq!((status, lines.len()), (0, 1));
+    // A range that runs past the end stops there; one that starts past it fails, naming the
+    // length.
+    let (status, lines, _) = slice(&w, &[path, "--lines", "4-9"]);
+    assert_eq!((status, lines.len()), (0, 2));
+    let (status, lines, stderr) = slice(&w, &[path, "--lines", "4-5,7-8"]);
+    assert_eq!((status, lines.len()), (2, 0));
+    assert!(
+        stderr.contains("has 5 lines, so line 7 is past its end"),
+        "{stderr}"
     );
-    assert_eq!(records[5]["payload"]["output"], "<24 chars>");
-    assert_eq!(
-        records[6]["message"]["content"][0]["input"],
-        json!({"<4 chars, #0>": "<22 chars>", "<6 chars, #1>": "<24 chars>", "file_path": "/notes.md", "<4 chars, #3>": {"<21 chars, #0>": true}, "command": [["echo"], ["NOTE=", "cat"], ["RUST_LOG=", "cargo", "test", "--release"], ["TOKEN=", "rg", "-n"]]})
+    // Each line once, at most 1000 in all.
+    let (status, _, stderr) = slice(&w, &[path, "--lines", "1-1001"]);
+    assert_eq!(status, 2);
+    assert!(stderr.contains("at most 1000"), "{stderr}");
+    for args in [
+        &[path][..],
+        &["--lines", "1"],
+        &[path, path, "--lines", "1"],
+        &[path, "--lines", "0"],
+        &[path, "--lines", "1", "--since", "7d"],
+        &[path, "--lines", "1", "--all"],
+        &[path, "--lines", "1", "--ssh", "a", "--ssh", "b"],
+        &[path, "--lines", "1", "--ssh", "a", "--claude-dir", "."],
+        &[path, "--lines", "1", "--ssh-scan"],
+    ] {
+        let (status, lines, stderr) = slice(&w, args);
+        assert_eq!((status, lines.len()), (2, 0), "{args:?}");
+        assert!(stderr.starts_with("{\"error\":"), "{args:?}: {stderr}");
+    }
+    // Run by hand as an SSH destination, which the skill's `token-max audit *` allows, it
+    // prints only redacted lines too.
+    let mut destination = command(&w, &["audit", "slice", "--ssh-scan"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"file": path, "lines": [{"first": 1, "last": 2}]});
+    std::io::Write::write_all(
+        &mut destination.stdin.take().unwrap(),
+        format!("{request}\n").as_bytes(),
+    )
+    .unwrap();
+    let out = destination.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{stdout}");
+    assert!(!stdout.contains("SYNTHETIC_PRIVATE"), "{stdout}");
+    assert!(stdout.contains("\"<24 chars>\""), "{stdout}");
+    let (status, help, _) = run(&mut command(&w, &["audit", "slice", "--help"]));
+    assert!(status == 0 && help.starts_with("token-max audit slice:"));
+    // Only audit slice takes --lines.
+    let (status, _, stderr) = run(&mut command(&w, &["audit", "--lines", "1"]));
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("--lines goes after token-max audit slice"),
+        "{stderr}"
     );
+}
+
+#[test]
+fn audit_slice_reads_only_transcripts_discovery_found() {
+    let w = Workspace::new();
+    std::fs::write(w.transcript(), audited_session("s", &w.home)).unwrap();
+    let outside = w.home.join("SYNTHETIC_PRIVATE.jsonl");
+    std::fs::write(&outside, audited_session("o", &w.home)).unwrap();
+    let refused = |path: &Path, extra: &[&str]| {
+        let path = native_path(path);
+        let (status, lines, stderr) = slice(&w, &[&[&*path, "--lines", "1"], extra].concat());
+        assert_eq!((status, lines.len()), (2, 0), "{path}");
+        assert!(
+            stderr
+                .contains("is not a Claude Code or Codex transcript token-max found on this host"),
+            "{path}: {stderr}"
+        );
+    };
+    // A file outside every history, a settings file, one reached by `..` from inside, and
+    // one that does not exist.
+    refused(&outside, &[]);
+    std::fs::write(w.claude.join("settings.json"), "{}").unwrap();
+    refused(&w.claude.join("settings.json"), &[]);
+    refused(&w.claude.join("projects/project/../../settings.json"), &[]);
+    refused(
+        &w.claude
+            .join("projects/project/../../../SYNTHETIC_PRIVATE.jsonl"),
+        &[],
+    );
+    refused(&w.claude.join("projects/project/gone.jsonl"), &[]);
+    // Another profile's history counts only when it is selected.
+    let other = w.home.join("other");
+    std::fs::create_dir_all(other.join("projects/p")).unwrap();
+    let theirs = other.join("projects/p/t.jsonl");
+    std::fs::write(&theirs, audited_session("t", &w.home)).unwrap();
+    refused(&theirs, &[]);
+    let (status, lines, stderr) = slice(
+        &w,
+        &[
+            &native_path(&theirs),
+            "--lines",
+            "1",
+            "--claude-dir",
+            &native_path(&other),
+        ],
+    );
+    assert_eq!((status, lines.len(), &*stderr), (0, 1, ""));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A link planted in a history, which discovery's walk follows, is read as its
+        // target, which is outside; so is a linked directory's file.
+        let planted = w.claude.join("projects/project/planted.jsonl");
+        symlink(&outside, &planted).unwrap();
+        refused(&planted, &[]);
+        let dir = w.home.join("SYNTHETIC_PRIVATE_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.jsonl"), audited_session("d", &w.home)).unwrap();
+        symlink(&dir, w.claude.join("projects/linked")).unwrap();
+        refused(&w.claude.join("projects/linked/x.jsonl"), &[]);
+        // A link from outside to a transcript reads the transcript.
+        let alias = w.home.join("alias.jsonl");
+        symlink(w.transcript(), &alias).unwrap();
+        let (status, lines, stderr) = slice(&w, &[&native_path(&alias), "--lines", "1"]);
+        assert_eq!((status, lines.len(), &*stderr), (0, 1, ""));
+    }
 }
 
 #[test]
@@ -3361,6 +3656,25 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     let (status, _, stderr) = install(&["--claude-dir", &native_path(w.home.join("gone"))]);
     assert_eq!(status, 2, "{stderr}");
     assert!(stderr.contains("is not a directory"), "{stderr}");
+
+    // OpenCode's or Antigravity's default directory has it write ~/.agents, which they read,
+    // even with no Codex home.
+    let bare = Workspace::new();
+    std::fs::remove_dir_all(&bare.codex).unwrap();
+    std::fs::remove_dir_all(&bare.claude).unwrap();
+    let (status, _, stderr) = run(&mut command(&bare, &["skill", "install"]));
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("found no Claude Code, Codex, OpenCode"),
+        "{stderr}"
+    );
+    std::fs::create_dir_all(bare.home.join(".gemini/antigravity-cli")).unwrap();
+    let (status, stdout, stderr) = run(&mut command(&bare, &["skill", "install"]));
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(
+        stdout,
+        format!("installed: {}\n", shown(&bare.home.join(".agents")))
+    );
 
     // CLAUDE_CONFIG_DIR moves Claude Code's home.
     let moved = w.home.join("moved");

@@ -19,6 +19,7 @@ use crate::discovery::{
     Discovery, DiscoveryOptions, discover, discover_claude_controls, discover_codex_controls,
     structural_settings,
 };
+use crate::evidence::Encoder;
 use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
     Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
@@ -145,6 +146,68 @@ impl Pace {
 /// Bytes read per system call; lines longer than this are assembled across chunks.
 const CHUNK: usize = 1 << 20;
 
+/// The longest transcript line held to parse; a longer one is unreadable. A request's body is
+/// capped far below it, so only a corrupt or hostile file holds one, and it must not exhaust
+/// memory.
+#[cfg(not(test))]
+pub(crate) const MAX_LINE: usize = 256 << 20;
+/// Small enough that a test can write a line past it through a whole scan.
+#[cfg(test)]
+pub(crate) const MAX_LINE: usize = 4 << 20;
+
+/// What [`read_line`] read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Line {
+    /// Bytes consumed, the newline included; 0 at the end of input.
+    pub bytes: u64,
+    /// Whether a newline ended it, rather than the end of input.
+    pub finished: bool,
+    /// Whether it ran past the cap, so the buffer holds none of it.
+    pub oversized: bool,
+}
+
+/// Read one line into `line`, without its newline, holding at most `max` bytes of it: past
+/// that the rest is consumed unread and `line` left empty.
+pub(crate) fn read_line(
+    reader: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Line> {
+    line.clear();
+    let mut read = Line {
+        bytes: 0,
+        finished: false,
+        oversized: false,
+    };
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok(read);
+        }
+        let newline = memchr::memchr(b'\n', available);
+        let part = &available[..newline.unwrap_or(available.len())];
+        if !read.oversized {
+            if line.len() + part.len() > max {
+                read.oversized = true;
+                *line = Vec::new();
+            } else {
+                line.extend_from_slice(part);
+            }
+        }
+        let used = part.len() + usize::from(newline.is_some());
+        reader.consume(used);
+        read.bytes += used as u64;
+        if newline.is_some() {
+            read.finished = true;
+            return Ok(read);
+        }
+    }
+}
+
 static NULL: Value = Value::Null;
 
 /// A member of a JSON object, with absent members reading as null.
@@ -160,6 +223,15 @@ fn nested<'a>(map: &'a Map<String, Value>, key: &str) -> &'a Map<String, Value> 
 /// `a`, or `b` when `a` is null or absent.
 fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value> {
     a.filter(|v| !v.is_null()).or(b)
+}
+
+/// A Claude reply's identity, `message.id` then `requestId` then `requestRef`; snapshots
+/// sharing it merge into one request.
+fn reply_key<'a>(raw: &'a Map<String, Value>, m: &'a Map<String, Value>) -> Option<&'a Value> {
+    coalesce(
+        coalesce(m.get("id"), raw.get("requestId")),
+        raw.get("requestRef"),
+    )
 }
 
 /// A member that is a string.
@@ -603,6 +675,11 @@ pub struct Records<'a, P = fn(&[u8]) -> Option<Map<String, Value>>> {
     end: usize,
     /// The start of a line that continues in the next chunk.
     pending: Vec<u8>,
+    /// The bytes so far of a line longer than `max_line`, which is never held whole.
+    oversized: Option<u64>,
+    max_line: usize,
+    /// Lines past the cap drained so far.
+    drained: u64,
     done: bool,
 }
 
@@ -628,8 +705,8 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
             },
         )
     };
-    let handle =
-        File::open(&snapshot.file).map_err(|_| at("cannot open snapshotted transcript"))?;
+    let handle = crate::safe::open_regular(&snapshot.file)
+        .map_err(|_| at("cannot open snapshotted transcript"))?;
     let info = handle
         .metadata()
         .map_err(|_| at("cannot inspect snapshotted transcript"))?;
@@ -649,6 +726,9 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
         start: 0,
         end: 0,
         pending: Vec::new(),
+        oversized: None,
+        max_line: MAX_LINE,
+        drained: 0,
         done: false,
     })
 }
@@ -678,7 +758,28 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
         while !self.done {
             if self.start < self.end {
                 let rest = &self.buffer[self.start..self.end];
-                let Some(index) = memchr::memchr(b'\n', rest) else {
+                let newline = memchr::memchr(b'\n', rest);
+                let part = &rest[..newline.unwrap_or(rest.len())];
+                // A line past the cap is drained unread and unreadable; it could have
+                // mentioned any feature, which then can't count as unused.
+                if self.oversized.is_some() || self.pending.len() + part.len() > self.max_line {
+                    let held = std::mem::take(&mut self.pending).len() as u64;
+                    let so_far = self.oversized.unwrap_or(held);
+                    self.oversized = Some(so_far + part.len() as u64);
+                    match newline {
+                        Some(index) => {
+                            self.start += index + 1;
+                            self.oversized = None;
+                            self.snapshot.lines += 1;
+                            self.snapshot.skipped_lines += 1;
+                            self.snapshot.unreadable.unsearched();
+                            self.drained += 1;
+                        }
+                        None => self.start = self.end,
+                    }
+                    continue;
+                }
+                let Some(index) = newline else {
                     self.pending.extend_from_slice(rest);
                     self.start = self.end;
                     continue;
@@ -713,7 +814,7 @@ impl<T, P: FnMut(&[u8]) -> Option<T>> Iterator for Records<'_, P> {
                     None => self.snapshot.skipped_lines += 1,
                 }
             } else if self.position >= self.snapshot.bytes {
-                self.snapshot.deferred_bytes = self.pending.len() as u64;
+                self.snapshot.deferred_bytes = self.oversized.unwrap_or(self.pending.len() as u64);
                 self.done = true;
             } else {
                 let wanted = (self.snapshot.bytes - self.position).min(self.buffer.len() as u64);
@@ -820,6 +921,19 @@ struct Context {
     profiles: Profiles,
 }
 
+impl Context {
+    /// Forget what earlier records established that prices a later one, except the last
+    /// recorded provider: later Codex records rarely restate it, so forgetting it would leave
+    /// the rest of the session unpriced.
+    fn forget_pricing(&mut self) {
+        self.model = None;
+        self.tier = None;
+        self.effort = None;
+        self.usable_window = None;
+        self.pricing = None;
+    }
+}
+
 /// Replace `slot` only when the value changes, so unchanged records keep sharing one copy.
 fn set(slot: &mut Option<Text>, value: Option<&str>) {
     if slot.as_deref() != value {
@@ -858,10 +972,12 @@ impl Spawn {
         let Some(stem) = transcript.strip_suffix(".jsonl") else {
             return Self::default();
         };
-        let Some(meta) = std::fs::read(format!("{stem}.meta.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        else {
+        let Some(meta) = crate::safe::read_regular_capped(
+            format!("{stem}.meta.json"),
+            crate::safe::MAX_CONFIG_BYTES,
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
             return Self::default();
         };
         let meta = object(&meta);
@@ -1010,6 +1126,7 @@ fn request(
             server_tools: None,
             profiles: context.profiles.clone(),
             attempt: None,
+            reply_tier: None,
             requested_speed: Some(RequestedSpeed {
                 tier: context.tier.clone(),
                 speed: None,
@@ -1227,13 +1344,30 @@ enum Effect {
 }
 
 impl Reader {
+    /// The request held under `id`.
+    fn request(&self, id: &Text) -> Option<&Request> {
+        let index = *self.requests.ids.get(id)?;
+        Some(&self.requests.list[index])
+    }
+
+    /// Whether what a transcript's effects read from earlier transcripts still holds.
+    fn holds(&self, lookups: &crate::exposure::Lookups) -> bool {
+        self.exposure.holds(lookups)
+            && lookups
+                .replies
+                .iter()
+                .all(|(id, prior)| self.request(id) == prior.as_ref())
+    }
+
     /// Apply one transcript effect to what every transcript read so far holds.
     fn apply(&mut self, file: &Text, effect: Effect) {
         match effect {
             Effect::Issue(issue) => {
                 self.issues.insert(issue);
             }
-            Effect::Request(r) => self.add(r),
+            Effect::Request(r) => {
+                self.add(r);
+            }
             Effect::Event(e) => self.add_event(e),
             Effect::Ref(reference, mut pending) => {
                 if let Some(prior) = self.refs.records.get(&reference) {
@@ -1479,15 +1613,17 @@ impl Reader {
     }
 
     /// Read every Antigravity root's transcripts once, as the profiles that read it, and for a
-    /// report, given `--defaults`, the MCP servers, skills and rule files each root offers. A
-    /// T3 instance's root is its own, so its sessions need no join to T3's threads.
+    /// report, given `--defaults`, the MCP servers, skills, rule files and custom agents each
+    /// root offers, the agents into its profiles' controls. A T3 instance's root is its own,
+    /// so its sessions need no join to T3's threads.
     fn antigravity(
         &mut self,
-        profiles: &[Profile],
+        profiles: &mut [Profile],
+        home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
     ) -> Result<(), ScanError> {
-        // Each root's transcripts, every GEMINI_HOME a path its profiles were selected by sits
+        // Each root's transcripts, every Gemini directory a path its profiles were selected by sits
         // in, and the profiles that read it.
         type Root<'a> = (&'a [String], IndexSet<String>, Vec<String>);
         let mut roots: IndexMap<&str, Root<'_>> = IndexMap::default();
@@ -1505,20 +1641,26 @@ impl Reader {
             entry.1.extend(homes);
             entry.2.push(p.id.clone());
         }
+        let mut agents: Vec<(Vec<String>, crate::model::AgentControls)> = vec![];
+        // Each root's newest run version, for its profiles once the roots are read.
+        let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
-            let history = crate::antigravity::read(root, files, &ids)?;
+            let history = crate::antigravity::read(root, files, &ids, report.is_some())?;
+            newest.push((root.to_string(), history.newest.clone()));
             // Only a report lists the features; a session export reads no settings.
             if let Some(defaults) = report {
                 let at = crate::antigravity::Inventory {
                     root,
                     homes: &homes,
+                    user_home: home,
                     profiles: &ids,
                     since: self.since,
                     defaults,
                 };
-                self.antigravity
-                    .extend(crate::antigravity::features(&at, &history)?);
+                let (features, controls) = crate::antigravity::features(&at, &history)?;
+                self.antigravity.extend(features);
+                agents.push((ids, controls));
             }
             for (session, file) in &history.sessions {
                 self.sessions.recorded(session, file);
@@ -1529,15 +1671,36 @@ impl Reader {
             for r in history.requests {
                 self.add(r);
             }
+            for e in history.events {
+                self.add_event(e);
+            }
             snapshots.extend(history.snapshots);
+        }
+        // Antigravity's agent controls are only these files, which `subagents::discover`
+        // reads after the transcripts.
+        for (ids, controls) in agents {
+            for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
+                p.agents.clone_from(&controls);
+            }
+        }
+        for p in profiles.iter_mut() {
+            if let Some((_, version)) = newest.iter().find(|(root, _)| *root == p.root) {
+                if let Some(agy) = p.compaction.antigravity.as_mut() {
+                    agy.newest = version.clone();
+                }
+                if let Some(effort) = p.effort.as_mut() {
+                    crate::antigravity::gate_effort(effort, version.as_deref());
+                }
+            }
         }
         Ok(())
     }
 
-    fn add(&mut self, mut r: Request) {
+    fn add(&mut self, mut r: Request) -> &Request {
         self.strings.request(&mut r);
-        let answered = add(&mut self.requests, &mut self.strings, r);
+        let (index, answered) = add(&mut self.requests, &mut self.strings, r);
         self.refs.answer(answered);
+        &self.requests.list[index]
     }
 
     fn add_event(&mut self, mut e: StructuralEvent) {
@@ -1563,7 +1726,56 @@ impl Reader {
     }
 }
 
+/// One record of a transcript being read, and where it is.
+struct RecordAt<'a> {
+    snapshot: &'a Snapshot,
+    raw: &'a Map<String, Value>,
+    location: &'a Location,
+    time: Option<Millis>,
+}
+
+/// Apply one effect, keeping it for the transcript's entry; an effect the entry can't encode
+/// drops the entry.
+fn emit(reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text, effect: Effect) {
+    if let Some(encoder) = kept
+        && encoder.push(&effect).is_err()
+    {
+        *kept = None;
+    }
+    reader.apply(file, effect);
+}
+
 impl Normalizer {
+    /// Apply the effects read so far, in order.
+    fn flush(&mut self, reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text) {
+        for effect in self.effects.drain(..) {
+            emit(reader, kept, file, effect);
+        }
+    }
+
+    /// Apply a Claude reply now and return its merged request, whose billing prices the
+    /// transcript's later records. That merge reads the copy earlier transcripts left, so the
+    /// copy is a lookup.
+    fn reply<'r>(
+        &mut self,
+        reader: &'r mut Reader,
+        kept: &mut Option<Encoder>,
+        file: &Text,
+        mut r: Request,
+    ) -> &'r Request {
+        self.flush(reader, kept, file);
+        if self.keep {
+            self.strings.request(&mut r);
+            if !self.exposure.lookups.replies.contains_key(&r.id) {
+                let prior = reader.request(&r.id).cloned();
+                self.exposure.lookups.replies.insert(r.id.clone(), prior);
+            }
+        }
+        let id = r.id.clone();
+        emit(reader, kept, file, Effect::Request(r));
+        reader.request(&id).expect("an applied request is held")
+    }
+
     // Shared within a transcript the cache keeps, so its entry stores each shared value once.
     fn add(&mut self, mut r: Request) {
         if self.keep {
@@ -1604,7 +1816,8 @@ impl Normalizer {
 
     fn consume(
         &mut self,
-        shared: &ExposureCollector,
+        reader: &mut Reader,
+        kept: &mut Option<Encoder>,
         snapshot: &Snapshot,
         file: &mut FileState,
         raw: &Map<String, Value>,
@@ -1615,7 +1828,9 @@ impl Normalizer {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        let observed = self.exposure.observe(raw, snapshot, location, shared);
+        let observed = self
+            .exposure
+            .observe(raw, snapshot, location, &reader.exposure);
         self.effects
             .extend(self.exposure.effects.drain(..).map(Effect::Exposure));
         if let Err(error) = observed {
@@ -1627,10 +1842,18 @@ impl Normalizer {
                 "invalid pre-window component metadata; subsequent exposure is incomplete".into(),
             ));
         }
-        let kept = selected || self.replay;
+        let retained = selected || self.replay;
         let read = match snapshot.harness {
-            Harness::Claude => self.claude(snapshot, file, raw, location, time, kept),
-            Harness::Codex => self.codex(snapshot, file, raw, location, time, kept),
+            Harness::Claude => {
+                let at = RecordAt {
+                    snapshot,
+                    raw,
+                    location,
+                    time,
+                };
+                self.claude(reader, kept, file, at, retained)
+            }
+            Harness::Codex => self.codex(snapshot, file, raw, location, time, retained),
             Harness::OpenCode | Harness::Antigravity => {
                 unreachable!("OpenCode and Antigravity are read by their own modules")
             }
@@ -1675,13 +1898,18 @@ impl Normalizer {
 
     fn claude(
         &mut self,
-        snapshot: &Snapshot,
+        reader: &mut Reader,
+        kept: &mut Option<Encoder>,
         file: &mut FileState,
-        raw: &Map<String, Value>,
-        location: &Location,
-        time: Option<Millis>,
+        at: RecordAt,
         selected: bool,
     ) -> Result<(), ScanError> {
+        let RecordAt {
+            snapshot,
+            raw,
+            location,
+            time,
+        } = at;
         let subagent = file.subagent;
         let context = &mut file.context;
         if let Some(cwd) = string(raw, "cwd")
@@ -1812,26 +2040,6 @@ impl Normalizer {
             return Ok(());
         }
         let assistant = kind == Some("assistant") && !is_true(raw, "isApiErrorMessage");
-        // Structural pricing context is needed for later boundaries even outside --since.
-        if assistant {
-            let m = nested(raw, "message");
-            let u = nested(m, "usage");
-            if string(m, "model") != Some("<synthetic>")
-                && let Some(model) = label(member(m, "model"))
-            {
-                set(&mut context.model, Some(&model));
-                let pricing = Pricing {
-                    model: context.model.clone(),
-                    provider: context.provider.clone(),
-                    tier: text(member(u, "service_tier")),
-                    speed: text(member(u, "speed")),
-                    geo: text(member(u, "inference_geo")),
-                };
-                if context.pricing.as_deref() != Some(&pricing) {
-                    context.pricing = Some(Arc::new(pricing));
-                }
-            }
-        }
         let notice = kind == Some("system")
             && is(raw, "subtype", "informational")
             && is(raw, "level", "notice")
@@ -1842,7 +2050,7 @@ impl Normalizer {
         {
             return Ok(());
         }
-        let context = &file.context;
+        let context = &mut file.context;
         if kind == Some("assistant") {
             let m = nested(raw, "message");
             if !assistant || is(m, "model", "<synthetic>") {
@@ -1852,10 +2060,7 @@ impl Normalizer {
             if selected && m.is_empty() {
                 return Err(ScanError::new("missing assistant message"));
             }
-            let recorded = coalesce(
-                coalesce(m.get("id"), raw.get("requestId")),
-                raw.get("requestRef"),
-            );
+            let recorded = reply_key(raw, m);
             let name = match recorded {
                 Some(Value::String(s)) if !s.is_empty() => identity(s),
                 _ if !selected => identity(&line_key(snapshot, location)),
@@ -1872,6 +2077,7 @@ impl Normalizer {
                 Agent::Main
             };
             let usage = member(m, "usage");
+            r.reply_tier = text(member(object(usage), "service_tier"));
             match claude_parts(usage, r.model.clone()) {
                 Ok(parts) => r.parts = parts,
                 Err(error) if selected => return Err(error),
@@ -1894,7 +2100,14 @@ impl Normalizer {
                 r.issues.push("request usage is absent".into());
             }
             let request_id = r.id.clone();
-            self.add(r);
+            let merged = self.reply(reader, kept, &location.file, r);
+            // A later boundary uses the reply's merged billing metadata, even before --since.
+            let mut pricing = crate::prices::claude_proxy_pricing(merged);
+            context.model = pricing.model.clone();
+            pricing.provider = context.provider.clone();
+            if context.pricing.as_deref() != Some(&pricing) {
+                context.pricing = Some(Arc::new(pricing));
+            }
             if selected && let Some(Value::Array(content)) = m.get("content") {
                 for block in content {
                     let b = object(block);
@@ -2458,23 +2671,23 @@ impl Normalizer {
     }
 }
 
-/// Merge a request into its earlier copy; `r` shares the interner's strings. Returns the
-/// reference the stored request newly answers.
 /// Whether two snapshots' parts at one position are the same part: one kind, and one model
 /// unless either snapshot omits it.
 fn same_part(a: &BillingPart, b: &BillingPart) -> bool {
     a.kind == b.kind && (a.model == b.model || a.model.is_none() || b.model.is_none())
 }
 
-fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> Option<Text> {
+/// Merge an interned request into its earlier copy. Return its index and newly answered reference.
+fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> (usize, Option<Text>) {
     let Some(&index) = requests.ids.get(&r.id) else {
         let answered = r.reference.clone();
         if let Some(tally) = &mut requests.tally {
             tally.touch(requests.list.len());
         }
-        requests.ids.insert(r.id.clone(), requests.list.len());
+        let index = requests.list.len();
+        requests.ids.insert(r.id.clone(), index);
         requests.list.push(r);
-        return answered;
+        return (index, answered);
     };
     if let Some(tally) = &mut requests.tally {
         tally.touch(index);
@@ -2553,32 +2766,23 @@ fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> Option<Te
             if let Some(old) = previous.parts.get(index)
                 && same_part(old, p)
             {
-                if p.model.is_none() {
-                    p.model = old.model.clone();
-                }
-                fill(&mut p.usage, &old.usage);
-                if p.tier.is_none() {
-                    p.tier = old.tier.clone();
-                }
+                fill_part(p, old, meta.harness);
             }
         }
         previous.parts = parts;
         previous.evidence = evidence;
+        if incoming.reply_tier.is_some() {
+            meta.reply_tier = incoming.reply_tier.clone();
+        }
         if incoming.server_tools.is_some() {
             meta.server_tools = incoming.server_tools.clone();
         }
     } else {
         // An older snapshot read after a newer one still fills what the newer omitted: a
-        // model, a counter or a tier.
+        // billing field or a counter.
         for (old, new) in previous.parts.iter_mut().zip(&parts) {
             if same_part(old, new) {
-                if old.model.is_none() {
-                    old.model = new.model.clone();
-                }
-                fill(&mut old.usage, &new.usage);
-                if old.tier.is_none() {
-                    old.tier = new.tier.clone();
-                }
+                fill_part(old, new, meta.harness);
             }
         }
     }
@@ -2586,6 +2790,12 @@ fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> Option<Te
     if previous.reference.is_none() {
         previous.reference = reference;
         answered = previous.reference.clone();
+    }
+    if meta.reply_tier.is_none() {
+        meta.reply_tier = incoming.reply_tier.clone();
+    }
+    if meta.model.is_none() {
+        meta.model = incoming.model.clone();
     }
     if meta.source.is_none() {
         meta.source = incoming.source.clone();
@@ -2598,7 +2808,17 @@ fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> Option<Te
     }
     union(&mut meta.issues, incoming.issues.clone());
     strings.meta(&mut previous.meta);
-    answered
+    (index, answered)
+}
+
+fn fill_part(part: &mut BillingPart, other: &BillingPart, harness: Harness) {
+    fill(&mut part.usage, &other.usage);
+    part.model = part.model.take().or_else(|| other.model.clone());
+    part.tier = part.tier.take().or_else(|| other.tier.clone());
+    if harness == Harness::Claude {
+        part.speed = part.speed.take().or_else(|| other.speed.clone());
+        part.geo = part.geo.take().or_else(|| other.geo.clone());
+    }
 }
 
 /// The profiles among `all` that a history is shared by.
@@ -2713,7 +2933,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             // An entry holds only while what it read from earlier transcripts is unchanged.
             let effects = cache
                 .load(key)
-                .filter(|entry| reader.exposure.holds(&entry.lookups))
+                .filter(|entry| reader.holds(&entry.lookups))
                 .and_then(|entry| Some((cache.effects::<Effect>(&entry)?, entry.counts)));
             if let Some((effects, counts)) = effects {
                 #[cfg(test)]
@@ -2749,19 +2969,19 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         let mut file = FileState::new(&view, &mut normalizer.strings);
         let mut ids = ToolIds::default();
         let mut records = read_snapshot(snapshot)?;
+        let mut drained = 0;
         while let Some(record) = records.next() {
             let (raw, location) = record?;
-            normalizer
-                .consume(&reader.exposure, &view, &mut file, &raw, &location)
-                .map_err(|error| ScanError::at(error.message, location.clone()))?;
-            for effect in normalizer.effects.drain(..) {
-                if let Some(encoder) = &mut kept
-                    && encoder.push(&effect).is_err()
-                {
-                    kept = None;
-                }
-                reader.apply(&location.file, effect);
+            // A line too long to read could have changed what prices the records after it,
+            // which then stay unpriced rather than inherit an earlier model.
+            if records.drained != drained {
+                drained = records.drained;
+                file.context.forget_pricing();
             }
+            normalizer
+                .consume(&mut reader, &mut kept, &view, &mut file, &raw, &location)
+                .map_err(|error| ScanError::at(error.message, location.clone()))?;
+            normalizer.flush(&mut reader, &mut kept, &location.file);
             ids.observe(&raw, view.harness);
             // Counted by the chunk, so one large transcript still moves the bar.
             if let Some(reading) = &options.reading {
@@ -2822,7 +3042,12 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         }
         // A report reads every transcript; its features read `--defaults`.
         let report = (options.reach == Reach::History).then_some(options.discovery.defaults);
-        reader.antigravity(&profiles, &mut snapshots, report)?;
+        reader.antigravity(
+            &mut profiles,
+            &options.discovery.home,
+            &mut snapshots,
+            report,
+        )?;
     }
     if let Some(reading) = &options.reading {
         reading.step(None);
@@ -2847,7 +3072,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     } = reader;
     for (r, total_key) in legacy {
         if !modern_totals.contains(&total_key) {
-            let answered = add(&mut requests, &mut strings, r);
+            let (_, answered) = add(&mut requests, &mut strings, r);
             refs.answer(answered);
         }
     }
@@ -2923,12 +3148,8 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         if r.source.as_deref().is_some_and(|s| s.starts_with("agent:")) {
             r.agent = Agent::Subagent;
         }
-        // A compact request's own iterations are summary work; an advisor call it made is
-        // still the advisor's, billed at the advisor's model.
         if matches!(r.source.as_deref(), Some("compact" | "compaction")) {
-            for p in r.parts.iter_mut().filter(|p| p.kind != PartKind::Advisor) {
-                p.kind = PartKind::Compaction;
-            }
+            r.mark_compaction(true);
         }
         if r.provider.is_none()
             && let Some(Some(provider)) = agreed(&sharing(&profiles, &r.profiles))
@@ -3068,7 +3289,27 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
     }
-    if events.iter().any(|e| e.kind == EventKind::Compaction) {
+    let unreadable_projects: IndexMap<&str, Harness> = profiles
+        .iter()
+        .flat_map(|p| {
+            p.unreadable_project_files
+                .iter()
+                .map(|f| (f.as_str(), p.harness))
+        })
+        .collect();
+    for (file, harness) in &unreadable_projects {
+        issues.insert(
+            format!(
+                "{} project settings {file} could not be read or parsed, so it is left out: its project's requests are priced from their transcripts, and what its settings decide there is unresolved",
+                harness.product()
+            )
+            .into(),
+        );
+    }
+    if events
+        .iter()
+        .any(|e| e.kind == EventKind::Compaction && e.harness != Harness::Antigravity)
+    {
         issues.insert(
             "only native informational idle notices attribute applied idle compaction; precomputed alone and final missing boundaries do not establish summary generation or absence"
                 .into(),
@@ -3077,6 +3318,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     let coverage = ScanCoverage {
         t3_unattributed: unplaced.unattributed,
         t3_removed: unplaced.removed,
+        unreadable_project_files: unreadable_projects.len() as u64,
         requests: requests.len() as u64,
         source_known: requests
             .iter()
@@ -3624,6 +3866,7 @@ mod tests {
         record["message"]["usage"]["iterations"] = json!([
             {"type": "message", "input_tokens": 1, "output_tokens": 2},
             {"type": "advisor_message", "model": "claude-fable-5-2", "input_tokens": 9, "output_tokens": 1},
+            {"type": "future_kind", "input_tokens": 5, "output_tokens": 1},
         ]);
         write(
             w.claude.join("projects/project/main.jsonl"),
@@ -3631,7 +3874,14 @@ mod tests {
         );
         let data = scan(&options(&w)).unwrap();
         let kinds: Vec<_> = data.requests[0].parts.iter().map(|p| p.kind).collect();
-        assert_eq!(kinds, [PartKind::Compaction, PartKind::Advisor]);
+        assert_eq!(
+            kinds,
+            [
+                PartKind::Compaction,
+                PartKind::Advisor,
+                PartKind::UnknownCompaction
+            ]
+        );
     }
 
     #[test]
@@ -3806,6 +4056,57 @@ mod tests {
     }
 
     #[test]
+    fn a_line_past_the_cap_leaves_later_requests_unpriced_until_a_readable_model() {
+        let w = Workspace::new();
+        let line = |kind: &str, second: u32, payload: Value| json!({ "type": kind, "timestamp": format!("2026-11-01T00:00:0{second}Z"), "payload": payload });
+        let usage = |id: &str, second| {
+            line(
+                "token_usage_record",
+                second,
+                json!({ "response_id": id, "usage": { "input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1 } }),
+            )
+        };
+        // A model change too long to read, which must not leave "a2" priced as the old model.
+        let unread = line(
+            "turn_context",
+            2,
+            json!({ "model": "gpt-5.6", "pad": "x".repeat(MAX_LINE) }),
+        );
+        write(
+            w.codex.join("sessions/long.jsonl"),
+            jsonl(&[
+                line(
+                    "session_meta",
+                    0,
+                    json!({ "id": "thread-a", "source": "cli", "model_provider": "openai" }),
+                ),
+                line("turn_context", 0, json!({ "model": "gpt-5.4" })),
+                usage("a1", 1),
+                unread,
+                usage("a2", 3),
+                line("turn_context", 4, json!({ "model": "gpt-5.4" })),
+                usage("a3", 5),
+            ]),
+        );
+        let data = scan(&options(&w)).unwrap();
+        let models: Vec<Option<&str>> = data.requests.iter().map(|r| r.model.as_deref()).collect();
+        assert_eq!(models, [Some("gpt-5.4"), None, Some("gpt-5.4")]);
+        assert_eq!(data.coverage.skipped_lines, 1);
+        // The session's provider outlives the reset, so a readable model prices again.
+        let catalog = crate::test_support::prices();
+        let priced: Vec<bool> = data
+            .requests
+            .iter()
+            .map(|r| {
+                crate::prices::price_request(&catalog, r)
+                    .total_usd
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(priced, [true, false, true]);
+    }
+
+    #[test]
     fn codex_keeps_pre_window_starts_and_model_changes_without_usage() {
         let w = Workspace::new();
         let line = |kind: &str, time: &str, payload: Value| json!({ "type": kind, "timestamp": time, "payload": payload });
@@ -3876,6 +4177,43 @@ mod tests {
         assert!(snapshot.deferred_bytes > 0);
         assert_eq!(snapshot.lines, 1);
         assert!(std::fs::metadata(&file).unwrap().len() > snapshot.bytes);
+    }
+
+    #[test]
+    fn a_line_past_the_cap_is_unreadable_without_being_held_whole() {
+        let w = Workspace::new();
+        let file = w.claude.join("projects/project/long.jsonl");
+        // A long line within one chunk, one across chunks, and a long unterminated last one.
+        let long = format!("{{\"mcp__long__tool\":\"{}\"}}", "x".repeat(CHUNK));
+        write(
+            &file,
+            format!("{{}}\n{}\n{{}}\n{long}\n{{}}\n{long}", "y".repeat(40)),
+        );
+        let mut discovery = discover(&options(&w).discovery).unwrap();
+        let snapshot = &mut discovery.snapshots[0];
+        let mut records = read_snapshot(snapshot).unwrap();
+        records.max_line = 32;
+        let lines: Vec<u64> = records.map(|r| r.unwrap().1.line).collect();
+        assert_eq!(lines, [1, 3, 5]);
+        assert_eq!((snapshot.lines, snapshot.skipped_lines), (5, 2));
+        assert_eq!(snapshot.deferred_bytes, long.len() as u64);
+        // A line too long to search could have named anything.
+        assert!(snapshot.unreadable.unsearched_line());
+        assert!(snapshot.unreadable.names_every("absent"));
+
+        // `read_line` holds at most the cap, consuming the rest of the line.
+        let mut line = vec![];
+        let mut input = std::io::BufReader::with_capacity(4, &b"abc\nabcdefgh\nab"[..]);
+        let mut read = || read_line(&mut input, &mut line, 4).unwrap();
+        let line_of = |bytes, finished, oversized| Line {
+            bytes,
+            finished,
+            oversized,
+        };
+        assert_eq!(read(), line_of(4, true, false));
+        assert_eq!(read(), line_of(9, true, true));
+        assert_eq!(read(), line_of(2, false, false));
+        assert_eq!(read(), line_of(0, false, false));
     }
 
     #[test]
@@ -4443,6 +4781,138 @@ mod tests {
     }
 
     #[test]
+    fn a_later_snapshot_of_a_reply_keeps_the_tier_a_boundary_is_priced_from() {
+        let w = Workspace::new();
+        let reply = |id: &str, tier: Option<&str>| {
+            let mut record = assistant("session", id);
+            let mut iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 2});
+            if let Some(tier) = tier {
+                iteration["service_tier"] = tier.into();
+            }
+            record["message"]["usage"]["iterations"] = json!([iteration]);
+            record
+        };
+        let boundary = json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "sessionId": "session",
+            "uuid": "boundary",
+            "timestamp": "2026-11-01T00:00:01Z",
+            "compactMetadata": { "trigger": "auto" },
+        });
+        let pricing = |records: &[Value]| {
+            write(w.claude.join("projects/project/main.jsonl"), jsonl(records));
+            let data = scan(&options(&w)).unwrap();
+            let e = data
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::Compaction)
+                .expect("a boundary");
+            e.pricing.clone().expect("preceding reply pricing")
+        };
+        let tier = |records: &[Value]| pricing(records).tier.as_deref().map(String::from);
+        let first = reply("message", Some("priority"));
+        let later = reply("message", None);
+        assert_eq!(
+            tier(&[first.clone(), later.clone(), boundary.clone()]),
+            Some("priority".into())
+        );
+        let stream = |tier| {
+            let mut record = reply("message", tier);
+            let iterations = record["message"]["usage"]["iterations"]
+                .as_array_mut()
+                .unwrap();
+            iterations.insert(
+                0,
+                json!({"type": "message", "service_tier": "standard", "input_tokens": 1}),
+            );
+            record
+        };
+        assert_eq!(
+            tier(&[stream(Some("priority")), stream(None), boundary.clone()]),
+            Some("priority".into())
+        );
+        let mut fast = stream(Some("standard"));
+        fast["message"]["usage"]["iterations"][1]["speed"] = json!("fast");
+        let after = stream(Some("standard"));
+        let merged = pricing(&[fast, after, boundary.clone()]);
+        assert_eq!(merged.speed.as_deref(), Some("fast"));
+
+        let mut advisor = reply("advisor", None);
+        advisor["message"]["usage"]["iterations"][0]["type"] = json!("advisor_message");
+        let mut earlier = advisor.clone();
+        earlier["message"]["usage"]["service_tier"] = json!("priority");
+        assert_eq!(
+            tier(&[earlier, advisor, boundary.clone()]),
+            Some("priority".into())
+        );
+
+        let mut only_iteration_model = reply("iteration-model", None);
+        only_iteration_model["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        only_iteration_model["message"]["usage"]["iterations"][0]["model"] =
+            json!("claude-opus-5-5");
+        assert_eq!(
+            pricing(&[only_iteration_model, boundary.clone()])
+                .model
+                .as_deref(),
+            Some("claude-opus-5-5")
+        );
+
+        let mut unresolved = reply("unresolved", Some("priority"));
+        unresolved["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        let prior = reply("previous", Some("standard"));
+        let check_unresolved = |record| {
+            let merged = pricing(&[prior.clone(), record, boundary.clone()]);
+            assert_eq!(merged.model, None);
+            assert_eq!(merged.tier.as_deref(), Some("priority"));
+        };
+        check_unresolved(unresolved.clone());
+        unresolved["message"]["usage"]["iterations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "unrecognized", "model": "claude-opus-5-5"}));
+        check_unresolved(unresolved);
+
+        // Another reply records its own tier, or none.
+        let other = reply("other", None);
+        assert_eq!(tier(&[first, other, boundary.clone()]), None);
+        // Snapshots without `message.id` are one reply by `requestId` or `requestRef`, as their
+        // merged request is.
+        for key in ["requestId", "requestRef"] {
+            let without = |tier: Option<&str>, value: &str| {
+                let mut record = reply("unused", tier);
+                record["message"].as_object_mut().unwrap().remove("id");
+                record[key] = value.into();
+                record
+            };
+            assert_eq!(
+                tier(&[
+                    without(Some("priority"), "same"),
+                    without(None, "same"),
+                    boundary.clone()
+                ]),
+                Some("priority".into()),
+                "{key}"
+            );
+            assert_eq!(
+                tier(&[
+                    without(Some("priority"), "one"),
+                    without(None, "two"),
+                    boundary.clone()
+                ]),
+                None,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn empty_claude_iterations_keep_top_level_usage() {
         let w = Workspace::new();
         w.fixture(
@@ -4772,7 +5242,33 @@ pub(crate) mod cache_tests {
             "\"shapeHash\":\"shape\",\"keep\":0,\"params\":{\"model\":\"claude-opus-5-5\"}",
         );
         put(&user, &uses.replace("session-a", "session-b"), 0);
-        let total = 4;
+        // A reply one transcript records and a later one copies without its tier, which then
+        // comes from the earlier copy and prices the later one's compaction.
+        let fixture = lines("claude.jsonl");
+        let reply = fixture
+            .lines()
+            .nth(3)
+            .unwrap()
+            .replace("message-b", "message-y");
+        let boundary = fixture
+            .lines()
+            .nth(4)
+            .unwrap()
+            .replace("boundary-a", "boundary-d");
+        let earlier = project.join("a-reply.jsonl");
+        let tiered = |tier: &str| {
+            let tier = format!("\"service_tier\":\"{tier}\"");
+            let reply = reply.replace("session-a", "session-c");
+            format!(
+                "{}\n",
+                reply.replace("\"service_tier\":\"standard\"", &tier)
+            )
+        };
+        put(&earlier, &tiered("priority"), 0);
+        let untiered = reply.replace("\"service_tier\":\"standard\",", "");
+        let copy = format!("{untiered}\n{boundary}\n").replace("session-a", "session-d");
+        put(&project.join("c-copy.jsonl"), &copy, 0);
+        let total = 6;
         assert_eq!(same(&w, &cache), total, "unchanged transcripts are reused");
         let entries = || -> Vec<PathBuf> {
             std::fs::read_dir(&cache)
@@ -4845,6 +5341,10 @@ pub(crate) mod cache_tests {
 
         // A changed shape changes the request that used it in another transcript.
         put(&shapes, &shape("Read"), 5);
+        assert_eq!(same(&w, &cache), total);
+
+        // A changed reply changes what a later copy of it prices.
+        put(&earlier, &tiered("flex"), 5);
         assert_eq!(same(&w, &cache), total);
 
         // A subagent transcript's metadata is part of what reading it derived.

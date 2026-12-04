@@ -34,7 +34,7 @@ pub fn setting_text(path: &[String], value: Value, append: bool, harness: Harnes
     };
     if harness == Harness::Codex {
         let path: Vec<String> = path.iter().map(|key| toml_key(key)).collect();
-        let value = toml::Value::try_from(value).expect("settings values are TOML values");
+        let value = toml_value(&value);
         return format!("{} = {value}", path.join("."));
     }
     for key in path.iter().skip(1).rev() {
@@ -76,14 +76,27 @@ pub fn setting_text(path: &[String], value: Value, append: bool, harness: Harnes
 
 /// A TOML key, quoted unless it is bare.
 pub(crate) fn toml_key(key: &str) -> String {
-    let bare = !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if bare {
-        key.into()
-    } else {
-        toml::Value::String(key.into()).to_string()
+    toml_edit::Key::new(key).to_string()
+}
+
+/// A JSON setting value as TOML.
+pub(crate) fn toml_value(value: &Value) -> toml_edit::Value {
+    match value {
+        Value::Bool(b) => (*b).into(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.into(),
+            None => n.as_f64().unwrap_or(f64::NAN).into(),
+        },
+        Value::String(s) => s.as_str().into(),
+        Value::Array(items) => toml_edit::Value::Array(items.iter().map(toml_value).collect()),
+        Value::Object(fields) => {
+            let mut table = toml_edit::InlineTable::new();
+            for (key, v) in fields {
+                table.insert(key, toml_value(v));
+            }
+            toml_edit::Value::InlineTable(table)
+        }
+        Value::Null => "".into(),
     }
 }
 
@@ -128,6 +141,8 @@ pub enum Hidden {
     /// An unreadable line may be a record a crash cut off, since a tool result in its
     /// transcript matches no parsed call; the cut could hide the call's name.
     Cut,
+    /// A line too long to read or search could hold a call.
+    Unsearched,
     /// An unreadable line mentions the feature by name.
     Named,
 }
@@ -173,7 +188,9 @@ pub fn hidden_use(
             } else {
                 synced.iter().any(|n| s.unreadable.mentions(c.kind, n))
             };
-            if s.skipped_lines > 0 && named {
+            if s.unreadable.unsearched_line() {
+                Some(Hidden::Unsearched)
+            } else if s.skipped_lines > 0 && named {
                 Some(Hidden::Named)
             } else if s.skipped_lines > 0 && s.unreadable.unmatched_results > 0 {
                 Some(Hidden::Cut)

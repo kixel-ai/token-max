@@ -197,6 +197,8 @@ pub(crate) struct Lookups {
     /// Shape fingerprints by hash.
     pub shapes: IndexMap<String, Option<String>>,
     pub turn_aliases: IndexMap<String, Option<String>>,
+    /// Claude replies' earlier copies by request id, whose merge prices the records after them.
+    pub replies: IndexMap<Text, Option<crate::model::Request>>,
 }
 
 /// Reads one transcript's records at a time into [`Effect`]s, keeping only what its own

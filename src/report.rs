@@ -21,12 +21,12 @@ use crate::model::{
     RequestEvidence, RetentionControl, ReturnTiming, Scalar, Scan, Share, SubagentCost,
     T3IdleCheck, T3TextGeneration, Ttl, UsageEstimate, Verdict,
 };
-use crate::prices::{TIER_SENSITIVITY, TIER_SIGNS, add_costs};
+use crate::prices::{STANDARD_ASSUMED, TIER_SENSITIVITY, TIER_SIGNS, add_costs};
 use crate::safe::{display, iso, parse_instant, terminal_text};
 use crate::terminal::{
     BOLD, DIM, GREEN, RED, WrapOptions, YELLOW, cells, wrap_escaped, wrap_spans,
 };
-use crate::totals::{Finding, Spent};
+use crate::totals::{Finding, Portion, Rate, Spent};
 use crate::vibes::Item;
 
 /// How to lay out the text report; presentation never changes the analysis.
@@ -492,7 +492,8 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
     if e.base.action != Action::Keep || c.model.is_none() {
         return None;
     }
-    let ((model, effort), others) = crate::effort::pick(e.harness);
+    // A harness Kixel picked no default for, such as Antigravity, gets no card.
+    let ((model, effort), others) = crate::effort::pick(e.harness)?;
     let pick = default_pair(Some(model), Some(effort));
     let fine: Vec<String> = others
         .iter()
@@ -592,7 +593,7 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
             &[OPENAI_REASONING],
         ),
         Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity have no effort control")
+            unreachable!("Kixel picks no OpenCode or Antigravity default")
         }
     };
     Some(Item {
@@ -631,9 +632,11 @@ struct SubagentLine<'a> {
     lead: &'a Profile,
     /// The profile tag the card's name carries.
     profile: String,
-    /// Every profile the line covers, the lead included.
+    /// The profiles the line covers.
     members: Vec<&'a Profile>,
-    requests: &'a [crate::model::Request],
+    /// The installs that read the settings of every profile the line covers, over their
+    /// whole history.
+    installs: Vec<crate::version::Install<'a>>,
 }
 
 /// The default subagent effort as `vibes` shows it: the level and the model it pairs with,
@@ -663,13 +666,12 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
     }
     // A profile whose latest Claude Code predates the variable runs subagents at the main
     // session's effort, whatever it says.
-    let ignored = match p.harness {
-        Harness::Claude => {
-            SUBAGENT_EFFORT_SINCE.unmet(crate::version::latest(&line.members, line.requests))
-        }
-        Harness::Codex | Harness::OpenCode | Harness::Antigravity => None,
+    let gate = match p.harness {
+        // A profile with no recorded session has no version to say it waits on.
+        Harness::Claude if !line.installs.is_empty() => SUBAGENT_EFFORT_SINCE.gate(&line.installs),
+        _ => Default::default(),
     };
-    if let Some(ignored) = &ignored {
+    if let Some(ignored) = &gate.held {
         // An unrecorded or unreadable version may already read the variable.
         let run = if ignored
             .ran
@@ -687,7 +689,7 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             capitalize(&ignored.why("CLAUDE_CODE_SUBAGENT_EFFORT"))
         );
         // Only an old interactive install is worth upgrading; an SDK app pins its own.
-        if let Some(advice) = SUBAGENT_EFFORT_SINCE.advice(&line.members, line.requests) {
+        if let Some(advice) = &gate.advice {
             let _ = write!(
                 text,
                 " {} for the setting to apply.",
@@ -702,9 +704,17 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             " {guidance} Kixel's pick for subagents is {SUBAGENT_PICK}. A different effort changes the output tokens, so what {SUBAGENT_PICK} would cost is not measured."
         );
     }
-    // The edit stays on offer beside an upgrade, which token-max does not make itself.
-    let how = guidance
-        .is_some()
+    // The edit stays on offer beside an upgrade, which token-max does not make itself. A
+    // disabled or unresolved T3 instance has no active setting to change.
+    let unowned = line
+        .members
+        .iter()
+        .filter_map(|m| m.t3.as_ref())
+        .any(|t| !t.enabled || t.settings_unresolved);
+    if guidance.is_some() && unowned {
+        text += " The T3 instance is disabled or the file that owns this setting for it is unresolved, so there is nothing to change.";
+    }
+    let how = (guidance.is_some() && !unowned)
         .then(|| crate::doctor::subagent_effort_how(&effort.owner, p, SUBAGENT_PICK));
     let mut sources: Vec<String> = match p.harness {
         Harness::Claude => vec![
@@ -720,10 +730,10 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             unreachable!("OpenCode and Antigravity have no subagent effort control")
         }
     };
-    if ignored.is_some() {
+    if gate.held.is_some() {
         sources.push(CLAUDE_CHANGELOG.into());
     }
-    let quiet = how.is_none() && ignored.is_none();
+    let quiet = guidance.is_none() && gate.held.is_none();
     Some(Item {
         name: tagged("Subagent default".into(), &line.profile),
         value: if guidance.is_some() {
@@ -1141,19 +1151,29 @@ impl Spend {
             .unwrap_or_else(|| monthly(self.spent.usd, self.since, Some(self.until)))
     }
 
+    /// What this host spends every 30 days, and whether that total is partial.
+    pub(crate) fn rate(&self) -> Rate {
+        Rate {
+            usd: self.monthly(),
+            partial: self.spent.partial,
+        }
+    }
+
     /// The share of this host's spend that `usd`, spent within the window, makes.
     ///
     /// A line's own window lies inside the host's, since a profile's history starts no
     /// earlier than the host's first request, so its total divides the host's directly.
-    fn share(&self, usd: f64) -> Option<f64> {
-        let total = self.spent.usd;
-        (total > 0.0).then(|| usd / total)
+    fn share(&self, usd: f64) -> Option<Portion> {
+        Rate {
+            usd: self.spent.usd,
+            partial: self.spent.partial,
+        }
+        .share(usd)
     }
 
     /// The share of this host's spend that `usd` every 30 days makes, at the window's rate.
-    fn of_month(&self, usd: f64) -> Option<f64> {
-        let host = self.monthly();
-        (host > 0.0).then(|| usd / host)
+    fn of_month(&self, usd: f64) -> Option<Portion> {
+        self.rate().share(usd)
     }
 }
 
@@ -1502,16 +1522,22 @@ fn totals_title(
 /// What a figure marked `~` assumes, said once.
 pub(crate) const TILDE: &str = "A ~ figure extrapolates from the priced requests to the unpriced ones, assuming they resemble each other; ± is its 95% margin of error.";
 
+/// What a percent of a spend left incomplete by a profile that priced none of its requests
+/// claims, as `share_text` marks it.
+pub(crate) const PARTIAL_SHARE: &str = "A ~ percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so it may be off either way.";
+
 /// The note under the credit that opens the walk, saying what each host's footer says only
-/// after it: what a `~` in `credit` assumes, and that its percents leave out the profiles that
-/// priced none of their requests, when the spend is `partial`. Empty when neither applies.
+/// after it: what a `~` figure in `credit` assumes, and that its percents leave out the
+/// profiles that priced none of their requests, when the spend is `partial`. Empty when
+/// neither applies.
 pub(crate) fn opening_note(credit: &str, partial: bool) -> String {
     let mut notes = vec![];
-    if credit.contains('~') {
+    // A ~ before a percent marks its base, not an extrapolated figure.
+    if sampled(credit) {
         notes.push(TILDE);
     }
     if partial && credit.contains('%') {
-        notes.push("Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so a true share may be smaller.");
+        notes.push(PARTIAL_SHARE);
     }
     notes.join(" ")
 }
@@ -1553,7 +1579,7 @@ pub fn format_report<'a>(
             .filter(|h| h.name != "this host")
             .map(|h| h.name.to_string()),
     };
-    let remaining = crate::doctor::Remaining::of(fixes, &style);
+    let remaining = crate::doctor::Remaining::each(fixes, &style);
     Listing {
         title,
         notes,
@@ -1570,9 +1596,63 @@ pub fn format_report<'a>(
         home: out.home,
         spend: out.spend,
         credit,
-        remaining: vec![remaining],
+        remaining: vec![(None, remaining)],
+        select: Select::default(),
         hosts: vec![],
     }
+}
+
+/// Which lines of a report print, for `doctor --check` and `--changes-only`.
+#[derive(Clone, Debug, Default)]
+pub struct Select {
+    /// Print only the lines whose name, section or kind contains one of these, ignoring case.
+    pub checks: Vec<String>,
+    /// Leave out EVERYTHING ELSE: every line that is no change.
+    pub changes_only: bool,
+}
+
+impl Select {
+    /// Whether every line prints.
+    pub fn is_all(&self) -> bool {
+        self.checks.is_empty() && !self.changes_only
+    }
+
+    /// Whether the checks keep a line or change known by `names`.
+    pub fn keeps<S: AsRef<str>>(&self, names: &[S]) -> bool {
+        self.checks.is_empty() || self.checks.iter().any(|check| matches(check, names))
+    }
+
+    /// What the report leaves out, which it says under the headline that counts every line.
+    fn note(&self) -> String {
+        let what = if self.changes_only {
+            "changes"
+        } else {
+            "lines"
+        };
+        let checks: Vec<String> = self
+            .checks
+            .iter()
+            .map(|check| format!("--check {}", terminal_text(check)))
+            .collect();
+        let matching = match checks.as_slice() {
+            [] => String::new(),
+            _ => format!(" matching {}", checks.join(" or ")),
+        };
+        format!("Showing only the {what}{matching}; the headline counts every line.")
+    }
+
+    /// Whether `row` prints.
+    fn row(&self, row: &Row) -> bool {
+        (!self.changes_only || row.offered()) && self.keeps(&row.names())
+    }
+}
+
+/// Whether `check` is part of one of `names`, ignoring case.
+fn matches<S: AsRef<str>>(check: &str, names: &[S]) -> bool {
+    let check = check.to_lowercase();
+    names
+        .iter()
+        .any(|name| name.as_ref().to_lowercase().contains(&check))
 }
 
 /// The edits and steps left to make, after the rest of a report or walk: a section titled
@@ -1655,9 +1735,12 @@ pub struct Listing {
     spend: Spend,
     /// What the settings its lines name save against the defaults; None under `--defaults`.
     credit: Option<crate::defaults::Credit>,
-    /// The edits and steps its changes name, by host, which the report without a terminal
-    /// ends with.
-    remaining: Vec<crate::doctor::Remaining>,
+    /// The edits and steps its changes name, by host (None for this one) and then by change
+    /// with the lines it comes from, which the report without a terminal ends with.
+    remaining: Vec<(Option<String>, Changes)>,
+    /// The lines it prints, all unless `doctor --check` or `--changes-only` narrowed them.
+    #[serde(skip)]
+    select: Select,
     /// Each host's own title, notes, guidance and evidence, in a report of several hosts.
     #[serde(skip)]
     hosts: Vec<Notes>,
@@ -1671,6 +1754,9 @@ struct Notes {
     guidance: String,
     evidence: String,
 }
+
+/// Each change's edits and steps apart, with the report lines it comes from.
+type Changes = Vec<(Vec<Origin>, crate::doctor::Remaining)>;
 
 /// A change's answer in `doctor`'s walk, by the host whose line it is (None for this host's)
 /// and its line there.
@@ -1781,12 +1867,50 @@ impl Listing {
         (items, other_features)
     }
 
+    /// Print only the lines `select` keeps, and only the edits and steps of those changes;
+    /// the headline still counts every line. Returns a check that names no line.
+    pub fn select(&mut self, select: Select) -> Option<String> {
+        let unmatched = select
+            .checks
+            .iter()
+            .find(|check| !self.rows.iter().any(|row| matches(check, &row.names())))
+            .cloned();
+        self.select = select;
+        unmatched
+    }
+
+    /// Whether it prints a line of `host`'s (None for this one) that is one of `origins`,
+    /// which selects a change's edits and steps; every change prints when every line does.
+    pub fn shows(&self, host: Option<&str>, origins: &[Origin]) -> bool {
+        self.select.is_all()
+            || self.rows.iter().any(|row| {
+                row.host.as_deref() == host
+                    && row.origin.is_some_and(|o| origins.contains(&o))
+                    && self.select.row(row)
+            })
+    }
+
+    /// Whether a line it prints is a recommended change, which exits 1.
+    pub fn change(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.mark == Mark::Change && self.select.row(row))
+    }
+
     /// The report as printed without a terminal, ending with the edits its changes name.
     pub fn text(&self) -> String {
         let closing: String = self
             .remaining
             .iter()
-            .map(|r| closing(r, "EDITS", self.options))
+            .map(|(host, changes)| {
+                let mut kept = crate::doctor::Remaining::default();
+                for (origins, remaining) in changes {
+                    if self.shows(host.as_deref(), origins) {
+                        kept.merge(remaining);
+                    }
+                }
+                closing(&kept, "EDITS", self.options)
+            })
             .collect();
         format!("{}{}{closing}", self.title, self.with_list(None))
     }
@@ -1834,6 +1958,7 @@ impl Listing {
             spend: Spend::joined(totals),
             credit: totals.credit.clone(),
             remaining: vec![],
+            select: Select::default(),
             hosts: vec![],
         };
         // A change's own index, apart across hosts, so two hosts' changes never read as one.
@@ -1858,7 +1983,12 @@ impl Listing {
                 hosted(&mut row, host.as_deref());
                 joined.rows.push(row);
             }
-            joined.remaining.extend(listing.remaining);
+            joined.remaining.extend(
+                listing
+                    .remaining
+                    .into_iter()
+                    .map(|(_, changes)| (host.clone(), changes)),
+            );
             joined.hosts.push(Notes {
                 title: escape(listing.title),
                 notes: escape(listing.notes),
@@ -1882,7 +2012,16 @@ impl Listing {
             out.blank();
         }
         self.head(&mut out);
-        rows_section(&self.rows, review, &mut out);
+        if !self.select.is_all() {
+            out.line(&self.select.note(), 0, DIM);
+        }
+        let rows: Vec<Row> = self
+            .rows
+            .iter()
+            .filter(|row| self.select.row(row))
+            .cloned()
+            .collect();
+        rows_section(&rows, review, &mut out);
         out.text.push_str(&self.guidance);
         self.footer(&mut out);
         out.text.push_str(&self.evidence);
@@ -1920,26 +2059,39 @@ impl Listing {
             out.line(&together, 0, PLAIN);
         }
         if let Some(credit) = &self.credit {
-            out.line(&credit.text(self.spend.monthly(), whose), 0, PLAIN);
+            out.line(&credit.text(self.spend.rate(), whose), 0, PLAIN);
         }
         let left = head.left.text();
         // A blank line sets the notes and legend apart, when any follow.
-        if out.options.details || out.options.color || head.tilde || !left.is_empty() {
+        if out.options.details
+            || out.options.color
+            || head.tilde
+            || !left.is_empty()
+            || self.spend.spent.partial
+        {
             out.blank();
         }
         if out.options.details {
             let spend = self.spend;
             let spent = spend.spent.text();
-            // With a profile that priced nothing, the base is only what could be priced, so a share can read high.
-            let base = if !spend.spent.partial && spend.spent.margin.is_some() {
-                format!(
-                    "{whose} spend over the window, {spent}, extrapolated from the requests that could be priced"
+            // With a profile that priced nothing, the base is only what could be priced, which
+            // `PARTIAL_SHARE` explains after it.
+            let (base, partial) = if !spend.spent.partial && spend.spent.margin.is_some() {
+                (
+                    format!(
+                        "{whose} spend over the window, {spent}, extrapolated from the requests that could be priced"
+                    ),
+                    String::new(),
                 )
             } else if !spend.spent.partial {
-                format!("{whose} spend over the window, {spent}")
+                (
+                    format!("{whose} spend over the window, {spent}"),
+                    String::new(),
+                )
             } else {
-                format!(
-                    "{whose} spend over the window, {spent}, since a profile that priced none of its requests adds only what could be priced, so a line's true share may be smaller"
+                (
+                    format!("{whose} spend over the window, {spent}"),
+                    format!(" {PARTIAL_SHARE}"),
                 )
             };
             // Joined hosts' windows can differ, so a saving's percent is of the sum of each
@@ -1952,7 +2104,7 @@ impl Listing {
             });
             out.line(
                 &format!(
-                    "Savings are per 30 days at the window's rate, and costs are totals over the window; each percent is of {base}.{rated}{} A tool, skill, MCP server or auto memory that was never used is recommended off, and one that cost more than {} per use (--max-cost-per-use) is worth considering off.",
+                    "Savings are per 30 days at the window's rate, and costs are totals over the window; each percent is of {base}.{partial}{rated}{} A tool, skill, MCP server or auto memory that was never used is recommended off, and one that cost more than {} per use (--max-cost-per-use) is worth considering off.",
                     if head.tilde {
                         format!(" {TILDE}")
                     } else {
@@ -1972,6 +2124,9 @@ impl Listing {
             }
             if head.tilde {
                 out.line(TILDE, 0, DIM);
+            }
+            if self.spend.spent.partial {
+                out.line(PARTIAL_SHARE, 0, DIM);
             }
         }
         if out.options.color {
@@ -2184,10 +2339,10 @@ fn details(report: &Report, out: &mut Out<'_>) {
         "Prices",
         &format!(
             "{}; {}; catalog timestamp {}",
-            if report.prices.offline {
-                "offline/local"
+            if report.prices.bundled {
+                "bundled"
             } else {
-                "online"
+                "local file"
             },
             display(&report.prices.source),
             report.prices.fetched_at.as_deref().unwrap_or("unknown")
@@ -2643,6 +2798,9 @@ fn figure(estimate: Option<Estimate>) -> String {
 fn reprice_text(c: &SubagentCost) -> String {
     match (&c.cheapest, &c.reprice) {
         (None, _) => "The price catalog has no cheapest current model for its provider.".into(),
+        (Some(model), None) if c.harness == Harness::Antigravity => {
+            format!("It already ran on {model}, the cheapest current model Antigravity offers.")
+        }
         (Some(model), None) => {
             format!("It already ran on {model}, its provider's cheapest current model.")
         }
@@ -3574,11 +3732,16 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             out.cost("Existing summaries", &c.observed_summary_cost);
             for scenario in c.scenarios.iter().chain(&c.cap) {
                 // `vibes`' cap is listed for its card's figure, never weighed for the verdict.
-                let cap = if c.cap.as_ref().is_some_and(|k| k.window == scenario.window) {
+                let listed = c.cap.as_ref().is_some_and(|k| k.window == scenario.window);
+                let cap = if listed {
                     "; vibes' cap, priced for its card and never recommended"
                 } else {
                     ""
                 };
+                // A replay of the cap's window that may not have honored the override prices
+                // nothing, whether it is listed for the card or is an ordinary candidate.
+                let stale = c.cap_stale
+                    && Some(scenario.window) == crate::vibes::window_cap(Harness::Antigravity);
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3588,6 +3751,14 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                         scenario.added.len()
                     ),
                 );
+                if stale {
+                    out.field(
+                        "Candidate prices",
+                        &format!("unknown: {}", crate::antigravity::STALE),
+                    );
+                    out.witnesses(&scenario.cache_evidence);
+                    continue;
+                }
                 out.cost("Candidate full cost", &scenario.cost);
                 out.cost(
                     "Candidate baseline comparison",
@@ -3842,13 +4013,21 @@ pub(crate) fn monthly(usd: f64, since: Option<Millis>, until: Option<Millis>) ->
 
 /// A share of this host's spend as a whole percent, or under 1% when it rounds to none;
 /// none past 100%, which only a lower-bound base, an estimate, or overlapping savings give.
-pub(crate) fn share_text(share: f64) -> Option<String> {
-    let percent = share * 100.0;
-    if percent > 0.0 && percent < 0.5 {
-        Some("<1%".into())
+/// A share of a spend left incomplete by a profile that priced none of its requests reads `~`.
+pub(crate) fn share_text(share: Portion) -> Option<String> {
+    let percent = share.of * 100.0;
+    let bare = if percent > 0.0 && percent < 0.5 {
+        "<1%".to_string()
+    } else if share.of <= 1.0 {
+        format!("{}%", js_number(js_round(percent)))
     } else {
-        (share <= 1.0).then(|| format!("{}%", js_number(js_round(percent))))
-    }
+        return None;
+    };
+    Some(if share.rough {
+        format!("~{bare}")
+    } else {
+        bare
+    })
 }
 
 /// Why keepalive pings stay off.
@@ -4012,6 +4191,9 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
     }
+    if r.uncertainty.iter().any(|u| u == crate::antigravity::STALE) {
+        return capitalize(crate::antigravity::STALE) + ".";
+    }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
             "The replay favors the current value, but could not confirm it applies to your current sessions.".into()
@@ -4036,6 +4218,12 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
                     .any(|u| u.contains("default is not established"))
                 {
                     "No window is set for this model and neither a recorded compaction nor Claude Code's documented defaults establish its default."
+                } else if r
+                    .uncertainty
+                    .iter()
+                    .any(|u| u.contains(crate::antigravity::SERVER_DEFAULT))
+                {
+                    "No threshold is set, so agy compacts at a default its server sends, which no record shows."
                 } else {
                     "The current window setting could not be resolved."
                 }
@@ -4381,7 +4569,7 @@ fn catalog_evidence(c: &ContextCost) -> String {
 
 fn catalog_control(c: &ContextCost) -> String {
     match c.skill.as_ref().and_then(|s| s.path.as_ref()) {
-        Some(path) => format!("Disable in config.toml with [[skills.config]], path = {}, enabled = false, which also removes explicit requests", toml::Value::String(path.clone())),
+        Some(path) => format!("Disable in config.toml with [[skills.config]], path = {}, enabled = false, which also removes explicit requests", toml_edit::Value::from(path.as_str())),
         None => "Disable control unavailable: the recorded catalog does not resolve an absolute SKILL.md path".into(),
     }
 }
@@ -4726,6 +4914,8 @@ fn coverage_note(r: &Common<'_>, items: &str) -> String {
 fn assumed_tier(r: &Common<'_>) -> &'static str {
     if r.assumptions.iter().any(|s| s == TIER_SIGNS) {
         " Its dollars are at an assumed service tier, since none was recorded, but every session moved the same way, so no tier could reverse this unless one changed within a session."
+    } else if r.assumptions.iter().any(|s| s == STANDARD_ASSUMED) {
+        " Some Claude charges in this comparison assume Standard rates because their service tier was unrecorded."
     } else {
         ""
     }
@@ -4836,7 +5026,7 @@ struct Row {
     #[serde(deserialize_with = "amount")]
     amount: Option<(&'static str, String)>,
     /// That figure's share of this host's spend, which ranks the line.
-    share: Option<f64>,
+    share: Option<Portion>,
     /// The profile it belongs to, when the report covers several.
     profile: String,
     /// The setting that changes it, or the edit `doctor` offers for a change.
@@ -4953,10 +5143,18 @@ impl Row {
             (None, None) => None,
         };
     }
-
     /// A change the report recommends or suggests, which leads the list.
     fn offered(&self) -> bool {
         matches!(self.mark, Mark::Change | Mark::Consider)
+    }
+
+    /// What `--check` selects it by: its name, its section's and its kind's.
+    fn names(&self) -> Vec<&str> {
+        let section = self.section.as_ref().map(|m| m.section.label.as_str());
+        std::iter::once(self.name.as_str())
+            .chain(section)
+            .chain(self.group.as_deref())
+            .collect()
     }
 
     /// What it cost over the window, extrapolated over unpriced requests with a ~ and its
@@ -5049,7 +5247,7 @@ fn by_share(a: &Row, b: &Row) -> std::cmp::Ordering {
             .amount
             .as_ref()
             .is_some_and(|(verb, _)| verb.starts_with("saves"));
-        r.share.filter(|_| r.offered() == saving)
+        r.share.map(|s| s.of).filter(|_| r.offered() == saving)
     };
     by_saving(rank(a), rank(b))
 }
@@ -5780,18 +5978,43 @@ const UNMEASURED: &str = "unmeasured";
 /// An Antigravity MCP server, skill or rule file's line: its recorded uses beside a cost no
 /// transcript measures, so it has no verdict and offers no change.
 fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
-    let (name, what) = match f.kind {
-        ContextKind::McpServer => (
+    use crate::antigravity::Trigger;
+    let (name, what) = match (f.kind, f.trigger) {
+        (ContextKind::McpServer, _) => (
             format!("MCP server {}", f.name),
-            "An MCP server whose tools Antigravity lists for the model in each request.",
+            "An MCP server whose tools Antigravity loads for the model when it uses them, or in every prompt for an eager tool.",
         ),
-        ContextKind::Skill => (
+        (ContextKind::Skill, Some(Trigger::Manual)) if f.read_only => (
             format!("Skill {}", f.name),
-            "A skill Antigravity lists for the model, which reads its SKILL.md to use it.",
+            "A skill known only from a transcript's read of its SKILL.md, whose disable-model-invocation would leave it to the user's /name, so whether Antigravity offered it is unverified.",
+        ),
+        (ContextKind::Skill, _) if f.read_only => (
+            format!("Skill {}", f.name),
+            "A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.",
+        ),
+        (ContextKind::Skill, Some(Trigger::Manual)) => (
+            format!("Skill {}", f.name),
+            "A skill Antigravity loads only when the user types its /name, since disable-model-invocation keeps it off the model's list.",
+        ),
+        (ContextKind::Skill, _) => (
+            format!("Skill {}", f.name),
+            "A skill found on disk, which Antigravity lists for the model to read its SKILL.md, unless a server-side experiment holds a built-in one back.",
+        ),
+        (_, Some(Trigger::ModelDecision)) => (
+            out.home(&f.name),
+            "Rules the model reads from this file when it judges them relevant (trigger: model_decision).",
+        ),
+        (_, Some(Trigger::Glob)) => (
+            out.home(&f.name),
+            "Rules Antigravity loads from this file when a conversation touches a file its globs match (trigger: glob).",
+        ),
+        (_, Some(Trigger::Manual)) => (
+            out.home(&f.name),
+            "Rules Antigravity loads from this file when the user mentions it (trigger: manual).",
         ),
         _ => (
             out.home(&f.name),
-            "Rules Antigravity loads from this file into each conversation under its directory.",
+            "Rules Antigravity loads from this file into every turn of each conversation it applies to.",
         ),
     };
     let mut row = Row::new(Mark::Info, name, what.into());
@@ -5802,24 +6025,42 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         1 => "once".to_string(),
         n => plural(n, "time"),
     };
+    let listed = |sources: &[String]| {
+        sources
+            .iter()
+            .map(|s| out.home(s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let (used, setting) = match f.kind {
-        ContextKind::McpServer => (
-            match f.uses {
-                0 => "Its tools were never called".into(),
+        ContextKind::McpServer => {
+            let called = match f.uses {
+                0 => "Its tools were never called".to_string(),
                 _ => format!("Its tools were called {times}{last}"),
-            },
-            match f.sources.as_slice() {
+            };
+            let used = match f.eager.as_slice() {
+                [] => called,
+                [one] => {
+                    format!("{called}. Its tool {one} loads in every prompt rather than on use")
+                }
+                eager => format!(
+                    "{called}. Its tools {} load in every prompt rather than on use",
+                    eager.join(", ")
+                ),
+            };
+            let setting = match f.sources.as_slice() {
                 [] => "the client that started Antigravity, such as T3 Code".into(),
-                sources => sources
-                    .iter()
-                    .map(|s| out.home(s))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            },
-        ),
+                sources => listed(sources),
+            };
+            (used, setting)
+        }
         ContextKind::Skill => (
-            match f.uses {
-                0 => "Its SKILL.md was never read".into(),
+            match (f.trigger, f.uses) {
+                (Some(Trigger::Manual), 0) => {
+                    "Its SKILL.md was never read, and a typed /name may load it without a read"
+                        .into()
+                }
+                (_, 0) => "Its SKILL.md was never read".into(),
                 _ => format!("Its SKILL.md was read {times}{last}"),
             },
             match f.sources.as_slice() {
@@ -5830,16 +6071,28 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
                 }
             },
         ),
-        _ => (
-            format!(
-                "It applies to the workspaces of {} in the window",
-                plural(f.uses, "conversation")
-            ),
-            "the file itself".into(),
-        ),
+        _ => {
+            let used = match (f.trigger, f.uses) {
+                (Some(Trigger::ModelDecision), 0) => "It was never read".into(),
+                (Some(Trigger::ModelDecision), _) => format!("It was read {times}{last}"),
+                (Some(Trigger::Glob | Trigger::Manual), _) => {
+                    "No transcript records when it loads, so its uses are unrecorded".into()
+                }
+                _ => format!(
+                    "It applies to the workspaces of {} in the window",
+                    plural(f.uses, "conversation")
+                ),
+            };
+            let setting = match f.sources.as_slice() {
+                [] => "the file itself".into(),
+                sources => listed(sources),
+            };
+            (used, setting)
+        }
     };
     row.value = match f.kind {
-        ContextKind::Instructions => String::new(),
+        // Whether a skill is offered can rest on an experiment no file records.
+        ContextKind::Instructions | ContextKind::Skill => String::new(),
         _ => "on".into(),
     };
     row.amount = Some(("costs", UNMEASURED.into()));
@@ -5851,6 +6104,31 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
     // Each profile's features are its own lines.
     row.apart = true;
     row
+}
+
+/// The size past which Antigravity truncates a rule file, counted after its includes expand.
+const AGY_RULE_BYTES: u64 = 24_000;
+/// Google's page documenting [`AGY_RULE_BYTES`].
+const AGY_RULES_DOCS: &str = "https://antigravity.google/docs/rules (checked 2026-11-30)";
+
+/// A card for an Antigravity rule file past the per-file limit Google documents, which agy
+/// enforces by cutting off the file's end every time it loads it. It names the file's size,
+/// never its contents.
+fn rule_warning(f: &crate::antigravity::Feature, profile: &str, out: &Out<'_>) -> Option<Item> {
+    let bytes = f
+        .bytes
+        .filter(|&b| f.kind == ContextKind::Instructions && b > AGY_RULE_BYTES)?;
+    Some(guidance(
+        out.home(&f.name),
+        profile,
+        format!(
+            "{} bytes on disk, {} past the {} bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured.",
+            count(bytes),
+            count(bytes - AGY_RULE_BYTES),
+            count(AGY_RULE_BYTES)
+        ),
+        &[AGY_RULES_DOCS],
+    ))
 }
 
 /// What an average 100 lines of an instruction file cost every 30 days, each line taking an
@@ -6270,7 +6548,7 @@ fn allowlist_note(p: &Profile, model: &str, main: Option<&str>) -> Option<String
 /// Kixel's pick, named by the setting the edit writes. None when the edit leaves the
 /// model as it is.
 fn written_default(control: &EffortControl, p: &Profile) -> Option<EffortControl> {
-    let ((model, _), _) = crate::effort::pick(p.harness);
+    let ((model, _), _) = crate::effort::pick(p.harness)?;
     if control.model.as_deref() == Some(model) {
         return None;
     }
@@ -6434,21 +6712,23 @@ enum Doctor {
 /// left after `doctor`'s change, what `doctor`'s replay priced the cap at, and how the card
 /// relates to that line's verdict. Its name and what it does are the caller's.
 fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out<'_>) -> Item {
-    let cap = crate::vibes::window_cap(profile.harness);
-    let codex = profile.harness == Harness::Codex;
+    let cap =
+        crate::vibes::window_cap(profile.harness).expect("only a capped harness has a window card");
+    // Only Anthropic says how output changes as a context grows.
+    let claude = profile.harness == Harness::Claude;
     let line = "doctor's auto-compact window line";
     let mut item = Item {
         name: String::new(),
         value: String::new(),
         what: String::new(),
         text: String::new(),
-        sources: if codex {
-            vec![WINDOW_PICK.to_string()]
-        } else {
+        sources: if claude {
             vec![
                 format!("{WINDOW_PICK} Anthropic's docs on context rot:"),
                 CONTEXT_ROT.into(),
             ]
+        } else {
+            vec![WINDOW_PICK.to_string()]
         },
         how: None,
         quiet: true,
@@ -6496,11 +6776,22 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         },
         // A smaller default would rise to the cap, so an unknown window is not advised down.
         (_, None) => {
-            item.text = format!(
-                "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
-                tokens(cap),
-                out.home(&c.base.owner)
-            );
+            item.text = if profile.harness == Harness::Antigravity
+                && profile.compaction.default.unset
+            {
+                format!(
+                    "{} is unset, {}, so token-max cannot tell whether it is above the {} window Kixel caps it at.",
+                    crate::antigravity::OVERRIDE,
+                    crate::antigravity::SERVER_DEFAULT,
+                    tokens(cap)
+                )
+            } else {
+                format!(
+                    "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
+                    tokens(cap),
+                    out.home(&c.base.owner)
+                )
+            };
             return item;
         }
     };
@@ -6511,10 +6802,14 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         );
         return item;
     }
-    let why = if codex {
-        "No OpenAI page says how output changes with the window, so this rests on Kixel's pick alone."
-    } else {
-        "Anthropic's docs say accuracy and recall degrade as a context grows."
+    let why = match profile.harness {
+        Harness::Claude => "Anthropic's docs say accuracy and recall degrade as a context grows.",
+        Harness::Antigravity => {
+            "No Google page says how output changes with the window, so this rests on Kixel's pick alone."
+        }
+        _ => {
+            "No OpenAI page says how output changes with the window, so this rests on Kixel's pick alone."
+        }
     };
     // The line's own replay of the cap, against the window it compared every candidate with.
     // A cap priced at an assumed service tier is unmeasured even when the line's winner is
@@ -6542,6 +6837,12 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         (_, None) => "the recorded requests".into(),
     };
     let cost = match priced {
+        // A replay over requests that may not have honored the override prices nothing.
+        _ if c.cap_stale => format!(
+            "Its replay of a {} window changes a request that ran agy before 1.5.15, when {} applied only to some models, or on a version its logs don't show, so what the cap costs is not measured.",
+            tokens(cap),
+            crate::antigravity::OVERRIDE
+        ),
         // Every recorded context stayed under the cap, so its replay is the window's own.
         Some((_, _, true)) => format!(
             "Against {against}, its replay of a {} window changes no recorded request, so it costs the same at API prices.",
@@ -6586,6 +6887,19 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
             tokens(cap)
         ),
     };
+    // A priced replay names a tier it assumed for charges that record none.
+    let standard = priced.is_some()
+        && replayed.is_some_and(|s| {
+            crate::prices::standard_assumed(&s.comparison_cost)
+                || crate::prices::standard_assumed(&s.baseline_comparison_cost)
+        });
+    let cost = if standard {
+        format!(
+            "{cost} Some of its charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier."
+        )
+    } else {
+        cost
+    };
     // How this card stands beside the line's measured verdict, which it does not change.
     let verdict = match doctor {
         Doctor::Wrote(_) => String::new(),
@@ -6599,7 +6913,8 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
     item.quiet = false;
-    item.how = Some(match &c.unsettable {
+    let stale = c.cap_stale.then_some(crate::antigravity::STALE);
+    item.how = Some(match c.unsettable.as_deref().or(stale) {
         // As the line would, the change goes by hand where no edit is known to hold, after
         // any upgrade the window control needs.
         Some(reason) => match (
@@ -6629,7 +6944,10 @@ fn window_rescan(c: &CompactionCheck, profile: &Profile, out: &Out<'_>) -> Item 
         value: String::new(),
         text: format!(
             "doctor's walk just wrote a compaction window change that can move this window. Run token-max vibes again to compare the {} cap with the settings as they are now.",
-            tokens(crate::vibes::window_cap(profile.harness))
+            tokens(
+                crate::vibes::window_cap(profile.harness)
+                    .expect("only a capped harness has a window card")
+            )
         ),
         how: None,
         quiet: true,
@@ -6899,7 +7217,7 @@ pub(crate) struct Recommendation<'a> {
     /// How the saving reads, such as "saves up to".
     pub verb: &'static str,
     /// The saving's share of this host's spend every 30 days.
-    pub share: Option<f64>,
+    pub share: Option<Portion>,
     pub source: Source<'a>,
     pub origin: Origin,
 }
@@ -7387,7 +7705,7 @@ fn preamble(report: &Report, conditional: u64, out: &mut Out<'_>) {
     if conditional > 0 {
         out.line(
             &format!(
-                "{} Codex requests are priced at an assumed service tier, which their records leave unclear; Recorded usage and coverage below shows each tier's cost.",
+                "{} requests are priced at an assumed service tier, which their records leave unclear; Recorded usage and coverage below names each assumption and, for Codex, each tier's cost.",
                 count(conditional)
             ),
             0,
@@ -7427,6 +7745,8 @@ struct LeftOut {
     removed: u64,
     no_usage: u64,
     unreadable: u64,
+    /// Project-level settings files that couldn't be read or parsed.
+    projects: u64,
     /// Requests priced at an assumed service tier.
     conditional: u64,
 }
@@ -7448,6 +7768,7 @@ impl LeftOut {
             removed: coverage.t3_removed,
             no_usage: coverage.missing_usage,
             unreadable: coverage.skipped_lines,
+            projects: coverage.unreadable_project_files,
             conditional,
         }
     }
@@ -7461,6 +7782,7 @@ impl LeftOut {
         self.removed += other.removed;
         self.no_usage += other.no_usage;
         self.unreadable += other.unreadable;
+        self.projects += other.projects;
         self.conditional += other.conditional;
     }
 
@@ -7475,6 +7797,7 @@ impl LeftOut {
             (self.removed, "removed T3 request", ""),
             (self.no_usage, "request", " with no usage"),
             (self.unreadable, "unreadable line", ""),
+            (self.projects, "unreadable project settings file", ""),
             (self.conditional, "request", " at an assumed service tier"),
         ];
         let parts: Vec<String> = counts
@@ -7508,7 +7831,7 @@ struct Head {
     max_cost_per_use_usd: f64,
     /// Whether a feature's saving is what it cost, which the footer says.
     features: bool,
-    /// The footer's line naming the prices, such as "Prices: fetched from ...".
+    /// The footer's line naming the prices, such as "Prices: bundled from ...".
     prices: String,
 }
 
@@ -7558,7 +7881,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     let conditional: u64 = report
         .historical
         .iter()
-        .filter(|g| !g.tier_sensitivity.is_empty())
         .map(|g| g.conditional_requests)
         .sum();
     // Only --details explains what was read and what was left out or assumed; the short
@@ -8146,6 +8468,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 Some(Hidden::Cut) => {
                     " A cut transcript record could hold a use: a tool result there has no recorded call."
                 }
+                Some(Hidden::Unsearched) => " A transcript line too long to read could hold a use.",
                 Some(Hidden::Unfinished) => {
                     " A transcript's unfinished last line could hold a use."
                 }
@@ -8301,6 +8624,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     for (index, result, r) in &checks {
         if let CheckResult::Compaction(c) = result
             && let Some(profile) = out.profiles.get(r.profile).copied()
+            && crate::vibes::window_cap(profile.harness).is_some()
         {
             // The lines whose change the walk can write, by the window it moves to.
             let writable = |i: usize| {
@@ -8407,11 +8731,16 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             } else {
                 tag(&ids, &subagent_owner, out)
             };
+            let installs = crate::version::installs(
+                &members,
+                crate::version::history(&report.scan),
+                &report.scan.sessions,
+            );
             let line = SubagentLine {
                 lead: members[0],
                 profile,
+                installs,
                 members,
-                requests: &report.scan.requests,
             };
             vibes.extend(subagent_item(&line, out));
         }
@@ -8758,6 +9087,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     for feature in &report.scan.exposure.antigravity {
         let mut row = antigravity_row(feature, out);
         row.profile = tag(&feature.profiles, &|_| String::new(), out);
+        vibes.extend(rule_warning(feature, &row.profile, out));
         rows.push(row);
     }
     let loading = mcp_guidance(report.context.iter().filter(|c| c.current));
@@ -9201,10 +9531,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         features: spend.since.is_some_and(|s| spend.until > s) && !pieces.is_empty(),
         prices: format!(
             "Prices: {} from {}{fetched}.",
-            if report.prices.offline {
-                "cached"
+            if report.prices.bundled {
+                "bundled"
             } else {
-                "fetched"
+                "read"
             },
             out.home(&report.prices.source)
         ),
@@ -9668,6 +9998,7 @@ pub(crate) mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
+            cap_stale: false,
         })
     }
 
@@ -10075,7 +10406,7 @@ pub(crate) mod tests {
             prices: PriceSource {
                 source: "https://models.dev/api.json".into(),
                 fetched_at: Some("2026-11-30T08:00:00.000Z".into()),
-                offline: false,
+                bundled: true,
             },
             historical: vec![HistoricalCost {
                 bucket: "profile".into(),
@@ -10216,26 +10547,37 @@ pub(crate) mod tests {
     /// its cost is unmeasured and offering nothing, and so does the line its kind shares.
     #[test]
     fn antigravity_features_show_their_uses_beside_an_unmeasured_cost() {
+        use crate::antigravity::{Feature, Trigger};
         let mut report = synthetic();
         report.context.clear();
-        let feature =
-            |kind, name: &str, sources: &[&str], uses, last_used| crate::antigravity::Feature {
-                kind,
-                name: name.into(),
-                profiles: vec!["profile".into()],
-                sources: sources.iter().map(|s| s.to_string()).collect(),
-                uses,
-                last_used,
-            };
+        let feature = |kind, name: &str, sources: &[&str], uses, last_used| Feature {
+            kind,
+            name: name.into(),
+            profiles: vec!["profile".into()],
+            sources: sources.iter().map(|s| s.to_string()).collect(),
+            uses,
+            last_used,
+            trigger: None,
+            eager: vec![],
+            bytes: None,
+            read_only: false,
+        };
+        let rule = |name: &str, sources: &[&str], uses, trigger| Feature {
+            trigger: Some(trigger),
+            ..feature(ContextKind::Instructions, name, sources, uses, None)
+        };
         report.scan.exposure.antigravity = vec![
             feature(ContextKind::McpServer, "t3-code", &[], 3, Some(NOV1)),
-            feature(
-                ContextKind::McpServer,
-                "docs",
-                &["/g/config/mcp_config.json:mcpServers.docs"],
-                0,
-                None,
-            ),
+            Feature {
+                eager: vec!["search".into()],
+                ..feature(
+                    ContextKind::McpServer,
+                    "docs",
+                    &["/g/config/mcp_config.json:mcpServers.docs"],
+                    0,
+                    None,
+                )
+            },
             feature(
                 ContextKind::Skill,
                 "review",
@@ -10243,12 +10585,46 @@ pub(crate) mod tests {
                 1,
                 Some(NOV1),
             ),
-            feature(
-                ContextKind::Instructions,
-                "/work/repo/AGENTS.md",
-                &[],
-                2,
-                None,
+            Feature {
+                read_only: true,
+                ..feature(
+                    ContextKind::Skill,
+                    "deploy",
+                    &["/gone/.agents/skills/deploy/SKILL.md"],
+                    1,
+                    Some(NOV1),
+                )
+            },
+            Feature {
+                trigger: Some(Trigger::Manual),
+                read_only: true,
+                ..feature(
+                    ContextKind::Skill,
+                    "solo",
+                    &["/gone/.agents/skills/solo/SKILL.md"],
+                    0,
+                    None,
+                )
+            },
+            Feature {
+                trigger: Some(Trigger::Manual),
+                ..feature(ContextKind::Skill, "swarm", &["/b/swarm/SKILL.md"], 0, None)
+            },
+            rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn),
+            Feature {
+                last_used: Some(NOV1),
+                ..rule(
+                    "/work/repo/.agents/rules/style.md",
+                    &[],
+                    1,
+                    Trigger::ModelDecision,
+                )
+            },
+            rule(
+                "/work/shared/rust.md",
+                &["/work/repo/.agents/rules.json"],
+                0,
+                Trigger::Glob,
             ),
         ];
         let summary = text(&report, None, false);
@@ -10273,18 +10649,73 @@ pub(crate) mod tests {
         assert_eq!(docs.setting, "/g/config/mcp_config.json:mcpServers.docs");
         assert_eq!(
             docs.evidence,
-            format!("Its tools were never called. {unmeasured}")
+            format!(
+                "Its tools were never called. Its tool search loads in every prompt rather than on use. {unmeasured}"
+            )
         );
         let skill = report_line(&details, "Skill review");
         assert_eq!(
             skill.evidence,
             format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")
         );
+        let swarm = report_line(&details, "Skill swarm");
+        assert_eq!(
+            swarm.evidence,
+            format!(
+                "Its SKILL.md was never read, and a typed /name may load it without a read. {unmeasured}"
+            )
+        );
+        // Only a skill found where Antigravity looks is said to be listed for the model.
+        let known = "What: A skill known only from a transcript's read of its SKILL.md, so whether Antigravity listed it for the model is unverified.";
+        assert_eq!(details.matches(known).count(), 1);
+        let solo = "What: A skill known only from a transcript's read of its SKILL.md, whose disable-model-invocation would leave it to the user's /name, so whether Antigravity offered it is unverified.";
+        assert_eq!(details.matches(solo).count(), 1);
         let rules = report_line(&details, "/work/repo/AGENTS.md");
+        assert_eq!(rules.setting, "the file itself");
         assert_eq!(
             rules.evidence,
             format!("It applies to the workspaces of 2 conversations in the window. {unmeasured}")
         );
+        let chosen = report_line(&details, "/work/repo/.agents/rules/style.md");
+        assert_eq!(
+            chosen.evidence,
+            format!("It was read once, last on 2026-11-01. {unmeasured}")
+        );
+        // A glob rule's loads are recorded nowhere, and a manifest adds this one.
+        let glob = report_line(&details, "/work/shared/rust.md");
+        assert_eq!(glob.setting, "/work/repo/.agents/rules.json");
+        assert_eq!(
+            glob.evidence,
+            format!(
+                "No transcript records when it loads, so its uses are unrecorded. {unmeasured}"
+            )
+        );
+        // `vibes` cites Google's per-file limit for a rule file past it, naming its size alone.
+        let sized = |bytes| Feature {
+            bytes: Some(bytes),
+            ..rule("/work/repo/AGENTS.md", &[], 2, Trigger::AlwaysOn)
+        };
+        let cards = |report: &Report| -> Vec<Item> {
+            advice(report, ReportOptions::default())
+                .into_iter()
+                .filter(|i| i.name.ends_with("AGENTS.md"))
+                .collect()
+        };
+        report.scan.exposure.antigravity = vec![sized(24_000)];
+        assert!(cards(&report).is_empty());
+        report.scan.exposure.antigravity = vec![sized(30_500)];
+        let cards = cards(&report);
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0].name, "/work/repo/AGENTS.md");
+        assert_eq!(
+            cards[0].text,
+            "30,500 bytes on disk, 6,500 past the 24,000 bytes Google documents as Antigravity's limit for each rule file. The limit counts the file after its @[label](path) includes expand, which token-max does not do, so unless they expand to less than they take here, Antigravity cuts off the end of the expanded file whenever it loads it. What the cut-off rules cost or would have changed is not measured."
+        );
+        assert_eq!(
+            cards[0].sources,
+            ["https://antigravity.google/docs/rules (checked 2026-11-30)"]
+        );
+        assert_eq!(cards[0].how, None);
     }
 
     /// A section's lines on one host can price the same requests, so their margins add; hosts'
@@ -10332,7 +10763,7 @@ pub(crate) mod tests {
         // The totals' savings and spend are what adding up each host's own come to.
         let mut savings = here.head.savings;
         savings.merge(&here.head.savings);
-        savings.set_share(2.0 * here.spend.monthly());
+        savings.set_share(here.spend.rate() + here.spend.rate());
         assert_eq!(joined.head.savings, savings);
         let mut spent = here.spend.spent;
         spent.merge(&here.spend.spent);
@@ -10346,7 +10777,9 @@ pub(crate) mod tests {
             // Two hosts that spend the same halve each line's share.
             for row in [mine, theirs] {
                 match (alone.share, row.share) {
-                    (Some(alone), Some(joined)) => assert!((alone - 2.0 * joined).abs() < 1e-9),
+                    (Some(alone), Some(joined)) => assert!(
+                        (alone.of - 2.0 * joined.of).abs() < 1e-9 && alone.rough == joined.rough
+                    ),
                     (alone, joined) => assert_eq!(alone, joined, "{row:?}"),
                 }
             }
@@ -10684,6 +11117,7 @@ pub(crate) mod tests {
             missing: 0,
             instances: Default::default(),
             text_generation: None,
+            unaudited: vec![],
         });
         let mut group = report.historical[0].clone();
         group.profiles = vec![crate::t3::profile_key("/state", "gone")];
@@ -10721,6 +11155,7 @@ pub(crate) mod tests {
             missing: 1,
             instances: Default::default(),
             text_generation: None,
+            unaudited: vec![],
         });
         // One request unresolved in two states counts once.
         report.scan.coverage.t3_unattributed = 1;
@@ -10780,6 +11215,7 @@ pub(crate) mod tests {
         base.owner =
             format!("{ROOT}/settings.json:modelSettings.claude-opus-5-5.autoCompactWindow");
         base.savings_usd = Some(1.0);
+        base.assumptions.push(STANDARD_ASSUMED.into());
         let mut check = compaction_check(base);
         if let CheckResult::Compaction(c) = &mut check {
             c.setting = Some(400_000);
@@ -10787,6 +11223,7 @@ pub(crate) mod tests {
         report.checks = vec![check];
         let line = report_line(&text(&report, None, true), "Auto-compact window");
         assert!(line.head.contains("200k -> 100k"), "{line:?}");
+        assert!(crate::doctor::why(&line.evidence).contains("assume Standard rates"));
         assert!(
             line.evidence.starts_with(
                 "Set to 400,000 tokens, which the model's context window caps at 200k. "
@@ -11795,6 +12232,30 @@ pub(crate) mod tests {
             c.text
         );
         assert!(c.sources.iter().any(|s| s == CLAUDE_CHANGELOG));
+        // A session before `--since` still shows the install the next session runs.
+        {
+            let mut report = synthetic();
+            report.checks.clear();
+            report.context.clear();
+            report.scan.profiles[0].agents.effort = Some(Owned {
+                value: "medium".into(),
+                owner: variable.clone(),
+            });
+            for r in &mut report.scan.requests {
+                r.client = Some("cli".into());
+                r.version = Some("2.1.315".into());
+            }
+            report.scan.cache_context.requests = std::mem::take(&mut report.scan.requests);
+            let c = advice(&report, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name == "Subagent default")
+                .expect("a card");
+            assert!(
+                c.text.contains("but its latest session ran 2.1.315"),
+                "{}",
+                c.text
+            );
+        }
         // An unrecorded version may already read the variable, so it advises no upgrade.
         {
             let mut report = synthetic();
@@ -11887,6 +12348,38 @@ pub(crate) mod tests {
             )
         );
 
+        // A T3 instance that is disabled, or whose settings token-max can't resolve, gets the
+        // guidance but no edit, and says why.
+        for unresolved in [true, false] {
+            let mut report = synthetic();
+            report.checks.clear();
+            report.context.clear();
+            let p = &mut report.scan.profiles[0];
+            p.t3 = crate::test_support::make_t3_profile(&p.id, ROOT).t3;
+            p.agents.effort = Some(Owned {
+                value: "max".into(),
+                owner: variable.clone(),
+            });
+            let t3 = p.t3.as_mut().unwrap();
+            t3.settings_unresolved = unresolved;
+            t3.enabled = unresolved;
+            for r in &mut report.scan.requests {
+                r.version = Some("2.1.316".into());
+            }
+            let c = advice(&report, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name.starts_with("Subagent default"))
+                .expect("a card");
+            assert!(c.how.is_none(), "{:?}", c.how);
+            assert!(!c.quiet);
+            assert!(
+                c.text.contains("prone to overthinking")
+                    && c.text.contains("so there is nothing to change"),
+                "{}",
+                c.text
+            );
+        }
+
         // Codex: its own guidance, the edit in config.toml, and no version gate.
         let toml = format!("{file}:agents.default_subagent_reasoning_effort");
         let c = card(Harness::Codex, Some("xhigh"), &toml, "0.1.0").expect("a card");
@@ -11921,6 +12414,7 @@ pub(crate) mod tests {
         let mut old = report.scan.requests[0].clone();
         old.id = "other-request".into();
         old.profiles = vec!["other".into()].into();
+        old.client = Some("cli".into());
         old.version = Some("2.1.315".into());
         report.scan.requests.push(old);
         let cards: Vec<Item> = advice(&report, ReportOptions::default())
@@ -13924,6 +14418,7 @@ pub(crate) mod tests {
                 projects: vec![],
                 installed: false,
                 installed_for: vec![],
+                covers: vec![],
                 off: None,
             }],
             settings_file: format!("{ROOT}/settings.json"),
@@ -14723,14 +15218,14 @@ pub(crate) mod tests {
             until: 30 * DAY as Millis,
             rate: None,
         };
-        assert_eq!(spend.share(10.0), Some(10.0 / 300.0));
-        assert_eq!(spend.of_month(10.0), Some(10.0 / 300.0));
+        assert_eq!(spend.share(10.0), Some((10.0 / 300.0).into()));
+        assert_eq!(spend.of_month(10.0), Some((10.0 / 300.0).into()));
         let week = Spend {
             until: 15 * DAY as Millis,
             ..spend
         };
-        assert_eq!(week.share(10.0), Some(10.0 / 300.0));
-        assert_eq!(week.of_month(10.0), Some(10.0 / 600.0));
+        assert_eq!(week.share(10.0), Some((10.0 / 300.0).into()));
+        assert_eq!(week.of_month(10.0), Some((10.0 / 600.0).into()));
         let none = Spend {
             spent: Spent::default(),
             ..spend
@@ -14762,10 +15257,40 @@ pub(crate) mod tests {
         }
         let summary = text(&report, None, true);
         assert!(
-            summary.contains(", since a profile that priced none of its requests adds only what could be priced, so a line's true share may be smaller."),
+            summary.contains(&format!(
+                " this host's spend over the window, at least $0.01. {PARTIAL_SHARE}"
+            )),
             "{summary}"
         );
         assert!(summary.lines().next().unwrap().contains(", at least $"));
+    }
+
+    #[test]
+    fn every_share_of_a_partial_spend_reads_rough() {
+        // Every percent printed, as a word ending in % after any closing punctuation.
+        let percents = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(|w| w.trim_end_matches([',', '.', ')']).to_string())
+                .filter(|w| w.ends_with('%'))
+                .collect()
+        };
+        let mut report = synthetic_report();
+        let whole = text(&report, None, false);
+        assert!(!whole.contains(PARTIAL_SHARE), "{whole}");
+        let shown = percents(&whole);
+        assert!(!shown.is_empty(), "{whole}");
+        assert!(shown.iter().all(|p| !p.starts_with('~')), "{whole}");
+        // A profile that priced none of its requests makes every share rough, without --details.
+        let mut unpriced = report.historical[0].clone();
+        unpriced.estimate = None;
+        unpriced.cost.known_usd = Usd::from_f64(0.01);
+        report.historical.push(unpriced);
+        let partial = text(&report, None, false);
+        assert!(partial.contains(PARTIAL_SHARE), "{partial}");
+        // TILDE's own "95%" is no share.
+        let shown = percents(&partial.replace(TILDE, ""));
+        assert!(!shown.is_empty(), "{partial}");
+        assert!(shown.iter().all(|p| p.starts_with('~')), "{partial}");
     }
 
     #[test]
@@ -14782,14 +15307,21 @@ pub(crate) mod tests {
             summary.lines().next().unwrap().contains(" at least "),
             "{summary}"
         );
-        let percents = summary
-            .split_whitespace()
-            .filter_map(|w| w.strip_suffix('%')?.parse::<f64>().ok());
+        let percents = summary.split_whitespace().filter_map(|w| {
+            w.trim_start_matches('~')
+                .strip_suffix('%')?
+                .parse::<f64>()
+                .ok()
+        });
         assert!(percents.clone().all(|p| p <= 100.0), "{summary}");
         assert!(percents.count() > 0, "{summary}");
-        assert_eq!(share_text(0.004).as_deref(), Some("<1%"));
-        assert_eq!(share_text(1.0).as_deref(), Some("100%"));
-        assert_eq!(share_text(1.49), None);
+        let share = |of: f64, rough| share_text(Portion { of, rough });
+        assert_eq!(share(0.004, false).as_deref(), Some("<1%"));
+        assert_eq!(share(1.0, false).as_deref(), Some("100%"));
+        assert_eq!(share(1.49, false), None);
+        assert_eq!(share(0.034, true).as_deref(), Some("~3%"));
+        assert_eq!(share(0.004, true).as_deref(), Some("~<1%"));
+        assert_eq!(share(1.49, true), None);
     }
 
     #[test]
@@ -14797,7 +15329,7 @@ pub(crate) mod tests {
         let line = |name: &str, mark, verb: &'static str, share: f64| {
             let mut row = Row::new(mark, name.into(), String::new());
             row.amount = Some((verb, String::new()));
-            row.share = Some(share);
+            row.share = Some(share.into());
             row
         };
         let mut rows = [
@@ -14827,7 +15359,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_opening_note_explains_only_what_the_credit_shows() {
-        let partial = "Each percent is of a spend to which a profile that priced none of its requests adds only what could be priced, so a true share may be smaller.";
+        let partial = PARTIAL_SHARE;
         let exact =
             "Compared with defaults, your settings save about $40/mo, 9% of this host's spend.";
         let sampled = "Compared with defaults, your settings save ~$40/mo ± $6.";
@@ -14835,6 +15367,12 @@ pub(crate) mod tests {
         assert_eq!(opening_note(exact, true), partial);
         // No percent to qualify.
         assert_eq!(opening_note(sampled, true), TILDE);
+        assert_eq!(
+            opening_note(&sampled.replace("~$40", "~<$0.01"), false),
+            TILDE
+        );
+        // A ~ before a percent marks its base, not an extrapolated figure.
+        assert_eq!(opening_note(&exact.replace("9%", "~9%"), true), partial);
         assert_eq!(
             opening_note(&sampled.replace('.', ", 9% of this host's spend."), true),
             format!("{TILDE} {partial}")

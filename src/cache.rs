@@ -440,7 +440,11 @@ impl<'b> CacheChain<'b> {
                 .speed
                 .as_deref()
                 .or((r.harness == Harness::OpenCode).then_some("standard")),
-            kind: (p.kind != PartKind::Unknown).then_some(p.kind),
+            kind: match p.kind {
+                PartKind::Unknown => None,
+                PartKind::UnknownCompaction => Some(PartKind::Compaction),
+                kind => Some(kind),
+            },
             agent: (r.agent != Agent::Unknown).then_some(r.agent),
         };
         let complete = cohort.complete();
@@ -552,7 +556,12 @@ impl<'b> CacheChain<'b> {
                 evidence,
             });
         }
-        let prefix = p.usage.cached_prefix();
+        // Attribution settles this touch's cohort, but an unrecognized iteration cannot
+        // establish how much of that cohort's prefix it refreshed.
+        let prefix = p
+            .usage
+            .cached_prefix()
+            .filter(|&tokens| tokens == 0 || p.kind != PartKind::UnknownCompaction);
         // A recorded zero-cache request cannot renew or erase an older cached prefix.
         if prefix != Some(0) {
             let kind = match prefix {
@@ -794,6 +803,42 @@ mod tests {
                 .predecessors
                 .iter()
                 .any(|p| p.request == missing.id)
+        );
+    }
+
+    #[test]
+    fn an_unknown_summary_can_be_the_last_touch_in_its_summary_cohort() {
+        let mut part = make_request().parts.remove(0);
+        part.kind = PartKind::Compaction;
+        let first = at("first-summary", 0, part.clone());
+        let unknown = at(
+            "unknown-summary",
+            17 * 60000,
+            BillingPart {
+                kind: PartKind::UnknownCompaction,
+                ..part.clone()
+            },
+        );
+        part.usage = claude_usage(ClaudeUsage {
+            read: 1000,
+            write: 0,
+            ttl: Ttl::OneHour,
+            ..ClaudeUsage::default()
+        });
+        let last = at("last-summary", 20 * 60000, part);
+        let mut chain = CacheChain::new([]);
+        for r in [&first, &unknown] {
+            feed(&mut chain, r, Ttl::FiveMinutes, false, false);
+        }
+        let result = feed(&mut chain, &last, Ttl::FiveMinutes, true, false).unwrap();
+        assert!(result.unknown);
+        assert!(
+            result
+                .evidence
+                .unwrap()
+                .predecessors
+                .iter()
+                .any(|p| p.request == unknown.id && p.state == KnownState::Unknown)
         );
     }
 

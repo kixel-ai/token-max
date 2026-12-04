@@ -8,11 +8,184 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{Id, Location, Millis};
 
+/// The largest settings or config file read whole; one past it is refused rather than
+/// read into memory, since a project's files are anyone's to write.
+pub const MAX_CONFIG_BYTES: u64 = 64 << 20;
+
+/// The largest Claude Code state file, `.claude.json`, read whole: about the longest string
+/// Node holds, so no state file Claude Code itself can read, grown with project history, is
+/// refused. Only a caller reading a profile's state file passes it, never a file chosen by
+/// its name, since a project's or an environment variable's file could take that name.
+pub const MAX_STATE_BYTES: u64 = 512 << 20;
+
+/// Open `path` for reading only when it is a regular file. On Unix it opens without
+/// blocking, so a named pipe or a device someone put in its place can't hang the scan;
+/// anything but a regular file fails with `InvalidInput`.
+pub fn open_regular(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    // A regular file ignores the non-blocking flag, so it reads as it otherwise would.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Read a regular file whole, failing with `FileTooLarge` past `max` bytes instead of
+/// holding more, and as [`open_regular`] does on anything else.
+pub fn read_regular_capped(
+    path: impl AsRef<std::path::Path>,
+    max: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = open_regular(path)?;
+    let mut bytes = vec![];
+    // One byte past the cap tells a file at the cap from one beyond it.
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
+}
+
+/// The parts of a URL after its `scheme://` that may hold a credential, split apart so a
+/// printer can drop or mask them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UrlParts<'a> {
+    /// Whether it had userinfo, such as `user:token@`.
+    pub userinfo: bool,
+    /// The host, any port, and the path.
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub fragment: Option<&'a str>,
+}
+
+/// Split what follows a URL's `scheme://`. The userinfo runs to the last `@` before the
+/// path, past any `?` or `#` a password may hold unencoded; None when a `?` or `#` before
+/// that `@` leaves unclear whether it ends userinfo or sits in a query, so nothing of the
+/// URL can safely be printed.
+pub fn url_parts(rest: &str) -> Option<UrlParts<'_>> {
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let (userinfo, rest) = match authority.rfind('@') {
+        Some(at) if authority[..at].contains(['?', '#']) => return None,
+        Some(at) => (true, &rest[at + 1..]),
+        None => (false, rest),
+    };
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((rest, fragment)) => (rest, Some(fragment)),
+        None => (rest, None),
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    Some(UrlParts {
+        userinfo,
+        path,
+        query,
+        fragment,
+    })
+}
+
+/// A file name suffix no concurrent writer in this or another process will pick, and no
+/// other user can predict to take first.
+pub fn unique() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    #[cfg(test)]
+    if let Some(fixed) = UNIQUE.with_borrow(Clone::clone) {
+        return fixed;
+    }
+    let state = RandomState::new();
+    format!(
+        "{:016x}{:016x}",
+        state.hash_one(std::process::id()),
+        state.hash_one(std::time::SystemTime::now())
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`unique`] returns on this test's thread when set, so a test can put something
+    /// where a temporary file would go.
+    pub static UNIQUE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// An error whose message is safe for terminal and JSON diagnostics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScanError {
     pub message: String,
     pub location: Option<Location>,
+    #[serde(skip)]
+    pub kind: FailureKind,
+}
+
+/// Failure categories a destination can report without sending its diagnostic text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FailureKind {
+    CacheLink,
+    Discovery,
+    Scan,
+    InvalidBilling,
+    InvalidJob,
+    InvalidWindow,
+    Analysis,
+    InvalidRanges,
+    NotTranscript,
+    UnreadableTranscript,
+    ChangedTranscript,
+    PastEnd,
+    Review,
+    Write,
+    SettingsChanged,
+    Advice,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl FailureKind {
+    /// The coordinator's wording for this category, when it can give more detail.
+    pub fn description(self) -> Option<&'static str> {
+        Some(match self {
+            Self::CacheLink => "could not remove the SSH cache launch link",
+            Self::Discovery => "could not discover profiles",
+            Self::Scan => "could not scan the profiles",
+            Self::InvalidBilling => {
+                "the coordinator answered how a profile pays that this host did not list"
+            }
+            Self::InvalidJob => {
+                "the coordinator requested a different job than the destination scanned for"
+            }
+            Self::InvalidWindow => {
+                "the coordinator requested a different window than the destination scanned"
+            }
+            Self::Analysis => "analysis failed",
+            Self::InvalidRanges => "the destination refused the requested line ranges",
+            Self::NotTranscript => {
+                "the requested file is not a Claude Code or Codex transcript token-max found on the destination"
+            }
+            Self::UnreadableTranscript => "could not read the requested transcript",
+            Self::ChangedTranscript => "the requested transcript changed while it was read",
+            Self::PastEnd => "a requested line is past the end of the transcript",
+            Self::Review => "could not review the proposed changes",
+            Self::Write => "could not write the confirmed changes",
+            Self::SettingsChanged => {
+                "settings changed while token-max was running; nothing was written on the destination, so run it again"
+            }
+            Self::Advice => "could not prepare advice",
+            Self::Unknown => return None,
+        })
+    }
 }
 
 impl std::fmt::Display for ScanError {
@@ -29,14 +202,21 @@ impl ScanError {
         Self {
             message: message.into(),
             location: None,
+            kind: FailureKind::Unknown,
         }
     }
     /// An error at a transcript location.
     pub fn at(message: impl Into<String>, location: Location) -> Self {
         Self {
-            message: message.into(),
             location: Some(location),
+            ..Self::new(message)
         }
+    }
+
+    /// Give this error a category that can be sent without its local wording.
+    pub fn with_kind(mut self, kind: FailureKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 
@@ -181,6 +361,35 @@ pub fn is_absolute(path: &str) -> bool {
     }
 }
 
+/// The local path a `file://` URI names, when it is absolute and UTF-8.
+pub(crate) fn file_path(uri: &str) -> Option<String> {
+    let path = percent_decode(uri.strip_prefix("file://")?)?;
+    // `file:///C:/work` names `C:/work` on Windows.
+    let path = match path.strip_prefix('/') {
+        Some(drive) if cfg!(windows) && drive.as_bytes().get(1) == Some(&b':') => drive.into(),
+        _ => path,
+    };
+    is_absolute(&path).then_some(path)
+}
+
+/// Decode percent escapes, requiring valid escapes and UTF-8.
+pub(crate) fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 /// Print file paths without allowing terminal control sequences.
 pub fn display(value: &str) -> String {
     terminal_text(&serde_json::to_string(value).expect("strings serialize"))
@@ -309,6 +518,31 @@ mod tests {
         );
         assert_eq!(display("a\nb"), "\"a\\\\nb\"".replace("\\\\", "\\"));
         assert_eq!(identity("x").len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_files_are_read_and_never_past_the_cap() {
+        use std::io::ErrorKind;
+        let w = crate::test_support::Workspace::new();
+        let file = w.home.join("settings.json");
+        std::fs::write(&file, "{}\n\n").unwrap();
+        assert_eq!(read_regular_capped(&file, 4).unwrap(), b"{}\n\n");
+        let kind = |path: &std::path::Path, max| read_regular_capped(path, max).unwrap_err().kind();
+        assert_eq!(kind(&file, 3), ErrorKind::FileTooLarge);
+        assert_eq!(kind(&w.home.join("gone"), 4), ErrorKind::NotFound);
+        // A named pipe with no writer would block an ordinary open forever, and a device such
+        // as `/dev/zero` never ends.
+        let pipe = w.home.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        for path in [&pipe, &w.home, std::path::Path::new("/dev/zero")] {
+            assert_eq!(kind(path, 4), ErrorKind::InvalidInput, "{path:?}");
+        }
+        // As a project's settings file, the pipe fails the scan rather than hanging it.
+        let error =
+            crate::discovery::settings(pipe.to_str().unwrap(), crate::model::Harness::Claude);
+        assert_eq!(error.unwrap_err().message, "cannot read settings");
     }
 
     #[test]

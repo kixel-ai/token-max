@@ -5,19 +5,23 @@
 //! authentication and host keys. The destination reads its own histories and settings, prices
 //! them with the coordinator's catalog, and sends back only its printed report, its session
 //! lines or its audit's ranked findings (see [`crate::wire`]); its scan never leaves it.
+//! `token-max audit slice --ssh-scan` scans nothing and sends the transcript lines asked for,
+//! which this host redacts.
 //!
 //! For a walk through a report's changes, the audit stays open: the destination keeps the
 //! settings files it read, and this host sends it the person's answers and their confirm, so
 //! each destination writes its own files with the same checks, locks and backups as this host.
 //! `doctor`'s walk can go on to `vibes`' in the same audit, so the destination scans once.
 //!
-//! A destination without this build gets one first, cached there for later runs: a copy of this
-//! binary when its platform matches. When a Linux copy cannot run, its static musl release
-//! can stand in. On another platform, this version's release or an installed build can stand
-//! in. A stand-in must match the analyzer fingerprint (see [`crate::build_info`]).
+//! A destination without this build gets one first, when its platform matches this host's: a
+//! copy of this binary, sent over SSH and cached there for later runs. Where no copy of it runs,
+//! such as another platform or a Linux with an older glibc, an installed `token-max` that is this
+//! build stands in, or else `crabx` fetches this version's attested release there. A stand-in
+//! must match the analyzer fingerprint (see [`crate::build_info`]).
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -25,16 +29,22 @@ use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use sha2::{Digest, Sha256};
 
 use crate::audit::{Audit, Options, audit};
+use crate::build_info::VERSION;
 use crate::cli::{Printed, Render, Rendered, render};
 use crate::discovery::{DiscoveryOptions, discover};
-use crate::doctor::{Event, Offers, Owner, Plan, Style, Written, preview, write as write_plan};
-use crate::model::Millis;
+use crate::doctor::{
+    Event, Failed, Offers, Owner, Plan, Style, Written, diffs, preview, write as write_plan,
+};
+use crate::model::{Location, Millis};
 use crate::reader::{Reach, ScanOptions, scan};
-use crate::safe::{ScanError, iso, terminal_text};
+use crate::repository::Filter;
+use crate::safe::{FailureKind, ScanError, iso, terminal_text};
 use crate::sessions::{self, export};
-use crate::upgrade::VERSION;
+use crate::slice::{Line, Request as SliceRequest};
 use crate::vibes::Item;
-use crate::wire::{self, Answer, Header, Job, Limit, Outcome, Paid, Request, Reviewed, Stream};
+use crate::wire::{
+    self, Answer, AuditFilter, Header, Job, Limit, Outcome, Paid, Request, Reviewed, Stream,
+};
 
 /// Reject a destination OpenSSH would read as an option or that cannot be printed whole.
 pub fn destination(value: &str) -> Result<(), ScanError> {
@@ -49,10 +59,11 @@ pub fn destination(value: &str) -> Result<(), ScanError> {
     Ok(())
 }
 
-/// Where release archives are published.
-pub(crate) const RELEASES: &str = "https://github.com/kixel-ai/token-max/releases";
+/// What installs `crabx` on a machine that has neither it nor `npx`.
+pub const CRABX_INSTALL: &str =
+    "curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh";
 
-/// How to put this build on a destination of another platform, where no copy of it runs.
+/// How to put this build on a destination where nothing else gets it there.
 fn install() -> String {
     match crate::build_info::REVISION {
         Some(revision) => format!(
@@ -63,90 +74,201 @@ fn install() -> String {
 }
 
 /// The scripts run on the destination through its login shell, which may not be POSIX: only
-/// `sh` reads them, and they hold no single quotes or backslashes. Each starts by naming the
+/// `sh` reads them. Each starts by naming the
 /// destination's platform as Rust's `std::env::consts` does, exiting 3 on any other, and its
-/// cache directory, which holds only binaries these scripts put there.
-const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux abi=unknown-linux-musl ;; Darwin) os=macos abi=apple-darwin ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; cache=${XDG_CACHE_HOME:-$HOME/.cache}/token-max/ssh; "#;
+/// cache directory, which holds only binaries these scripts put there. A relative
+/// `XDG_CACHE_HOME` is ignored, as the XDG specification says, since it would name a directory
+/// under whatever the login shell started in.
+const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=macos ;; *) exit 3 ;; esac; case "$(uname -m)" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) exit 3 ;; esac; case ${XDG_CACHE_HOME:-} in /*) cache=$XDG_CACHE_HOME ;; *) cache=$HOME/.cache ;; esac; cache=$cache/token-max/ssh; "#;
 
 /// Finds this build on the destination and runs it, or says how to get it. Takes the
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
 /// token-max's arguments.
 ///
-/// Prints a `run` line with the path of the binary it execs, or `copy`, `musl`,
-/// `download <target>` or `none` and exits. The path goes through `printf %s`, since dash's
-/// `echo` would act on a `\c` in it. On the coordinator's platform the exact copy takes
-/// precedence. Linux checks that it runs because systems can share a cache. A cached musl
-/// release can stand in on Linux. On another platform try this version's cached release,
-/// then installed binaries. A stand-in must answer `--ssh-build` with this build's analyzer
-/// fingerprint. Each rejected candidate produces a `skipped <fingerprint or ?> <path>` line.
-/// With no match, ask for a copy on the coordinator's platform or for musl if a copy failed to
-/// run. On another platform ask for a download, or print `none` when the release is cached.
+/// Prints a `run` line naming what it execs, or `copy`, `nocrabx`, `oldlibc` or `none` and
+/// exits, after a `rejected` line when the coordinator's copy is cached there but does not run.
+/// A `pin-failed` line names the cache where the script could not prepare the launch link.
+/// The path goes through `printf %s`, since dash's `echo` would act on a `\c` in it. On the
+/// coordinator's platform its exact copy takes precedence, and asking for one is the first
+/// answer when none is cached; one that is cached is run with `--version` first, each run, so a
+/// cache shared between systems, or an upgrade there, decides by what runs where it is used.
+/// The probe and the exec use a private hard link so a prune of the digest name does not
+/// interrupt launch. The copy removes its link when it starts serving the audit.
+/// When no copy runs, or on another platform, an installed `token-max` stands in: the first that
+/// answers `--ssh-build` with this build's analyzer fingerprint. Next `crabx token-max@<version>`,
+/// then `npx -y @kixel/crabx token-max@<version>`, which fetch this version's release into their
+/// own cache, refusing one without a verified attestation, where it must answer the same. Each
+/// rejected candidate produces a `skipped <fingerprint or ?> <what it ran>` line. With no match,
+/// `nocrabx` says neither `crabx` nor `npx` is there, `oldlibc` that neither is and crabx could
+/// not run there either, since a Linux copy that did not run points to a glibc older than crabx's
+/// 2.28 or none, and `none` that one was and neither fetched this build.
 ///
 /// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
-/// bin directories. Only `PATH` is a colon-separated list. Its empty entries name the current
-/// directory. A candidate reads no stdin, which the one that runs inherits.
+/// bin directories. Only `PATH` is a colon-separated list, and only its absolute entries
+/// count, since an empty or relative one names the directory the login shell started in; a
+/// directory set in `$CRABX_INSTALL_DIR` is the person's own choice. The search finds `crabx` and
+/// `npx` first, so a `token-max` that is the same file as a `crabx` is crabx's launcher, which
+/// runs the release it saved without requiring an attestation, and is left to the pinned run. A
+/// candidate reads no stdin, which the one that runs inherits.
+/// Use `touch -c` on the hard link because GNU touch otherwise opens it for writing,
+/// which can invalidate the executable's cached signature on macOS.
 const RUN: &str = r#"
 want=$5;
-release=$cache/token-max-v$4-$arch-$abi;
-try() {
-    [ -x "$1" ] || return 1;
-    got=$("$1" --ssh-build 2>/dev/null </dev/null);
+ver=token-max@$4;
+probe() {
+    label=$1;
+    shift;
+    got=$("$@" --ssh-build 2>/dev/null </dev/null);
     [ "$got" = "$want" ] && return 0;
     case $got in ""|*[!0-9a-f]*) got=? ;; esac;
     [ ${#got} -le 64 ] || got=?;
-    printf "skipped %s %s" "$got" "$1";
+    printf "skipped %s %s" "$got" "$label";
     echo;
     return 1;
 };
+walk() {
+    for dir in $PATH; do
+        case $dir in /*) "$1" "$dir" && return 0 ;; esac;
+    done;
+    for dir in ${CRABX_INSTALL_DIR:+"$CRABX_INSTALL_DIR"} "$xdg_bin" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
+        "$1" "$dir" && return 0;
+    done;
+    return 1;
+};
+tools() {
+    [ -z "$crab" ] && [ -x "$1/crabx" ] && crab=$1/crabx;
+    [ -z "$npx" ] && [ -x "$1/npx" ] && npx=$1/npx;
+    return 1;
+};
+build() {
+    [ -x "$1/token-max" ] || return 1;
+    [ "$1/token-max" -ef "$1/crabx" ] && return 1;
+    [ -n "$crab" ] && [ "$1/token-max" -ef "$crab" ] && return 1;
+    probe "$1/token-max" "$1/token-max" && bin=$1/token-max;
+};
+glibc() {
+    lib=;
+    for dir in $PATH; do
+        case $dir in /*) if [ -x "$dir/getconf" ]; then lib=$("$dir/getconf" GNU_LIBC_VERSION 2>/dev/null </dev/null); break; fi ;; esac;
+    done;
+    lib=${lib#glibc };
+    major=${lib%%.*};
+    minor=${lib#*.};
+    minor=${minor%%.*};
+    case $major$minor in ""|*[!0-9]*) return 1 ;; esac;
+    [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 28 ]; };
+};
+bin=;
+via=;
+crab=;
+npx=;
+broken=0;
+unset TOKEN_MAX_SSH_PIN;
 if [ "$os $arch" = "$1 $2" ]; then
-    bin=$cache/$3;
-    if [ -x "$bin" ] && { [ "$os" != linux ] || "$bin" --version >/dev/null 2>&1 </dev/null; }; then
-        :;
-    elif [ "$os" = linux ] && try "$release"; then
-        bin=$release;
-    else
-        if [ -x "$bin" ]; then echo musl; else echo copy; fi;
-        exit 0;
+    own=$cache/$3;
+    if [ ! -f "$own" ]; then echo copy; exit 0; fi;
+    clean() { if [ -n "$dir" ]; then rm -f "$dir/token-max" && rmdir "$dir"; fi; };
+    pin_failed() { clean; trap - EXIT; printf "pin-failed %s" "$cache"; echo; exit 1; };
+    dir=$(mktemp -d "$cache/.run.XXXXXX") || pin_failed;
+    pin=$dir/token-max;
+    trap clean EXIT;
+    if ! ln "$own" "$pin"; then
+        if [ ! -f "$own" ]; then
+            clean || pin_failed;
+            trap - EXIT;
+            echo copy;
+            exit 0;
+        fi;
+        pin_failed;
     fi;
-elif try "$release"; then
-    bin=$release;
-else
-    bin=;
+    touch -c -m "$pin" || pin_failed;
+    if "$pin" --version >/dev/null 2>&1 </dev/null; then
+        shift 5;
+        printf "run %s" "$own";
+        echo;
+        TOKEN_MAX_SSH_PIN=1 exec "$pin" "$@";
+    fi;
+    clean || pin_failed;
+    trap - EXIT;
+    broken=1;
+    echo rejected;
+fi;
+if [ -z "$bin" ]; then
     set -f;
     IFS=:;
-    path=$PATH:;
     xdg_bin=${XDG_BIN_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/../bin};
-    for dir in $path ${CRABX_INSTALL_DIR:+"$CRABX_INSTALL_DIR"} "$xdg_bin" "$HOME/.local/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"; do
-        dir=${dir:-.};
-        if try "$dir/token-max"; then
-            bin=$dir/token-max;
-            break;
+    walk tools;
+    walk build;
+    if [ -z "$bin" ]; then
+        if [ -n "$crab" ] && probe "$crab --require-attestation $ver" "$crab" --require-attestation "$ver"; then
+            via=crab;
+        elif [ -n "$npx" ] && probe "$npx -y @kixel/crabx --require-attestation $ver" "$npx" -y @kixel/crabx --require-attestation "$ver"; then
+            via=npx;
+        else
+            verdict=none;
+            if [ -z "$crab$npx" ]; then
+                verdict=nocrabx;
+                if [ "$broken" = 1 ] && [ "$os" = linux ]; then glibc || verdict=oldlibc; fi;
+            fi;
+            echo $verdict;
+            exit 0;
         fi;
-    done;
+    fi;
     unset IFS;
     set +f;
-    if [ -z "$bin" ]; then
-        if [ -e "$release" ]; then echo none; else echo download "$arch-$abi"; fi;
-        exit 0;
-    fi;
 fi;
-printf "run %s" "$bin";
-echo;
 shift 5;
-exec "$bin" "$@""#;
+case $via in
+    crab) printf "run %s --require-attestation %s" "$crab" "$ver"; echo; exec "$crab" --require-attestation "$ver" "$@" ;;
+    npx) printf "run %s -y @kixel/crabx --require-attestation %s" "$npx" "$ver"; echo; exec "$npx" -y @kixel/crabx --require-attestation "$ver" "$@" ;;
+    *) printf "run %s" "$bin"; echo; exec "$bin" "$@" ;;
+esac"#;
 
 /// Picks a SHA-256 command for a copy, since Linux and macOS ship different ones.
 const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; elif command -v shasum >/dev/null; then sum="shasum -a 256"; else exit 5; fi; mkdir -p "$cache" || exit 1; "#;
 
-/// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2` and it runs there.
-/// Each step writes beside the cache so the final move is an atomic rename, and then removes
-/// every other binary there, so repeated builds don't pile up.
-const COPY: &str = r#"tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1; clean() { rm -f "$tmp"; }; trap clean EXIT; cat >"$tmp" || exit 1; actual=$($sum <"$tmp") || exit 1; [ "${actual%% *}" = "$2" ] || exit 6; chmod 755 "$tmp" || exit 1; "$tmp" --version >/dev/null 2>&1 || exit 4; mv -f "$tmp" "$cache/$1" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/$1" ] || rm -f "$old"; done"#;
+/// Caches the binary on stdin under the name `$1` once its SHA-256 is `$2`, then exits 4 when it
+/// does not run there. A binary that does not run stays cached, so the run script finds it
+/// there rather than being sent it again, and decides by running it each time, wherever the
+/// cache is shared. Concurrent uploads publish the same verified bytes with atomic renames.
+/// Probe the staged file before publishing it, so an interrupted upload cannot publish an
+/// inode that is still being validated.
+/// Check the age of digest names, abandoned uploads, and launch links so a name disappearing
+/// during a scan is harmless. A missing find or a failed prune adds 10 or 11 respectively
+/// to the copy's exit status, preserving whether the copy runs.
+const COPY: &str = r#"
+tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1;
+clean() { rm -f "$tmp"; };
+trap clean EXIT;
+cat >"$tmp" || exit 1;
+actual=$($sum <"$tmp") || exit 1;
+[ "${actual%% *}" = "$2" ] || exit 6;
+chmod 700 "$tmp" || exit 1;
+status=0;
+"$tmp" --version >/dev/null 2>&1 </dev/null || status=4;
+own=$cache/$1;
+[ ! -d "$own" ] && mv -f "$tmp" "$own" || exit 1;
+command -v find >/dev/null || exit "$((status + 10))";
+hex="[0123456789abcdef]";
+hex=$hex$hex$hex$hex;
+expire() {
+    path=$1;
+    shift;
+    find "$path" -maxdepth 0 -mtime +30 "$@" || [ ! -e "$path" ];
+};
+for candidate in "$cache"/token-max-$hex$hex$hex$hex "$cache"/.copy.$3 "$cache"/.run.$3; do
+    [ -e "$candidate" ] || continue;
+    case ${candidate##*/} in
+        .run.*) expire "$candidate" -type d -exec sh -c "$4" sh {} + ;;
+        *) expire "$candidate" -type f -exec rm -f {} + ;;
+    esac || exit "$((status + 11))";
+done;
+exit "$status""#;
 
-/// Caches release `$1` from the releases at `$2` for the destination's platform, as the run
-/// script names it, once it runs there as that version. crabx's pipeline names the archive
-/// and the directory in it `token-max-<target>-v<version>`.
-const DOWNLOAD: &str = r#"mkdir -p "$cache" || exit 1; for tool in curl tar; do command -v $tool >/dev/null || exit 7; done; tmp=$(mktemp -d "$cache/.download.XXXXXX") || exit 1; clean() { rm -rf "$tmp"; }; trap clean EXIT; target=$arch-$abi; folder=token-max-$target-v$1; curl -LsSf -o "$tmp/$folder.tgz" "$2/download/v$1/$folder.tgz" || exit 8; tar -xzf "$tmp/$folder.tgz" -C "$tmp" "$folder/token-max" || exit 9; bin=$tmp/$folder/token-max; [ "$("$bin" --version 2>/dev/null)" = "$1" ] || exit 4; mv -f "$bin" "$cache/token-max-v$1-$target" || exit 1; for old in "$cache"/token-max-*; do [ "$old" = "$cache/token-max-v$1-$target" ] || rm -f "$old"; done"#;
+/// Installs `crabx` for the destination's user with its own installer. The installer is
+/// fetched whole before it runs, so a failed download runs nothing, and it installs only
+/// `crabx`, not the crates a `$CRABX_INSTALL` in that shell would add.
+const CRABX: &str = r#"command -v curl >/dev/null || exit 7; installer=$(curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh) || exit 8; unset CRABX_INSTALL; sh -c "$installer" </dev/null || exit 9"#;
 
 /// The longest path Linux allows, and more than macOS does.
 const PATH_MAX: u64 = 4096;
@@ -156,18 +278,18 @@ const UNSUPPORTED: i32 = 3;
 const DOES_NOT_RUN: i32 = 4;
 const NO_CHECKSUM: i32 = 5;
 const MISMATCH: i32 = 6;
-const NO_DOWNLOADER: i32 = 7;
-const NOT_DOWNLOADED: i32 = 8;
-const NOT_UNPACKED: i32 = 9;
+const NO_CURL: i32 = 7;
+const NOT_FETCHED: i32 = 8;
+const NOT_INSTALLED: i32 = 9;
+const PRUNE_NO_FIND: i32 = 10;
+const PRUNE_FAILED: i32 = 11;
+const REJECTED_NO_FIND: i32 = DOES_NOT_RUN + PRUNE_NO_FIND;
+const REJECTED_PRUNE_FAILED: i32 = DOES_NOT_RUN + PRUNE_FAILED;
 const SSH_FAILED: i32 = 255;
 
-/// The release targets the run script names.
-const TARGETS: [&str; 4] = [
-    "x86_64-unknown-linux-musl",
-    "aarch64-unknown-linux-musl",
-    "x86_64-apple-darwin",
-    "aarch64-apple-darwin",
-];
+/// The most a script's own output may be before this host stops reading it: login scripts
+/// print a banner, and a destination may not be trustworthy.
+const DRAIN: u64 = 64 * 1024;
 
 /// This running binary as the run script caches it.
 struct Binary {
@@ -193,39 +315,62 @@ fn binary() -> Result<&'static Binary, ScanError> {
         .map_err(|message| ScanError::new(message.clone()))
 }
 
-/// `script` run by the destination's `sh` with `args`, each already free of single quotes.
+/// `script` run by the destination's `sh` with `args`.
 fn remote(script: &str, args: &[&str]) -> String {
     // tcsh rejects quoted newlines and expands history even inside single quotes. Escape
     // each exclamation mark outside the surrounding quotes so every login shell passes it on.
-    let script = format!("{PLATFORM}{script}")
-        .replace('\n', " ")
-        .replace('!', "'\\!'");
-    let mut command = format!("sh -c '{script}' sh");
+    let escape = |text: &str| text.replace('\'', "'\\''").replace('!', "'\\!'");
+    let script = format!("{PLATFORM}{script}").replace('\n', " ");
+    let mut command = format!("sh -c '{}' sh", escape(&script));
     for arg in args {
-        debug_assert!(!arg.contains('\''));
-        command.push_str(&format!(" '{arg}'"));
+        command.push_str(&format!(" '{}'", escape(arg)));
     }
     command
+}
+
+fn copy_command(name: &str, sha256: &str) -> String {
+    // Give abandoned links a grace period based on the private directory's age. Its file
+    // shares a timestamp with the digest name, which can already be old when it is linked.
+    let suffix = "[0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ]".repeat(6);
+    let prune_pins =
+        r#"for dir do rm -f "$dir/token-max" && rmdir "$dir" || [ ! -d "$dir" ] || exit 1; done"#;
+    remote(
+        &format!("{SUM}{COPY}"),
+        &[name, sha256, &suffix, prune_pins],
+    )
 }
 
 /// What a destination scans for, which it must know before its job arrives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// A report, with every settings file pretended away for `--defaults`.
-    Report { defaults: bool },
+    /// A report or advice, with every settings file pretended away for `--defaults`.
+    Report { defaults: bool, vibes: bool },
     /// Session lines.
     Sessions,
     /// An audit's findings.
     Audit,
+    /// One transcript's lines, which scans nothing.
+    Slice,
 }
 
 impl Scope {
+    fn command(self) -> &'static str {
+        match self {
+            Scope::Report { vibes: false, .. } => "doctor",
+            Scope::Report { vibes: true, .. } => "vibes",
+            Scope::Sessions => "sessions",
+            Scope::Audit => "audit",
+            Scope::Slice => "audit slice",
+        }
+    }
+
     /// The transcripts the scan reads.
     pub fn reach(self) -> Reach {
         match self {
             Scope::Report { .. } => Reach::History,
             Scope::Sessions => Reach::Window,
             Scope::Audit => Reach::Replay,
+            Scope::Slice => unreachable!("a slice scans nothing"),
         }
     }
 
@@ -246,16 +391,18 @@ impl Scope {
             ]),
             Scope::Sessions => Limit::stream(&[Limit::HEADER, Limit::SESSIONS, Limit::END]),
             Scope::Audit => Limit::stream(&[Limit::HEADER, Limit::AUDIT, Limit::END]),
+            Scope::Slice => Limit::stream(&[Limit::HEADER, Limit::SLICE, Limit::END]),
         }
     }
 }
 
 fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     let since = since.map(iso);
-    let command = match scope {
-        Scope::Report { .. } => "doctor",
-        Scope::Sessions => "sessions",
-        Scope::Audit => "audit",
+    let command: &[&str] = match scope {
+        Scope::Report { .. } => &["doctor"],
+        Scope::Sessions => &["sessions"],
+        Scope::Audit => &["audit"],
+        Scope::Slice => &["audit", "slice"],
     };
     let mut args = vec![
         std::env::consts::OS,
@@ -263,13 +410,13 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
         &binary.name,
         VERSION,
         crate::build_info::ANALYZER,
-        command,
-        "--ssh-scan",
     ];
+    args.extend(command);
+    args.push("--ssh-scan");
     if let Some(since) = &since {
         args.extend(["--since", since]);
     }
-    if scope == (Scope::Report { defaults: true }) {
+    if matches!(scope, Scope::Report { defaults: true, .. }) {
         args.push("--defaults");
     }
     remote(RUN, &args)
@@ -352,13 +499,21 @@ impl Session {
         ScanError::new(format!("{}: {}", self.destination, message(status)))
     }
 
-    /// The destination's own diagnostic, which it sent in place of a result.
-    fn remote_error(&mut self, error: ScanError) -> ScanError {
-        self.stop(true);
-        ScanError {
-            message: format!("{}: {}", self.destination, terminal_text(&error.message)),
-            location: error.location,
-        }
+    /// Attribute a failed command locally and render only its known category, followed by
+    /// what `doing` it cut short when that names the step.
+    fn remote_error(&mut self, scope: Scope, kind: FailureKind, doing: Option<&str>) -> ScanError {
+        self.fail(true, |_| {
+            let mut message = format!("token-max {} failed there", scope.command());
+            if let Some(detail) = kind.description() {
+                message.push_str(": ");
+                message.push_str(detail);
+            }
+            if let Some(doing) = doing {
+                message.push(' ');
+                message.push_str(doing);
+            }
+            message
+        })
     }
 
     /// The destination sent a result other than the one requested, which `doing` cut short
@@ -423,6 +578,11 @@ fn spawn(
         .args(["-o", "ForkAfterAuthentication=no"])
         // A persisted control master would hold the stream open after the audit ends.
         .args(["-o", "ControlPersist=no"])
+        // A destination that stalls, or whose connection drops without closing, fails the run
+        // rather than hanging it.
+        .args(["-o", "ConnectTimeout=30"])
+        .args(["-o", "ServerAliveInterval=15"])
+        .args(["-o", "ServerAliveCountMax=4"])
         .arg("--")
         .arg(destination)
         .arg(command)
@@ -462,47 +622,63 @@ fn spawn(
 
 /// How the run script answered.
 enum Found {
-    /// The binary the script runs, as a path there.
+    /// What the script runs, as it names it there.
     Run(String),
-    Need(Source),
-    /// No binary there is this build, and downloading the release again would change nothing.
+    /// This host's binary is to be copied there.
+    Copy,
+    /// The cache directory where the script could not pin the copy.
+    PinFailed(String),
+    /// Neither `crabx` nor `npx` is there to fetch this build.
+    NoCrabx,
+    /// The same, and crabx could not run there if it were: the copy of this build that did not
+    /// run points to a glibc older than crabx's, or none.
+    OldLibc,
+    /// No binary there is this build, and `crabx` or `npx` fetched another.
     Nothing,
 }
 
-/// What to put in the destination's cache.
-#[derive(Clone, Copy)]
-enum Source {
-    Copy,
-    Release(&'static str),
-    /// The static release requested after the same-platform copy failed to run.
-    Musl(&'static str),
+/// Whether this host's copy of its binary has reached the destination.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Copied {
+    Untried,
+    /// Cached there, so the script finding no copy would mean the cache does not keep it.
+    Put,
+    /// Cached there, but it does not run.
+    Rejected,
 }
 
 /// A binary on the destination that did not match this build.
 struct Skipped {
     /// The analyzer fingerprint it answered, or `?` for none that is one.
     build: String,
+    /// What the script ran to ask, such as a path or `crabx` with this version.
     path: String,
 }
 
-/// The most skipped binaries this host reads of one destination: a cached release and a
-/// `token-max` on each directory of its `PATH` that holds one.
+/// The most skipped binaries this host reads of one destination: a `token-max` on each
+/// directory of its `PATH` that holds one, and what fetches one.
 const MAX_SKIPPED: usize = 32;
 
 /// Read the run script's lines up to its verdict, each at most a word, a fingerprint and a path
-/// as long as Linux and macOS allow and at most [`MAX_SKIPPED`] before it, so a destination
+/// as long as Linux and macOS allow, with what it runs there, and at most [`MAX_SKIPPED`] before it, so a destination
 /// cannot make this host hold more. An error says whether stdout was empty, as it is when `ssh`
 /// or the script failed.
-fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>), bool> {
+fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>, bool), bool> {
     let mut skipped: Vec<Skipped> = vec![];
-    for lines in 0..=MAX_SKIPPED {
+    let mut rejected = false;
+    // The `rejected` line comes before the rest, and is no skipped binary.
+    for lines in 0..=MAX_SKIPPED + 1 {
         let mut line = String::new();
-        match stdout.take(PATH_MAX + 80).read_line(&mut line) {
+        match stdout.take(PATH_MAX + 160).read_line(&mut line) {
             Ok(0) => return Err(lines == 0),
             Ok(_) => {}
             Err(_) => return Err(false),
         }
         let line = line.strip_suffix('\n').ok_or(false)?;
+        if line == "rejected" {
+            rejected = true;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("skipped ") {
             let (build, path) = rest.split_once(' ').ok_or(false)?;
             // The same binary is found again by a repeated `PATH` entry.
@@ -515,20 +691,19 @@ fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>), b
             continue;
         }
         let found = match line {
-            "copy" => Some(Found::Need(Source::Copy)),
-            "musl" => musl_target().map(|target| Found::Need(Source::Musl(target))),
+            "copy" => Some(Found::Copy),
+            "nocrabx" => Some(Found::NoCrabx),
+            "oldlibc" => Some(Found::OldLibc),
             "none" => Some(Found::Nothing),
             other if other.starts_with("run ") && other.len() > 4 => {
                 Some(Found::Run(other[4..].to_string()))
             }
-            other => other.strip_prefix("download ").and_then(|target| {
-                TARGETS
-                    .iter()
-                    .find(|t| **t == target)
-                    .map(|t| Found::Need(Source::Release(t)))
-            }),
+            other if other.starts_with("pin-failed ") && other.len() > 11 => {
+                Some(Found::PinFailed(other[11..].to_string()))
+            }
+            _ => None,
         };
-        return found.map(|found| (found, skipped)).ok_or(false);
+        return found.map(|found| (found, skipped, rejected)).ok_or(false);
     }
     Err(false)
 }
@@ -537,124 +712,59 @@ fn connection_failed(destination: &str) -> String {
     format!("SSH connection failed; check that `ssh {destination} true` works without a prompt")
 }
 
-/// Put a binary on the destination and return the script's exit status.
-fn put(destination: &str, source: Source) -> Result<Option<i32>, ScanError> {
-    let (command, stdin) = match source {
-        Source::Copy => {
-            let binary = binary()?;
-            let file = std::env::current_exe()
-                .and_then(std::fs::File::open)
-                .map_err(|_| ScanError::new("cannot read this token-max binary to copy it"))?;
-            (
-                remote(&format!("{SUM}{COPY}"), &[&binary.name, &binary.sha256]),
-                Stdio::from(file),
-            )
-        }
-        Source::Release(_) | Source::Musl(_) => {
-            (remote(DOWNLOAD, &[VERSION, RELEASES]), Stdio::null())
-        }
-    };
+/// Run `command` on the destination with `stdin` and return its exit status. Nothing it
+/// prints is kept, and it is read to the end, rather than waited for, so cancellation can stop
+/// it; more than [`DRAIN`] fails the run.
+fn execute(destination: &str, command: String, stdin: Stdio) -> Result<Option<i32>, ScanError> {
     let (mut session, mut stdout) = spawn(destination, command, stdin)?;
-    // Reading to the end, rather than waiting, keeps the child registered so cancellation can
-    // stop it; nothing it prints is kept.
-    let _ = io::copy(&mut stdout, &mut io::sink());
-    Ok(session.stop(false).and_then(|s| s.code()))
+    match io::copy(&mut (&mut stdout).take(DRAIN + 1), &mut io::sink()) {
+        Ok(read) if read > DRAIN => Err(session.fail(true, |_| {
+            format!("a script there printed more than {DRAIN} bytes")
+        })),
+        _ => Ok(session.stop(false).and_then(|s| s.code())),
+    }
 }
 
 const COPY_REJECTED: &str = "a copy of this token-max does not run there";
 
-fn provision_error(destination: &str, source: Source, status: Option<i32>) -> String {
-    let what = match source {
-        Source::Copy => "this token-max".to_string(),
-        Source::Release(target) | Source::Musl(target) => {
-            format!("the token-max {VERSION} release for {target}")
-        }
-    };
-    match status {
+/// Send this binary to the destination's cache. A copy that does not run there, such as on an
+/// older glibc, is [`Copied::Rejected`], which `crabx` can fetch a build for.
+fn copy(destination: &str) -> Result<(Copied, Option<&'static str>), ScanError> {
+    let binary = binary()?;
+    let file = std::env::current_exe()
+        .and_then(std::fs::File::open)
+        .map_err(|_| ScanError::new("cannot read this token-max binary to copy it"))?;
+    let command = copy_command(&binary.name, &binary.sha256);
+    let missing = Some("find is unavailable on the destination");
+    let failed = Some("could not check or remove expired entries on the destination");
+    let message = match execute(destination, command, Stdio::from(file))? {
+        Some(0) => return Ok((Copied::Put, None)),
+        Some(DOES_NOT_RUN) => return Ok((Copied::Rejected, None)),
+        Some(PRUNE_NO_FIND) => return Ok((Copied::Put, missing)),
+        Some(PRUNE_FAILED) => return Ok((Copied::Put, failed)),
+        Some(REJECTED_NO_FIND) => return Ok((Copied::Rejected, missing)),
+        Some(REJECTED_PRUNE_FAILED) => return Ok((Copied::Rejected, failed)),
         Some(SSH_FAILED) => connection_failed(destination),
-        Some(DOES_NOT_RUN) => match source {
-            Source::Copy => COPY_REJECTED.to_string(),
-            Source::Release(_) | Source::Musl(_) => format!("{what} does not run there"),
-        },
-        Some(NO_CHECKSUM) => format!("needs sha256sum or shasum to check {what}"),
+        Some(NO_CHECKSUM) => "needs sha256sum or shasum to check this token-max".to_string(),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
-        Some(NO_DOWNLOADER) => format!("needs curl and tar to download {what}"),
-        Some(NOT_DOWNLOADED) => format!("could not download {what} from {RELEASES}"),
-        Some(NOT_UNPACKED) => format!("could not unpack {what}; tar there needs gzip"),
-        status => format!("could not put {what} there ({})", exit(status)),
-    }
-}
-
-/// Put this build there. When a Linux copy fails to execute, try this version's static release.
-fn provision(destination: &str, source: Source, skipped: &[Skipped]) -> Result<Source, ScanError> {
-    if let Source::Musl(target) = source {
-        return provision_musl(destination, target, skipped);
-    }
-    let status = put(destination, source)?;
-    if status == Some(0) {
-        return Ok(source);
-    }
-    if matches!(source, Source::Copy)
-        && status == Some(DOES_NOT_RUN)
-        && let Some(target) = musl_target()
-    {
-        return provision_musl(destination, target, skipped);
-    }
-
-    let mut message = provision_error(destination, source, status);
-    if matches!(source, Source::Release(_)) && status != Some(SSH_FAILED) {
-        message.push_str(&format!("{}; or {}", skipped_note(skipped), install()));
-    }
+        status => format!("could not put this token-max there ({})", exit(status)),
+    };
     Err(ScanError::new(format!("{destination}: {message}")))
 }
 
-fn provision_musl(
-    destination: &str,
-    target: &'static str,
-    skipped: &[Skipped],
-) -> Result<Source, ScanError> {
-    if !skipped.is_empty() {
-        return Err(musl_failed(
-            destination,
-            target,
-            &musl_mismatch(target, skipped),
-        ));
-    }
-    let source = Source::Musl(target);
-    let status = put(destination, source)
-        .map_err(|error| musl_failed(destination, target, &error.message))?;
-    if status == Some(0) {
-        return Ok(source);
-    }
-    Err(musl_failed(
-        destination,
-        target,
-        &provision_error(destination, source, status),
-    ))
-}
-
-fn musl_target() -> Option<&'static str> {
-    if cfg!(target_os = "linux") {
-        TARGETS.into_iter().find(|target| {
-            target.strip_suffix("-unknown-linux-musl") == Some(std::env::consts::ARCH)
-        })
-    } else {
-        None
-    }
-}
-
-fn musl_mismatch(target: &str, skipped: &[Skipped]) -> String {
-    format!(
-        "the cached token-max {VERSION} release for {target} does not match build {}{}",
-        crate::build_info::ANALYZER,
-        skipped_note(skipped)
-    )
-}
-
-fn musl_failed(destination: &str, target: &str, reason: &str) -> ScanError {
-    ScanError::new(format!(
-        "{destination}: {COPY_REJECTED}; {reason}; run a statically linked build here, such as run.sh's or one for {target}"
-    ))
+/// Install `crabx` on the destination, once its user agreed.
+fn install_crabx(destination: &str) -> Result<(), ScanError> {
+    let message = match execute(destination, remote(CRABX, &[]), Stdio::null())? {
+        Some(0) => return Ok(()),
+        Some(SSH_FAILED) => connection_failed(destination),
+        Some(NO_CURL) => "needs curl to install crabx".to_string(),
+        Some(NOT_FETCHED) => "could not download crabx's installer".to_string(),
+        Some(NOT_INSTALLED) => {
+            format!("crabx's installer failed there; `{CRABX_INSTALL}` shows why")
+        }
+        status => format!("could not install crabx there ({})", exit(status)),
+    };
+    Err(ScanError::new(format!("{destination}: {message}")))
 }
 
 /// A destination running this build's audit, before it scans: for a report, waiting for how
@@ -665,6 +775,8 @@ pub struct Connected {
     since: Option<Millis>,
     scope: Scope,
     profiles: Option<Profiles>,
+    /// A reason the destination could not prune its cache while uploading this build.
+    pub(crate) prune_warning: Option<&'static str>,
 }
 
 /// A report destination's Claude profiles whose billing picks their main TTL's default.
@@ -681,13 +793,52 @@ fn stand_in(ran: &str, binary: &Binary) -> bool {
     !ran.ends_with(&format!("/{}", binary.name))
 }
 
-/// The failure when no binary there is this build, naming each that was skipped and why.
-fn no_match(skipped: &[Skipped]) -> String {
+/// The way out of a destination whose Linux copy did not run, when crabx cannot help.
+fn static_build(copied: Copied) -> &'static str {
+    match copied {
+        Copied::Rejected if cfg!(target_os = "linux") => {
+            "a statically linked (musl) build of token-max run here would copy there and run, or "
+        }
+        _ => "",
+    }
+}
+
+/// What fetches this build on a destination where no binary is it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fetch {
+    /// `crabx` or `npx` is there and fetched another build.
+    Fetched,
+    /// Neither is there, and crabx could be installed.
+    Missing,
+    /// Neither is there, and crabx could not run: it needs glibc 2.28 or later.
+    Unusable,
+}
+
+/// The failure when no binary there is this build, naming each that was skipped and why, and
+/// the commands that get one there. A copy that did not run on Linux points to a glibc older
+/// than crabx's, or none, where a statically linked build run here, which copies there and
+/// runs, or this build installed there, are the ways out.
+fn no_match(skipped: &[Skipped], copied: Copied, fetch: Fetch) -> String {
+    let rejected = match copied {
+        Copied::Rejected => format!("{COPY_REJECTED}, and "),
+        Copied::Untried | Copied::Put => String::new(),
+    };
+    let static_build = static_build(copied);
+    let how = match fetch {
+        Fetch::Fetched => format!("{static_build}{}", install()),
+        Fetch::Missing => format!(
+            "neither crabx nor npx is there to fetch it; install crabx there with `{CRABX_INSTALL}` or `cargo install crabx`, or {static_build}{}",
+            install()
+        ),
+        Fetch::Unusable => format!(
+            "neither crabx nor npx is there to fetch it, and crabx needs glibc 2.28 or later, which that system lacks or does not report; {static_build}{}",
+            install()
+        ),
+    };
     format!(
-        "no token-max there is this build {}{}; {}",
+        "{rejected}no token-max there is this build {}{}; {how}",
         crate::build_info::ANALYZER,
         skipped_note(skipped),
-        install()
     )
 }
 
@@ -710,48 +861,31 @@ fn skipped_note(skipped: &[Skipped]) -> String {
     }
 }
 
+/// Asks this host's person whether to install `crabx` on a destination, or fails when they
+/// cannot be asked.
+pub type Consent<'a> = &'a dyn Fn() -> Result<bool, ScanError>;
+
 /// Start this build of `token-max` on `destination`, putting it there first if needed, and
 /// read its header and, for a report, the profiles it asks about, failing on any error there.
+///
+/// Where no copy of this binary runs and no installed one is this build, `crabx` or `npx`
+/// fetches this version's release there. With neither, `consent` asks whether to install
+/// `crabx` first; without it the run fails naming the commands that do.
 pub fn connect(
     destination: &str,
     since: Option<Millis>,
     scope: Scope,
+    consent: Option<Consent<'_>>,
 ) -> Result<Connected, ScanError> {
     let binary = binary()?;
-    let command = run_command(binary, since, scope);
-    let mut provisioned = None;
+    let mut copied = Copied::Untried;
+    let mut prune_warning = None;
+    let mut installed = false;
     let (mut session, stdout, ran) = loop {
-        let (mut session, mut stdout) = spawn(destination, command.clone(), Stdio::piped())?;
-        let found = found(&mut stdout);
-        let (source, skipped) = match found {
-            Ok((Found::Run(ran), _)) => break (session, stdout, ran),
-            Ok((Found::Nothing, skipped)) => {
-                return Err(session.fail(true, |_| no_match(&skipped)));
-            }
-            // A downloaded release that still is not this build, since this one may be a
-            // development build of the same version.
-            Ok((Found::Need(Source::Release(_)), skipped)) if provisioned.is_some() => {
-                return Err(session.fail(true, |_| no_match(&skipped)));
-            }
-            Ok((Found::Need(Source::Copy | Source::Musl(_)), skipped))
-                if let Some(Source::Musl(target)) = provisioned =>
-            {
-                session.stop(true);
-                let reason = if skipped.is_empty() {
-                    "the musl release was downloaded but is missing from the cache there".into()
-                } else {
-                    musl_mismatch(target, &skipped)
-                };
-                return Err(musl_failed(destination, target, &reason));
-            }
-            // Only once: a binary just put there that the script still cannot find means the
-            // cache does not keep it.
-            Ok((Found::Need(source), skipped)) if provisioned.is_none() => (source, skipped),
-            Ok(_) => {
-                return Err(session.fail(true, |_| {
-                    "token-max was put in its cache there but is still missing; another build may have replaced it, so run again".into()
-                }));
-            }
+        let command = run_command(binary, since, scope);
+        let (mut session, mut stdout) = spawn(destination, command, Stdio::piped())?;
+        let (found, skipped, remembered) = match found(&mut stdout) {
+            Ok(found) => found,
             // Anything but an empty stdout is not the script, which may never end.
             Err(empty) => {
                 return Err(session.fail(!empty, |status| match status {
@@ -763,8 +897,65 @@ pub fn connect(
                 }));
             }
         };
-        session.stop(true);
-        provisioned = Some(provision(destination, source, &skipped)?);
+        if remembered {
+            copied = Copied::Rejected;
+        }
+        match found {
+            Found::Run(ran) => break (session, stdout, ran),
+            Found::Copy if copied == Copied::Untried => {
+                session.stop(true);
+                (copied, prune_warning) = copy(destination)?;
+            }
+            Found::PinFailed(cache) => {
+                return Err(session.fail(true, |_| {
+                    format!(
+                        "cannot pin token-max in the SSH cache at {}; the directory must be writable and support hard links",
+                        terminal_text(&cache)
+                    )
+                }));
+            }
+            // Only once: a binary just put there that the script still cannot find means the
+            // cache does not keep it.
+            Found::Copy => {
+                return Err(session.fail(true, |_| {
+                    "token-max was put in its cache there but the cache did not keep it; check that its directory there, under $XDG_CACHE_HOME or ~/.cache, stays the same between sessions".into()
+                }));
+            }
+            // A release that still is not this build, since this one may be a development
+            // build of the same version.
+            Found::Nothing => {
+                return Err(session.fail(true, |_| no_match(&skipped, copied, Fetch::Fetched)));
+            }
+            Found::OldLibc => {
+                return Err(session.fail(true, |_| no_match(&skipped, copied, Fetch::Unusable)));
+            }
+            Found::NoCrabx => {
+                session.stop(true);
+                if installed {
+                    return Err(ScanError::new(format!(
+                        "{destination}: crabx was installed but is not in ~/.local/bin or $CRABX_INSTALL_DIR there; {}",
+                        no_match(&skipped, copied, Fetch::Missing)
+                    )));
+                }
+                let accepted = match consent {
+                    Some(ask) => ask()?,
+                    None => false,
+                };
+                if !accepted {
+                    return Err(ScanError::new(format!(
+                        "{destination}: {}",
+                        no_match(&skipped, copied, Fetch::Missing)
+                    )));
+                }
+                install_crabx(destination).map_err(|mut error| {
+                    error
+                        .message
+                        .push_str(&format!("; {}{}", static_build(copied), install()));
+                    error
+                })?;
+                installed = true;
+            }
+        }
     };
     let mut stream = Stream::new(stdout, scope.stream());
     let header = match stream.value::<Header>(Limit::HEADER) {
@@ -808,7 +999,9 @@ pub fn connect(
     let profiles = match scope {
         Scope::Report { .. } => match stream.value::<Outcome>(Limit::PROFILES) {
             Ok(Outcome::Profiles { home, roots }) => Some(Profiles { home, roots }),
-            Ok(Outcome::Error(error)) => return Err(session.remote_error(error)),
+            Ok(Outcome::Error(failed)) => {
+                return Err(session.remote_error(scope, failed.kind, None));
+            }
             Ok(_) => return Err(session.wrong_result(None)),
             Err(error) => {
                 return Err(session.fail(true, |status| match status {
@@ -817,7 +1010,7 @@ pub fn connect(
                 }));
             }
         },
-        Scope::Sessions | Scope::Audit => None,
+        Scope::Sessions | Scope::Audit | Scope::Slice => None,
     };
     Ok(Connected {
         session,
@@ -825,6 +1018,7 @@ pub fn connect(
         since,
         scope,
         profiles,
+        prune_warning,
     })
 }
 
@@ -846,6 +1040,7 @@ impl Connected {
             since,
             scope,
             profiles,
+            ..
         } = self;
         if profiles.is_some()
             && let Some(stdin) = session.stdin.as_mut()
@@ -865,31 +1060,21 @@ impl Connected {
             Scope::Report { .. } => Limit::REPORT,
             Scope::Sessions => Limit::SESSIONS,
             Scope::Audit => Limit::AUDIT,
+            Scope::Slice => unreachable!("a slice is read by slice()"),
         };
         std::thread::spawn(move || {
             let outcome = stream.value(limit);
             let _ = steps.send(Step::Outcome(outcome, Box::new(stream)));
         });
-        // What the job asked for, once it is sent: sessions or an audit, or whether it is
-        // walked and whether it is `vibes`' advice instead of the report.
         let mut requested = None;
-        // The most entries an audit's list may hold.
-        let mut entries = 0;
         let (outcome, mut stream) = loop {
             match arrived.recv() {
                 Ok(Step::Request(request)) => {
-                    requested = Some(match request.job {
-                        Job::Sessions => None,
-                        Job::Audit { limit, .. } => {
-                            entries = limit;
-                            None
-                        }
-                        Job::Report { walk, vibes, .. } => Some((walk, vibes)),
-                    });
                     if let Some(stdin) = session.stdin.as_mut() {
                         // A destination that already failed has stopped reading; its outcome says why.
                         let _ = wire::write(&mut BufWriter::new(stdin), &request);
                     }
+                    requested = Some(request.job);
                 }
                 Ok(Step::Outcome(outcome, stream)) => break (outcome, stream),
                 Ok(Step::Cancelled) | Err(_) => {
@@ -940,10 +1125,17 @@ impl Connected {
                 (since, Reply::Sessions(sessions), None, false)
             }
             Ok(Outcome::Audit { since, audit }) => (since, Reply::Audit(audit), None, false),
-            Ok(Outcome::Profiles { .. } | Outcome::Reviewed(_) | Outcome::Wrote { .. }) => {
+            Ok(
+                Outcome::Profiles { .. }
+                | Outcome::Reviewed(_)
+                | Outcome::Wrote { .. }
+                | Outcome::Slice { .. },
+            ) => {
                 return Err(session.wrong_result(None));
             }
-            Ok(Outcome::Error(error)) => return Err(session.remote_error(error)),
+            Ok(Outcome::Error(failed)) => {
+                return Err(session.remote_error(scope, failed.kind, None));
+            }
             Err(error) => return Err(invalid(&mut session, error)),
         };
         if scanned != since {
@@ -957,14 +1149,21 @@ impl Connected {
                     "token-max sent its result before its request".into()
                 }));
             }
-            (Some(Some((true, asked))), Reply::Report(_) | Reply::Vibes(_), Some(offers))
-                if asked == vibes =>
-            {
+            (
+                Some(Job::Report {
+                    walk: true,
+                    vibes: asked,
+                    ..
+                }),
+                Reply::Report(_) | Reply::Vibes(_),
+                Some(offers),
+            ) if asked == vibes => {
                 if let Err(error) = offers.check() {
                     return Err(session.fail(true, |_| format!("token-max there {error}")));
                 }
                 let remote = Remote {
                     since,
+                    scope,
                     wrote: false,
                     session,
                     stream,
@@ -982,16 +1181,32 @@ impl Connected {
                     _ => unreachable!("matched a report or advice"),
                 });
             }
-            (Some(None), Reply::Sessions(_), None) if scope == Scope::Sessions => {}
-            (Some(None), Reply::Audit(audit), None) if scope == Scope::Audit => {
+            (Some(Job::Sessions { limit, harness, .. }), Reply::Sessions(sessions), None) => {
+                if limit.is_some_and(|limit| sessions.len() > limit)
+                    || harness
+                        .is_some_and(|harness| sessions.iter().any(|row| row.harness != harness))
+                {
+                    return Err(session.fail(true, |_| {
+                        "token-max there sent sessions outside the requested selection".into()
+                    }));
+                }
+            }
+            (Some(Job::Audit { limit: entries, .. }), Reply::Audit(audit), None) => {
                 if !audit.within(entries) {
                     return Err(session.fail(true, |_| {
                         format!("token-max there sent a list longer than the {entries} entries asked for")
                     }));
                 }
             }
-            (Some(Some((false, asked))), Reply::Report(_) | Reply::Vibes(_), None)
-                if asked == vibes => {}
+            (
+                Some(Job::Report {
+                    walk: false,
+                    vibes: asked,
+                    ..
+                }),
+                Reply::Report(_) | Reply::Vibes(_),
+                None,
+            ) if asked == vibes => {}
             _ => return Err(session.wrong_result(None)),
         }
         if let Err(error) = stream.end() {
@@ -1009,10 +1224,121 @@ impl Connected {
     }
 }
 
+/// Read `request`'s lines on `destination`, which its own discovery confines as this host's
+/// does and redacts, checking that each is one requested and redacting it again, whatever
+/// the destination sent, with why it could not prune its SSH cache, if it couldn't.
+pub fn slice(
+    destination: &str,
+    request: &SliceRequest,
+) -> Result<(Vec<Line>, Option<&'static str>), ScanError> {
+    let Connected {
+        mut session,
+        mut stream,
+        prune_warning,
+        ..
+    } = connect(destination, None, Scope::Slice, None)?;
+    if let Some(stdin) = session.stdin.as_mut() {
+        // A destination that already failed has stopped reading; its outcome says why.
+        let _ = wire::write(&mut BufWriter::new(stdin), request);
+    }
+    let invalid = |session: &mut Session, error: wire::Error| {
+        session.fail(true, |status| match status {
+            Some(SSH_FAILED) => "SSH connection lost during the slice".into(),
+            _ => invalid_stream(&error, status, None),
+        })
+    };
+    let lines = match stream.value::<Outcome>(Limit::SLICE) {
+        Ok(Outcome::Slice { lines }) => lines,
+        Ok(Outcome::Error(failed)) => {
+            const MAX_PATH_BYTES: usize = 1024;
+            let mut error = session.remote_error(Scope::Slice, failed.kind, None);
+            let names_file = matches!(
+                failed.kind,
+                FailureKind::NotTranscript
+                    | FailureKind::UnreadableTranscript
+                    | FailureKind::ChangedTranscript
+                    | FailureKind::PastEnd
+            );
+            // The request names the file, but the failure establishes no line within it.
+            if names_file && request.file.len() <= MAX_PATH_BYTES {
+                error.location = Some(Location {
+                    file: request.file.as_str().into(),
+                    line: 0,
+                });
+            }
+            return Err(error);
+        }
+        Ok(_) => return Err(session.wrong_result(None)),
+        Err(error) => return Err(invalid(&mut session, error)),
+    };
+    if let Err(problem) = crate::slice::check(request, &lines) {
+        return Err(session.fail(true, |_| format!("token-max there {problem}")));
+    }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| Line {
+            line: line.line,
+            record: crate::slice::again(line.record),
+        })
+        .collect();
+    if let Err(error) = stream.end() {
+        return Err(invalid(&mut session, error));
+    }
+    let status = session.stop(false).and_then(|s| s.code());
+    if status != Some(0) {
+        return Err(ScanError::new(format!(
+            "{}: token-max failed after sending its lines ({})",
+            session.destination,
+            exit(status)
+        )));
+    }
+    Ok((lines, prune_warning))
+}
+
+/// Run as a slice's SSH destination: read the coordinator's request, then send the lines this
+/// host's discovery allows, redacted, or why not, returning the exit code.
+pub fn serve_slice() -> u8 {
+    let pin = release_pin();
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    let header = Header {
+        token_max_scan: wire::IDENTITY.to_owned(),
+    };
+    if wire::write(&mut stdout, &header).is_err() {
+        return 2;
+    }
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        pin.map_err(|_| ssh_error(FailureKind::CacheLink))?;
+        let mut stdin = BufReader::new(io::stdin());
+        let Ok(request) = Stream::new(&mut stdin, Limit::NONE).value::<SliceRequest>(Limit::NONE)
+        else {
+            // Not this build's coordinator, or it is gone.
+            std::process::exit(2);
+        };
+        let mut discovery =
+            DiscoveryOptions::host().map_err(|error| error.with_kind(FailureKind::Discovery))?;
+        // A slice reads the transcripts the audit points at, Claude Code's and Codex's.
+        discovery.unreplayed = false;
+        let profiles =
+            discover(&discovery).map_err(|error| error.with_kind(FailureKind::Discovery))?;
+        crate::slice::read(&profiles, &request)
+    }))
+    .unwrap_or_else(|_| Err(ssh_error(FailureKind::Analysis)));
+    let outcome = match result {
+        Ok(lines) => Outcome::Slice { lines },
+        Err(error) => Outcome::Error(error.into()),
+    };
+    let failed = matches!(outcome, Outcome::Error(_));
+    if wire::write(&mut stdout, &outcome).is_err() || failed {
+        return 2;
+    }
+    0
+}
+
 /// A destination's audit kept open for this host's walk through its changes.
 pub struct Remote {
     /// The window the audit was asked for, which every result of its scan names.
     since: Option<Millis>,
+    scope: Scope,
     /// Whether it was asked to write, so a later failure doesn't say nothing changed there.
     wrote: bool,
     session: Session,
@@ -1021,13 +1347,26 @@ pub struct Remote {
 
 impl Remote {
     /// Send `answer` and read the destination's reply to it, failing with what `doing` was
-    /// cut short when the stream breaks.
+    /// cut short when the stream breaks, or with the destination's own failure.
     fn exchange(
         &mut self,
         answer: &Answer,
         limit: Limit,
         doing: &str,
     ) -> Result<Outcome, ScanError> {
+        match self.reply(answer, limit, doing)? {
+            Outcome::Error(failed) => {
+                Err(self
+                    .session
+                    .remote_error(self.scope, failed.kind, Some(doing)))
+            }
+            outcome => Ok(outcome),
+        }
+    }
+
+    /// Send `answer` and read the destination's reply to it, its failure included, failing
+    /// with what `doing` was cut short when the stream breaks.
+    fn reply(&mut self, answer: &Answer, limit: Limit, doing: &str) -> Result<Outcome, ScanError> {
         let sent = self
             .session
             .stdin
@@ -1042,7 +1381,6 @@ impl Remote {
             }
         };
         match outcome {
-            Ok(Outcome::Error(error)) => Err(self.session.remote_error(error)),
             Ok(outcome) => Ok(outcome),
             // Cancelled from the terminal, which stopped this client.
             Err(_) if cancelled() => Err(self.session.fail(true, |_| format!("cancelled {doing}"))),
@@ -1071,13 +1409,33 @@ impl Remote {
         }
     }
 
-    /// Write the reviewed changes there, returning each file it reported written. The audit
-    /// stays open for [`Remote::vibes`] or [`Remote::end`].
-    pub fn write(&mut self) -> Result<Vec<Written>, ScanError> {
+    /// The destination's diff of each file `events` would change, for `doctor --diff`, once
+    /// it checked them against its files; nothing is written there.
+    pub fn diff(&mut self, events: &[Event]) -> Result<String, ScanError> {
+        let answer = Answer::Diff {
+            events: events.to_vec(),
+        };
+        let doing = "before its diffs arrived; no settings were changed there";
+        match self.exchange(&answer, Limit::PREVIEW, doing)? {
+            Outcome::Reviewed(reviewed) => Ok(reviewed.preview),
+            _ => Err(self.session.wrong_result(None)),
+        }
+    }
+
+    /// Write the reviewed changes there, returning each file it reported written. A failure
+    /// the destination reports names what it wrote first; one whose reply was lost or wrong
+    /// may have made any change. The audit stays open for [`Remote::vibes`] or [`Remote::end`].
+    pub fn write(&mut self) -> Result<Vec<Written>, Failed> {
         self.wrote = true;
-        match self.exchange(&Answer::Write, Limit::WROTE, WRITING)? {
-            Outcome::Wrote { written } => Ok(written),
-            _ => Err(self.session.wrong_result(Some(WRITING))),
+        match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
+            Ok(Outcome::Wrote { written }) => Ok(written),
+            Ok(Outcome::Error(failed)) => Err(Failed {
+                error: self.session.remote_error(self.scope, failed.kind, None),
+                written: failed.written,
+                targets: failed.targets,
+            }),
+            Ok(_) => Err(Failed::unknown(self.session.wrong_result(Some(WRITING)))),
+            Err(error) => Err(Failed::unknown(error)),
         }
     }
 
@@ -1181,7 +1539,7 @@ struct Walked {
     vibes: Vec<Item>,
     home: Option<String>,
     /// This host's spend every 30 days.
-    monthly: f64,
+    monthly: crate::totals::Rate,
     since: Option<Millis>,
     /// The report lines whose changes the walk wrote here, which can move what `vibes` advises.
     written: Vec<crate::report::Origin>,
@@ -1211,6 +1569,39 @@ impl Walked {
 /// short.
 static WRITES: AtomicUsize = AtomicUsize::new(0);
 
+/// Unlink only the executable the cache script launched, in its private cache directory.
+fn release_pin() -> io::Result<()> {
+    if std::env::var_os("TOKEN_MAX_SSH_PIN").as_deref() != Some("1".as_ref()) {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let mut home = std::env::var_os("HOME").unwrap_or_default();
+            home.push("/.cache");
+            PathBuf::from(home)
+        });
+    let dir = exe.parent().unwrap_or(Path::new(""));
+    let valid_name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".run."))
+        .is_some_and(|suffix| {
+            suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    let cache = base.join("token-max/ssh").canonicalize()?;
+    if !valid_name || dir.parent() != Some(cache.as_path()) || !exe.ends_with("token-max") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected executable path",
+        ));
+    }
+    std::fs::remove_file(&exe)?;
+    std::fs::remove_dir(dir)
+}
+
 /// Run as an SSH audit destination: scan this host, stream what the coordinator's job asks for
 /// to stdout and return the exit code. For a walk, then answer the coordinator's reviews,
 /// write the changes it confirms, and go on to `vibes`' walk when it asks, until it is done.
@@ -1221,6 +1612,7 @@ static WRITES: AtomicUsize = AtomicUsize::new(0);
 /// while this host scans, and the audit stops when stdin closes, which happens when the
 /// coordinator or its connection ends, unless it already asked this host to write.
 pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
+    let pin = release_pin();
     let (sender, incoming) = mpsc::channel();
     std::thread::spawn(move || {
         let mut stdin = BufReader::new(io::stdin());
@@ -1270,15 +1662,27 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         return 2;
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut discovery = DiscoveryOptions::host()?;
-        if scope == (Scope::Report { defaults: true }) {
+        pin.map_err(|_| ssh_error(FailureKind::CacheLink))?;
+        let mut discovery =
+            DiscoveryOptions::host().map_err(|error| error.with_kind(FailureKind::Discovery))?;
+        if matches!(scope, Scope::Report { defaults: true, .. }) {
             discovery.pretend_defaults();
         }
         // The transcript audit reads Claude Code and Codex alone.
         discovery.unreplayed = scope != Scope::Audit;
+        // Only a report's card asks whether the token-audit skill is installed.
+        discovery.skills = matches!(
+            scope,
+            Scope::Report {
+                defaults: false,
+                ..
+            }
+        );
         let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
         if matches!(scope, Scope::Report { .. }) {
-            let roots = discover(&discovery)?.billing_roots();
+            let roots = discover(&discovery)
+                .map_err(|error| error.with_kind(FailureKind::Discovery))?
+                .billing_roots();
             let profiles = Outcome::Profiles {
                 home: home.clone(),
                 roots: roots.clone(),
@@ -1290,12 +1694,14 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 unreachable!("the answers come first")
             };
             if paid.profiles.keys().any(|root| !roots.contains(root)) {
-                return Err(ScanError::new(
-                    "the coordinator answered how a profile pays that this host did not list",
-                ));
+                return Err(ssh_error(FailureKind::InvalidBilling));
             }
             discovery.billing = paid.profiles;
         }
+        let unaudited = match scope {
+            Scope::Audit => crate::discovery::unaudited(&discovery),
+            _ => vec![],
+        };
         let reach = scope.reach();
         let scan = scan(&ScanOptions {
             cache: None,
@@ -1303,20 +1709,19 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             since,
             reach,
             reading: None,
-        })?;
+        })
+        .map_err(|error| error.with_kind(FailureKind::Scan))?;
         // The stdin thread sends the request before anything ends it.
         let Ok(Incoming::Request(request)) = incoming.recv() else {
             unreachable!("the request comes next")
         };
         let asked = match request.job {
             Job::Report { .. } => matches!(scope, Scope::Report { .. }),
-            Job::Sessions => scope == Scope::Sessions,
+            Job::Sessions { .. } => scope == Scope::Sessions,
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
-            return Err(ScanError::new(
-                "the coordinator asked for another job than this host scanned for",
-            ));
+            return Err(ssh_error(FailureKind::InvalidJob));
         }
         let (max_cost_per_use_usd, format, walk, advice) = match &request.job {
             Job::Report {
@@ -1325,8 +1730,18 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 walk,
                 vibes,
             } => (*max_cost_per_use_usd, format, *walk, *vibes),
-            Job::Sessions => {
-                let sessions = export(&scan, &request.catalog)?;
+            Job::Sessions {
+                harness,
+                limit,
+                remotes,
+            } => {
+                let options = sessions::Options {
+                    filter: remotes.as_deref().map_or(Filter::All, Filter::Plain),
+                    harness: *harness,
+                    limit: *limit,
+                };
+                let sessions = export(&scan, &request.catalog, &options)
+                    .map_err(|error| error.with_kind(FailureKind::Analysis))?;
                 return Ok((Outcome::Sessions { since, sessions }, None));
             }
             Job::Audit {
@@ -1335,16 +1750,21 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 since: cutoff,
             } => {
                 if since != Some(*cutoff) {
-                    return Err(ScanError::new(
-                        "the coordinator asked for another window than this host scanned",
-                    ));
+                    return Err(ssh_error(FailureKind::InvalidWindow));
                 }
                 let options = Options {
-                    filter,
+                    filter: match filter {
+                        AuditFilter::All => Filter::All,
+                        AuditFilter::Remotes(keys) => Filter::Plain(keys),
+                    },
                     since: *cutoff,
                     limit: *limit,
                 };
-                let audit = Box::new(audit(&scan, &request.catalog, &options)?);
+                let mut audit = Box::new(
+                    audit(&scan, &request.catalog, &options)
+                        .map_err(|error| error.with_kind(FailureKind::Analysis))?,
+                );
+                audit.unaudited = crate::audit::skipped(&unaudited, &scan);
                 return Ok((Outcome::Audit { since, audit }, None));
             }
         };
@@ -1369,18 +1789,19 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 home: home.as_deref(),
                 reading: None,
             },
-        )?;
+        )
+        .map_err(|error| error.with_kind(FailureKind::Analysis))?;
         // A walk of `vibes` alone reads only the files its own changes name.
         let owner = |home: Option<String>| match advice {
-            true => crate::vibes::owner(&vibes, home, totals.monthly),
-            false => Owner::new(fixes, turned_off, home, totals.monthly),
+            true => crate::vibes::owner(&vibes, home, totals.rate()),
+            false => Owner::new(fixes, turned_off, home, totals.rate()),
         };
         let walked = walk.then(|| Walked {
             owner: owner(home.clone()),
             style: format.style(home.clone()),
             vibes: vibes.clone(),
             home: home.clone(),
-            monthly: totals.monthly,
+            monthly: totals.rate(),
             since,
             written: vec![],
         });
@@ -1403,10 +1824,10 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         Ok((outcome, walked))
     }))
-    .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
+    .unwrap_or_else(|_| Err(ssh_error(FailureKind::Analysis)));
     let (outcome, walked) = match result {
         Ok((outcome, walked)) => (outcome, walked),
-        Err(error) => (Outcome::Error(error), None),
+        Err(error) => (Outcome::Error(error.into()), None),
     };
     let failed = matches!(outcome, Outcome::Error(_));
     if wire::write(&mut stdout, &outcome).is_err() || failed {
@@ -1433,7 +1854,12 @@ fn walk_here(
         let Ok(Incoming::Answer(answer)) = incoming.recv() else {
             return 2;
         };
-        let write = matches!(answer, Answer::Write);
+        let kind = match answer {
+            Answer::Review { .. } | Answer::Diff { .. } | Answer::Done => FailureKind::Review,
+            Answer::Write => FailureKind::Write,
+            Answer::Vibes => FailureKind::Advice,
+        };
+        let write = kind == FailureKind::Write;
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| match answer {
             Answer::Done => Ok(None),
             Answer::Review { events } => {
@@ -1449,6 +1875,14 @@ fn walk_here(
                     changes: counts.1,
                 })))
             }
+            Answer::Diff { events } => {
+                let planned = walked.owner.plan(&events)?;
+                Ok(Some(Outcome::Reviewed(Reviewed {
+                    preview: diffs(&planned, &walked.style),
+                    files: planned.file_count(),
+                    changes: planned.change_count(),
+                })))
+            }
             Answer::Write => match plan.take() {
                 Some(plan) => write_plan(&plan).map(|written| {
                     walked.written.extend(plan.accepted());
@@ -1456,7 +1890,8 @@ fn walk_here(
                 }),
                 None => Err(ScanError::new(
                     "the walk confirmed changes it had not reviewed; no settings were changed",
-                )),
+                )
+                .into()),
             },
             Answer::Vibes => {
                 plan = None;
@@ -1464,16 +1899,22 @@ fn walk_here(
             }
         }))
         .unwrap_or_else(|_| {
-            Err(ScanError::new(if write {
-                "token-max failed while applying changes"
+            // A write that panicked may have written any of its files.
+            Err(if write {
+                Failed::unknown(ssh_error(kind))
             } else {
-                "token-max failed while reviewing changes"
-            }))
+                ssh_error(kind).into()
+            })
         });
         let outcome = match outcome {
             Ok(None) => return 0,
             Ok(Some(outcome)) => outcome,
-            Err(error) => Outcome::Error(error),
+            Err(mut error) => {
+                if error.error.kind == FailureKind::Unknown {
+                    error.error.kind = kind;
+                }
+                Outcome::Error(error.into())
+            }
         };
         let failed = matches!(outcome, Outcome::Error(_));
         let sent = wire::write(stdout, &outcome);
@@ -1486,6 +1927,11 @@ fn walk_here(
     }
 }
 
+/// A server-side failure whose details are already represented by its category.
+fn ssh_error(kind: FailureKind) -> ScanError {
+    ScanError::new(kind.description().unwrap_or("remote command failed")).with_kind(kind)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -1494,17 +1940,8 @@ mod tests {
 
     use sha2::{Digest, Sha256};
 
-    use super::{COPY, DOWNLOAD, PLATFORM, RUN, SUM, remote};
+    use super::{COPY, CRABX, PLATFORM, RUN, SUM, copy_command, remote};
     use crate::test_support::Workspace;
-
-    /// This host's release target, as the run script names it.
-    fn target() -> String {
-        let abi = match std::env::consts::OS {
-            "linux" => "unknown-linux-musl",
-            _ => "apple-darwin",
-        };
-        format!("{}-{abi}", std::env::consts::ARCH)
-    }
 
     fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1525,6 +1962,18 @@ mod tests {
         );
     }
 
+    /// A `crabx` that fetches a `token-max` of `build`, which `npx -y @kixel/crabx` runs the
+    /// same way, and prints what it was run with.
+    fn crabx(path: &Path, build: &str) {
+        script(
+            path,
+            &format!(
+                r#"[ "$1" = -y ] && shift; [ "$1" = @kixel/crabx ] && shift; [ "$1" = --require-attestation ] && shift; case "$2" in --ssh-build) echo {build} ;; *) echo "{name} $*" ;; esac"#,
+                name = path.file_name().unwrap().to_str().unwrap()
+            ),
+        );
+    }
+
     /// A binary from before `--ssh-build`, which rejects it.
     fn before(path: &Path, version: &str) {
         script(
@@ -1537,7 +1986,7 @@ mod tests {
 
     /// A `PATH` holding only the commands the scripts run, linked from this one wherever they
     /// are, such as NixOS's store, so an installed `token-max` can't stand in for a test's. Its
-    /// leading empty entry is the current directory.
+    /// leading empty entry and its relative `bin` are the current directory's.
     fn tools(home: &Path) -> String {
         let tools = home.join("tools");
         if !tools.exists() {
@@ -1545,19 +1994,17 @@ mod tests {
             let path = std::env::var_os("PATH").unwrap();
             // Linux ships sha256sum and macOS shasum; either checks a binary.
             let sums = ["sha256sum", "shasum"];
-            for tool in [
-                "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "curl", "tar", "gzip",
-            ]
-            .into_iter()
-            .chain(sums)
-            {
+            let required = [
+                "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "find", "touch",
+                "ln", "rmdir",
+            ];
+            for tool in required.into_iter().chain(["getconf"]).chain(sums) {
                 let Some(found) = std::env::split_paths(&path)
                     .map(|dir| dir.join(tool))
                     .find(|file| file.is_file())
                 else {
-                    // macOS's tar unpacks gzip itself.
                     assert!(
-                        sums.contains(&tool) || tool == "gzip",
+                        sums.contains(&tool) || tool == "getconf",
                         "{tool} is not on PATH"
                     );
                     continue;
@@ -1566,17 +2013,19 @@ mod tests {
                 std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
             }
         }
-        format!(":{}", tools.display())
+        format!(":bin:{}", tools.display())
     }
 
     /// `script` as a destination's `sh` runs it, with `home` and only [`tools`].
     fn command(home: &Path, script: &str, args: &[&str]) -> Command {
+        login(home, &remote(script, args))
+    }
+
+    fn login(home: &Path, command_line: &str) -> Command {
         let mut command = Command::new("sh");
         command
             .arg("-c")
-            .arg(format!("{PLATFORM}{script}"))
-            .arg("sh")
-            .args(args)
+            .arg(command_line)
             .env_clear()
             .env("HOME", home)
             .env("PATH", tools(home))
@@ -1597,6 +2046,14 @@ mod tests {
         home.join(".cache/token-max/ssh")
     }
 
+    /// A `getconf` on `home`'s `PATH` that reports glibc `version`, as Linux does.
+    fn glibc(home: &Path, version: &str) {
+        tools(home);
+        let path = home.join("tools/getconf");
+        let _ = std::fs::remove_file(&path);
+        script(&path, &format!("echo glibc {version}"));
+    }
+
     fn cached(home: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(cache(home))
             .unwrap()
@@ -1608,12 +2065,51 @@ mod tests {
 
     #[test]
     fn scripts_survive_single_quoting() {
-        for script in [PLATFORM, RUN, SUM, COPY, DOWNLOAD] {
+        for script in [PLATFORM, RUN, SUM, COPY, CRABX] {
             assert!(!script.contains(['\'', '\\']), "{script}");
             let command = remote(script, &[]);
             assert!(!command.contains('\n'), "{command}");
             assert!(!command.replace("'\\!'", "").contains('!'), "{command}");
         }
+    }
+
+    #[test]
+    fn arguments_with_quotes_and_exclamation_marks_arrive_whole() {
+        let workspace = Workspace::new();
+        let args = ["it's", "a!b", "'; touch pwned; '", "x y"];
+        let (status, stdout) = sh(&workspace.home, r#"printf "%s|" "$@""#, &args);
+        assert_eq!(status, Some(0));
+        assert_eq!(stdout, "it's|a!b|'; touch pwned; '|x y|");
+        assert!(!workspace.home.join("pwned").exists());
+    }
+
+    #[test]
+    fn a_relative_cache_directory_is_ignored() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        release(
+            &home.join("relative/token-max/ssh/token-max-copy"),
+            "0.0.1",
+            BUILD,
+        );
+        let output = command(home, RUN, &args)
+            .env("XDG_CACHE_HOME", "relative")
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "copy\n");
+        let absolute = home.join("elsewhere");
+        let copy = absolute.join("token-max/ssh/token-max-copy");
+        release(&copy, "0.0.1", BUILD);
+        let output = command(home, RUN, &args)
+            .env("XDG_CACHE_HOME", &absolute)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("run {}\nran doctor\n", copy.display())
+        );
     }
 
     #[test]
@@ -1628,13 +2124,12 @@ mod tests {
                 &[os, arch, "token-max-copy", version, build, "doctor"],
             )
         };
-        let download = format!("download {}\n", target());
-        // The run line names the binary it runs.
+        // The run line names what it runs.
         let ran = |path: &Path| (Some(0), format!("run {}\nran doctor\n", path.display()));
         let skipped = |build: &str, path: &Path| format!("skipped {build} {}\n", path.display());
-        // Nothing there yet.
+        // Nothing there yet, and nothing to fetch it with.
         assert_eq!(run(os, "0.0.1", BUILD), (Some(0), "copy\n".into()));
-        assert_eq!(run("plan9", "0.0.1", BUILD), (Some(0), download.clone()));
+        assert_eq!(run("plan9", "0.0.1", BUILD), (Some(0), "nocrabx\n".into()));
         // Only on another platform does an installed binary stand in for this build: the first
         // whose build is this one, whatever its version, past any that is another.
         let cargo = home.join(".cargo/bin/token-max");
@@ -1653,13 +2148,13 @@ mod tests {
                 cargo.display()
             )
         );
-        // None is this build: each says what it is, and the release is still to download.
+        // None is this build: each says what it is, and with nothing to fetch it, so does that.
         assert_eq!(
             run("plan9", "0.0.1", BUILD),
             (
                 Some(0),
                 format!(
-                    "{}{}{download}",
+                    "{}{}nocrabx\n",
                     skipped("bbbbbbbbbbbb", &local),
                     skipped("aaaaaaaaaaaa", &cargo)
                 )
@@ -1691,45 +2186,256 @@ mod tests {
         );
         std::fs::remove_file(&local).unwrap();
         std::fs::remove_file(&cargo).unwrap();
-        // The empty entry in this `PATH` is the current directory, the home here.
-        let current = home.join("token-max");
-        release(&current, "0.0.1", BUILD);
-        assert_eq!(run("plan9", "0.0.1", BUILD), ran(Path::new("./token-max")));
-        std::fs::remove_file(&current).unwrap();
-        // Cached binaries: the copy on this platform, the release on another.
+        // Neither the empty entry in this `PATH` nor its relative `bin` is a directory to
+        // trust: both are the current directory, the home here.
+        release(&home.join("token-max"), "0.0.1", BUILD);
+        release(&home.join("bin/token-max"), "0.0.1", BUILD);
+        crabx(&home.join("crabx"), BUILD);
+        crabx(&home.join("bin/crabx"), BUILD);
+        assert_eq!(run("plan9", "0.0.1", BUILD), (Some(0), "nocrabx\n".into()));
+        std::fs::remove_file(home.join("token-max")).unwrap();
+        std::fs::remove_file(home.join("bin/token-max")).unwrap();
+        std::fs::remove_file(home.join("crabx")).unwrap();
+        std::fs::remove_file(home.join("bin/crabx")).unwrap();
+        // The copy on this platform runs from its cache.
         script(&cache(home).join("token-max-copy"), r#"echo "copy $*""#);
-        let cached_release = cache(home).join(format!("token-max-v0.0.1-{}", target()));
-        release(&cached_release, "0.0.1", BUILD);
         let copy = cache(home).join("token-max-copy");
         assert_eq!(
             run(os, "0.0.1", BUILD),
             (Some(0), format!("run {}\ncopy doctor\n", copy.display()))
         );
-        // A cached release of this version runs before an installed build that matches too.
-        release(&cargo, "0.0.1", BUILD);
-        assert_eq!(run("plan9", "0.0.1", BUILD), ran(&cached_release));
-        // But another build's cached release, which this version's name does not tell from
-        // this one, is skipped for the installed one that matches.
-        release(&cached_release, "0.0.1", "cccccccccccc");
-        assert_eq!(
-            run("plan9", "0.0.1", BUILD).1,
-            format!(
-                "{}run {}\nran doctor\n",
-                skipped("cccccccccccc", &cached_release),
-                cargo.display()
+    }
+
+    #[test]
+    fn crabx_then_npx_fetch_a_build_where_no_installed_one_is_this_one() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let run = |os: &str, build: &str| {
+            sh(
+                home,
+                RUN,
+                &[os, arch, "token-max-copy", "0.0.1", build, "doctor"],
             )
-        );
-        // With none matching, a release already cached is not downloaded again.
-        std::fs::remove_file(&cargo).unwrap();
+        };
+        // Sending the copy is the answer until one is cached, and one that does not run is
+        // passed over, on every platform, to what installed builds and crabx can do.
+        assert_eq!(run(os, BUILD), (Some(0), "copy\n".into()));
+        script(&cache(home).join("token-max-copy"), "exit 127");
+        glibc(home, "2.35");
+        assert_eq!(run(os, BUILD), (Some(0), "rejected\nnocrabx\n".into()));
+        // crabx in an install directory a login shell's `PATH` lacks, pinned to this version.
+        let crab = home.join(".local/bin/crabx");
+        crabx(&crab, BUILD);
         assert_eq!(
-            run("plan9", "0.0.1", BUILD),
+            run(os, BUILD),
             (
                 Some(0),
-                format!("{}none\n", skipped("cccccccccccc", &cached_release))
+                format!(
+                    "rejected\nrun {0} --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1 doctor\n",
+                    crab.display()
+                )
             )
         );
-        // Another version's release is another name, so this version's is downloaded.
-        assert_eq!(run("plan9", "0.0.2", BUILD), (Some(0), download));
+        // A crabx that fetches another build is skipped, and npx is tried next.
+        crabx(&crab, "cccccccccccc");
+        let skip = format!(
+            "skipped cccccccccccc {} --require-attestation token-max@0.0.1\n",
+            crab.display()
+        );
+        assert_eq!(run("plan9", BUILD), (Some(0), format!("{skip}none\n")));
+        let npx = home.join(".cargo/bin/npx");
+        crabx(&npx, BUILD);
+        assert_eq!(
+            run("plan9", BUILD),
+            (
+                Some(0),
+                format!(
+                    "{skip}run {0} -y @kixel/crabx --require-attestation token-max@0.0.1\nnpx token-max@0.0.1 doctor\n",
+                    npx.display()
+                )
+            )
+        );
+        // An installed token-max that is this build comes before either.
+        release(&home.join(".local/bin/token-max"), "0.0.1", BUILD);
+        assert!(run("plan9", BUILD).1.starts_with(&format!(
+            "run {}\n",
+            home.join(".local/bin/token-max").display()
+        )));
+    }
+
+    #[test]
+    fn an_install_directory_the_person_set_may_be_relative_but_a_path_entry_may_not() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        crabx(&home.join("mine/crabx"), BUILD);
+        crabx(&home.join("bin/crabx"), BUILD);
+        let args = [
+            "plan9",
+            std::env::consts::ARCH,
+            "token-max-copy",
+            "0.0.1",
+            BUILD,
+        ];
+        let output = command(home, RUN, &args)
+            .env("CRABX_INSTALL_DIR", "mine")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "run mine/crabx --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1\n"
+        );
+        assert_eq!(sh(home, RUN, &args), (Some(0), "nocrabx\n".into()));
+    }
+
+    #[test]
+    fn a_cached_copy_that_cannot_be_executed_is_passed_over_not_asked_for_again() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        glibc(home, "2.35");
+        // As on a `noexec` mount, where the shell's own `-x` test already says no.
+        let copy = cache(home).join("token-max-copy");
+        release(&copy, "0.0.1", BUILD);
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            sh(home, RUN, &args),
+            (Some(0), "rejected\nnocrabx\n".into())
+        );
+    }
+
+    #[test]
+    fn a_cached_copy_that_does_not_run_is_judged_by_running_it_each_time() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        glibc(home, "2.35");
+        let copy = cache(home).join("token-max-copy");
+        // Sent once and cached though it does not run, which is not sent again.
+        script(&copy, "exit 127");
+        assert_eq!(
+            sh(home, RUN, &args),
+            (Some(0), "rejected\nnocrabx\n".into())
+        );
+        // Whatever shares the cache, or an upgrade there, that makes it run is then used.
+        script(&copy, r#"echo "copy $*""#);
+        assert_eq!(
+            sh(home, RUN, &args),
+            (Some(0), format!("run {}\ncopy doctor\n", copy.display()))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn crabx_is_not_offered_where_a_rejected_linux_copy_says_it_cannot_run() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
+        script(&cache(home).join("token-max-copy"), "exit 127");
+        let verdict = |home: &Path| sh(home, RUN, &args).1;
+        // From crabx's glibc 2.28 on, and only a version `getconf` reports.
+        for (version, expected) in [
+            ("2.35", "nocrabx"),
+            ("2.28", "nocrabx"),
+            ("3.0", "nocrabx"),
+            ("2.27", "oldlibc"),
+            ("2.17", "oldlibc"),
+            ("1.9", "oldlibc"),
+            ("x.y", "oldlibc"),
+        ] {
+            glibc(home, version);
+            assert_eq!(
+                verdict(home),
+                format!("rejected\n{expected}\n"),
+                "{version}"
+            );
+        }
+        // A system with no `getconf` on an absolute `PATH` entry, such as musl, reports none. One
+        // in a relative entry, or the empty one, is the directory the shell started in, and is
+        // never run.
+        let _ = std::fs::remove_file(home.join("tools/getconf"));
+        let planted = "echo planted >\"$HOME/getconf.ran\"; echo glibc 2.35";
+        script(&home.join("getconf"), planted);
+        script(&home.join("bin/getconf"), planted);
+        assert_eq!(verdict(home), "rejected\noldlibc\n");
+        assert!(!home.join("getconf.ran").exists());
+        // A crabx that is there is tried whatever the glibc, and a copy that runs needs none.
+        crabx(&home.join(".local/bin/crabx"), BUILD);
+        assert!(verdict(home).contains("run "), "{}", verdict(home));
+    }
+
+    #[test]
+    fn crabxs_launchers_are_not_probed_wherever_their_crabx_is() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let args = [
+            "plan9",
+            std::env::consts::ARCH,
+            "token-max-copy",
+            "0.0.1",
+            BUILD,
+            "doctor",
+        ];
+        // Found on the `PATH` before the install directory holding crabx, so only a search
+        // that finds crabx first can tell it.
+        crabx(&home.join(".local/bin/crabx"), BUILD);
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(home.join(".local/bin/crabx"), elsewhere.join("token-max"))
+            .unwrap();
+        let output = command(home, RUN, &args)
+            .env("PATH", format!("{}{}", elsewhere.display(), tools(home)))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "run {} --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1 doctor\n",
+                home.join(".local/bin/crabx").display()
+            )
+        );
+    }
+
+    #[test]
+    fn crabxs_own_launcher_is_not_probed_but_left_to_the_pinned_run() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let bin = home.join(".local/bin");
+        crabx(&bin.join("crabx"), BUILD);
+        // `crabx install token-max` links the launcher to crabx, which would run what it
+        // saved, whether or not that release has a verified attestation.
+        std::os::unix::fs::symlink(bin.join("crabx"), bin.join("token-max")).unwrap();
+        let args = [
+            "plan9",
+            std::env::consts::ARCH,
+            "token-max-copy",
+            "0.0.1",
+            BUILD,
+            "doctor",
+        ];
+        assert_eq!(
+            sh(home, RUN, &args),
+            (
+                Some(0),
+                format!(
+                    "run {} --require-attestation token-max@0.0.1\ncrabx token-max@0.0.1 doctor\n",
+                    bin.join("crabx").display()
+                )
+            )
+        );
+        // A `token-max` that is only beside it is another file, and is probed as before.
+        std::fs::remove_file(bin.join("token-max")).unwrap();
+        release(&bin.join("token-max"), "0.0.1", BUILD);
+        assert_eq!(
+            sh(home, RUN, &args),
+            (
+                Some(0),
+                format!("run {}\nran doctor\n", bin.join("token-max").display())
+            )
+        );
     }
 
     #[test]
@@ -1741,6 +2447,8 @@ mod tests {
             &installed,
             r#"case "$1" in --ssh-build) cat >/dev/null; echo aaaaaaaaaaaa ;; *) cat ;; esac"#,
         );
+        let crab = home.join(".local/bin/crabx");
+        script(&crab, r#"cat >/dev/null; echo bbbbbbbbbbbb"#);
         let input = home.join("input");
         std::fs::write(&input, "kept\n").unwrap();
         let output = command(
@@ -1786,89 +2494,177 @@ mod tests {
         );
     }
 
-    /// A release of `version` for this host under a `file:` URL, laid out as crabx's pipeline
-    /// publishes it, holding a stand-in that reports `reports`, its archive cut short when
-    /// `truncated`.
-    fn publish(root: &Path, version: &str, reports: &str, truncated: bool) -> String {
-        let folder = format!("token-max-{}-v{version}", target());
-        let stage = root.join("stage");
-        release(&stage.join(&folder).join("token-max"), reports, BUILD);
-        let dir = root.join(format!("releases/download/v{version}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join(format!("{folder}.tgz"));
-        let status = Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&stage)
-            .arg(&folder)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        if truncated {
-            let bytes = std::fs::read(&archive).unwrap();
-            std::fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
-        }
-        format!("file://{}", root.join("releases").display())
-    }
-
     #[test]
-    fn the_download_script_caches_only_a_release_that_runs_as_its_version() {
-        let workspace = Workspace::new();
-        let home = &workspace.home;
-        let releases = publish(&home.join("good"), "0.0.1", "0.0.1", false);
-        let truncated = publish(&home.join("cut"), "0.0.2", "0.0.2", true);
-        // A release whose binary names another version is not this one.
-        let other = publish(&home.join("other"), "0.0.4", "0.0.1", false);
-        let stale = cache(home).join("token-max-0000000000000000");
-        script(&stale, "exit 2");
-        assert_eq!(sh(home, DOWNLOAD, &["0.0.2", &truncated]).0, Some(9));
-        assert_eq!(sh(home, DOWNLOAD, &["0.0.3", &releases]).0, Some(8));
-        assert_eq!(sh(home, DOWNLOAD, &["0.0.4", &other]).0, Some(4));
-        // Failures leave the cache as it was.
-        assert_eq!(cached(home), ["token-max-0000000000000000"]);
-        assert_eq!(
-            sh(home, DOWNLOAD, &["0.0.1", &releases]),
-            (Some(0), "".into())
-        );
-        let name = format!("token-max-v0.0.1-{}", target());
-        assert_eq!(cached(home), [name.as_str()]);
-        let (os, arch) = ("plan9", std::env::consts::ARCH);
-        assert_eq!(
-            sh(
-                home,
-                RUN,
-                &[os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"]
-            ),
-            (
-                Some(0),
-                format!("run {}/{name}\nran doctor\n", cache(home).display())
-            )
-        );
-    }
-
-    #[test]
-    fn the_copy_script_caches_only_an_intact_binary_that_runs() {
+    fn the_copy_script_caches_only_an_intact_binary_and_says_whether_it_runs() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let binary = home.join("binary");
-        release(&binary, "0.0.1", BUILD);
+        script(
+            &binary,
+            r#"[ "$1" = --version ] && [ ! -e "$HOME/.cache/token-max/ssh/token-max-copy" ]"#,
+        );
         let bytes = std::fs::read(&binary).unwrap();
         let hash = crate::safe::hex(&Sha256::digest(&bytes));
-        let copy = |sha256: &str| {
-            let output = command(home, &format!("{SUM}{COPY}"), &["token-max-copy", sha256])
-                .stdin(std::fs::File::open(&binary).unwrap())
+        let copy = |name: &str, sha256: &str, binary: &Path| {
+            let output = login(home, &copy_command(name, sha256))
+                .stdin(std::fs::File::open(binary).unwrap())
                 .output()
                 .unwrap();
             output.status.code()
         };
-        assert_eq!(copy(&"0".repeat(64)), Some(6));
-        assert_eq!(cached(home), Vec::<String>::new());
-        assert_eq!(copy(&hash), Some(0));
-        assert_eq!(cached(home), ["token-max-copy"]);
+        // Another build's copy, which an audit may be running, is left alone.
+        let other = cache(home).join("token-max-0000000000000000");
+        script(&other, "exit 2");
+        assert_eq!(copy("token-max-copy", &"0".repeat(64), &binary), Some(6));
+        assert_eq!(cached(home), ["token-max-0000000000000000"]);
+        assert_eq!(copy("token-max-copy", &hash, &binary), Some(0));
         assert_eq!(
-            std::fs::read(cache(home).join("token-max-copy")).unwrap(),
-            bytes
+            cached(home),
+            ["token-max-0000000000000000", "token-max-copy"]
         );
+        let path = cache(home).join("token-max-copy");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // Only its user may use it.
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Replacing a published name must leave any launch pin to the old inode intact.
+        let pin = home.join("pin");
+        std::fs::hard_link(&path, &pin).unwrap();
+        let replacement = home.join("replacement");
+        script(&replacement, "exit 0");
+        let new_bytes = std::fs::read(&replacement).unwrap();
+        let hash = crate::safe::hex(&Sha256::digest(&new_bytes));
+        assert_eq!(copy("token-max-copy", &hash, &replacement), Some(0));
+        assert_eq!(std::fs::read(&path).unwrap(), new_bytes);
+        assert_eq!(std::fs::read(&pin).unwrap(), bytes);
+        // An intact binary that does not run is cached all the same and reported, so the run
+        // script finds it there and never needs it sent again.
+        let broken = home.join("broken");
+        script(&broken, "exit 127");
+        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&broken).unwrap()));
+        assert_eq!(copy("token-max-broken", &hash, &broken), Some(4));
+        assert_eq!(
+            cached(home),
+            [
+                "token-max-0000000000000000",
+                "token-max-broken",
+                "token-max-copy"
+            ]
+        );
+    }
+
+    #[test]
+    fn pruning_keeps_recent_copies_and_does_not_interrupt_launch() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let recent = "token-max-0000000000000000";
+        let active = "token-max-1111111111111111";
+        let expired = "token-max-2222222222222222";
+        let installed = "token-max-3333333333333333";
+        let age = |name: &str| {
+            std::fs::File::open(cache(home).join(name))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        };
+        let retire =
+            r#"if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then rm -f "$0" && rmdir "${0%/*}" || exit 1; fi"#;
+        script(
+            &cache(home).join(recent),
+            &format!(r#"[ "$1" = --version ] && exit 0; {retire}"#),
+        );
+        age(recent);
+        let run = |name| command(home, RUN, &[os, arch, name, "0.0.1", BUILD, "doctor"]);
+        assert!(run(recent).output().unwrap().status.success());
+
+        script(&cache(home).join(expired), "exit 2");
+        age(expired);
+        let abandoned = ".run.000000";
+        script(&cache(home).join(abandoned).join("token-max"), "exit 2");
+        age(abandoned);
+        let partial = ".copy.000000";
+        std::fs::write(cache(home).join(partial), b"partial upload").unwrap();
+        age(partial);
+        let uploading = ".copy.111111";
+        std::fs::write(cache(home).join(uploading), b"current upload").unwrap();
+
+        let binary = home.join("binary");
+        release(&binary, "0.0.1", BUILD);
+        let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&binary).unwrap()));
+        // Finish the deletion selected below while RUN is probing, after it refreshed the mtime.
+        script(
+            &home.join("prune"),
+            &format!(
+                r#"rm -f "$HOME/.cache/token-max/ssh/{active}" || exit 1; {} <"$HOME/binary""#,
+                copy_command(installed, &hash)
+            ),
+        );
+        let active = cache(home).join(active);
+        script(
+            &active,
+            &format!(
+                r#"if [ "$1" = --version ]; then exec "$HOME/prune"; fi; {retire}; echo audited"#
+            ),
+        );
+        age(active.file_name().unwrap().to_str().unwrap());
+        let selected = sh(
+            home,
+            r#"find "$1" -maxdepth 0 -type f -mtime +30 -print"#,
+            &[active.to_str().unwrap()],
+        );
+        assert_eq!(selected, (Some(0), format!("{}\n", active.display())));
+        let output = run(active.file_name().unwrap().to_str().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("run {}\naudited\n", active.display())
+        );
+        assert_eq!(cached(home), [uploading, recent, installed]);
+    }
+
+    #[test]
+    fn the_crabx_script_installs_nothing_it_failed_to_download() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        // Without curl there is nothing to run.
+        assert_eq!(sh(home, CRABX, &[]), (Some(7), String::new()));
+        // A download that fails runs nothing, though the installer is piped to `sh`.
+        let tools = home.join("tools");
+        script(
+            &tools.join("curl"),
+            r#"echo "$*" >"$HOME/curl.args"; exit 22"#,
+        );
+        assert_eq!(sh(home, CRABX, &[]).0, Some(8));
+        assert_eq!(
+            std::fs::read_to_string(home.join("curl.args")).unwrap(),
+            "--proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh\n"
+        );
+        script(
+            &tools.join("curl"),
+            r#"echo 'echo installed >"$HOME/installed"'"#,
+        );
+        assert_eq!(sh(home, CRABX, &[]).0, Some(0));
+        assert_eq!(
+            std::fs::read_to_string(home.join("installed")).unwrap(),
+            "installed\n"
+        );
+        script(&tools.join("curl"), "echo 'exit 3'");
+        assert_eq!(sh(home, CRABX, &[]).0, Some(9));
+        // It installs only crabx, whatever crates the shell there asks its installer to add.
+        script(
+            &tools.join("curl"),
+            r#"echo 'echo "[$CRABX_INSTALL]" >"$HOME/seen"'"#,
+        );
+        let status = command(home, CRABX, &[])
+            .env("CRABX_INSTALL", "other-crate")
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(std::fs::read_to_string(home.join("seen")).unwrap(), "[]\n");
     }
 }

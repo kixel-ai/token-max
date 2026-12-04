@@ -18,7 +18,7 @@
 <meta property="og:image" content="https://max.kixel.me/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="token-max: maximize your tokens. Run curl -LsSf https://max.kixel.me/run.sh | sh">
+<meta property="og:image:alt" content="token-max: maximize your tokens. Run npx @kixel/crabx token-max doctor">
 <meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
@@ -44,182 +44,73 @@
   <strong>All recommendations based on math, not vibes.</strong></p>
 
   <div class="install">
-    <!-- macOS and Linux by default; site.js switches to Windows when the browser reports it. -->
-    <input type="radio" name="os" id="os-unix" checked>
-    <input type="radio" name="os" id="os-windows">
+    <!-- Opens on node, whose line is the same on every OS. Each tab shows the elements with its class. -->
+    <input type="radio" name="tab" id="tab-node" value="node" checked>
+    <input type="radio" name="tab" id="tab-crabx" value="crabx">
+    <input type="radio" name="tab" id="tab-unix" value="unix">
+    <input type="radio" name="tab" id="tab-windows" value="windows">
     <div class="tabs" role="presentation">
-      <label for="os-unix">macOS / Linux</label>
-      <label for="os-windows">Windows</label>
+      <label for="tab-node">node</label>
+      <label for="tab-crabx">crabx</label>
+      <label for="tab-unix">macOS / Linux</label>
+      <label for="tab-windows">Windows</label>
     </div>
     <div class="run" id="run">
-      <pre class="cmd unix"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">curl</span> <span class="tk-flag">-LsSf</span> <span class="tk-url">https://max.kixel.me/run.sh</span> <span class="tk-op">|</span> <span class="tk-bin">sh</span></span></code></pre>
-      <pre class="cmd windows"><code><span class="tk-prompt">PS&gt; </span><span class="sel"><span class="tk-bin">irm</span> <span class="tk-url">https://max.kixel.me/run.ps1</span> <span class="tk-op">|</span> <span class="tk-bin">iex</span></span></code></pre>
+      <pre class="cmd node"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">npx</span> @kixel/crabx token-max doctor</span></code></pre>
+      <pre class="cmd crabx"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">crabx</span> token-max doctor</span></code></pre>
+      <pre class="cmd unix"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">curl</span> <span class="tk-flag">-LsSf</span> <span class="tk-url">https://max.kixel.me/install.sh</span> <span class="tk-op">|</span> <span class="tk-bin">sh</span></span></code></pre>
+      <pre class="cmd windows"><code><span class="tk-prompt">PS&gt; </span><span class="sel"><span class="tk-bin">irm</span> <span class="tk-url">https://max.kixel.me/install.ps1</span> <span class="tk-op">|</span> <span class="tk-bin">iex</span></span></code></pre>
       <button class="copy" type="button" hidden>Copy</button>
     </div>
-    <p class="also">Or install it, then audit your other machines over SSH too:</p>
+    <p class="also node crabx">Or install it, then audit your other machines over SSH:</p>
+    <p class="also unix windows">Then run it, and audit your other machines over SSH:</p>
     <div class="run more">
-      <pre class="cmd unix"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">curl</span> <span class="tk-flag">-LsSf</span> <span class="tk-url">https://max.kixel.me/install.sh</span> <span class="tk-op">|</span> <span class="tk-bin">sh</span></span>
+      <pre class="cmd node"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">npx</span> @kixel/crabx install token-max</span>
 <span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">token-max</span> doctor <span class="tk-flag">--ssh</span> devbox</span></code></pre>
-      <pre class="cmd windows"><code><span class="tk-prompt">PS&gt; </span><span class="sel"><span class="tk-bin">irm</span> <span class="tk-url">https://max.kixel.me/install.ps1</span> <span class="tk-op">|</span> <span class="tk-bin">iex</span></span>
+      <pre class="cmd crabx"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">crabx</span> install token-max</span>
+<span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">token-max</span> doctor <span class="tk-flag">--ssh</span> devbox</span></code></pre>
+      <pre class="cmd unix"><code><span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">token-max</span> doctor</span>
+<span class="tk-prompt">$ </span><span class="sel"><span class="tk-bin">token-max</span> doctor <span class="tk-flag">--ssh</span> devbox</span></code></pre>
+      <pre class="cmd windows"><code><span class="tk-prompt">PS&gt; </span><span class="sel"><span class="tk-bin">token-max</span> doctor</span>
 <span class="tk-prompt">PS&gt; </span><span class="sel"><span class="tk-bin">token-max</span> doctor <span class="tk-flag">--ssh</span> devbox</span></code></pre>
     </div>
   </div>
   <p class="note">It changes nothing without a yes.</p>
 </section>
 
-<section class="demo" aria-labelledby="demo-title">
-  <div class="term">
-    <div class="bar">
-      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span id="demo-title">token-max doctor --defaults <span class="d">across my hosts, as a new user</span></span>
-      <button class="replay" type="button" hidden>Replay</button>
-    </div>
-    <!-- assets/demo/site.py writes the run between these markers, and its timing into style.css; rerun it when doctor's output changes. -->
-    <div class="body" tabindex="0" role="region" aria-labelledby="demo-title"><!-- doctor --><pre class="screen"><code><span class="cmdline">$ <span class="typed">token-max doctor --defaults --since 2026-10-31 --ssh desktop --ssh fedora</span>
-</span><span class="step"><span class="art">  <span class="b">▀█▀ █▀█ █▄▀ █▀▀ █▄ █</span> <span class="p">▄▄ █▀▄▀█ ▄▀█ ▀▄▀</span>  <span class="g">●</span>
-   <span class="b">█  █▄█ █ █ ██▄ █ ▀█</span>    <span class="p">█ ▀ █ █▀█ █ █</span>  <span class="d">0.1.0</span></span>
-
-  About to scan this host's Claude Code and Codex transcripts for cost savings.
-  <span class="d">Replays them at public API prices; prints no prompt or reply text.</span>
-
-  <span class="g">✓</span> Claude Code  ~/.claude                           <span class="b">2,549 transcripts  3.2 GB</span>
-  <span class="g">✓</span> Claude Code  ~/.claude-api-credits                  <span class="b">66 transcripts   62 MB</span>
-  <span class="g">✓</span> Claude Code  ~/.claude-personal.merged-20261106     <span class="b">11 transcripts  601 kB</span>
-  <span class="g">✓</span> Codex        ~/.codex                            <span class="b">3,191 transcripts  2.8 GB</span>
-  <span class="d">+</span> desktop <span class="d">over SSH</span>
-  <span class="d">+</span> fedora <span class="d">over SSH</span>
-
-  <span class="b">How is ~/.claude paid for?</span> <span class="d">[p]lan, [a]PI key or usage credits, [s]kip</span>: <span class="ans">p</span><span class="cur"></span>
-</span><span class="step">  <span class="b">How is ~/.claude-api-credits paid for?</span> <span class="d">[p]lan, [a]PI key or usage credits, [s]kip</span>: <span class="ans">a</span><span class="cur"></span>
-</span><span class="step">  <span class="b">How is ~/.claude-personal.merged-20261106 paid for?</span> <span class="d">[p]lan, [a]PI key or usage credits, [s]kip</span>: <span class="ans">a</span><span class="cur"></span>
-</span><span class="step">  <span class="b">How is desktop:~/.claude paid for?</span> <span class="d">[p]lan, [a]PI key or usage credits, [s]kip</span>: <span class="ans">p</span><span class="cur"></span>
-</span><span class="step">  <span class="b">How is desktop:~/.claude-api-credits paid for?</span> <span class="d">[p]lan, [a]PI key or usage credits, [s]kip</span>: <span class="ans">a</span><span class="cur"></span>
-</span><span class="step">  <span class="b">How is fedora:~/.claude paid for?</span> <span class="d">[p]lan, [a]PI key or usage credits, [s]kip</span>: <span class="ans">p</span><span class="cur"></span>
-</span><span class="step">
-<span class="rest"><span class="b">token-max: total over 3 hosts</span>  <span class="d">1,369,627 requests and 187,764,022,042 tokens in 38,774 sessions,</span></span>
-                               <span class="d">~$72,983 ± $18 at API prices</span>
-  <span class="b r">98 changes recommended</span> <span class="b">and</span> <span class="b y">46 worth considering</span><span class="b">.</span>
-  From the defaults, these changes save ~$6,934/mo ± $10, 9% of these hosts' spend; overlapping
-  changes may save less.
-
-  <span class="d">Left out or assumed: 1 unsupported T3 instance, 487 unattributed T3 requests, 237,406 removed T3</span>
-  <span class="d">requests, 4,373 requests with no usage, 63 unreadable lines, 168,093 requests at an assumed</span>
-  <span class="d">service tier. --details says why.</span>
-  <span class="d">A ~ figure extrapolates from the priced requests to the unpriced ones, assuming they resemble each</span>
-  <span class="d">other; ± is its 95% margin of error.</span>
-  <span class="r">● </span><span class="d">change</span>  <span class="y">● </span><span class="d">consider</span>  <span class="g">● </span><span class="d">keep  ○ no verdict</span>
-</span><span class="step">
-  <span class="b">CHANGES</span>  <span class="d">biggest saving first ────────────────────────────────────────────────────────────────────</span>
-  <span class="r">●</span> Prompt cache TTL                         subagent (fedora:~/.claude/settings.json) 5m → 1h,
-    subagent (desktop:~/.claude/settings.json) 5m → 1h, main
-    (desktop:~/.claude-api-credits/settings.json) 5m (default) → 1h, subagent
-    (~/.claude/settings.json) 5m → 1h, main (~/.claude-api-credits/settings.json) 5m (default) → 1h
-    <span class="g">saves ~$5,668/mo ± $6.94</span>   <span class="d">8%  [fedora:~/.claude/settings.json, desktop:~/.claude/settings.json,</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json, ~/.claude/settings.json,</span>
-    <span class="d">~/.claude-api-credits/settings.json]  fedora:~/.claude/settings.json:subagentPromptCacheTtl;</span>
-    <span class="d">desktop:~/.claude/settings.json:subagentPromptCacheTtl;</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json:promptCacheTtl;</span>
-    <span class="d">~/.claude/settings.json:subagentPromptCacheTtl;</span>
-    <span class="d">~/.claude-api-credits/settings.json:promptCacheTtl</span>
-  <span class="y">●</span> Auto memory                              3 → off             <span class="g">saves ~$314/mo ± $2.61</span>  <span class="d">&lt;1%</span>
-    <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json, ~/.claude/settings.json]</span>
-    <span class="d">desktop:~/.claude/settings.json:autoMemoryEnabled;</span>
-    <span class="d">fedora:~/.claude/settings.json:autoMemoryEnabled; ~/.claude/settings.json:autoMemoryEnabled</span>
-  <span class="y">●</span> Tools over $1 per use                    4 → off             <span class="g">saves ~$202/mo ± $0.04</span>  <span class="d">&lt;1%</span>
-    <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json, ~/.claude/settings.json]</span>
-    <span class="d">desktop:~/.claude/settings.json:enableWorkflows;</span>
-    <span class="d">fedora:~/.claude/settings.json:permissions.deny; ~/.claude/settings.json:permissions.deny</span>
-  <span class="y">●</span> Skills over $1 per use                   11 → typed only     <span class="g">saves ~$161/mo ± $0.16</span>  <span class="d">&lt;1%</span>
-    <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json]</span>
-    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*;</span>
-    <span class="d">desktop:~/.claude/settings.json:skillOverrides.*</span>
-  <span class="r">●</span> Never-used tools                         29 → off            <span class="g">saves ~$161/mo ± $0.04</span>  <span class="d">&lt;1%</span>
-    <span class="d">[fedora:~/.claude/settings.json, ~/.claude/settings.json,</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json]  fedora:~/.claude/settings.json:enableWorkflows,</span>
-    <span class="d">permissions.deny; ~/.claude/settings.json:enableWorkflows, permissions.deny;</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json:enableWorkflows, permissions.deny</span>
-  <span class="y">●</span> Skills with no recorded use              18 → typed only     <span class="g">saves ~$146/mo ± $1.08</span>  <span class="d">&lt;1%</span>
-    <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json,</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json, ~/.claude/settings.json]</span>
-    <span class="d">desktop:~/.claude/settings.json:skillOverrides.*;</span>
-    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*;</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json:skillOverrides.*;</span>
-    <span class="d">~/.claude/settings.json:skillOverrides.*</span>
-  <span class="y">●</span> Tools with no recorded use               8 → off             <span class="g">saves ~$120/mo ± $0.04</span>  <span class="d">&lt;1%</span>
-    <span class="d">[desktop:~/.claude/settings.json]  permissions.deny</span>
-  <span class="r">●</span> Skills the model never used              29 → typed only     <span class="g">saves ~$116/mo ± $0.14</span>  <span class="d">&lt;1%</span>
-    <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude-api-credits/settings.json]</span>
-    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*;</span>
-    <span class="d">desktop:~/.claude-api-credits/settings.json:skillOverrides.*</span>
-  <span class="y">●</span> MCP tools over $1 per use                2 → off             <span class="g">saves ~$45/mo ± &lt;$0.01</span>  <span class="d">&lt;1%</span>
-    <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json]</span>
-    <span class="d">fedora:~/.claude/settings.json:permissions.deny;</span>
-    <span class="d">desktop:~/.claude/settings.json:permissions.deny</span>
-  <span class="r">●</span> Never-used skills                        35 → off            <span class="g">saves $0.28/mo</span>  <span class="d">&lt;1%  [desktop:T3</span>
-    <span class="d">opencode]  desktop:~/.config/opencode/opencode.jsonc:permission.skill.*</span>
-</span><span class="step">
-  <span class="b">EVERYTHING ELSE</span>  <span class="d">biggest cost first ──────────────────────────────────────────────────────────────</span>
-<span class="elided">  … 132 lines on every other setting and feature, cut from this page</span>
-
-  <span class="d">Prices: fetched from https://models.dev/api.json (2026-11-29).</span>
-  <span class="d">Each line compares one setting with everything else unchanged, so a sum of savings may count the</span>
-  <span class="d">same requests twice.</span>
-  <span class="d">--details lists each line a row sums, with the evidence, assumptions and sources behind each.</span>
-</span><span class="step">
-  <span class="b">EDITS</span>  <span class="d">~/.claude/settings.json ───────────────────────────────────────────────────────────────────</span>
-<span class="elided">  … 6 lines naming each edit, cut from this page</span>
-</span><span class="step">
-  <span class="b">EDITS</span>  <span class="d">~/.claude-api-credits/settings.json ───────────────────────────────────────────────────────</span>
-<span class="elided">  … 1 line naming each edit, cut from this page</span>
-</span><span class="step">
-  <span class="b">EDITS</span>  <span class="d">desktop:~/.claude/settings.json ───────────────────────────────────────────────────────────</span>
-<span class="elided">  … 8 lines naming each edit, cut from this page</span>
-</span><span class="step">
-  <span class="b">EDITS</span>  <span class="d">desktop:~/.claude-api-credits/settings.json ───────────────────────────────────────────────</span>
-<span class="elided">  … 8 lines naming each edit, cut from this page</span>
-</span><span class="step">
-  <span class="b">EDITS</span>  <span class="d">desktop:~/.config/opencode/opencode.jsonc ─────────────────────────────────────────────────</span>
-<span class="elided">  … 5 lines naming each edit, cut from this page</span>
-</span><span class="step">
-  <span class="b">EDITS</span>  <span class="d">fedora:~/.claude/settings.json ────────────────────────────────────────────────────────────</span>
-<span class="elided">  … 9 lines naming each edit, cut from this page</span>
-</span></code></pre><!-- /doctor --></div>
-  </div>
-</section>
-
-<!-- assets/demo/site.py fills the figures from the terminal's run above and a second run with every profile on API rates. -->
+<!-- assets/demo/site.py fills the figures from the terminal's run below and a second run with every profile on API rates. -->
 <section class="findings" aria-labelledby="found">
   <h2 id="found">My usage:</h2>
   <!-- results -->
   <div class="stats">
-    <div class="stat"><h3>Tokens</h3><p>187.8B</p></div>
-    <div class="stat"><h3>Requests</h3><p>1,369,627</p></div>
-    <div class="stat"><h3>API price, 30 days</h3><p>~$72,983</p></div>
+    <div class="stat"><h3>Tokens</h3><p>200.9B</p></div>
+    <div class="stat"><h3>Requests</h3><p>1,480,968</p></div>
+    <div class="stat"><h3>API price, 30 days</h3><p>~$78,645</p></div>
   </div>
   <h3 class="where">What token-max saves</h3>
   <div class="cols">
     <div class="col plan">
       <h3>On my subscription</h3>
       <p class="big">9%<small> saved</small></p>
-      <p>~$6,934/mo at API rates</p>
+      <p>~$7,026/mo at API rates</p>
     </div>
     <div class="col api">
       <h3>If I used the API</h3>
-      <p class="big">32%<small> saved</small></p>
-      <p>~$23,466/mo</p>
+      <p class="big">31%<small> saved</small></p>
+      <p>~$24,588/mo</p>
     </div>
   </div>
   <h3 class="where">Where it comes from, at API rates</h3>
   <ol class="breakdown">
-    <li><span class="name">Main-agent prompt cache TTL <span class="tag">API only</span></span><span class="amt">~$16,886<small>/mo</small></span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Subagent prompt cache TTL</span><span class="amt">~$5,314<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Skills (56)</span><span class="amt">~$423<small>/mo</small></span><span class="sr">, ~$417/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Auto memory</span><span class="amt">~$315<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Workflow tool</span><span class="amt">~$199<small>/mo</small></span><span class="sr">, ~$196/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
-    <li><span class="name">Everything else (14 settings)</span><span class="amt">~$329<small>/mo</small></span><span class="sr">, ~$326/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Main-agent prompt cache TTL <span class="tag">API only</span></span><span class="amt">~$17,570<small>/mo</small></span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Subagent prompt cache TTL</span><span class="amt">~$5,772<small>/mo</small></span><span class="sr">, ~$5,770/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Skills (56)</span><span class="amt">~$523<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Auto memory</span><span class="amt">~$360<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Workflow tool</span><span class="amt">~$135<small>/mo</small></span><span class="sr">, ~$134/mo of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
+    <li><span class="name">Everything else (22 settings)</span><span class="amt">~$230<small>/mo</small></span><span class="sr">, all of it on my subscription too</span><span class="track" aria-hidden="true"><i class="plan"></i><i class="api"></i></span></li>
   </ol>
   <p class="key"><span class="k-plan">saves on my subscription too</span><span class="k-api">saves only at API rates</span></p>
-  <p class="fine">Replayed at public API prices on 3 of my machines on 2026-11-29, each change
+  <p class="fine">Replayed at public API prices on 4 of my machines on 2026-12-01, each change
   priced alone, so together they may save less. ~ marks figures extrapolated over unpriced requests,
   assuming they resemble the priced ones.</p>
 <!-- /results -->
@@ -251,6 +142,136 @@
     </li>
   </ol>
 </section>
+
+<section class="demo" aria-labelledby="demo-title">
+  <div class="term">
+    <div class="bar">
+      <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span id="demo-title">token-max doctor --defaults <span class="d">across my hosts, as a new user</span></span>
+      <button class="replay" type="button" hidden>Replay</button>
+    </div>
+    <!-- assets/demo/site.py writes the run between these markers, and its timing into style.css; rerun it when doctor's output changes. -->
+    <div class="body" tabindex="0" role="region" aria-labelledby="demo-title"><!-- doctor --><pre class="screen"><code><span class="cmdline">$ <span class="typed">token-max doctor --defaults --since 2026-11-02 --ssh desktop --ssh fedora --ssh kixtop</span>
+</span><span class="step"><span class="art">  <span class="b">▀█▀ █▀█ █▄▀ █▀▀ █▄ █</span> <span class="p">▄▄ █▀▄▀█ ▄▀█ ▀▄▀</span>  <span class="g">●</span>
+   <span class="b">█  █▄█ █ █ ██▄ █ ▀█</span>    <span class="p">█ ▀ █ █▀█ █ █</span>  <span class="d">0.1.1</span></span>
+
+  About to scan this host's Claude Code and Codex transcripts for cost savings.
+  <span class="d">Replays them at public API prices; prints no prompt or reply text.</span>
+
+  <span class="g">✓</span> Claude Code  ~/.claude                           <span class="b">4,439 transcripts  3.8 GB</span>
+  <span class="g">✓</span> Codex        ~/.codex                            <span class="b">3,618 transcripts  3.3 GB</span>
+  <span class="d">+</span> desktop <span class="d">over SSH</span>
+  <span class="d">+</span> fedora <span class="d">over SSH</span>
+  <span class="d">+</span> kixtop <span class="d">over SSH</span>
+</span><span class="step">
+<span class="rest"><span class="b">token-max: total over 4 hosts</span>  <span class="d">1,480,968 requests and 200,934,045,586 tokens in 46,441 sessions,</span></span>
+                               <span class="d">~$78,645 ± $19 at API prices</span>
+  <span class="b r">123 changes recommended</span> <span class="b">and</span> <span class="b y">75 worth considering</span><span class="b">.</span>
+  From the defaults, these changes save ~$7,026/mo ± $13, 9% of these hosts' spend; overlapping
+  changes may save less.
+
+  <span class="d">Left out or assumed: 3 unsupported T3 instances, 623 unattributed T3 requests, 197,847 removed T3</span>
+  <span class="d">requests, 4,692 requests with no usage, 65 unreadable lines, 209,768 requests at an assumed</span>
+  <span class="d">service tier. --details says why.</span>
+  <span class="d">A ~ figure extrapolates from the priced requests to the unpriced ones, assuming they resemble each</span>
+  <span class="d">other; ± is its 95% margin of error.</span>
+  <span class="r">● </span><span class="d">change</span>  <span class="y">● </span><span class="d">consider</span>  <span class="g">● </span><span class="d">keep  ○ no verdict</span>
+</span><span class="step">
+  <span class="b">CHANGES</span>  <span class="d">biggest saving first ────────────────────────────────────────────────────────────────────</span>
+  <span class="r">●</span> Prompt cache TTL                         subagent (fedora:~/.claude/settings.json) 5m → 1h,
+    subagent (desktop:~/.claude/settings.json) 5m → 1h, subagent (kixtop:~/.claude/settings.json) 5m
+    → 1h, subagent (~/.claude/settings.json) 5m → 1h, main
+    (desktop:~/.claude-api-credits/settings.json) 5m (default) → 1h  <span class="g">saves ~$5,781/mo ± $9.94</span>   <span class="d">7%</span>
+    <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json,</span>
+    <span class="d">kixtop:~/.claude/settings.json, ~/.claude/settings.json,</span>
+    <span class="d">desktop:~/.claude-api-credits/settings.json]</span>
+    <span class="d">fedora:~/.claude/settings.json:subagentPromptCacheTtl;</span>
+    <span class="d">desktop:~/.claude/settings.json:subagentPromptCacheTtl;</span>
+    <span class="d">kixtop:~/.claude/settings.json:subagentPromptCacheTtl;</span>
+    <span class="d">~/.claude/settings.json:subagentPromptCacheTtl;</span>
+    <span class="d">desktop:~/.claude-api-credits/settings.json:promptCacheTtl</span>
+  <span class="y">●</span> Auto memory                              3 → off             <span class="g">saves ~$360/mo ± $2.51</span>  <span class="d">&lt;1%</span>
+    <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json, ~/.claude/settings.json]</span>
+    <span class="d">desktop:~/.claude/settings.json:autoMemoryEnabled;</span>
+    <span class="d">fedora:~/.claude/settings.json:autoMemoryEnabled; ~/.claude/settings.json:autoMemoryEnabled</span>
+  <span class="y">●</span> Skills over $1 per use                   14 → typed only     <span class="g">saves ~$191/mo ± $0.17</span>  <span class="d">&lt;1%</span>
+    <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json, ~/.claude/settings.json]</span>
+    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*;</span>
+    <span class="d">desktop:~/.claude/settings.json:skillOverrides.*; ~/.claude/settings.json:skillOverrides.*</span>
+  <span class="y">●</span> Skills with no recorded use              34 → typed only     <span class="g">saves ~$174/mo ± $1.16</span>  <span class="d">&lt;1%</span>
+    <span class="d">[desktop:~/.claude/settings.json, fedora:~/.claude/settings.json,</span>
+    <span class="d">kixtop:~/.claude/settings.json]  desktop:~/.claude/settings.json:skillOverrides.*;</span>
+    <span class="d">fedora:~/.claude/settings.json:skillOverrides.*; kixtop:~/.claude/settings.json:skillOverrides.*</span>
+  <span class="r">●</span> Skills the model never used              47 → typed only     <span class="g">saves ~$156/mo ± $0.16</span>  <span class="d">&lt;1%</span>
+    <span class="d">[fedora:~/.claude/settings.json, ~/.claude/settings.json,</span>
+    <span class="d">desktop:~/.claude-api-credits/settings.json]  fedora:~/.claude/settings.json:skillOverrides.*;</span>
+    <span class="d">~/.claude/settings.json:skillOverrides.*;</span>
+    <span class="d">desktop:~/.claude-api-credits/settings.json:skillOverrides.*</span>
+  <span class="y">●</span> Tools with no recorded use               18 → off            <span class="g">saves ~$139/mo ± $0.06</span>  <span class="d">&lt;1%</span>
+    <span class="d">[desktop:~/.claude/settings.json, kixtop:~/.claude/settings.json]</span>
+    <span class="d">desktop:~/.claude/settings.json:permissions.deny;</span>
+    <span class="d">kixtop:~/.claude/settings.json:enableWorkflows, permissions.deny</span>
+  <span class="y">●</span> Tools over $1 per use                    2 → off             <span class="g">saves ~$127/mo ± $0.03</span>  <span class="d">&lt;1%</span>
+    <span class="d">[desktop:~/.claude/settings.json, ~/.claude/settings.json]</span>
+    <span class="d">desktop:~/.claude/settings.json:enableWorkflows; ~/.claude/settings.json:permissions.deny</span>
+  <span class="y">●</span> MCP tools over $1 per use                2 → off             <span class="g">saves ~$50/mo ± &lt;$0.01</span>  <span class="d">&lt;1%</span>
+    <span class="d">[fedora:~/.claude/settings.json, desktop:~/.claude/settings.json]</span>
+    <span class="d">fedora:~/.claude/settings.json:permissions.deny;</span>
+    <span class="d">desktop:~/.claude/settings.json:permissions.deny</span>
+  <span class="r">●</span> Never-used tools                         35 → off            <span class="g">saves ~$49/mo ± $0.02</span>  <span class="d">&lt;1%</span>
+    <span class="d">[~/.claude/settings.json, fedora:~/.claude/settings.json,</span>
+    <span class="d">desktop:~/.claude-api-credits/settings.json]  ~/.claude/settings.json:enableWorkflows,</span>
+    <span class="d">permissions.deny; fedora:~/.claude/settings.json:permissions.deny;</span>
+    <span class="d">desktop:~/.claude-api-credits/settings.json:permissions.deny, enableWorkflows</span>
+  <span class="y">●</span> MCP tools with no recorded use           2 → off             <span class="g">saves ~$0.31/mo ± &lt;$0.01</span>  <span class="d">&lt;1%</span>
+    <span class="d">[kixtop:~/.claude/settings.json]  permissions.deny</span>
+  <span class="r">●</span> Never-used skills                        35 → off            <span class="g">saves $0.28/mo</span>  <span class="d">&lt;1%  [desktop:T3</span>
+    <span class="d">opencode]  desktop:~/.config/opencode/opencode.jsonc:permission.skill.*</span>
+  <span class="r">●</span> Auto memory                              on → off            <span class="g">saves ~$0.05/mo ± &lt;$0.01</span>  <span class="d">&lt;1%</span>
+    <span class="d">[desktop:~/.claude-api-credits/settings.json]  autoMemoryEnabled (default)</span>
+</span><span class="step">
+  <span class="b">EVERYTHING ELSE</span>  <span class="d">biggest cost first ──────────────────────────────────────────────────────────────</span>
+<span class="elided">  … 139 lines on every other setting and feature, cut from this page</span>
+
+  <span class="d">Prices: bundled from https://models.dev/api.json (2026-12-01).</span>
+  <span class="d">Each line compares one setting with everything else unchanged, so a sum of savings may count the</span>
+  <span class="d">same requests twice.</span>
+  <span class="d">--details lists each line a row sums, with the evidence, assumptions and sources behind each.</span>
+</span><span class="step">
+  <span class="b">EDITS</span>  <span class="d">~/.claude/settings.json ───────────────────────────────────────────────────────────────────</span>
+<span class="elided">  … 8 lines naming each edit, cut from this page</span>
+</span><span class="step">
+  <span class="b">EDITS</span>  <span class="d">desktop:~/.claude/settings.json ───────────────────────────────────────────────────────────</span>
+<span class="elided">  … 8 lines naming each edit, cut from this page</span>
+</span><span class="step">
+  <span class="b">EDITS</span>  <span class="d">desktop:~/.claude-api-credits/settings.json ───────────────────────────────────────────────</span>
+<span class="elided">  … 12 lines naming each edit, cut from this page</span>
+</span><span class="step">
+  <span class="b">EDITS</span>  <span class="d">desktop:~/.config/opencode/opencode.jsonc ─────────────────────────────────────────────────</span>
+<span class="elided">  … 5 lines naming each edit, cut from this page</span>
+</span><span class="step">
+  <span class="b">EDITS</span>  <span class="d">fedora:~/.claude/settings.json ────────────────────────────────────────────────────────────</span>
+<span class="elided">  … 7 lines naming each edit, cut from this page</span>
+</span><span class="step">
+  <span class="b">EDITS</span>  <span class="d">kixtop:~/.claude/settings.json ────────────────────────────────────────────────────────────</span>
+<span class="elided">  … 8 lines naming each edit, cut from this page</span>
+</span></code></pre><!-- /doctor --></div>
+  </div>
+</section>
+
+<!-- Stub for the maintainer's own copy (quest/m2/promote-site.md); notes only, nothing here renders.
+
+## Zero network
+
+- Makes zero outbound network requests; the one exception is --ssh, and only when you pass it
+- No HTTP or TLS client compiled into the binary at all
+  - `just lockfile` fails CI if Cargo.lock gains one (ureq, reqwest, hyper, rustls, openssl, ...)
+- Prices come from a models.dev snapshot bundled at build time
+  - --prices-file swaps in your own copy
+- CI proof: `just zero-network` runs doctor, vibes, sessions and audit in an empty Linux network namespace under strace
+  - fails on any IPv4 or IPv6 socket, even one that couldn't connect
+  - a control connection first shows the trace would catch one
+-->
 </main>
 
 <footer>

@@ -125,6 +125,7 @@ impl Interner {
         meta.session = self.text(&meta.session);
         for slot in [
             &mut meta.model,
+            &mut meta.reply_tier,
             &mut meta.provider,
             &mut meta.source,
             &mut meta.trigger,
@@ -252,13 +253,22 @@ impl Harness {
         }
     }
 
-    /// Whether token-max replays its compaction and keepalive settings and audits its
-    /// transcripts: Claude Code's and Codex's are, Antigravity's not; of OpenCode's, only the
-    /// Anthropic cache TTL is replayed, by its own check.
+    /// Whether token-max replays its keepalive settings and audits its transcripts: Claude
+    /// Code's and Codex's are, Antigravity's not; of OpenCode's, only the Anthropic cache TTL
+    /// is replayed, by its own check.
     pub fn replayed(self) -> bool {
         match self {
             Harness::Claude | Harness::Codex => true,
             Harness::OpenCode | Harness::Antigravity => false,
+        }
+    }
+
+    /// Whether token-max replays its compaction window: Claude Code's, Codex's and
+    /// Antigravity's, not OpenCode's.
+    pub fn compaction_replayed(self) -> bool {
+        match self {
+            Harness::Claude | Harness::Codex | Harness::Antigravity => true,
+            Harness::OpenCode => false,
         }
     }
 
@@ -424,6 +434,19 @@ pub enum PartKind {
     Compaction,
     Advisor,
     Unknown,
+    UnknownCompaction,
+}
+
+impl PartKind {
+    /// Whether this part belongs to a compaction summary, regardless of billing semantics.
+    pub fn is_compaction(self) -> bool {
+        matches!(self, Self::Compaction | Self::UnknownCompaction)
+    }
+
+    /// Whether this iteration has unsupported billing semantics.
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown | Self::UnknownCompaction)
+    }
 }
 
 /// One non-overlapping billed sampling iteration.
@@ -500,6 +523,19 @@ pub struct Request {
     pub meta: std::sync::Arc<RequestMeta>,
 }
 
+impl Request {
+    /// Attribute the executor's iterations to a summary while keeping unknown kinds unpriced.
+    pub fn mark_compaction(&mut self, message_is_summary: bool) {
+        for p in &mut self.parts {
+            p.kind = match p.kind {
+                PartKind::Message if message_is_summary => PartKind::Compaction,
+                PartKind::Unknown => PartKind::UnknownCompaction,
+                kind => kind,
+            };
+        }
+    }
+}
+
 /// What requests recorded alike share: everything but their identity, time, usage and location.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestMeta {
@@ -524,6 +560,8 @@ pub struct RequestMeta {
     pub profiles: Profiles,
     pub attempt: Option<Attempt>,
     pub requested_speed: Option<RequestedSpeed>,
+    /// A Claude reply's usage-level tier, even if no executor iteration inherits it.
+    pub reply_tier: Option<Text>,
     pub issues: Vec<Text>,
 }
 
@@ -924,6 +962,19 @@ pub struct CompactionControls {
     pub percent: Option<PercentOverride>,
     /// The raw settings these controls resolve from, which a plan's changes re-resolve.
     pub layers: Option<Box<crate::controls::WindowLayers>>,
+    /// What Antigravity's threshold rests on beyond `default`; None for other harnesses.
+    pub antigravity: Option<AgyCompaction>,
+}
+
+/// What an Antigravity profile's compaction threshold rests on beyond its override's owner.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgyCompaction {
+    /// `AGY_CLI_AUTO_COMPACT_OVERRIDE` as a percentage of each model's context window, which
+    /// leaves `default` without a value.
+    pub percent: Option<f64>,
+    /// The version the profile's newest logged run logged, which the next run most likely
+    /// matches; None when no run logged one.
+    pub newest: Option<Text>,
 }
 
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, which lowers each model's trigger to a percentage of its
@@ -1189,6 +1240,9 @@ pub struct Profile {
     /// project's, a managed one or a named Codex profile, so a switch they set overrides
     /// the same switch in `settings_file`. Only files that hold settings are listed.
     pub outranking_files: Vec<String>,
+    /// Project-level settings files this profile's recorded directories read that can't be
+    /// read or parsed, each left out with its project's settings-derived values unresolved.
+    pub unreadable_project_files: Vec<String>,
     /// Each existing recorded directory's cache TTLs, from which the profile's are settled
     /// once T3 attributes its requests.
     pub ttl_directories: IndexMap<String, PerBucket<TtlControl>>,
@@ -1353,6 +1407,9 @@ pub struct T3State {
     pub(crate) instances: HashSet<String>,
     /// The model T3 resolves for generated text; absent for a state that was not read.
     pub text_generation: Option<T3TextGeneration>,
+    /// The harnesses of enabled instances a transcript audit skipped, since it reads none of
+    /// their history.
+    pub unaudited: Vec<Harness>,
 }
 
 /// A T3 model selection: the instance or text generator it routes to, and its model.
@@ -1878,11 +1935,11 @@ pub struct CheckBase<V> {
 }
 
 impl<V> CheckBase<V> {
-    /// A line for a set value that no selected request measures: the value and its owner, no
-    /// verdict, no saving, and no edit to offer.
+    /// A line for a set value that no selected request measures: the value, when it names one,
+    /// and its owner, no verdict, no saving, and no edit to offer.
     pub fn unmeasured(
         group: &crate::rows::Group<'_>,
-        current: V,
+        current: Option<V>,
         owner: String,
         since: Option<Millis>,
     ) -> Self {
@@ -1892,7 +1949,7 @@ impl<V> CheckBase<V> {
             history_profiles: vec![],
             evidence: Evidence::Unknown,
             action: Action::Advisory,
-            current: Some(current),
+            current,
             recommended: None,
             owner,
             since,
@@ -2039,6 +2096,9 @@ pub struct CompactionCheck {
     /// Why no edit is known to set this line's window where its sessions read it, such as a
     /// Codex limit under a named profile; None when the owner's edit does.
     pub unsettable: Option<String>,
+    /// Whether the replay of `vibes`' cap, or of the current window, changed an Antigravity
+    /// request that ran before the override applied to every model or on an unlogged version.
+    pub cap_stale: bool,
 }
 
 /// A model's usable context window, as Codex last recorded it.
@@ -3416,6 +3476,8 @@ pub struct ScanCoverage {
     pub t3_unattributed: u64,
     /// Selected requests whose every T3 owner was removed from its settings, each counted once.
     pub t3_removed: u64,
+    /// Distinct project-level settings files that couldn't be read or parsed, each left out.
+    pub unreadable_project_files: u64,
     pub issues: Vec<String>,
 }
 
@@ -3449,7 +3511,8 @@ pub struct Scan {
 pub struct PriceSource {
     pub source: String,
     pub fetched_at: Option<String>,
-    pub offline: bool,
+    /// The snapshot this build bundles, rather than a `--prices-file`.
+    pub bundled: bool,
 }
 
 /// What one bucket of requests cost at API prices.
@@ -3460,7 +3523,8 @@ pub struct HistoricalCost {
     pub requests: u64,
     /// Requests with a complete numeric API equivalent, including conditional estimates.
     pub priced_requests: u64,
-    /// Priced requests that required a service-tier assumption.
+    /// Requests with a charge priced at an assumed service tier, a Claude one assumed standard
+    /// included, even when another charge leaves the request's total unknown.
     pub conditional_requests: u64,
     /// Alternative served tiers for missing-tier parts only; these are scenarios, not bounds.
     pub tier_sensitivity: Vec<TierScenario>,

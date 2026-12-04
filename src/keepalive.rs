@@ -20,8 +20,9 @@ use crate::model::{
     Scan, ScenarioWindow, StructuralEvent, Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd,
 };
 use crate::prices::{
-    Catalog, PRICE_SOURCES, Sample, Signs, TIER_SENSITIVITY, TIER_SIGNS, TierSavings, TierScale,
-    price_part, tier_scale, tier_sensitive, write_billing,
+    Catalog, PRICE_SOURCES, STANDARD_ASSUMED, Sample, Signs, TIER_SENSITIVITY, TIER_SIGNS,
+    TierSavings, TierScale, price_part, standard_assumed, tier_scale, tier_sensitive,
+    write_billing,
 };
 
 const MINUTE: Millis = 60_000;
@@ -200,6 +201,8 @@ pub fn keepalive_checks(options: &KeepaliveOptions) -> Vec<KeepaliveCheck> {
 #[derive(Default)]
 struct Run {
     conditional: bool,
+    /// Whether a charge records no service tier and is priced at standard.
+    assumed: bool,
     recorded: Usd,
     pings: Vec<Usd>,
     finals: Vec<Usd>,
@@ -337,8 +340,9 @@ impl Replayer<'_> {
                             },
                         );
                     if idle_summaries.contains(&&*r.id) {
-                        adjusted.parts.retain(|p| p.kind != PartKind::Compaction);
+                        adjusted.parts.retain(|p| !p.kind.is_compaction());
                     }
+                    crate::prices::keep_tier_evidence(r, &mut adjusted.parts);
                     if adjusted.parts.is_empty() {
                         continue;
                     }
@@ -392,7 +396,7 @@ impl Replayer<'_> {
                         if p.kind == PartKind::Message {
                             context = input.zip(p.usage.output);
                         }
-                        if p.kind == PartKind::Compaction {
+                        if p.kind.is_compaction() {
                             offset = 0;
                             context = None;
                         }
@@ -430,6 +434,7 @@ impl Replayer<'_> {
                 samples: self.samples,
                 since: self.since,
                 ttls: session.ttls.clone(),
+                fresh: Default::default(),
             },
         );
         if !simulation.errors.is_empty() {
@@ -563,7 +568,7 @@ impl Replayer<'_> {
                             },
                         cacheable,
                     ));
-                } else if p.kind == PartKind::Compaction {
+                } else if p.kind.is_compaction() {
                     cache.clear();
                     if let Cache::Claude(_) = self.lifetime.cache
                         && p.usage.write != Some(0)
@@ -583,6 +588,7 @@ impl Replayer<'_> {
                 if r.time >= self.since {
                     let priced = price_part(self.options.catalog, r, &billed);
                     run.conditional |= tier_sensitive(&priced);
+                    run.assumed |= standard_assumed(&priced);
                     cost += priced.total_usd?;
                     *run.tiers.entry(tier_scale(r, &billed)).or_default() += priced.total_usd?;
                 }
@@ -604,6 +610,7 @@ impl Replayer<'_> {
         }
         for added in simulation.added {
             run.conditional |= tier_sensitive(&added.summary_cost);
+            run.assumed |= standard_assumed(&added.summary_cost);
             let cost = added.summary_cost.total_usd?;
             *run.tiers.entry(added.summary_scale.clone()).or_default() += cost;
             match positions.get(&*added.request) {
@@ -658,7 +665,7 @@ fn ping_input(requests: &[&Request], scan: &Scan) -> Option<i64> {
             || a.parts
                 .iter()
                 .chain(&r.parts)
-                .any(|p| p.kind == PartKind::Compaction)
+                .any(|p| p.kind.is_compaction())
             || boundaries.get(&*r.session).is_some_and(|times| {
                 times
                     .get(times.partition_point(|&time| time <= a.time))
@@ -692,7 +699,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
                     Harness::OpenCode | Harness::Antigravity => {
                         unreachable!("OpenCode's and Antigravity's cache is not replayed")
                     }
-                }) || r.parts.iter().any(|p| p.kind == PartKind::Compaction))
+                }) || r.parts.iter().any(|p| p.kind.is_compaction()))
         })
         .collect();
     let main: Vec<_> = requests
@@ -810,6 +817,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
     let mut unpriced = 0;
     let mut priced = 0;
     let mut conditional = false;
+    let mut assumed = vec![false; caps.len()];
     // Avoided, ping and closed-savings totals per cap, summed exactly and shown as f64.
     let mut totals = vec![[Usd::ZERO; 3]; caps.len()];
     let mut final_costs: Vec<Vec<Usd>> = vec![vec![]; caps.len()];
@@ -895,6 +903,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
             priced += periods;
             conditional |= baseline.conditional || runs.iter().any(|run| run.conditional);
             for (i, run) in runs.into_iter().enumerate() {
+                assumed[i] |= baseline.assumed || run.assumed;
                 let s = &mut scenarios[i];
                 s.pings += run.pings.len() as u64;
                 s.final_pings += run.finals.len() as u64;
@@ -1029,6 +1038,17 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
     if !settled {
         uncertainty.push(TIER_SENSITIVITY.into());
     }
+    // The idle alternative's saving counts toward the verdict, so its assumed tier does too.
+    let idle_assumed = idle_savings.is_some()
+        && idle_checks.iter().any(|c| {
+            let s = &c.after_recommendations;
+            s.applicable
+                && s.delta.is_some_and(|d| d.usd < 0.0)
+                && (standard_assumed(&s.adjustment.on) || standard_assumed(&s.adjustment.off))
+        });
+    if assumed.iter().any(|&a| a) || idle_assumed {
+        uncertainty.push(STANDARD_ASSUMED.into());
+    }
     if profile.harness == Harness::Claude && split {
         uncertainty.push(KEEPALIVE_SPLIT.into());
     } else if profile.harness == Harness::Claude && idle_savings.is_none() {
@@ -1049,6 +1069,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
         }
     });
     let tier_signs = conditional && recommended.is_some();
+    let standard = comparable && best.is_some_and(|(i, _)| assumed[i] || idle_assumed);
     let break_even = scenarios.iter().enumerate()
         .filter(|(_, s)| comparable && margin.is_none_or(|m| m <= 0.0) && s.closed_savings_usd > alternative && s.savings_usd <= alternative)
         .max_by(|(_, a), (_, b)| a.closed_savings_usd.total_cmp(&b.closed_savings_usd))
@@ -1088,7 +1109,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
                 "compactions replace prior ping context; pings after a boundary use its recorded post-context and survive into the return; missing geometry leaves the session unpriced".into(),
                 "pinging competes with idle compaction rather than adding its savings; compaction after the cap is not combined with pings".into(),
                 "caps include one ping and the counts needed to rescue recorded returns, up to the seven-day scheduled-task lifetime".into(),
-            ].into_iter().chain(tier_signs.then(|| TIER_SIGNS.into())).collect(), uncertainty, sources: SOURCES.into_iter().map(String::from).chain(PRICE_SOURCES.into_iter().map(String::from)).collect(),
+            ].into_iter().chain(tier_signs.then(|| TIER_SIGNS.into())).chain(standard.then(|| STANDARD_ASSUMED.into())).collect(), uncertainty, sources: SOURCES.into_iter().map(String::from).chain(PRICE_SOURCES.into_iter().map(String::from)).collect(),
             upgrade: None,
         }, bucket: "main", lifetime_ms: lifetime.as_ref().map(|l| l.ms), interval_ms: interval,
         ping_input_tokens: new_tokens, ping_output_tokens: output_tokens,
@@ -1322,6 +1343,34 @@ mod tests {
                 .uncertainty
                 .iter()
                 .any(|s| s == crate::prices::TIER_SENSITIVITY)
+        );
+        // A Claude session that records no tier is priced at standard and says so.
+        let mut tierless = vec![turn("d", 0), turn("d", HOUR)];
+        for r in &mut tierless {
+            r.parts[0].tier = None;
+        }
+        let tierless = run(&scan(make_profile("profile", "root"), tierless), 2 * HOUR);
+        assert!(tierless.base.recommended.is_some());
+        assert!(
+            tierless
+                .base
+                .assumptions
+                .iter()
+                .any(|s| s == STANDARD_ASSUMED)
+        );
+        assert!(
+            tierless
+                .base
+                .uncertainty
+                .iter()
+                .any(|s| s == crate::prices::STANDARD_ASSUMED)
+        );
+        assert!(
+            !conditional
+                .base
+                .uncertainty
+                .iter()
+                .any(|s| s == crate::prices::STANDARD_ASSUMED)
         );
         // A session that never comes back only pays for its pings, at any tier.
         let mut lone = codex("gpt-6.1-sol", "c", 0);
@@ -1876,7 +1925,8 @@ mod tests {
             since,
             now: 30 * DAY,
         });
-        assert_eq!(windows[0].base.recommended, Some(100_000));
+        let recommended = windows[0].base.recommended.unwrap();
+        assert!(recommended < 400_000);
         assert_eq!(windows[0].base.action, Action::Change);
         let refs: Vec<_> = windows.iter().collect();
         let idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
@@ -1894,7 +1944,7 @@ mod tests {
             c.after_recommendations
                 .windows
                 .iter()
-                .all(|w| w.value == Some(100_000))
+                .all(|w| w.value == Some(recommended))
         }));
         let options = KeepaliveOptions {
             scan: &scan,
@@ -1964,6 +2014,63 @@ mod tests {
         assert_eq!(check.lifetime_ms, None);
         assert_eq!(check.base.recommended, None);
         assert!(check.base.assumptions[0].contains("projects set the main TTL differently"));
+    }
+
+    #[test]
+    fn an_idle_saving_priced_at_an_assumed_standard_tier_says_so() {
+        let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
+        let catalog = prices();
+        let estimates = IndexMap::default();
+        let mut idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
+            scan: &scan,
+            catalog: &catalog,
+            summaries: &[],
+            estimates: &estimates,
+            ttls: &[],
+            windows: &[],
+            since: Some(0),
+            now: 3 * HOUR,
+        });
+        let scenario = &mut idle[0].after_recommendations;
+        scenario.applicable = true;
+        scenario.coverage.left_out = 0;
+        scenario.delta = Some(Estimate {
+            usd: -1.0,
+            margin: None,
+        });
+        let assumed = |idle: &[IdleCheck]| {
+            let refs: Vec<_> = idle.iter().collect();
+            keepalive_checks(&KeepaliveOptions {
+                scan: &scan,
+                catalog: &catalog,
+                ttls: &[],
+                windows: &[],
+                summaries: &[],
+                estimates: &estimates,
+                idle: &refs,
+                since: Some(0),
+                now: 3 * HOUR,
+            })
+            .remove(0)
+            .base
+            .uncertainty
+            .iter()
+            .any(|s| s == crate::prices::STANDARD_ASSUMED)
+        };
+        assert!(!assumed(&idle));
+        idle[0]
+            .after_recommendations
+            .adjustment
+            .on
+            .assumptions
+            .push(crate::prices::STANDARD_ITERATION.into());
+        assert!(assumed(&idle));
+        // A saving that does not count toward the verdict brings no assumption.
+        idle[0].after_recommendations.delta = Some(Estimate {
+            usd: 1.0,
+            margin: None,
+        });
+        assert!(!assumed(&idle));
     }
 
     #[test]

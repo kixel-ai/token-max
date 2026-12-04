@@ -49,7 +49,7 @@ jobs:
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
           if [ "$DRY_RUN" = true ]; then exit 0; fi
           test "$version" != 0.0.0
-          # `binaries` marks the release latest, which the run scripts and upgrade offer fetch.
+          # `binaries` marks the release latest, which unpinned crabx and `cargo binstall` pick up.
           case "${version%%+*}" in
             *-*) echo "::error::prerelease $version would become the latest release"; exit 1 ;;
           esac
@@ -137,8 +137,8 @@ jobs:
         run: cargo publish --locked
 
   # The pipeline (binaries.yml) builds and attests every target's archive and
-  # uploads it to the release on `v<version>`, which the run scripts,
-  # `doctor --ssh` and the upgrade offer fetch from.
+  # uploads it to the release on `v<version>`, which the run scripts and
+  # `doctor --ssh` fetch from.
   binaries:
     needs: [preflight, publish]
     if: github.ref == 'refs/heads/main'
@@ -165,7 +165,28 @@ jobs:
         run: |
           run=$(gh api --method POST "repos/$GH_REPO/actions/workflows/binaries.yml/dispatches" \
             -f ref=main -F return_run_details=true --jq .workflow_run_id)
-          test -n "$run"
+          if [[ ! "$run" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Binaries dispatch returned no valid run ID"
+            exit 1
+          fi
+          # Dispatch can return an ID before the run is visible to the watch command.
+          attempts=12
+          for ((attempt = 1; attempt <= attempts; attempt++)); do
+            if response=$(gh api --include --silent "repos/$GH_REPO/actions/runs/$run?exclude_pull_requests=true"); then
+              break
+            else
+              code=$?
+            fi
+            read -r protocol status _ <<< "$response"
+            if [[ "$protocol" != HTTP/* || "$status" != 404 ]]; then
+              exit "$code"
+            fi
+            if (( attempt == attempts )); then
+              echo "::error::Binaries run $run still returned HTTP 404 after $attempts attempts"
+              exit "$code"
+            fi
+            sleep 5
+          done
           gh run watch "$run" --exit-status --interval 30
       # A successful pipeline run may have found nothing to build, so the
       # archives are checked before anyone is sent to them.

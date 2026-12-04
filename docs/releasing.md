@@ -31,9 +31,8 @@ It builds every target on GitHub's runners: `x86_64` and `aarch64` Linux,
 glibc (2.28) and static musl, both macOS, and `x86_64` and `aarch64`
 Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
 holding only the binary in a `token-max-<target>-v<version>/` directory, which
-is also `cargo binstall`'s default layout. `run.sh`, `doctor --ssh` and the
-upgrade offer take the musl archives on Linux, so they run on any
-distribution. The archives' attestation names crabx's pipeline workflow as
+is also `cargo binstall`'s default layout. `doctor --ssh` fetches releases with
+`crabx`, which needs glibc 2.28 or later. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max
 --signer-workflow kixel-ai/crabx/.github/workflows/crabx.yml` checks. There
 are no checksum files: one from the same release would show only that the
@@ -59,11 +58,15 @@ its two OFL fonts subset to Latin, and `install.sh`, `install.ps1`, `run.sh`
 and `run.ps1` are served as they are, so a release needs no deploy unless the
 page changes. `install.sh` and `install.ps1` run crabx's installers
 (`https://crabx.kixel.me/install.sh` and `.ps1`) for the `token-max` crate.
+`run.sh` and `run.ps1` are retired stubs that only name the crabx and install
+commands and fail, so links to 0.1.0's run scripts still explain where to go:
+`run.sh` exits 1, and `run.ps1` throws rather than calling `exit`, which under
+`irm ... | iex` would close the reader's PowerShell window.
 `_headers` allows scripts, styles and fonts from the page's own origin only.
-`site.js` picks the Windows command on Windows, adds the copy button and plays
-the terminal; without it the page still works and the terminal shows the whole
-run. `tests/run_script.rs` runs the run script for the host (`run.ps1` on the
-Windows CI job) against fixture releases on a local server.
+The page opens on the `node` tab, the same line on every OS; `site.js` adds
+the copy button and plays the terminal; without it the tabs still switch and
+the terminal shows the whole run. An HTML comment after "How it knows" holds
+notes for the zero-network section, for the maintainer's own copy.
 
 The page is the maintainer's personal project: its header holds their avatar,
 `avatar.webp` (their GitHub avatar at 96 pixels) linking to kixel.me, and
@@ -76,7 +79,7 @@ the last 29 days across their hosts, run from `nixos` with `--ssh` for the
 others, as HTML, with each host's EVERYTHING ELSE section cut to one line,
 since that section is long and names project files that can belong to private
 repositories, and each EDITS section cut the same way, since it names every
-skill and tool an edit turns off, a project's own among them. The results section below it comes from the same run's total and
+skill and tool an edit turns off, a project's own among them. The results section above it comes from the same run's total and
 two more runs on a terminal too wide to wrap a change's row, since a wrapped row
 can't be parsed reliably: the same answers again, for each setting's saving on
 the subscription, and every profile answered as API. The shown run gives the usage boxes
@@ -93,21 +96,25 @@ The API column's percent adds the total's two rounded percents, so it can be
 one point off; `docs/results.md` and the README's top are
 an earlier, fuller replay and need not match it. After a change to doctor's
 questions or output, run it again from the repository root on `nixos` after
-`cargo build --release`, answering how each host's Claude profiles pay, a
+`cargo build --release`, saying how each host's Claude profiles pay as
+`PROFILE=plan` or `PROFILE=api`, which it passes to doctor as `--billing`, a
 destination's named after its host, and adding `--ssh kixtop` and its profiles
 when the laptop is online:
 
 ```sh
-python3 assets/demo/site.py site/public ~/.claude=p ~/.claude-api-credits=a ~/.claude-personal.merged-20261106=a \
-  desktop:~/.claude=p desktop:~/.claude-api-credits=a fedora:~/.claude=p \
+python3 assets/demo/site.py site/public ~/.claude=plan ~/.claude-api-credits=api ~/.claude-personal.merged-20261106=api \
+  desktop:~/.claude=plan desktop:~/.claude-api-credits=api fedora:~/.claude=plan \
   --since "$(date -u -d '29 days ago' +%F)" --ssh desktop --ssh fedora
 ```
 
-It writes the run and the results into `index.html`, and the run's timing and the breakdown's bars into `style.css`. Read the
+The page types the command without its `--billing` answers and lists only
+this host's default `~/.claude` and `~/.codex` profiles. It writes the run and the results into `index.html`, and the run's timing and the breakdown's bars into `style.css`. Read the
 result before committing it: it is public, so it must name no private
-repository, customer or project. The README's recording, `assets/demo/walk.gif`,
-runs on synthetic transcripts instead, and `assets/demo/walk.tape`
-regenerates it. `og.png`, the link preview, is a 1200x630 screenshot of the
+repository, customer or project. The README's recording, `assets/demo/social.gif`,
+runs on synthetic transcripts instead, and `assets/demo/social.tape`
+regenerates it, along with `.tmp/social.mp4` for posting, on enough synthetic
+sessions that the scan's progress shows. `assets/demo/walk.tape` records a
+longer walk through `vibes` into `assets/demo/walk.gif`, which nothing embeds. `og.png`, the link preview, is a 1200x630 screenshot of the
 page's top, from the logo through the run box; retake it after changing that
 part. The run box ends below 630 pixels at a 1200-pixel width, so take it at a
 1280x672 viewport with a device scale factor of 0.9375 (`agent-browser set
@@ -125,7 +132,7 @@ nix shell nixpkgs#wrangler -c wrangler deploy
 
 max.kixel.ai, the page's first host, answers every path with a 301 to the same
 path and query on max.kixel.me, so shared `/install.sh` and `/run.sh` links keep
-working. `site/redirect/` is that Worker, named `max-kixel-ai` like the
+resolving (`/run.sh` to its retirement stub). `site/redirect/` is that Worker, named `max-kixel-ai` like the
 assets-only Worker it replaced; deploy it the same way from its directory, only
 when it changes.
 
@@ -162,13 +169,14 @@ and crate ownership still belong to the owner. Do not send credentials in chat.
 ## Publish
 
 A release's PR sets its version in `Cargo.toml` and `Cargo.lock` through the protected,
-reviewed squash path, after running `token-max doctor` end to end on a real
+reviewed squash path, and refreshes the prices the binary bundles with
+`just prices`, after running `token-max doctor` end to end on a real
 host. Redeploy the site once the release is public if that PR changed
 `site/`.
 
 Dispatch **Release** on protected `main` with that exact version. Preflight
 refuses 0.0.0, a prerelease (the release is marked latest, which the run
-scripts and the upgrade offer fetch), a mismatched version, a version
+scripts fetch), a mismatched version, a version
 crates.io already has, a `v<version>` tag on another commit, and any
 `token-max-v<version>` tag, which the pipeline would put the archives on
 instead. Then, in order:
@@ -183,15 +191,17 @@ instead. Then, in order:
 3. `publish` runs `cargo publish --locked` from the restricted environment.
 4. `binaries` creates the `v<version>` release on that tag, not yet latest,
    unless a pipeline run already did. It dispatches `binaries.yml` rather than
-   waiting for its daily run, waits for that run, and marks the release latest
-   once it has every archive token-max fetches.
+   waiting for its daily run. Before watching the run, it checks that GitHub
+   lists it, retrying HTTP 404 for up to 12 attempts, five seconds apart. It
+   marks the release latest once it has every archive token-max fetches.
 
 A failure before step 2 leaves nothing public, and one before step 3 only the
 tag: a retry from another commit needs it deleted. crates.io cannot be undone,
-so it goes after everything that can fail is checked; if `binaries` fails,
-rerun it in the same run, since preflight refuses a new run for a version
-crates.io has. A pipeline build that fails reruns alone in the pipeline's run,
-and a later pipeline run fills any archive still missing. Inspect the package
+so it goes after everything that can fail is checked. If the run lookup still
+returns HTTP 404, check the pipeline run ID in the error. If you need to rerun
+`binaries`, do so in the same Release run, since preflight refuses a new run
+for a version crates.io has. Rerun a failed pipeline build in the pipeline's
+run. A later pipeline run fills any archive still missing. Inspect the package
 first with `cargo publish --locked --dry-run` and `cargo package --list`.
 
 To check a change to the release itself, dispatch **Release** from its
@@ -199,11 +209,15 @@ branch with `dry-run` and the branch's `Cargo.toml` version (0.0.0 is
 allowed). It runs `check` on the branch's commit; the jobs that publish only
 run on `main` without `dry-run`.
 
-After publication, run both installers through max.kixel.me, and both run
-scripts, from a clean home without a Rust
-toolchain, `npx @kixel/crabx token-max --version`, and `cargo binstall
-token-max` and `cargo install --locked token-max` from a clean `CARGO_HOME`;
-verify help, version and a synthetic priced analysis for each. A failed publish is a release failure, never permission to
+After publication, run both installers through max.kixel.me from a clean home
+without a Rust toolchain, with `CRABX_MINIMUM_RELEASE_AGE=0s` set for the
+installers and for every check of the `token-max` they install, since the
+unpinned launcher would otherwise wait a day for the new release and doesn't
+keep the installer's environment, and check that each reports the new version;
+`npx @kixel/crabx token-max@<version> --version`; and `cargo
+binstall token-max` and `cargo install --locked token-max` from a clean
+`CARGO_HOME`; verify help, version and a synthetic priced analysis for each.
+Check that `/run.sh` and `/run.ps1` still serve the retirement stubs. A failed publish is a release failure, never permission to
 publish an incomplete placeholder.
 
 Sources checked 2026-11-08: [crates.io trusted publishing RFC 3691](https://rust-lang.github.io/rfcs/3691-trusted-publishing-cratesio.html),

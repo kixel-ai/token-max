@@ -47,7 +47,7 @@ T3 ownership:
 - [#248](https://github.com/kixel-ai/token-max/pull/248): an unreadable
   `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` still allows the Explore `model: haiku`
   step. A shared subagent row shows only the first profile's effort.
-  `version::latest_where` counts requests T3 couldn't settle.
+  `version::installs` counts requests T3 couldn't settle.
 - [#259](https://github.com/kixel-ai/token-max/pull/259): with
   `--codex-dir`, a `T3 Code`-labelled request counts as native in
   `owned_by`.
@@ -59,15 +59,7 @@ T3 ownership:
   reads a T3 instance's injected `CODEX_HOME` as the installer's home.
 - [#298](https://github.com/kixel-ai/token-max/pull/298):
   `antigravity_instance` passes the resolved root as an alias, so a
-  symlinked `antigravity-acp` reads its target's parent as `GEMINI_HOME`.
-
-Version gates, settled with [the version gates quest](/quest/m1/rereview/version-gates.md):
-
-- [#247](https://github.com/kixel-ai/token-max/pull/247): `version::latest`
-  ignores an older SDK client. Three lookups see only the window, so a
-  profile with no request after `--since` goes unchecked: `doctor::gate`,
-  the subagent card (`report.rs` ~668, ~690) and the compaction cap's
-  `unmeasured`.
+  symlinked `antigravity-acp` reads its target's parent as its Gemini directory.
 
 OpenCode and Antigravity:
 
@@ -76,8 +68,6 @@ OpenCode and Antigravity:
   `config.json`. With no global file yet, `outranking_files` skips the
   `OPENCODE_CONFIG` layer. One out-of-range number in `opencode.db` fails
   the whole scan.
-- [#295](https://github.com/kixel-ai/token-max/pull/295): the TTL version
-  gate sees only Anthropic and summary requests.
 - [#290](https://github.com/kixel-ai/token-max/pull/290): the upgrade card
   takes the newest session among requests, so a newer session with no usage
   yet is missed. This needs a version for each session.
@@ -99,21 +89,17 @@ Audit skill and privacy:
 
 - [#275](https://github.com/kixel-ai/token-max/pull/275): `audit.rs` takes a
   fork's location before the session's own, and `audit.md` reads
-  `previous`..`at` as one range across files. (The `slice.jq` quoting leaks
-  and missing PowerShell-over-SSH recipe are superseded by
-  [native `audit slice`](/quest/m2/agent-ergonomics/audit-slice.md).)
+  `previous`..`at` as one range across files.
 - [#329](https://github.com/kixel-ai/token-max/pull/329)'s review: when
   Codex is missing the token-audit skill and the Claude Code copy is
   user-edited, the card's bare `token-max skill install` also writes that
   Claude Code home, so it refuses the whole run instead of installing
   Codex's copy (`skill.rs` `item`). Decided 2026-11-29 (maintainer,
   /quest-run): ✅ track it here (rejected: its own S quest in m1; drop).
-- [#273](https://github.com/kixel-ai/token-max/pull/273):
-  `repository::canonical` cuts at the last `@` across the path. An `ext::`
-  remote keeps its helper text, which is printed in `scope.remotes` and sent
-  to `--ssh` destinations. (`repository::url` stripping `?query` and
-  `#fragment` is handled in
-  [security hardening](/quest/m1/security-hardening.md).)
+The [repository filter PR](https://github.com/kixel-ai/token-max/pull/367)
+fixes the review findings from
+[#273](https://github.com/kixel-ai/token-max/pull/273). The matcher preserves
+`@` in remote paths and keeps helper values out of audit scope and SSH jobs.
 
 Other:
 

@@ -224,8 +224,7 @@ pub enum Unread {
 }
 
 /// The `enabledPlugins` entries of `settings`, read from `file`, for the official language
-/// server plugins: each `true`, `false` or a list of version constraints, which keeps the
-/// plugin on.
+/// server plugins: each `true`, `false` or a list of version constraints.
 pub(crate) fn enabled_entries(
     settings: &Map<String, Value>,
     file: &str,
@@ -244,9 +243,10 @@ pub(crate) fn enabled_entries(
     Ok(found)
 }
 
-/// Whether an `enabledPlugins` value turns its plugin on.
+/// Whether an `enabledPlugins` value turns its plugin on: Claude Code loads a marketplace
+/// plugin only for `true`, never for a list of version constraints.
 fn on(value: &Value) -> bool {
-    matches!(value, Value::Bool(true) | Value::Array(_))
+    *value == Value::Bool(true)
 }
 
 /// Whether `file` exists, checked before it is opened, since opening a named pipe or a device
@@ -284,7 +284,8 @@ fn installs(file: &str) -> Result<IndexMap<String, Install>, Unread> {
     if !regular(file)? {
         return Ok(IndexMap::default());
     }
-    let bytes = fs::read(file).map_err(|_| invalid("it can't be read"))?;
+    let bytes = crate::safe::read_regular_capped(file, crate::safe::MAX_CONFIG_BYTES)
+        .map_err(|_| invalid("it can't be read"))?;
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid("it is not valid JSON"))?;
     let Some(Value::Object(plugins)) = value.get("plugins") else {
@@ -373,8 +374,12 @@ fn nearest(dir: &str) -> Option<&str> {
 /// The project a recorded directory belongs to: the main checkout of the Git repository that
 /// holds the nearest directory still there, such as a removed worktree's parent, else that
 /// directory. A repository at `home` or above it, such as one of dotfiles, holds no project
-/// but `home` itself.
+/// but `home` itself. A relative one, such as a Windows path read under WSL, stays as given.
 fn project(cwd: &str, home: &str) -> String {
+    // Climbing it would end at token-max's own working directory.
+    if !Path::new(cwd).is_absolute() {
+        return cwd.into();
+    }
     let Some(dir) = nearest(cwd) else {
         return cwd.into();
     };
@@ -386,6 +391,18 @@ fn project(cwd: &str, home: &str) -> String {
         Some(c) => c,
         None => real,
     }
+}
+
+/// The project a project or local install recorded for `dir` covers. Claude Code loads it in
+/// `dir` or anywhere in `dir`'s Git checkout, so a removed directory outside any checkout
+/// covers none, though `project()` would name the ancestor that remains.
+fn covered(dir: &str, home: &str) -> Option<String> {
+    let path = Path::new(dir);
+    if path.is_absolute() && !path.is_dir() {
+        let at = nearest(dir)?;
+        checkout(&realpath(at).unwrap_or_else(|_| at.into()))?;
+    }
+    Some(project(dir, home))
 }
 
 /// One file tool call that named a language and returned a result that wasn't an error.
@@ -506,8 +523,11 @@ pub struct LanguageUse {
     pub projects: Vec<(String, u64)>,
     /// Whether a user or managed install of the official plugin is recorded.
     pub installed: bool,
-    /// The projects a project or local install of it names.
+    /// The directories a project or local install of it names, as recorded.
     pub installed_for: Vec<String>,
+    /// The projects those installs cover, named as a session's is, so an install made from a
+    /// worktree, a subdirectory or a linked path covers its checkout's sessions.
+    pub covers: Vec<String>,
     /// The settings that turn it off for a new session, if any do.
     pub off: Option<Off>,
 }
@@ -667,6 +687,12 @@ fn language(
     let mut installed_for = install.projects;
     installed_for.sort();
     installed_for.dedup();
+    let mut covers: Vec<String> = installed_for
+        .iter()
+        .filter_map(|dir| covered(dir, &plugins.home))
+        .collect();
+    covers.sort();
+    covers.dedup();
     LanguageUse {
         lsp,
         sessions: sessions as u64,
@@ -674,6 +700,7 @@ fn language(
         projects,
         installed: install.everywhere,
         installed_for,
+        covers,
         off,
     }
 }
@@ -747,7 +774,7 @@ fn item(u: &LspUse, l: &LanguageUse, view: &View<'_>) -> Option<Item> {
     let covered = !l.installed
         && l.sessions > 0
         && l.projects.iter().map(|(_, n)| n).sum::<u64>() == l.sessions
-        && l.projects.iter().all(|(p, _)| l.installed_for.contains(p));
+        && l.projects.iter().all(|(p, _)| l.covers.contains(p));
     let blocked = l.off == Some(Off::Managed);
     let install = !blocked && !l.installed && !covered;
     // The user settings decide only a user or managed install.
@@ -1210,6 +1237,9 @@ mod tests {
         let gone = native_path(parent.join("t3-gone"));
         assert_eq!(project(&gone, &home), native_path(&parent));
         assert_eq!(project(&home, &home), home);
+        // A path that isn't absolute here, such as Windows' read under WSL, stays as given.
+        let other = if cfg!(windows) { "repo" } else { "C:\\repo" };
+        assert_eq!(project(other, &home), other);
         // A repository above home holds no project either, even for a directory outside it.
         let shared = root.join("shared/x");
         fs::create_dir_all(&shared).unwrap();
@@ -1407,7 +1437,7 @@ mod tests {
         assert_eq!(cards[0].value, "off -> on");
         assert!(!cards[0].quiet);
         // The walk writes the one edit, keeping the rest of the file.
-        let owner = crate::vibes::owner(&cards[..1], None, 100.0);
+        let owner = crate::vibes::owner(&cards[..1], None, 100.0.into());
         let plan = owner
             .plan(&[crate::doctor::Event::Choose {
                 offer: 0,
@@ -1420,6 +1450,38 @@ mod tests {
             written,
             json!({"model": "opus", "enabledPlugins": {rust: true}})
         );
+        // A version list doesn't turn a marketplace plugin on, and an install made from a
+        // subdirectory of a worktree covers the sessions of that worktree's repository.
+        let installs = fs::read_to_string(&registry).unwrap();
+        json_file(
+            settings.clone(),
+            json!({"enabledPlugins": {rust: ["1.0.0"]}}),
+        );
+        let wt_src = native_path(wt.join("src"));
+        json_file(
+            registry.clone(),
+            json!({"version": 2, "plugins": {
+                rust: [{"scope": "user"}],
+                typescript: [{"scope": "local", "projectPath": wt_src}],
+            }}),
+        );
+        let data = scan(&options).unwrap();
+        let lines = lsp_use(&data, None, START + 3_600_000);
+        let l = &lines[0].languages;
+        assert_eq!(l[0].off, Some(Off::User));
+        assert_eq!(
+            (&l[1].installed_for, &l[1].covers),
+            (&vec![wt_src], &vec![repo_s.clone()])
+        );
+        let cards = items(&lines[0], &view);
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0].name, "Rust code intelligence");
+        fs::write(&registry, installs).unwrap();
+        // Outside a checkout, an install covers only its own directory, so a removed one
+        // covers nothing, not the parent a session there would be counted in.
+        let root_s = native_path(&root);
+        assert_eq!(covered(&other_s, &root_s), Some(other_s.clone()));
+        assert_eq!(covered(&native_path(other.join("gone")), &root_s), None);
         // Managed settings that turn it off win, with nothing to act on, and a denied LSP
         // tool is named.
         json_file(
@@ -1521,6 +1583,7 @@ mod tests {
             projects: vec![],
             installed,
             installed_for: vec![],
+            covers: vec![],
             off,
         };
         let view = View {
@@ -1582,7 +1645,8 @@ mod tests {
         // Project installs for every project the sessions ran in leave nothing to install.
         let covered = |off| LanguageUse {
             projects: vec![("/synthetic/a".into(), 10)],
-            installed_for: vec!["/synthetic/a".into()],
+            installed_for: vec!["/synthetic/a/sub".into()],
+            covers: vec!["/synthetic/a".into()],
             ..usage(false, off)
         };
         // The user settings decide only a user or managed install, so they don't turn these off.
@@ -1597,7 +1661,7 @@ mod tests {
         assert!(
             uncovered
                 .text
-                .contains(" is installed only for /synthetic/a, which leaves out"),
+                .contains(" is installed only for /synthetic/a/sub, which leaves out"),
             "{}",
             uncovered.text
         );

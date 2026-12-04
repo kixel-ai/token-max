@@ -7,6 +7,7 @@ use crate::model::{
     T3IdleMode, Ttl,
 };
 use crate::report::{approx, monthly, tokens};
+use crate::totals::Rate;
 use serde::{Deserialize, Serialize};
 
 /// A setting whose current value differs from its default, and what that saves.
@@ -113,6 +114,9 @@ pub fn check(result: &CheckResult, profile: Option<&Profile>) -> Option<Baseline
             let profile = profile?;
             if profile.harness == Harness::Codex {
                 return baseline("Codex's per-model limit", Saving::NotMeasured);
+            }
+            if profile.harness == Harness::Antigravity {
+                return baseline("the threshold agy's server sends", Saving::NotMeasured);
             }
             // Each model's tuned window; a smaller current window can't replay the larger
             // default, since the detail its summaries dropped is gone.
@@ -494,7 +498,7 @@ impl Sum {
     /// Such as "save about $40/mo, 9% of this host's spend", or without its verb when `lead`
     /// is false, such as "$40/mo more, 9% of this host's spend". The share is of `monthly`,
     /// the spend every 30 days of `whose`, and left out when that is none.
-    fn text(&self, about_word: &str, lead: bool, monthly: f64, whose: &str) -> String {
+    fn text(&self, about_word: &str, lead: bool, monthly: Rate, whose: &str) -> String {
         let (verb, usd, more) = if self.usd < 0.0 {
             ("cost", -self.usd, " more")
         } else {
@@ -506,9 +510,9 @@ impl Sum {
         } else {
             about_word
         };
-        let share = (monthly > 0.0)
-            .then(|| crate::report::share_text(usd / monthly))
-            .flatten()
+        let share = monthly
+            .share(usd)
+            .and_then(crate::report::share_text)
             .map_or_else(String::new, |s| format!(", {s} of {whose} spend"));
         let verb = if lead {
             format!("{verb} ")
@@ -590,11 +594,12 @@ impl Credit {
     }
 
     /// Concise single-line credit summary for the interactive TUI Hero card (never truncates mid-sentence).
-    pub fn short_text(&self, monthly: f64) -> Option<String> {
+    pub fn short_text(&self, monthly: Rate) -> Option<String> {
         let share = |usd: f64| {
-            (monthly > 0.0 && usd > 0.0)
-                .then(|| crate::report::share_text(usd / monthly))
-                .flatten()
+            monthly
+                .share(usd)
+                .filter(|_| usd > 0.0)
+                .and_then(crate::report::share_text)
                 .map_or_else(String::new, |s| format!(" ({s})"))
         };
         if self.measured.settings > 0 {
@@ -638,7 +643,7 @@ impl Credit {
 
     /// The line under the report's headline, each percent of `monthly`, the spend every 30
     /// days of `whose`, such as "this host's".
-    pub fn text(&self, monthly: f64, whose: &str) -> String {
+    pub fn text(&self, monthly: Rate, whose: &str) -> String {
         let (measured, up_to, up_to_more) = (&self.measured, &self.up_to, &self.up_to_more);
         if self.priced() + self.unmeasured == 0 {
             return "No setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default.".into();
@@ -760,8 +765,9 @@ mod tests {
 
     #[test]
     fn the_credit_sums_what_was_measured_and_counts_the_rest() {
-        let text =
-            |baselines: &[Baseline], monthly, whose| Credit::of(baselines).text(monthly, whose);
+        let text = |baselines: &[Baseline], monthly: f64, whose| {
+            Credit::of(baselines).text(monthly.into(), whose)
+        };
         assert_eq!(
             text(&[], 10_000.0, "this host's"),
             "No setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default."
@@ -826,7 +832,7 @@ mod tests {
         ]));
         // $10.40 twice is $21, not $10 twice; margins of 30 and 40 combine as 3-4-5.
         assert_eq!(
-            credit.text(4_000.0, "these hosts'"),
+            credit.text(4_000.0.into(), "these hosts'"),
             "Compared with defaults, your settings save ~$200/mo ± $50, 5% of these hosts' spend. 2 settings whose default depends on how usage is paid save up to $21/mo, 1% of these hosts' spend. 1 more setting differs by an amount not measured. Overlapping settings may save less."
         );
         // It crosses SSH as a destination's figures.

@@ -19,9 +19,9 @@ use crate::model::{
     WindowSensitivity,
 };
 use crate::prices::{
-    Catalog, PRICE_SOURCES, Pairs, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS, TierSavings,
-    add_costs, price_components, price_part, server_cost, tier_scale, tier_sensitive, unknown_cost,
-    write_billing, zero_cost,
+    Catalog, PRICE_SOURCES, Pairs, STANDARD_ASSUMED, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS,
+    TierSavings, add_costs, assumed_tier, price_components, price_part, server_cost,
+    standard_assumed, tier_scale, tier_sensitive, unknown_cost, write_billing, zero_cost,
 };
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls, ReplayedPart, replay_parts};
 use crate::version::Needs;
@@ -36,6 +36,49 @@ const SOURCES: [&str; 8] = [
     "https://developers.openai.com/codex/config-reference (2026-11-07)",
     "https://developers.openai.com/api/docs/guides/compaction (2026-11-07)",
 ];
+
+/// What an Antigravity compaction line rests on: agy's own account of its threshold, and
+/// Google's of the implicit cache, which documents no lifetime.
+const AGY_SOURCES: [&str; 2] = [
+    "agy changelog 1.5.15: AGY_CLI_AUTO_COMPACT_OVERRIDE (checked 2026-11-29)",
+    "https://ai.google.dev/gemini-api/docs/caching (2026-11-29)",
+];
+
+/// What a version gate's reason calls the window setting.
+const WINDOW_CONTROL: &str = "this window control";
+
+/// The uncertainty a window line held back by `held` names.
+fn unsupported(held: &crate::version::Upgrade) -> String {
+    format!(
+        "current client support for {WINDOW_CONTROL} is not established (requires {})",
+        held.needs
+    )
+}
+
+/// What the version a window `control` needs says of `installs`: Claude Code's first version
+/// that reads it, and agy's that reads the override for every model, which the next run
+/// reads, so the newest logged run decides; every Codex that records a window reads its own.
+fn window_gate(
+    profile: &Profile,
+    control: &WindowControl,
+    installs: &[crate::version::Install<'_>],
+) -> crate::version::Gate {
+    match profile.harness {
+        Harness::Claude => {
+            Needs::claude(1, control.minimum_claude_patch.unwrap_or(288)).gate(installs)
+        }
+        Harness::Antigravity => {
+            let agy = profile.compaction.antigravity.as_ref();
+            crate::antigravity::OVERRIDE_SINCE.gate(&[crate::version::Install {
+                profile,
+                interactive: true,
+                own: true,
+                version: agy.and_then(|a| a.newest.as_deref()),
+            }])
+        }
+        _ => crate::version::Gate::default(),
+    }
+}
 
 /// A request as recorded, or a boxed copy with modeled usage.
 ///
@@ -175,6 +218,7 @@ impl<'a> Calibration<'a> {
                     s.summary_request.provider.as_deref(),
                     s.summary.model.as_deref(),
                     s.summary.tier.as_deref(),
+                    assumed_tier(s.summary_request, s.summary),
                     s.summary.speed.as_deref(),
                     s.summary.geo.as_deref(),
                 )
@@ -290,10 +334,22 @@ fn group<'a, K: Eq + std::hash::Hash>(
     index
 }
 
-/// Times of one kind of event, of every harness, in each origin session, sorted.
+/// Places of one kind of event, of every harness, in each origin session, sorted.
 #[derive(Clone, Debug, Default)]
 struct SessionBoundaries {
-    times: HashMap<String, Vec<Millis>>,
+    places: HashMap<String, Vec<Place>>,
+}
+
+/// Where a boundary falls: its time, and for an Antigravity compaction, whose transcripts
+/// record whole seconds, its checkpoint's request ID, which orders it by step among the
+/// requests of its second. Without one, every request at its time has reached it, as a
+/// time-only check counts a boundary at a request's own time as already crossed.
+type Place = (Millis, Option<Text>);
+
+/// Whether a boundary at `place` falls at or before the request at `time` with ID `id`.
+fn reached(place: &Place, time: Millis, id: &str) -> bool {
+    let (at, step) = place;
+    *at < time || (*at == time && step.as_deref().is_none_or(|step| step <= id))
 }
 
 impl SessionBoundaries {
@@ -303,33 +359,51 @@ impl SessionBoundaries {
     }
 
     fn of<'e>(events: impl IntoIterator<Item = &'e StructuralEvent>, kind: EventKind) -> Self {
-        let mut times: HashMap<String, Vec<Millis>> = HashMap::default();
+        let mut places: HashMap<String, Vec<Place>> = HashMap::default();
         for event in events {
             if event.kind != kind {
                 continue;
             }
+            let step = event
+                .request
+                .clone()
+                .filter(|_| kind == EventKind::Compaction && event.harness == Harness::Antigravity);
             for origin in &event.origins {
-                times
+                places
                     .entry(origin.session.to_string())
                     .or_default()
-                    .push(event.time);
+                    .push((event.time, step.clone()));
             }
         }
-        for list in times.values_mut() {
+        for list in places.values_mut() {
             list.sort_unstable();
         }
-        Self { times }
+        Self { places }
     }
 
-    /// The earliest boundary in `session` strictly after `time`.
+    /// The earliest boundary time in `session` strictly after `time`.
     fn first_after(&self, session: &str, time: Millis) -> Option<Millis> {
-        let list = self.times.get(session)?;
-        list.get(list.partition_point(|&t| t <= time)).copied()
+        let list = self.places.get(session)?;
+        list.get(list.partition_point(|(t, _)| *t <= time))
+            .map(|(t, _)| *t)
     }
 
-    /// Whether a boundary in `session` falls in `(after, until]`.
+    /// Whether a boundary in `session` falls in `(after, until]`, by time alone.
     fn crossed(&self, session: &str, after: Millis, until: Millis) -> bool {
         self.first_after(session, after).is_some_and(|t| t <= until)
+    }
+
+    /// The first boundary in `session` after the request `after`, its time and ID.
+    fn after(&self, session: &str, after: (Millis, &str)) -> Option<&Place> {
+        let list = self.places.get(session)?;
+        list.get(list.partition_point(|p| reached(p, after.0, after.1)))
+    }
+
+    /// Whether a boundary in `session` falls after the request `after` and at or before the
+    /// request `until`, each its time and ID.
+    fn passed(&self, session: &str, after: (Millis, &str), until: (Millis, &str)) -> bool {
+        self.after(session, after)
+            .is_some_and(|p| reached(p, until.0, until.1))
     }
 }
 
@@ -347,7 +421,7 @@ impl<'a> WindowEvents<'a> {
     /// another model was checked against that model's limit, so it shows nothing.
     pub(crate) fn carried(&self, requests: &[&Request]) -> HashMap<Option<Text>, i64> {
         let mut carried: HashMap<Option<Text>, i64> = HashMap::default();
-        let mut before: HashMap<&str, (Millis, &Option<Text>, Option<i64>)> = HashMap::default();
+        let mut before: HashMap<&str, (&Request, &Option<Text>, Option<i64>)> = HashMap::default();
         for r in requests {
             let mut parts = r.parts.iter().filter(|p| is_conversation(p));
             let (Some(p), None) = (parts.next(), parts.next()) else {
@@ -355,10 +429,12 @@ impl<'a> WindowEvents<'a> {
                 continue;
             };
             let active = p.usage.input.zip(p.usage.output).map(|(i, o)| i + o);
-            if let Some((time, model, Some(active))) =
-                before.insert(&r.session, (r.time, &p.model, active))
+            if let Some((last, model, Some(active))) =
+                before.insert(&r.session, (r, &p.model, active))
                 && *model == p.model
-                && !self.boundaries.crossed(&r.session, time, r.time)
+                && !self
+                    .boundaries
+                    .passed(&r.session, (last.time, &last.id), (r.time, &r.id))
             {
                 let most = carried.entry(model.clone()).or_default();
                 *most = (*most).max(active);
@@ -493,14 +569,13 @@ pub(crate) fn median(mut values: Vec<i64>) -> i64 {
     }
 }
 
-/// The cache prefix a request carried: all Codex input, or Claude reads plus writes.
+/// The cache prefix a request carried: all Codex or Antigravity input, or Claude reads plus
+/// writes.
 fn prefix(harness: Harness, u: &Usage) -> Option<i64> {
     match harness {
-        Harness::Codex => u.input,
+        Harness::Codex | Harness::Antigravity => u.input,
         Harness::Claude => u.cached_prefix(),
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode's and Antigravity's compaction is not replayed")
-        }
+        Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
     }
 }
 
@@ -560,11 +635,29 @@ pub fn compaction_samples<'a>(
             .iter()
             .filter_map(|alias| boundaries.first_after(alias, event.time))
             .min();
+        // Antigravity records whole seconds, so a checkpoint's first resumed request may share
+        // its second; the checkpoint's own request, ordered by step among them, orders it.
+        let linked = event
+            .request
+            .as_deref()
+            .and_then(|id| by_id.get(id))
+            .filter(|_| event.harness == Harness::Antigravity);
         let Some(next) = aliases
             .iter()
             .filter_map(|alias| {
                 let (list, sorted) = sessions.get(alias)?;
-                first_between(requests, list, *sorted, event.time, next_boundary)
+                match linked {
+                    Some(linked) if *sorted => {
+                        let at = |i: &usize| (requests[*i].time, &*requests[*i].id);
+                        let start = list.partition_point(|i| at(i) <= (linked.time, &*linked.id));
+                        let i = *list.get(start)?;
+                        // The next checkpoint, also by step, bounds it.
+                        let next = boundaries.after(alias, (linked.time, &linked.id));
+                        next.is_none_or(|p| !reached(p, requests[i].time, &requests[i].id))
+                            .then_some(i)
+                    }
+                    _ => first_between(requests, list, *sorted, event.time, next_boundary),
+                }
             })
             .min()
             .map(|i| requests[i])
@@ -599,9 +692,9 @@ pub fn compaction_samples<'a>(
         let mut parts = linked
             .into_iter()
             .flat_map(|r| r.parts.iter())
-            .filter(|p| p.kind == PartKind::Compaction);
+            .filter(|p| p.kind.is_compaction());
         let summary = match (parts.next(), parts.next()) {
-            (Some(only), None) => Some(only),
+            (Some(only), None) if !only.kind.is_unknown() => Some(only),
             _ => None,
         };
         // The resumed context can contain retained items and instructions. It is not
@@ -689,6 +782,8 @@ pub struct Simulation<'r> {
     /// Sessions whose replay is unknown from this time on; other sessions stay priced.
     pub uncertain: IndexMap<Text, Millis>,
     pub affected: IndexSet<Text>,
+    /// Whether a request reached the window, or could have, even where it went unmodeled.
+    pub(crate) crossed: bool,
     /// Modeled compaction boundaries, to replay after the given events.
     pub events: Vec<StructuralEvent>,
     pub estimated_parts: HashSet<(Text, usize)>,
@@ -719,6 +814,123 @@ pub struct WindowOptions<'a> {
     /// Requests at or after this time are selected; earlier ones only inform state.
     pub since: Millis,
     pub ttls: PerBucket<Option<Ttl>>,
+    /// How an Antigravity request after a modeled compaction reads a recorded cache hit.
+    pub fresh: Fresh<'a>,
+}
+
+/// How an Antigravity request after a modeled compaction reads a recorded cache hit, since
+/// Gemini's implicit cache lifetime is undocumented. The replacement prefix was warmed only
+/// by the conversation's own requests, so a hit carries over only within a gap after which a
+/// fresh prefix was seen read back; past it, the recorded hit could rest on warming the
+/// replacement never got.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fresh<'a> {
+    /// For each model, the longest gap after which the first request resumed after a recorded
+    /// checkpoint on it had its whole input read back from the cache by its conversation's
+    /// next request, on the same model.
+    pub survives: &'a [(Option<Text>, Millis)],
+    /// Whether a recorded hit past that gap is priced as a hit; else as a miss.
+    pub hits: bool,
+}
+
+/// Why an Antigravity comparison is left unpriced when its cache hits and misses disagree.
+const FRESH_DISAGREE: &str = "Gemini's implicit cache lifetime is undocumented, and whether this window saves depends on whether later cache hits carry over to the shorter context, so the comparison is unpriced";
+
+/// [`Fresh::survives`] over `requests`, in time order, from the calibration's samples: for
+/// each first request resumed after a recorded checkpoint, how long until its
+/// conversation's next request read all of its input back from the cache, the longest by
+/// model, in first-seen order.
+fn fresh_survival(
+    requests: &[&Request],
+    calibration: &CompactionSamples,
+) -> Vec<(Option<Text>, Millis)> {
+    // Each conversation's requests, by position, so a sample finds its next request without
+    // scanning the profile. Antigravity's requests sort by time, then step, and a checkpoint is
+    // a request too, so the very next one is past no checkpoint, even within one second.
+    let mut position: HashMap<&str, usize> = HashMap::default();
+    let mut sessions: HashMap<&str, Vec<usize>> = HashMap::default();
+    for (i, r) in requests.iter().enumerate() {
+        position.insert(&r.id, i);
+        sessions.entry(&r.session).or_default().push(i);
+    }
+    let mut longest: IndexMap<Option<Text>, Millis> = IndexMap::default();
+    let gaps = calibration.samples.iter().filter_map(|s| {
+        let start = *position.get(&*s.request.id)?;
+        // The conversation's very next request, which must be a message reading the same
+        // model's cache: a checkpoint or a model switch is no evidence.
+        let session = sessions.get(&*s.request.session)?;
+        let at = session.binary_search(&start).ok()?;
+        let next = requests[*session.get(at + 1)?];
+        let [p] = next.parts.as_slice() else {
+            return None;
+        };
+        let same = is_message(p)
+            && p.model == s.p.model
+            && next.provider == s.request.provider
+            && next.agent == s.request.agent;
+        (same && p.usage.read? >= s.prefix).then(|| (&s.p.model, next.time - s.request.time))
+    });
+    for (model, gap) in gaps {
+        let entry = longest.entry(model.clone()).or_insert(gap);
+        *entry = gap.max(*entry);
+    }
+    longest.into_iter().collect()
+}
+
+/// What an Antigravity line assumes about Gemini's implicit cache after a modeled
+/// compaction, given [`Fresh::survives`].
+fn fresh_assumption(survives: &[(Option<Text>, Millis)]) -> String {
+    let carried = if survives.is_empty() {
+        "no fresh post-checkpoint prefix was seen read back, so no later recorded cache hit is known to carry over to the shorter prefix".into()
+    } else {
+        let gaps: Vec<String> = survives
+            .iter()
+            .map(|(model, gap)| {
+                let model = model.as_deref().unwrap_or(crate::reader::UNRECORDED);
+                format!("{model} within {}s", gap / 1000)
+            })
+            .collect();
+        format!(
+            "a later recorded cache hit within its model's longest gap after which a fresh post-checkpoint prefix on that model was read back, measured from the conversation's previous request, carries over to the shorter prefix ({}); a hit on any other model is not known to",
+            gaps.join(", ")
+        )
+    };
+    format!(
+        "Gemini's implicit cache lifetime is undocumented: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
+    )
+}
+
+/// Each Antigravity window's run saving least, `least`, where the current value keeps every
+/// uncertain cache hit and the window loses it, against its run saving most, `most`, the
+/// reverse: the least saving when both are priced and agree whether the window saves, else
+/// an unpriced run saying why. A tie keeps `least`, whose current value replays as the
+/// baseline does.
+fn agree(least: [Vec<Run>; 3], most: [Vec<Run>; 3]) -> [Vec<Run>; 3] {
+    let pick = |low: Run, high: Run| {
+        let old = low.old || high.old;
+        let run = match (low.savings_usd, high.savings_usd) {
+            (Some(l), Some(h)) if (l > 0.0) == (h > 0.0) => {
+                if h < l {
+                    high
+                } else {
+                    low
+                }
+            }
+            (Some(_), Some(_)) => Run {
+                savings_usd: None,
+                margin: None,
+                comparison_cost: add_costs([&low.comparison_cost, &unknown_cost(FRESH_DISAGREE)]),
+                ..low
+            },
+            (None, _) => low,
+            (_, None) => high,
+        };
+        Run { old, ..run }
+    };
+    let [l0, l1, l2] = least;
+    let [h0, h1, h2] = most;
+    let zip = |l: Vec<Run>, h: Vec<Run>| l.into_iter().zip(h).map(|(l, h)| pick(l, h)).collect();
+    [zip(l0, h0), zip(l1, h1), zip(l2, h2)]
 }
 
 /// One candidate window applied to the models it owns.
@@ -864,6 +1076,8 @@ struct WindowState {
     input: Option<i64>,
     cohort: ContextCohort,
     time: Millis,
+    /// The last request's ID, which orders it among requests of its second.
+    id: Text,
     prefix: Option<i64>,
     /// The modeled context after the last request, its input and output, and what that
     /// request read from the cache, which a summary right after it reads again.
@@ -997,11 +1211,9 @@ impl<'r, 'o> Simulator<'r, 'o> {
             None => (req.session.clone(), None),
         };
         let crossed = previous.as_ref().is_some_and(|s| {
-            options
-                .events
-                .boundaries
-                .crossed(&req.session, s.time, req.time)
-                || self.extra.crossed(&req.session, s.time, req.time)
+            let (after, until) = ((s.time, &*s.id), (req.time, &*req.id));
+            options.events.boundaries.passed(&req.session, after, until)
+                || self.extra.passed(&req.session, after, until)
         });
         let (mut state, kept) = if crossed {
             (None, previous)
@@ -1041,6 +1253,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                 input: None,
                 cohort: ContextCohort::of(&req, &req.parts[index]),
                 time: req.time,
+                id: req.id.clone(),
                 prefix: None,
                 active: None,
                 read: None,
@@ -1061,6 +1274,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                         && (st.removed > 0 || input > window || ended_due != Some(false))
                 })
             {
+                self.result.crossed = true;
                 self.result.fail(
                     &req.session,
                     req.time,
@@ -1115,6 +1329,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                 && due
                 && let Some(input) = u.input
             {
+                self.result.crossed = true;
                 let matches = options.samples.cohort(&req, &req.parts[index]);
                 match (old_prefix, matches) {
                     (Some(old_prefix), Some(matches)) if messages == 1 => {
@@ -1193,17 +1408,33 @@ impl<'r, 'o> Simulator<'r, 'o> {
                     options.ttls.main
                 };
                 let billed_writes = req.harness == Harness::Claude || bills_writes;
-                let lifetime = match req.harness {
-                    Harness::Claude => ttl.map(ttl_milliseconds),
-                    Harness::Codex => billed_writes.then_some(CODEX_CACHE_MILLISECONDS),
-                    Harness::OpenCode | Harness::Antigravity => {
-                        unreachable!("OpenCode's and Antigravity's compaction is not replayed")
-                    }
-                };
+                let gap = req.time - st.time;
                 // A newly generated prefix cannot inherit the old transcript's external warming.
                 let warm = added.is_none()
-                    && lifetime.is_some_and(|lifetime| req.time - st.time < lifetime)
-                    && st.prefix.is_some();
+                    && st.prefix.is_some()
+                    && match req.harness {
+                        Harness::Claude => ttl.is_some_and(|ttl| gap < ttl_milliseconds(ttl)),
+                        Harness::Codex => billed_writes && gap < CODEX_CACHE_MILLISECONDS,
+                        // Only a recorded hit can carry over, and past the gap a fresh
+                        // prefix on its model was seen to survive, only as the pass assumes.
+                        Harness::Antigravity => {
+                            let fresh = options.fresh;
+                            next.read.unwrap_or(0) > 0
+                                && (fresh.hits
+                                    || fresh.survives.iter().any(|(model, s)| {
+                                        *model == req.parts[index].model && gap <= *s
+                                    }))
+                        }
+                        Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
+                    };
+                // Antigravity records no writes for Claude, which its cache bills.
+                if req.harness == Harness::Antigravity && u.write.is_none() {
+                    self.result.fail(
+                        &req.session,
+                        req.time,
+                        "Antigravity records no cache writes for this model, so its shorter prefix's writes are unknown",
+                    );
+                }
                 if req.harness == Harness::Codex
                     && !billed_writes
                     && added.is_none()
@@ -1216,6 +1447,11 @@ impl<'r, 'o> Simulator<'r, 'o> {
                     );
                 }
                 let read = match st.prefix {
+                    // Gemini's implicit cache may match only part of a prefix, so a shorter
+                    // one reads back no more than the recorded request did.
+                    Some(prefix) if warm && req.harness == Harness::Antigravity => {
+                        prefix.min(remaining).min(u.read.unwrap_or(0))
+                    }
                     Some(prefix) if warm => prefix.min(remaining),
                     _ => 0,
                 };
@@ -1284,6 +1520,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
                 st.cohort = ContextCohort::of(&req, &req.parts[index]);
             }
             st.time = req.time;
+            st.id = req.id.clone();
             aliased = true;
         }
         // A session's final turn pays for its summary and has no later request to shrink,
@@ -1399,6 +1636,7 @@ pub fn replay_windows<'r>(
             *entry = time.min(*entry);
         }
         result.affected.extend(next.affected);
+        result.crossed |= next.crossed;
         result.estimated_parts.extend(next.estimated_parts);
     }
     result
@@ -1466,6 +1704,9 @@ pub(crate) struct Stream<'r, 'o, 'b> {
     affected: usize,
     /// When each finished session's replay became unknown, so its summaries stay unpriced.
     failed: HashMap<Text, Millis>,
+    /// Whether it changed an Antigravity request that ran before the threshold override
+    /// applied to every model, or on an unrecorded version.
+    old: bool,
 }
 
 impl<'r, 'o, 'b> Stream<'r, 'o, 'b> {
@@ -1478,6 +1719,7 @@ impl<'r, 'o, 'b> Stream<'r, 'o, 'b> {
             errors: IndexSet::default(),
             affected: 0,
             failed: HashMap::default(),
+            old: false,
         }
     }
 
@@ -1498,7 +1740,13 @@ impl<'r, 'o, 'b> Stream<'r, 'o, 'b> {
             .collect();
         // Request ids are unique within a profile, so counting each step's counts each once.
         self.affected += result.affected.len();
+        // A request that reached the window counts even when its pass went unmodeled, since
+        // other sessions' savings can still recommend the change.
+        self.old |= r.harness == Harness::Antigravity
+            && (!result.affected.is_empty() || result.crossed)
+            && !crate::antigravity::OVERRIDE_SINCE.met(r.version.as_deref());
         result.affected.clear();
+        result.crossed = false;
         self.errors.extend(result.errors.drain(..));
         (m, estimated)
     }
@@ -1650,6 +1898,9 @@ pub(crate) struct Run {
     pub(crate) cache_evidence: Vec<CacheReplayEvidence>,
     /// Whether its turn ends compact where the current value's do not, or any is undecided.
     pub(crate) acts: bool,
+    /// Whether it or the current value changed an Antigravity request that ran before the
+    /// threshold override applied to every model, or on an unrecorded version.
+    pub(crate) old: bool,
 }
 
 /// Each value's point run with its larger-summary and cold-summary sensitivities.
@@ -1913,6 +2164,7 @@ impl<'r> Lockstep<'_, 'r> {
                         s.simulator.result.undecided
                             || Some(&s.simulator.result.turn_ends) != before
                     }),
+                    old: own.is_some_and(|s| s.old) || current.as_ref().is_some_and(|s| s.old),
                 });
             }
         }
@@ -1940,23 +2192,33 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         }
     }
     let mut checks = Vec::new();
-    let replayed = scan.profiles.iter().filter(|p| p.harness.replayed());
+    let replayed = scan
+        .profiles
+        .iter()
+        .filter(|p| p.harness.compaction_replayed());
     for group in crate::rows::groups(replayed, crate::rows::compaction_owner) {
         let profile = group.lead;
         let in_profile = |profiles: &[String]| group.covers(profiles);
         let history = History::new(scan, &group);
         let History { requests, events } = &history;
         // What each profile's next session runs, whichever model it last used.
-        let versions = crate::version::latest(&group.members, requests.iter().copied());
+        let installs =
+            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
         let selected: Vec<&Request> = requests
             .iter()
             .copied()
             .filter(|r| selected_ids.contains(&*r.id))
             .collect();
         let Some(first_selected) = selected.iter().map(|r| r.time).min() else {
-            checks.extend(unmeasured(&group, options.since));
+            checks.extend(unmeasured(&group, &installs, options.since));
             continue;
         };
+        // A selected summary pass alone, such as a checkpoint just inside `--since`, names no
+        // model to replay a window for.
+        if !selected.iter().any(|r| r.parts.iter().any(is_conversation)) {
+            checks.extend(unmeasured(&group, &installs, options.since));
+            continue;
+        }
         let ttl_results: Vec<&TtlCheck> = options
             .ttls
             .iter()
@@ -2009,7 +2271,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         replayer.recorded(requests.iter().copied(), options.estimates, |mut item| {
             let total = item.components.total();
             baseline_totals.add(&total);
-            if item.p.kind == PartKind::Compaction {
+            if item.p.kind.is_compaction() {
                 baseline_summaries.add(&total);
             }
             if is_conversation(&item.p) {
@@ -2042,30 +2304,73 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
         let observed_summary_cost = add_costs([&inputs.unmatched, &baseline_summaries.cost()]);
         let calibration = compaction_samples(requests, events, options.summaries);
+        // One Antigravity percentage over models of different context windows has no one window
+        // for the line to replay, show as current or replace, counting every model the line's
+        // history ran, before the window too, since a replacement moves each one's threshold.
+        let split = profile.harness == Harness::Antigravity && {
+            let mut providers: IndexMap<Option<Text>, IndexSet<&str>> = IndexMap::default();
+            for r in requests {
+                for p in r.parts.iter().filter(|p| is_conversation(p)) {
+                    let entry = providers.entry(p.model.clone()).or_default();
+                    if let (Some(provider), Some(_)) = (&r.provider, &p.model) {
+                        entry.insert(provider);
+                    }
+                }
+            }
+            let windows: HashSet<Option<i64>> = providers
+                .iter()
+                .map(|(model, providers)| {
+                    crate::antigravity::window_control(
+                        &profile.compaction,
+                        model.as_deref(),
+                        providers.iter().copied(),
+                        catalog,
+                    )
+                    .value
+                })
+                .collect();
+            windows.len() > 1
+        };
         // One effective key has one aggregate winner, including global/environment controls.
         let mut groups: IndexMap<String, (WindowControl, Vec<Option<Text>>)> = IndexMap::default();
-        for model in observed.keys().cloned() {
-            let control = window_control(
-                &profile.compaction,
-                match profile.harness {
-                    Harness::Codex => None,
-                    Harness::Claude => model.as_deref(),
-                    Harness::OpenCode | Harness::Antigravity => {
-                        unreachable!("OpenCode's and Antigravity's compaction is not replayed")
-                    }
-                },
-            );
-            groups
+        for (model, facts) in &observed {
+            let control = match profile.harness {
+                Harness::Codex => window_control(&profile.compaction, None),
+                Harness::Claude => window_control(&profile.compaction, model.as_deref()),
+                Harness::Antigravity => crate::antigravity::window_control(
+                    &profile.compaction,
+                    model.as_deref(),
+                    facts.providers.iter().copied(),
+                    catalog,
+                ),
+                Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
+            };
+            let (owned, models) = groups
                 .entry(control.owner.clone())
-                .or_insert_with(|| (control, vec![]))
-                .1
-                .push(model);
+                .or_insert_with(|| (control.clone(), vec![]));
+            if split && owned.comparison_unknown.is_none() {
+                *owned = WindowControl {
+                    value: None,
+                    comparison_unknown: Some(format!(
+                        "{} sets a different window on each model this line's history ran",
+                        owned.owner
+                    )),
+                    ..profile.compaction.default.clone()
+                };
+            }
+            models.push(model.clone());
         }
         let predecessors: HashSet<&str> = baseline_evidence
             .iter()
             .flat_map(|e| &e.predecessors)
             .map(|p| &*p.request)
             .collect();
+        let antigravity = profile.harness == Harness::Antigravity;
+        let survives = if antigravity {
+            fresh_survival(requests, &calibration)
+        } else {
+            vec![]
+        };
         let window_options = WindowOptions {
             events: &index,
             estimates: options.estimates,
@@ -2073,7 +2378,20 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             samples: &calibration,
             since,
             ttls: ttls.clone(),
+            fresh: Fresh {
+                survives: &survives,
+                hits: true,
+            },
         };
+        // Antigravity replays each window again with every recorded hit past that gap as a
+        // miss; others replay once.
+        let missed = antigravity.then(|| WindowOptions {
+            fresh: Fresh {
+                survives: &survives,
+                hits: false,
+            },
+            ..window_options.clone()
+        });
         // A recorded project whose override differs from the home's compacts its sessions
         // elsewhere than the home's controls say, so their comparison is unknown.
         let claude_profile = profile.harness == Harness::Claude;
@@ -2149,11 +2467,46 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 geometries.entry(key).or_default().push(sample.prefix);
             }
             let ordinary = relevant.iter().fold(0, |n, (_, f)| n.max(f.ordinary));
+            let mut resumed_floor = None;
             for sizes in geometries.into_values() {
-                candidates.insert(median(sizes) + ordinary);
+                let window = median(sizes) + ordinary;
+                candidates.insert(window);
+                if window < ceiling {
+                    resumed_floor = resumed_floor.max(Some(window));
+                }
             }
             if let Some(value) = control.value {
                 candidates.insert(value);
+            }
+            // Flat prices give no breakpoint to probe. Space probes across the range of
+            // observed inputs in the gap above the resumed windows.
+            if let (Some(current), Some(resumed)) = (control.value, resumed_floor)
+                && control.comparison_unknown.is_none()
+                && relevant.iter().all(|(model, facts)| {
+                    model.as_deref().is_some_and(|model| {
+                        !facts.providers.is_empty()
+                            && facts.providers.iter().all(|p| catalog.untiered(p, model))
+                    })
+                })
+            {
+                let floor = resumed.max(minimum);
+                let range = selected
+                    .iter()
+                    .filter(|r| r.time >= since)
+                    .flat_map(|r| &r.parts)
+                    .filter(|p| is_message(p) && models.contains(&p.model))
+                    .filter_map(|p| p.usage.input)
+                    .filter(|&n| {
+                        n > floor && n < current && (!claude || n <= CLAUDE_WINDOW_MAXIMUM)
+                    })
+                    .map(|n| (n, n))
+                    .reduce(|(low, high), (n, _)| (low.min(n), high.max(n)));
+                if let Some((low, high)) = range
+                    && low < high
+                {
+                    let middle = low.midpoint(high);
+                    candidates.extend([low.midpoint(middle), middle, middle.midpoint(high)]);
+                }
             }
             let windows: Vec<i64> = candidates
                 .into_iter()
@@ -2164,12 +2517,9 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             // `vibes`' cap is priced for its card where the window is above it, but it is no
             // candidate here: the line's verdict stays the best of the evidence's windows.
             let cap = crate::vibes::window_cap(profile.harness);
-            let priced_cap = !windows.contains(&cap) && control.value.is_some_and(|v| v > cap);
-            let values: Vec<i64> = windows
-                .iter()
-                .copied()
-                .chain(priced_cap.then_some(cap))
-                .collect();
+            let priced_cap =
+                cap.filter(|cap| !windows.contains(cap) && control.value.is_some_and(|v| v > *cap));
+            let values: Vec<i64> = windows.iter().copied().chain(priced_cap).collect();
             let skipped = skipped_lines(scan, &group.ids);
             let lockstep = Lockstep {
                 requests,
@@ -2178,28 +2528,49 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 unknown: control.comparison_unknown.as_deref(),
                 skipped,
             };
-            let (runs, current_cost) = lockstep.runs(
-                control.value,
-                &values,
-                |window, scenario| {
-                    Stream::new(
-                        Simulator::new(
-                            &[],
-                            Some(options.estimates),
-                            Pass {
-                                trigger: Trigger::Window { window, models },
-                                larger: scenario == 1,
-                                cold: scenario == 2,
-                            },
-                            &window_options,
-                        ),
-                        PartReplay::new([&index.cache], &replayer.options(&inputs.no_estimates)),
-                    )
-                },
-                || PartReplay::new([&index.cache], &replayer.options(options.estimates)),
-            );
+            // `current` models the current value's stream and `candidate` every other's.
+            let run = |current: &WindowOptions, candidate: &WindowOptions| {
+                lockstep.runs(
+                    control.value,
+                    &values,
+                    |window, scenario| {
+                        Stream::new(
+                            Simulator::new(
+                                &[],
+                                Some(options.estimates),
+                                Pass {
+                                    trigger: Trigger::Window { window, models },
+                                    larger: scenario == 1,
+                                    cold: scenario == 2,
+                                },
+                                if Some(window) == control.value {
+                                    current
+                                } else {
+                                    candidate
+                                },
+                            ),
+                            PartReplay::new(
+                                [&index.cache],
+                                &replayer.options(&inputs.no_estimates),
+                            ),
+                        )
+                    },
+                    || PartReplay::new([&index.cache], &replayer.options(options.estimates)),
+                )
+            };
+            // Antigravity's least saving has the current value keep every uncertain hit and
+            // each candidate lose it; its most saving, the reverse.
+            let (runs, current_cost) = match &missed {
+                Some(missed) => run(&window_options, missed),
+                None => run(&window_options, &window_options),
+            };
+            let runs = match &missed {
+                Some(missed) => agree(runs, run(missed, &window_options).0),
+                None => runs,
+            };
             let baseline_cost = current_cost.unwrap_or_else(|| recorded_cost.clone());
             let mut signs: Vec<Signs> = runs[0].iter().map(|r| r.signs).collect();
+            let old: Vec<bool> = runs[0].iter().map(|r| r.old).collect();
             let mut scenarios = scenarios(&values, runs);
             signs.truncate(windows.len());
             let capped_scenario = scenarios.split_off(windows.len()).pop();
@@ -2225,6 +2596,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let conditional = scenarios.iter().any(|s| {
                 tier_sensitive(&s.baseline_comparison_cost) || tier_sensitive(&s.comparison_cost)
             });
+            let assumes_standard = |s: &WindowScenario| {
+                standard_assumed(&s.baseline_comparison_cost)
+                    || standard_assumed(&s.comparison_cost)
+            };
             // Priced at an assumed tier, a verdict holds only when no tier could reverse it.
             let settled = !conditional
                 || match winning {
@@ -2242,17 +2617,22 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     None
                 })
                 .filter(|_| settled);
-            let needs = Needs::claude(1, control.minimum_claude_patch.unwrap_or(288));
-            let upgrade = if claude {
-                needs.unmet(versions.iter().copied())
-            } else {
-                None
-            };
-            let supported = upgrade.is_none();
-            let window_key = if claude {
-                "autoCompactWindow"
-            } else {
-                "model_auto_compact_token_limit"
+            let gate = window_gate(profile, control, &installs);
+            let supported = gate.held.is_none();
+            // A request the change affects that ran an agy the override may not have reached
+            // leaves the replay unshown for it.
+            let cap_stale = antigravity
+                && cap
+                    .and_then(|cap| values.iter().position(|&v| v == cap))
+                    .is_some_and(|i| old[i]);
+            let stale = antigravity
+                && recommended
+                    .and_then(|r| values.iter().position(|&v| v == r))
+                    .is_some_and(|i| old[i]);
+            let window_key = match profile.harness {
+                Harness::Claude => "autoCompactWindow",
+                Harness::Antigravity => crate::antigravity::OVERRIDE,
+                _ => "model_auto_compact_token_limit",
             };
             let historical_conflict = events.iter().any(|e| {
                 e.kind == EventKind::Settings
@@ -2283,30 +2663,32 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 ))
             };
             let reowned = plan(recommended);
-            let capped = plan(control.value.is_none_or(|v| v > cap).then_some(cap));
+            let capped = plan(cap.filter(|&cap| control.value.is_none_or(|v| v > cap)));
             let unpinned = reowned.as_ref().filter(|r| !r.unkept.is_empty()).map(|r| {
                 format!(
                     "changing this window removes {PERCENT_KEY}, and {}",
                     r.unkept.join("; ")
                 )
             });
-            let unlocked =
-                control.applicable && (!claude || !models.contains(&None)) && unpinned.is_none();
+            let unlocked = control.applicable
+                && (!claude || !models.contains(&None))
+                && unpinned.is_none()
+                && !stale;
             let applicable = unlocked && supported;
             let unsettable = if !control.applicable {
                 Some(control.reason.clone())
-            } else if let Some(upgrade) = &upgrade {
-                Some(upgrade.why("this window control"))
+            } else if let Some(upgrade) = &gate.held {
+                Some(upgrade.why(WINDOW_CONTROL))
             } else if claude && models.contains(&None) {
                 Some("requests with no recorded model ran on this line, and no setting is known to hold their window".into())
+            } else if stale {
+                Some(crate::antigravity::STALE.into())
             } else {
                 None
             };
             // Advice names only the install an upgrade reaches, and none while an SDK app on the
             // same file is also too old.
-            let upgrade = upgrade
-                .filter(|_| unlocked)
-                .and_then(|_| needs.advice(&group.members, requests.iter().copied()));
+            let upgrade = gate.advice.filter(|_| unlocked);
             let profiles: IndexSet<&String> =
                 selected.iter().flat_map(|r| r.profiles.iter()).collect();
             let savings = winning
@@ -2325,14 +2707,22 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             if !settled {
                 uncertainty.insert(TIER_SENSITIVITY.into());
             }
+            if scenarios
+                .iter()
+                .chain(&capped_scenario)
+                .any(assumes_standard)
+            {
+                uncertainty.insert(STANDARD_ASSUMED.into());
+            }
             if !control.applicable {
                 uncertainty.insert(control.reason.clone());
             }
             uncertainty.extend(unpinned);
-            if !supported {
-                uncertainty.insert(format!(
-                    "current client support for this window control is not established (requires {needs})"
-                ));
+            if stale {
+                uncertainty.insert(crate::antigravity::STALE.into());
+            }
+            if let Some(held) = &gate.held {
+                uncertainty.insert(unsupported(held));
             }
             if historical_conflict {
                 uncertainty.insert(
@@ -2400,7 +2790,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     }),
                     assumptions: vec![
                         control.reason.clone(),
-                        "candidate windows are the current explicit limit, provider minimum, catalog tier boundaries and median observed resumed-prefix geometry plus ordinary input; one aggregate winner is chosen for each owning setting; this is not an exhaustive optimizer over integer thresholds".into(),
+                        "candidate windows use the current limit, provider minimum, catalog tier boundaries, and median resumed-prefix sizes plus ordinary input; settings covering only untiered prices also sample up to three points across the recorded inputs above the resumed windows and below the current limit; one aggregate winner is chosen for each owning setting".into(),
                         "only earlier compactions are modeled; every observed compaction is retained once even if an earlier pass might replace it; higher windows cannot reconstruct details already lost".into(),
                         "extra summaries read the whole modeled context at ordinary input rates; output and resumed prefix use cohort medians from linked billed summaries and first subsequent requests; first resumed prefix is cold and charged in that request, never added twice".into(),
                         "first post-boundary prefix includes fixed instructions and retained/new context, not just summary output; counts do not establish content identity; summaries may use the recorded summary model rather than the conversation model".into(),
@@ -2413,9 +2803,18 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     ]
                     .into_iter()
                     .chain((conditional && recommended.is_some()).then(|| TIER_SIGNS.into()))
+                    .chain(
+                        (recommended.is_some() && winning.is_some_and(assumes_standard))
+                            .then(|| STANDARD_ASSUMED.into()),
+                    )
+                    .chain(antigravity.then(|| fresh_assumption(&survives)))
                     .collect(),
                     uncertainty: uncertainty.into_iter().collect(),
-                    sources: SOURCES.iter().chain(&PRICE_SOURCES).map(|s| s.to_string()).collect(),
+                    sources: if antigravity { &AGY_SOURCES[..] } else { &SOURCES[..] }
+                        .iter()
+                        .chain(&PRICE_SOURCES)
+                        .map(|s| s.to_string())
+                        .collect(),
                     upgrade,
                 },
                 bucket: "all",
@@ -2437,6 +2836,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 reowned,
                 capped,
                 unsettable,
+                cap_stale,
             });
         }
     }
@@ -2446,17 +2846,25 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
 /// Each window that is set, with no selected request to replay it against. Claude's window is
 /// per model and no request names one, so each setting in force gets its own line: the
 /// top-level window and every `modelSettings` row, or the override above them. Codex has no rows.
-fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<CompactionCheck> {
+/// Antigravity's override has a line whenever it is set, even to a percentage or a value with
+/// no token count.
+fn unmeasured(
+    group: &crate::rows::Group<'_>,
+    installs: &[crate::version::Install<'_>],
+    since: Option<Millis>,
+) -> Vec<CompactionCheck> {
     let profile = group.lead;
     let compaction = &profile.compaction;
     // A row that names no window resolves to the setting above it, which has its own line.
-    let mut lines: IndexMap<&str, (Option<&str>, i64, &WindowControl)> = IndexMap::default();
+    let mut lines: IndexMap<&str, (Option<&str>, Option<i64>, &WindowControl)> =
+        IndexMap::default();
     let rows = compaction.models.iter().map(|(m, c)| (Some(m.as_str()), c));
+    let antigravity = profile.harness == Harness::Antigravity;
     for (model, control) in std::iter::once((None, &compaction.default)).chain(rows) {
-        if let Some(value) = control.value.filter(|_| !control.unset) {
+        if !control.unset && (antigravity || control.value.is_some()) {
             lines
                 .entry(&control.owner)
-                .or_insert((model, value, control));
+                .or_insert((model, control.value, control));
         }
     }
     // Settings an override such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks, which would
@@ -2482,7 +2890,12 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
         .into_values()
         .map(|(model, value, control)| {
             let mut base = CheckBase::unmeasured(group, value, control.owner.clone(), since);
-            base.sources = SOURCES.iter().map(|s| s.to_string()).collect();
+            let sources: &[&str] = if profile.harness == Harness::Antigravity {
+                &AGY_SOURCES
+            } else {
+                &SOURCES
+            };
+            base.sources = sources.iter().map(|s| s.to_string()).collect();
             let overrides = matches!(
                 locate(&control.owner),
                 Some((Source::Instance { .. }, _) | (_, Setting::Env(_)))
@@ -2495,10 +2908,32 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
                 ));
             }
             base.uncertainty.extend(percent.clone());
-            if !control.applicable {
+            if !control.applicable || value.is_none() {
                 base.uncertainty.push(control.reason.clone());
             }
-            let unsettable = (!control.applicable).then(|| control.reason.clone());
+            // With nothing in the window to replay, the whole history still shows which
+            // installs read the window, as the measured line's gate reads it. A profile with
+            // no recorded session has no version to say it waits on, unless, as agy's, its newest
+            // run logged one.
+            let logged = profile
+                .compaction
+                .antigravity
+                .as_ref()
+                .is_some_and(|a| a.newest.is_some());
+            let gate = if installs.is_empty() && !logged {
+                crate::version::Gate::default()
+            } else {
+                window_gate(profile, control, installs)
+            };
+            if let Some(held) = &gate.held {
+                base.uncertainty.push(unsupported(held));
+            }
+            let unsettable = if !control.applicable {
+                Some(control.reason.clone())
+            } else {
+                gate.held.as_ref().map(|held| held.why(WINDOW_CONTROL))
+            };
+            base.upgrade = gate.advice.filter(|_| control.applicable);
             CompactionCheck {
                 base,
                 bucket: "all",
@@ -2519,6 +2954,7 @@ fn unmeasured(group: &crate::rows::Group<'_>, since: Option<Millis>) -> Vec<Comp
                 reowned: None,
                 capped: None,
                 unsettable,
+                cap_stale: false,
             }
         })
         .collect()
@@ -2903,6 +3339,7 @@ mod tests {
             instruction_budget_file: None,
             instruction_budget_unresolved: None,
             outranking_files: vec![],
+            unreadable_project_files: vec![],
             ttl_directories: IndexMap::default(),
             claude_config: None,
             updater: None,
@@ -3067,6 +3504,7 @@ mod tests {
                     profiles: e.profiles.clone(),
                     attempt: None,
                     server_tools: Some(crate::model::ServerTools::default()),
+                    reply_tier: None,
                     requested_speed: None,
                     issues: vec!["summary model/tier/provider assumed from preceding metadata in its own file; public API equivalent if endpoint is unrecorded".into()],
                 }
@@ -5082,6 +5520,44 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_windows_are_priced_only_where_least_and_most_savings_agree() {
+        let run = |savings: Option<f64>, old: bool| Run {
+            cost: zero_cost(),
+            baseline_comparison_cost: zero_cost(),
+            comparison_cost: zero_cost(),
+            savings_usd: savings,
+            margin: None,
+            signs: Signs::default(),
+            coverage: Coverage::default(),
+            added: vec![],
+            affected: 0,
+            cache_evidence: vec![],
+            acts: false,
+            old,
+        };
+        let pairs = [
+            (Some(2.0), Some(1.0), Some(1.0)),
+            (Some(-1.0), Some(-3.0), Some(-3.0)),
+            (Some(0.0), Some(-1.0), Some(-1.0)),
+            (Some(1.0), Some(-1.0), None),
+            (None, Some(1.0), None),
+            (Some(1.0), None, None),
+        ];
+        let least = pairs.iter().map(|&(l, _, _)| run(l, false)).collect();
+        let most = pairs.iter().map(|&(_, m, _)| run(m, true)).collect();
+        let [agreed, ..] = agree([least, vec![], vec![]], [most, vec![], vec![]]);
+        for (run, (_, _, expected)) in agreed.iter().zip(pairs) {
+            assert_eq!(run.savings_usd, expected);
+            assert!(run.old);
+        }
+        // Disagreement says why it is unpriced.
+        assert_eq!(
+            agreed[3].comparison_cost.unknown,
+            vec![FRESH_DISAGREE.to_string()]
+        );
+    }
+
+    #[test]
     fn samples_link_billed_summary_and_first_resumed_request() {
         let (requests, events) = sample_scan();
         let samples = samples_of(&requests, &events, &[]);
@@ -5116,6 +5592,44 @@ mod tests {
             ..unlinked
         };
         assert!(samples_of(&requests, &events, &[other]).samples.is_empty());
+    }
+
+    #[test]
+    fn an_incomplete_summary_does_not_calibrate_new_summaries() {
+        let (mut requests, events) = sample_scan();
+        let mut unknown = requests[0].parts[1].clone();
+        unknown.kind = PartKind::UnknownCompaction;
+        requests[0].parts.push(unknown);
+        assert!(samples_of(&requests, &events, &[]).samples.is_empty());
+    }
+
+    /// Two tierless summaries calibrate alike only when both take the standard fallback.
+    #[test]
+    fn a_summary_that_takes_the_standard_fallback_differs_from_one_that_cannot() {
+        let (requests, events) = sample_scan();
+        let tierless = |priority: bool| {
+            let mut requests = requests.clone();
+            for p in requests.iter_mut().flat_map(|r| r.parts.iter_mut()) {
+                p.tier = None;
+            }
+            if priority {
+                requests[0].parts[0].tier = Some("priority".into());
+            }
+            requests
+        };
+        let (standard, priority) = (tierless(false), tierless(true));
+        let standard = samples_of(&standard, &events, &[]).samples;
+        let priority = samples_of(&priority, &events, &[]).samples;
+        assert!(assumed_tier(
+            standard[0].summary_request,
+            standard[0].summary
+        ));
+        assert!(!assumed_tier(
+            priority[0].summary_request,
+            priority[0].summary
+        ));
+        assert!(Calibration::new(vec![standard[0].clone(), standard[0].clone()]).uniform);
+        assert!(!Calibration::new(vec![standard[0].clone(), priority[0].clone()]).uniform);
     }
 
     #[test]
@@ -5325,6 +5839,7 @@ mod tests {
                 main: Some(Ttl::FiveMinutes),
                 subagent: Some(Ttl::FiveMinutes),
             },
+            fresh: Default::default(),
         }
     }
 
@@ -5590,6 +6105,7 @@ mod tests {
                     managed_settings_file: text(&w.managed_settings_file()),
                     codex_system_config_file: text(&w.home.join("system.toml")),
                     codex_requirements_file: text(&w.home.join("requirements.toml")),
+                    skills: true,
                     defaults: false,
                     billing: Default::default(),
                 },
@@ -5645,10 +6161,9 @@ mod tests {
 
         #[test]
         fn the_cap_is_priced_but_never_wins_even_where_it_saves_most() {
-            // Compacting the cached 150-180k requests at 100k costs more than the cap, which
-            // compacts only the uncached 450k ones.
+            // Every smaller candidate compacts a cached request before the cap would.
             let mut scan = data(6);
-            let sizes = [150_000, 160_000, 170_000, 180_000, 450_000, 460_000];
+            let sizes = [150_000, 160_000, 170_000, 390_000, 450_000, 460_000];
             for (r, size) in scan.requests.iter_mut().skip(1).zip(sizes) {
                 r.parts[0].usage = if size < 400_000 {
                     usage(1000, size - 1000, 10, Ttl::FiveMinutes, 0)
@@ -5664,9 +6179,10 @@ mod tests {
             );
             let c = check(&scan);
             let cap = c.cap.as_ref().unwrap();
-            let best = window(&c, 100_000);
+            let recommended = c.base.recommended.unwrap();
+            assert_ne!(recommended, cap.window);
+            let best = window(&c, recommended);
             assert!(cap.savings_usd.unwrap() > best.savings_usd.unwrap());
-            assert_eq!(c.base.recommended, Some(100_000));
             assert_eq!(c.base.savings_usd, best.savings_usd);
         }
 
@@ -5820,6 +6336,23 @@ mod tests {
                     " Against the 600k window, both at a 5m cache TTL, its replay of a 400k window costs {} more at API prices. ",
                     crate::report::approx(0.5 * scale, None, "/mo")
                 )),
+                "{text}"
+            );
+            // A priced cap names the standard tier it assumed for a tierless Claude charge.
+            let CheckResult::Compaction(c) = &mut report.checks[index] else {
+                unreachable!()
+            };
+            c.cap
+                .as_mut()
+                .unwrap()
+                .comparison_cost
+                .assumptions
+                .push(crate::prices::STANDARD_ITERATION.into());
+            let text = card(&report).text;
+            assert!(
+                text.contains(
+                    " at API prices. Some of its charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier. "
+                ),
                 "{text}"
             );
             // A cap priced at an assumed service tier stays unmeasured, whatever the line's
@@ -6868,6 +7401,30 @@ mod tests {
         }
 
         #[test]
+        fn a_window_with_no_selected_request_is_gated_on_the_installs_history() {
+            let mut s = data(1);
+            let user = json!({ "autoCompactWindow": 300000 });
+            s.profiles[0].compaction =
+                controls(Harness::Claude, user, &Env::default(), "settings.json");
+            s.profiles[0].updater = Some("claude update");
+            for r in &mut s.requests {
+                r.client = Some("cli".into());
+                r.version = Some("2.1.287".into());
+            }
+            s.cache_context.requests = std::mem::take(&mut s.requests);
+            let report = report(&s);
+            let lines = windows(&report);
+            assert_eq!(
+                lines[0].unsettable.as_deref(),
+                Some(
+                    "this window control needs Claude Code 2.1.288 or later, but its latest session ran 2.1.287"
+                )
+            );
+            let upgrade = lines[0].base.upgrade.as_ref().expect("an upgrade");
+            assert_eq!(upgrade.step(), "upgrade Claude Code with `claude update`");
+        }
+
+        #[test]
         fn an_override_names_the_windows_it_outranks_when_no_request_is_selected() {
             let user = json!({
                 "autoCompactWindow": 300000,
@@ -6912,6 +7469,481 @@ mod tests {
             assert!(unmeasured(json!({}), &[]).1.is_empty());
             let auto = json!({ "autoCompactWindow": "auto" });
             assert!(unmeasured(auto, &[]).1.is_empty());
+        }
+
+        /// An Antigravity CLI root whose runs logged `opened`, the run that opened both
+        /// conversations, and then `newest`, a later run that opened none. Conversation `a`
+        /// compacts at a checkpoint whose next two requests calibrate the replay; `b` grows
+        /// from 10,000 to 18,700 uncached tokens over 30 requests and never compacts.
+        fn agy_scan(w: &Workspace, threshold: Option<&str>, opened: &str, newest: &str) -> Scan {
+            agy_scan_next(w, threshold, opened, newest, "gemini-4-neon-high")
+        }
+
+        /// [`agy_scan`] with `next` the model of the request after the resumed one.
+        fn agy_scan_next(
+            w: &Workspace,
+            threshold: Option<&str>,
+            opened: &str,
+            newest: &str,
+            next: &str,
+        ) -> Scan {
+            let root = w.home.join(".gemini").join(crate::antigravity::CLI);
+            let at = |seconds: u64| {
+                format!(
+                    "1970-01-01T{:02}:{:02}:{:02}Z",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            };
+            let step = |index: usize,
+                        kind: &str,
+                        seconds: u64,
+                        model: Option<&str>,
+                        tokens: [u64; 3]| {
+                json!({"step_index": index, "type": kind, "created_at": at(seconds), "model": model,
+                       "input_tokens": tokens[0], "cache_read_tokens": tokens[1],
+                       "output_tokens": tokens[2]})
+            };
+            let model = Some("gemini-4-neon-high");
+            let a = vec![
+                step(1, "PLANNER_RESPONSE", 10, model, [20_000, 0, 100]),
+                step(2, "CHECKPOINT", 20, None, [1_000, 19_000, 10]),
+                step(3, "PLANNER_RESPONSE", 30, model, [1_000, 0, 10]),
+                step(4, "PLANNER_RESPONSE", 35, Some(next), [100, 1_000, 10]),
+            ];
+            let b: Vec<Value> = (0..30)
+                .map(|k| {
+                    step(
+                        k + 1,
+                        "PLANNER_RESPONSE",
+                        100 + 10 * k as u64,
+                        model,
+                        [10_000 + 300 * k as u64, 0, 10],
+                    )
+                })
+                .collect();
+            for (id, steps) in [("a", a), ("b", b)] {
+                let dir = root.join("brain").join(id).join(".system_generated/logs");
+                std::fs::create_dir_all(&dir).unwrap();
+                let lines: Vec<String> = steps.iter().map(|s| s.to_string() + "\n").collect();
+                std::fs::write(dir.join("transcript.jsonl"), lines.concat()).unwrap();
+            }
+            let log = root.join("log");
+            std::fs::create_dir_all(&log).unwrap();
+            // Glog writes local time; a day before the first request holds in every zone.
+            std::fs::write(
+                log.join("cli-19691231_000000.log"),
+                format!(
+                    "I1231 00:00:00.000001       1 server.go:2840] Language server version: {opened}\n\
+                     I1231 00:00:01.000000       1 server.go:1287] Starting conversation update stream for a\n\
+                     I1231 00:00:02.000000       1 server.go:1287] Starting conversation update stream for b\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                log.join("cli-19691231_120000.log"),
+                format!("I1231 12:00:00.000001       1 server.go:2840] Language server version: {newest}\n"),
+            )
+            .unwrap();
+            let mut options = scan_options(w);
+            if let Some(threshold) = threshold {
+                options
+                    .discovery
+                    .env
+                    .insert(crate::antigravity::OVERRIDE.into(), threshold.into());
+            }
+            scan(&options).unwrap()
+        }
+
+        fn agy_check(report: &Report) -> &CompactionCheck {
+            let profile = report
+                .scan
+                .profiles
+                .iter()
+                .find(|p| p.harness == Harness::Antigravity)
+                .unwrap();
+            windows(report)
+                .into_iter()
+                .find(|c| c.base.profile == profile.id)
+                .unwrap()
+        }
+
+        #[test]
+        fn an_antigravity_threshold_replays_and_changes_by_hand() {
+            let w = Workspace::new();
+            let scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            // The checkpoint is a compaction boundary linked to its request, and each request
+            // carries the version of the run that opened its conversation.
+            let checkpoint = scan
+                .events
+                .iter()
+                .find(|e| e.harness == Harness::Antigravity && e.kind == EventKind::Compaction)
+                .unwrap();
+            assert_eq!(checkpoint.model.as_deref(), Some("gemini-4-neon"));
+            assert_eq!(checkpoint.pre_tokens, Some(20_000));
+            assert!(
+                scan.requests
+                    .iter()
+                    .all(|r| r.version.as_deref() == Some("1.5.17"))
+            );
+            let analyzed = report(&scan);
+            let c = agy_check(&analyzed);
+            assert_eq!(c.base.owner, crate::antigravity::OVERRIDE);
+            assert_eq!(c.base.current, Some(25_000));
+            // The 1,000-token resumed prefix wins here: compacting `b` every request
+            // costs less than re-reading its uncached context.
+            assert_eq!(c.base.recommended, Some(1_000), "{:?}", c.base.uncertainty);
+            assert_eq!(c.base.action, Action::Change);
+            assert!(window(c, 1_000).savings_usd.is_some_and(|s| s > 0.5));
+            assert!(c.base.assumptions.iter().any(|a| a.contains("within 5s")));
+            let profile = analyzed
+                .scan
+                .profiles
+                .iter()
+                .find(|p| p.id == c.base.profile)
+                .unwrap();
+            let how = crate::doctor::check_how(&CheckResult::Compaction(c.clone()), profile);
+            let crate::doctor::How::Manual { step, .. } = how else {
+                panic!("{how:?}");
+            };
+            assert_eq!(
+                step,
+                "export AGY_CLI_AUTO_COMPACT_OVERRIDE=1000 in the shell that starts agy"
+            );
+        }
+
+        #[test]
+        fn an_untiered_window_can_save_more_between_the_prefix_and_current_limit() {
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            // Most requests grow slowly, followed by three large requests. A substantial
+            // summary makes compacting after every growth step cost more than it saves.
+            let mut growth = (0..27)
+                .map(|i| 1_000 + 320 * i)
+                .chain([13_000, 16_000, 19_000]);
+            for r in &mut scan.requests {
+                let p = &mut r.parts[0];
+                if p.kind == PartKind::Compaction {
+                    p.usage.output = Some(1_000);
+                } else if r.time >= 100_000 {
+                    p.usage.input = Some(growth.next().unwrap());
+                }
+            }
+            assert_eq!(growth.next(), None);
+            let analyzed = report(&scan);
+            let c = agy_check(&analyzed);
+            assert_eq!(c.base.action, Action::Change);
+            assert_eq!(c.base.recommended, Some(5_825));
+            let saving = |n| window(c, n).savings_usd.unwrap();
+            assert!(saving(5_825) > saving(25_000));
+            assert!(saving(5_825) > saving(1_000));
+        }
+
+        #[test]
+        fn an_antigravity_percentage_resolves_against_the_models_context_window() {
+            let w = Workspace::new();
+            let analyzed = report(&agy_scan(&w, Some("2%"), "1.5.17", "1.5.17"));
+            // 2% of gemini-4-neon's 1,048,576-token context.
+            assert_eq!(agy_check(&analyzed).base.current, Some(20_971));
+            // A model the catalog gives no context leaves the line no one current window.
+            let w = Workspace::new();
+            let scan = agy_scan_next(&w, Some("2%"), "1.5.17", "1.5.17", "gemini-4-other-high");
+            let c = agy_check(&report(&scan)).clone();
+            assert_eq!((c.base.current, c.base.action), (None, Action::Advisory));
+            assert!(
+                c.base
+                    .uncertainty
+                    .iter()
+                    .any(|u| u
+                        .contains("sets a different window on each model this line's history ran")),
+                "{:?}",
+                c.base.uncertainty
+            );
+        }
+
+        #[test]
+        fn a_percentage_counts_models_that_ran_before_the_window() {
+            let w = Workspace::new();
+            let mut scan = agy_scan_next(&w, Some("2%"), "1.5.17", "1.5.17", "gemini-4-other-high");
+            let other = scan
+                .requests
+                .iter()
+                .position(|r| {
+                    r.parts[0]
+                        .model
+                        .as_deref()
+                        .is_some_and(|m| m.contains("other"))
+                })
+                .unwrap();
+            let before = scan.requests.remove(other);
+            scan.cache_context.requests.push(before);
+            let c = agy_check(&report(&scan)).clone();
+            assert_eq!((c.base.current, c.base.action), (None, Action::Advisory));
+        }
+
+        #[test]
+        fn a_set_antigravity_threshold_keeps_its_line_when_no_request_is_selected() {
+            let lines = |threshold: Option<&str>| -> Vec<CompactionCheck> {
+                let w = Workspace::new();
+                let mut scan = agy_scan(&w, threshold, "1.5.17", "1.5.17");
+                scan.cache_context.requests = std::mem::take(&mut scan.requests);
+                windows(&report(&scan)).into_iter().cloned().collect()
+            };
+            assert!(lines(None).is_empty());
+            let [line] = &lines(Some("80%"))[..] else {
+                panic!("expected the override's line");
+            };
+            assert_eq!(
+                (line.base.current, &*line.base.owner, line.base.action),
+                (None, crate::antigravity::OVERRIDE, Action::Advisory)
+            );
+            assert!(
+                line.base.uncertainty.iter().any(|u| u.contains("80%")),
+                "{:?}",
+                line.base.uncertainty
+            );
+            // A selected checkpoint alone names no model to replay.
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let (checkpoint, earlier): (Vec<Request>, Vec<Request>) =
+                std::mem::take(&mut scan.requests)
+                    .into_iter()
+                    .partition(|r| r.parts.iter().any(|p| p.kind == PartKind::Compaction));
+            scan.requests = checkpoint;
+            scan.cache_context.requests = earlier;
+            let analyzed = report(&scan);
+            let [line] = &windows(&analyzed)[..] else {
+                panic!("expected the override's line");
+            };
+            assert_eq!((line.base.current, line.base.requests), (Some(25_000), 0));
+            // With no recorded request, the newest run's logged version still gates it.
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.14", "1.5.14");
+            scan.requests.clear();
+            let analyzed = report(&scan);
+            let [line] = &windows(&analyzed)[..] else {
+                panic!("expected the override's line");
+            };
+            let upgrade = line.base.upgrade.as_ref().unwrap();
+            assert_eq!(upgrade.ran.as_deref(), Some("1.5.14"));
+        }
+
+        #[test]
+        fn a_resumed_request_in_its_checkpoints_second_calibrates_it() {
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let checkpoint = scan.events.iter().find(|e| e.kind == EventKind::Compaction);
+            let at = checkpoint.unwrap().time;
+            let resumed = scan.requests.iter().position(|r| r.time == 30_000).unwrap();
+            scan.requests[resumed].time = at;
+            let resumed = scan.requests[resumed].id.clone();
+            let requests: Vec<&Request> = scan.requests.iter().collect();
+            let events: Vec<&StructuralEvent> = scan.events.iter().collect();
+            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let [sample] = &samples.samples[..] else {
+                panic!("expected one sample");
+            };
+            assert_eq!((&sample.request.id, sample.prefix), (&resumed, 1_000));
+        }
+
+        #[test]
+        fn a_checkpoint_resets_the_replay_at_its_step_within_its_second() {
+            let w = Workspace::new();
+            let scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let checkpoint = scan
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::Compaction)
+                .unwrap();
+            let boundaries = super::super::SessionBoundaries::new(&scan.events);
+            let session = &*checkpoint.origins.iter().next().unwrap().session;
+            let at = checkpoint.time;
+            // The checkpoint is step 2; steps 1 and 3 share its second.
+            let id = checkpoint.request.as_deref().unwrap();
+            let step = |n: char| format!("{}{n}", &id[..id.len() - 1]);
+            let (one, three) = (step('1'), step('3'));
+            let earlier = (at - 10_000, one.as_str());
+            assert!(!boundaries.passed(session, earlier, (at, &one)));
+            assert!(boundaries.passed(session, (at, &one), (at, &three)));
+            assert!(boundaries.passed(session, earlier, (at, &three)));
+            assert!(!boundaries.passed(session, (at, &three), (at + 1_000, &three)));
+        }
+
+        #[test]
+        fn a_fresh_prefix_survives_only_for_the_model_that_read_it_back() {
+            let w = Workspace::new();
+            let scan = agy_scan(&w, Some("25K"), "1.5.17", "1.5.17");
+            let requests: Vec<&Request> = scan.requests.iter().collect();
+            let events: Vec<&StructuralEvent> = scan.events.iter().collect();
+            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let survives = super::super::fresh_survival(&requests, &samples);
+            let [(model, gap)] = survives.as_slice() else {
+                panic!("{survives:?}");
+            };
+            assert_eq!((model.as_deref(), *gap), (Some("gemini-4-neon"), 5_000));
+        }
+
+        #[test]
+        fn a_cache_read_on_another_model_is_no_evidence_a_fresh_prefix_survived() {
+            let w = Workspace::new();
+            let scan = agy_scan_next(&w, Some("25K"), "1.5.17", "1.5.17", "gemini-4-other-high");
+            let c = agy_check(&report(&scan)).clone();
+            assert!(!c.base.assumptions.iter().any(|a| a.contains("within 5s")));
+            assert!(
+                c.base
+                    .assumptions
+                    .iter()
+                    .any(|a| a.contains("no fresh post-checkpoint prefix was seen read back")),
+                "{:?}",
+                c.base.assumptions
+            );
+        }
+
+        /// `vibes` caps Antigravity at 400k on Kixel's pick alone, by hand as the line's own
+        /// change goes, and advises nothing where the server's default is unknown.
+        #[test]
+        fn an_antigravity_window_gets_kixels_cap_by_hand() {
+            let card = |threshold: Option<&str>| {
+                let w = Workspace::new();
+                let analyzed = report(&agy_scan(&w, threshold, "1.5.17", "1.5.17"));
+                crate::report::advice(&analyzed, ReportOptions::default())
+                    .into_iter()
+                    .find(|i| i.name.starts_with("Auto-compact window"))
+                    .unwrap()
+            };
+            let item = card(Some("500K"));
+            assert_eq!(item.value, "500k -> 400k");
+            assert_eq!(
+                item.sources,
+                ["Kixel's pick, for output quality rather than cost."]
+            );
+            assert!(
+                item.text.contains(
+                    "No Google page says how output changes with the window, so this rests on Kixel's pick alone."
+                ),
+                "{}",
+                item.text
+            );
+            let Some(crate::doctor::How::Manual { step, .. }) = &item.how else {
+                panic!("{:?}", item.how);
+            };
+            assert_eq!(
+                step,
+                "export AGY_CLI_AUTO_COMPACT_OVERRIDE=400000 in the shell that starts agy"
+            );
+            assert!(!item.quiet);
+            // A cap replay over a request that may not have honored the override prices
+            // nothing and goes by hand for that reason: here `b` grows past 400k on 1.5.14.
+            let w = Workspace::new();
+            let mut scan = agy_scan(&w, Some("500K"), "1.5.17", "1.5.17");
+            let b = |r: &crate::model::Request| r.session.ends_with('b');
+            assert!(scan.requests.iter().any(b));
+            for r in scan.requests.iter_mut().filter(|r| b(r)) {
+                r.version = Some("1.5.14".into());
+                for p in &mut r.parts {
+                    p.usage.input = p.usage.input.map(|n| n * 30);
+                }
+            }
+            let mut analyzed = report(&scan);
+            let c = agy_check(&analyzed);
+            assert!(c.cap_stale, "{:?}", c.cap);
+            // `--details` shows the stale reason in place of every price on the cap's row,
+            // listed apart or, when the evidence names its window, as an ordinary candidate.
+            let cap_row = |report: &Report| {
+                let details = text(report, None, true);
+                let at = details.find("400000 tokens;").expect("the cap's row");
+                let row = &details[at..];
+                // The row runs to the next candidate's, or to the assumptions after the last.
+                let end = ["Candidate window", "Assumption"]
+                    .iter()
+                    .filter_map(|next| row.find(next))
+                    .min()
+                    .unwrap_or(row.len());
+                row[..end].to_string()
+            };
+            let stale = format!("unknown: {}", crate::antigravity::STALE);
+            let row = cap_row(&analyzed);
+            assert!(row.contains(&stale), "{row}");
+            assert!(
+                !row.contains('$') && !row.contains("Candidate full cost"),
+                "{row}"
+            );
+            for check in &mut analyzed.checks {
+                if let CheckResult::Compaction(c) = check
+                    && let Some(cap) = c.cap.take()
+                {
+                    c.scenarios.push(cap);
+                }
+            }
+            let row = cap_row(&analyzed);
+            assert!(row.contains(&stale) && !row.contains("vibes' cap"), "{row}");
+            assert!(
+                !row.contains('$') && !row.contains("Candidate full cost"),
+                "{row}"
+            );
+            let item = crate::report::advice(&analyzed, ReportOptions::default())
+                .into_iter()
+                .find(|i| i.name.starts_with("Auto-compact window"))
+                .unwrap();
+            assert!(
+                item.text.contains("so what the cap costs is not measured"),
+                "{}",
+                item.text
+            );
+            assert!(
+                matches!(&item.how, Some(crate::doctor::How::Manual { reason, .. }) if reason == crate::antigravity::STALE),
+                "{:?}",
+                item.how
+            );
+            // At or under the cap there is nothing to change.
+            let item = card(Some("300K"));
+            assert!(item.quiet && item.how.is_none(), "{item:?}");
+            // Unset, agy compacts at a default no record shows, which the cap could raise.
+            let item = card(None);
+            assert!(item.quiet && item.how.is_none(), "{item:?}");
+            assert_eq!(
+                item.text,
+                format!(
+                    "AGY_CLI_AUTO_COMPACT_OVERRIDE is unset, {}, so token-max cannot tell whether it is above the 400k window Kixel caps it at.",
+                    crate::antigravity::SERVER_DEFAULT
+                )
+            );
+        }
+
+        #[test]
+        fn an_unset_or_unproven_antigravity_threshold_stays_advisory() {
+            let w = Workspace::new();
+            let analyzed = report(&agy_scan(&w, None, "1.5.17", "1.5.17"));
+            let c = agy_check(&analyzed);
+            assert_eq!((c.base.current, c.base.action), (None, Action::Advisory));
+            assert!(
+                c.base
+                    .uncertainty
+                    .iter()
+                    .any(|u| u.contains(crate::antigravity::SERVER_DEFAULT)),
+                "{:?}",
+                c.base.uncertainty
+            );
+            // Requests that ran before the override reached every model hold the change back.
+            let w = Workspace::new();
+            let analyzed = report(&agy_scan(&w, Some("25K"), "1.5.14", "1.5.17"));
+            let c = agy_check(&analyzed);
+            assert_eq!(c.base.action, Action::Advisory);
+            assert!(
+                c.base
+                    .uncertainty
+                    .iter()
+                    .any(|u| u == crate::antigravity::STALE)
+            );
+            // A newest run too old for the override holds it back and says to upgrade.
+            let w = Workspace::new();
+            let analyzed = report(&agy_scan(&w, Some("25K"), "1.5.17", "1.5.14"));
+            let c = agy_check(&analyzed);
+            assert_eq!(c.base.action, Action::Advisory);
+            let upgrade = c.base.upgrade.as_ref().unwrap();
+            assert_eq!(upgrade.ran.as_deref(), Some("1.5.14"));
+            assert_eq!(upgrade.needs, crate::antigravity::OVERRIDE_SINCE);
         }
     }
 }

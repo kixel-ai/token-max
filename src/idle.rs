@@ -1075,12 +1075,7 @@ impl<'r, 'x> Runner<'r, 'x> {
                         linked,
                     } => {
                         let billed: Vec<&BillingPart> = linked
-                            .map(|l| {
-                                l.parts
-                                    .iter()
-                                    .filter(|p| p.kind == PartKind::Compaction)
-                                    .collect()
-                            })
+                            .map(|l| l.parts.iter().filter(|p| p.kind.is_compaction()).collect())
                             .unwrap_or_default();
                         let summary_request = summary
                             .and_then(|s| s.request.as_deref())
@@ -1200,7 +1195,7 @@ impl<'r, 'x> Runner<'r, 'x> {
                         let summary = self.summaries.requests.contains(&*r.id);
                         for state in &mut states {
                             for p in &r.parts {
-                                if p.kind == PartKind::Compaction && summary {
+                                if p.kind.is_compaction() && summary {
                                     continue;
                                 }
                                 if r.agent == Agent::Subagent || p.kind == PartKind::Advisor {
@@ -1225,7 +1220,7 @@ impl<'r, 'x> Runner<'r, 'x> {
                                 let next = if invalid {
                                     None
                                 } else if messages == 1 {
-                                    let ttl = if p.kind == PartKind::Compaction {
+                                    let ttl = if p.kind.is_compaction() {
                                         ttls.subagent
                                     } else {
                                         ttls.main
@@ -1347,6 +1342,7 @@ impl<'a> Profiled<'a> {
                     samples: &self.calibration,
                     since: self.since,
                     ttls: policy.clone(),
+                    fresh: Default::default(),
                 },
             );
             let extra = CacheBoundaries::new(&simulation.events);
@@ -1397,7 +1393,7 @@ impl<'a> Profiled<'a> {
                                     cost,
                                 }),
                                 Charges::Stretches(stretches) => {
-                                    if item.p.kind == PartKind::Compaction {
+                                    if item.p.kind.is_compaction() {
                                         stretches.push(Stretch {
                                             others: std::mem::take(&mut others).cost(),
                                             compaction: Some((item.request.id.clone(), cost)),
@@ -2163,22 +2159,21 @@ fn profile_checks<'a>(
         } else {
             FLAG_FREE
         };
-        // The next session runs each profile's latest interactive install, whatever its last
-        // request was for; only an interactive client compacts when idle.
-        let versions = crate::version::installed(
-            &group.members,
-            requests
-                .iter()
-                .copied()
-                .filter(|r| scopes.control(scopes.scope(r)).owner == owner),
-        );
-        let applicable = needs.unmet(versions.iter().copied()).is_none();
+        // Only an interactive client compacts when idle. Its install is the same binary in
+        // every project, so the owner's scope picks which toggle applies but not which
+        // request shows the version.
+        let installs: Vec<_> =
+            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions)
+                .into_iter()
+                .filter(|i| i.interactive)
+                .collect();
+        let gate = needs.gate(&installs);
         let unlocked = c.resolved
             && c.value.is_some()
             && client(recent) == Client::Supported
             && after.applicable;
-        let applicable = unlocked && applicable;
-        let upgrade = needs.upgrade(versions).filter(|_| unlocked);
+        let applicable = unlocked && gate.held.is_none();
+        let upgrade = gate.advice.filter(|_| unlocked);
         let savings = match (delta, c.value) {
             (Some(delta), Some(_)) => Some(if winner == c.value { 0.0 } else { delta.abs() }),
             _ => None,
@@ -3080,15 +3075,11 @@ fn t3_replay(
                     let idle_run = r.t3.as_ref().is_some_and(|t| t.idle_mode.is_some())
                         && !kept.requests.contains(&*r.id);
                     for (part, p) in r.parts.iter().enumerate() {
-                        if idle_run
-                            || (idle_requests.contains(&*r.id) && p.kind == PartKind::Compaction)
-                        {
+                        if idle_run || (idle_requests.contains(&*r.id) && p.kind.is_compaction()) {
                             continue;
                         }
                         let selected = options.since.is_none_or(|s| r.time >= s);
-                        if p.kind == PartKind::Compaction
-                            || (r.agent == Agent::Main && is_message(p))
-                        {
+                        if p.kind.is_compaction() || (r.agent == Agent::Main && is_message(p)) {
                             let altered = if offset == 0 && !changed {
                                 Some(p.clone())
                             } else {
@@ -3102,7 +3093,7 @@ fn t3_replay(
                                     .input
                                     .and_then(|n| n.checked_add(offset))
                                     .filter(|n| *n >= 0);
-                                let part_ttl = if p.kind == PartKind::Compaction {
+                                let part_ttl = if p.kind.is_compaction() {
                                     ttls.subagent
                                 } else {
                                     ttl
@@ -3458,6 +3449,7 @@ mod tests {
             instruction_budget_file: None,
             instruction_budget_unresolved: None,
             outranking_files: vec![],
+            unreadable_project_files: vec![],
             ttl_directories: IndexMap::default(),
             claude_config: None,
             updater: None,
@@ -3648,6 +3640,11 @@ mod tests {
     }
 
     fn check_with(scan: &Scan, now: f64, policies: &Policies) -> IdleCheck {
+        checks_with(scan, now, policies).remove(0)
+    }
+
+    /// Every owner's line for `scan`.
+    fn checks_with(scan: &Scan, now: f64, policies: &Policies) -> Vec<IdleCheck> {
         let catalog = prices();
         // Charging converts linked summaries to compaction parts, which the idle replay reads.
         let mut scan = scan.clone();
@@ -3664,7 +3661,7 @@ mod tests {
             since: policies.since.or(scan.since),
             now: (now * MINUTE as f64) as Millis,
         };
-        idle_checks(&options).remove(0)
+        idle_checks(&options)
     }
 
     /// The full report for `scan`, as the CLI builds it.
@@ -4272,6 +4269,37 @@ mod tests {
     }
 
     #[test]
+    fn a_project_with_its_own_toggle_still_shows_the_installs_version() {
+        // The install was upgraded in a project whose own setting owns its toggle: the same
+        // binary runs the home's next session, so the home line advises no upgrade.
+        let mut home = request("final", 100.0, 300_000);
+        home.version = Some("2.1.289".into());
+        let mut project = in_session(request("project", 150.0, 1_000), "project");
+        project.cwd = Some("/project".into());
+        project.version = Some("2.1.314".into());
+        let mut s = data(vec![home, project], vec![]);
+        let home_owner = s.profiles[0].idle.as_ref().unwrap().owner.clone();
+        let mut own = s.profiles[0].idle.clone().unwrap();
+        own.owner = "/project/.claude/settings.json:idleCompaction".into();
+        s.profiles[0].idle_directories = Some(IndexMap::from_iter([("/project".to_string(), own)]));
+        let line = |s: &Scan| {
+            checks_with(s, 200.0, &Policies::default())
+                .into_iter()
+                .find(|c| c.base.owner == home_owner)
+                .expect("the home's line")
+        };
+        assert_eq!(line(&s).base.upgrade, None);
+        // Before that upgrade, the home's line advises it.
+        s.requests
+            .iter_mut()
+            .find(|r| &*r.id == "project")
+            .unwrap()
+            .version = Some("2.1.289".into());
+        let upgrade = line(&s).base.upgrade.map(|u| (u.needs, u.ran));
+        assert_eq!(upgrade, Some((FLAG_FREE, Some("2.1.289".into()))));
+    }
+
+    #[test]
     fn ttl_and_window_choices_decide_applicability_while_the_current_comparison_is_retained() {
         let s = data(vec![request("final", 100.0, 300_000)], vec![]);
         let ttl = make_ttl_check("profile", Bucket::Main, Action::Change, Ttl::FiveMinutes);
@@ -4296,6 +4324,7 @@ mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
+            cap_stale: false,
         };
         for policies in [
             Policies {

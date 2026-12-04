@@ -1,0 +1,16 @@
+[
+  {
+    "provider": "c",
+    "change": "removed"
+  },
+  {
+    "provider": "a",
+    "model": "drop",
+    "change": "removed"
+  },
+  {
+    "provider": "a",
+    "model": "zero",
+    "change": "zeroed"
+  }
+]

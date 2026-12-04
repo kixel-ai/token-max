@@ -1,5 +1,12 @@
 # Replay semantics
 
+- [Shared component measurements](#shared-component-measurements) · [MCP exposure and instruction budgets](#mcp-exposure-and-instruction-budgets)
+- [Compaction windows](#compaction-windows) · [Native idle compaction](#native-idle-compaction) · [Keepalive pings](#keepalive-pings)
+- [Auto memory](#auto-memory) · [Background generation](#background-generation) · [Speed controls and premiums](#speed-controls-and-premiums)
+- [OpenCode](#opencode) · [Antigravity](#antigravity) · [SSH hosts](#ssh-hosts) · [Transcript audit](#transcript-audit)
+- [Transcript retention](#transcript-retention) · [Bash timeout cap](#bash-timeout-cap) · [Main-session effort](#main-session-effort) · [Subagent models](#subagent-models)
+- [Fable weekly use](#fable-weekly-use) · [Advisor model](#advisor-model) · [Messages from other sessions](#messages-from-other-sessions)
+
 Checks and context rows resolve per line, not per profile: a line is every
 selected profile whose setting the same settings file owns, after symlinks
 resolve. Each check replays the union of its line's requests, keeping each
@@ -22,6 +29,35 @@ objects live only through that line's normalization; retained data contains
 counts, opaque identities, times, whitelisted structural metadata, and the first
 sentence of each description a skill or tool ships, which is configuration. A file
 that changes identity or shrinks fails. Appended bytes are outside the snapshot.
+A line longer than 256 MiB is never held whole: it is skipped as unreadable,
+and since it could have named any feature, no feature counts as unused on that
+file's evidence. It could also have changed the model, so the requests after it
+stay unpriced until a readable record names their model again. A settings,
+config or Git metadata file is read only when it is a regular file of at most
+64 MiB (512 MiB for the Claude Code state file a profile uses, such as
+`~/.claude.json`, about the longest string Node holds, whatever another file's
+name); a named pipe, a device or an oversized file is rejected rather than
+hanging the scan or exhausting memory. A rejected or malformed Claude Code or
+Codex project-level settings file, such as a checkout's `.claude/settings.json`
+left mid-merge with conflict markers, is left out rather than failing the scan:
+the report counts it under "Left out or assumed" and `--details` names it under
+"Coverage limit". That project's requests are still priced from their
+transcripts, but what its settings decide there (speed, background features,
+idle compaction, cache lifetime, subagents, and for the latest session's
+directory memory, effort and the model allowlist) reads as unresolved, and a
+Codex file that can't be read counts among those that may set the turn-end
+threshold, the instruction budget, memories and the model. It doesn't hold back
+switches in the user's file, which elsewhere in the profile still apply. An
+OpenCode project settings file that can't be read leaves the MCP servers and
+skills under that project with no switch and names the project. Any other rejected file in a project, and a
+user, profile or managed settings file or the Claude Code state file, still
+fails the scan. An
+OpenCode permission pattern or action over 4096 bytes leaves the skill it could
+match unresolved. Of the process environment, only the
+variables some reader reads by name are kept, and the environment readers
+resolve from settings files' `env` blocks keeps only those too, so a
+credential such as `ANTHROPIC_API_KEY` in the shell never enters a scan; a
+settings file is still parsed whole while it is read.
 The report counts skipped lines, and `--details` the files with a deferred final line. Metadata storage grows with requests/events, not transcript text.
 
 Records whose timestamp proves they precede `--since` stay outside selected
@@ -60,8 +96,7 @@ an empty list is a valid older client shape, not zero spend. When nonempty
 iterations exist, pricing uses that list alone, with
 each iteration's model. Advisor service tier is independent; an omitted tier is
 standard unless an executor iteration on the request (its message iterations, or
-its compaction ones when it has none) records another tier, or the request
-records none at all and is not priced as Anthropic's API, as
+its compaction ones when it has none) records another tier, or one records none and the request is not priced as Anthropic's API, as
 [Advisor model](#advisor-model) explains. Unsupported iteration kinds stay unpriced. These semantics come from
 [threshold compaction](https://platform.claude.com/docs/en/build-with-claude/compaction-threshold)
 and [advisor billing](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool),
@@ -95,7 +130,8 @@ inspected 2026-11-07, defines these counters and their accumulation.
 
 Counts are measured evidence where individually recorded; cumulative differences
 are estimated and unverifiable deltas are unknown. Costs are estimates at the
-catalog's present public API rates. Missing costs have both a known subtotal and
+rates of the catalog the report names: the models.dev snapshot the build bundles,
+or a `--prices-file`. Missing costs have both a known subtotal and
 an unknown total, with reasons. An internal model is never replaced with a public one.
 A Claude profile with a custom `ANTHROPIC_BASE_URL`, such as a gateway or proxy,
 still speaks the Anthropic API and is priced as the public Anthropic API
@@ -132,7 +168,22 @@ fee. Code-execution charges remain unknown without runtime, tool version, and
 free-allowance evidence. Client-side calls add no separate server-tool charge.
 These rules and Haiku 5.5's 100,000-input threshold are from
 [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked
-2026-11-07. A missing service tier is not silently assigned a price.
+2026-11-07. A Claude message or compaction iteration that records no service
+tier, as through some gateways, is priced at standard, with that assumption on
+its line, only when its request is priced as Anthropic's API (a custom
+`ANTHROPIC_BASE_URL` included) and no iteration of it records another tier;
+otherwise it stays unpriced, never silently assigned a price. A compaction
+boundary with no linked summary borrows pricing metadata from the preceding
+reply's merged billing iterations, including tier and fast speed recorded only
+on an iteration. A nonstandard executor tier takes precedence over Standard,
+and a tier with no supported rate leaves the proxy unpriced. Unknown iterations
+attributed to a summary stay unpriced, claim the summary's boundary when they
+are the only candidate, and do not count as conversation turns. Doctor's
+auto-compact window and keepalive evidence disclose when the recommended
+comparison assumes Standard rates, including the idle-compaction alternative
+for keepalive. The replay details and `vibes`' window cap also state the
+assumption when they price a charge this way. Compaction calibration keeps a
+summary priced this way apart from one whose tier leaves it unpriced.
 
 The Claude TTL check independently replays main and outside-main requests at 5m
 and 1h. In 5-to-60-minute gaps, a 1h prefix would need rewriting at 5m; a 5m rewrite
@@ -367,9 +418,14 @@ checked 2026-11-07.
 
 Candidate windows use catalog tier boundaries, the current explicit limit,
 and cohort median resumed-prefix sizes plus ordinary input, within provider bounds.
-Claude also includes its documented 100k minimum. Candidate count follows
-pricing/cohort metadata rather than the number of distinct input counts. This finite empirical search does not claim the optimum over every
-integer threshold. It evaluates only earlier compactions; lost historical context
+Claude also includes its documented 100k minimum. If every recorded
+provider/model on the line has a catalog price without a context tier, the
+replay also tries the quarter, midpoint and three-quarter points of the range
+of recorded conversation input sizes in the comparison period. The range uses
+inputs above the largest resumed-prefix candidate below the current threshold,
+and below the current threshold, within provider bounds. The range needs at
+least two distinct sizes, and equal windows are deduplicated. This finite search
+samples integer thresholds. It evaluates only earlier compactions; lost historical context
 cannot be reconstructed to price larger windows. Every observed compaction remains
 once, whether linked usage or an unmatched proxy, including when an earlier pass
 might replace it. Those replacement effects are not claimed as observed savings.
@@ -1257,7 +1313,7 @@ instruction files get their measured lines.
 Antigravity keeps one JSONL transcript per conversation. Each line is parsed
 into the step's type, index, time, model and three counts, `input_tokens`,
 `cache_read_tokens` and `output_tokens`, and its tool calls' names with the
-`SKILL.md` a `read_file` call names; its content, thinking and other tool
+Markdown file a `read_file` call names; its content, thinking and other tool
 arguments are skipped unread. A step with any count is one request, and a
 `CHECKPOINT` step, which summarizes the conversation, is a compaction request.
 Antigravity ends every line it finishes with a newline. A last line without one
@@ -1301,9 +1357,10 @@ lifetime Antigravity asks for is not recorded, so this is an upper bound only
 for the 5-minute cache, since some input may never be written; a 1-hour write
 would cost 2 times input instead of 1.25. The request names that assumption.
 Antigravity's subagent cheapest-model comparison uses the `google` catalog's
-cheapest model, since `google-vertex` lists models Antigravity can't run, and
-prices a Claude or GPT-OSS request's recorded tokens there as Gemini's, its
-uncached input as ordinary input.
+cheapest model Antigravity offers (see [Subagent models](#subagent-models)),
+since both catalogs list models Antigravity can't run, and prices a Claude or
+GPT-OSS request's recorded tokens there as Gemini's, its uncached input as
+ordinary input.
 
 A step that records no model is priced at the conversation's model only when
 that model is a Gemini one, it read the conversation's cache, and every
@@ -1321,18 +1378,112 @@ files each get a line of recorded uses instead, its cost unmeasured, and a
 plugin is counted by the servers, skills and rules it bundles. Each step's
 `tool_calls` give only their names, and a `read_file` call its `Path`, which
 Antigravity records as JSON text and which is kept only when it names a
-`SKILL.md`. A call named `mcp_<server>_<tool>` is credited to the one server
+Markdown file. A call named `mcp_<server>_<tool>` is credited to the one server
 whose name it starts with; when two could own it, such as `a` and `a_b` for
 `mcp_a_b_x`, it goes to the one whose cached tools include it, else to
-neither. A read of a `SKILL.md` credits the skill found at that path, or, for
-any other path in a project's `.agents/skills`, such as one in a workspace that
-no longer exists, the skill its directory names. Skills are named by their directory, so one skill in many
-workspaces is one line. A rule file counts each window conversation whose
-workspace it applies to, taken from `conversation_summaries.db`; a workspace
-that no longer exists has no rule files to find. Gemini's implicit cache lifetime is
+neither. A server turned off still competes for its tools' names, so its calls
+aren't credited to another, though they credit nothing; one setting turning a
+server off while another turns it on leaves it on. A read of a `SKILL.md` credits the skill found at that path, or, for
+any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
+no longer exists, the skill it is. A skill is named as `agy`'s `/skills` names
+it: by its `SKILL.md` frontmatter's `name`, else by its directory, which is also
+the name of a read whose file is gone. A skill known only from such reads,
+not found where Antigravity looks, says whether Antigravity listed it for the
+model is unverified, since a recorded call proves neither. So one skill in many workspaces is one
+line, and the built-in `native_swarm` is `swarm`. A skill with
+`disable-model-invocation: true` stays off the model's list and loads only when
+the user types its `/name`, so its line says so; whether such a load leaves a
+`read_file` call is unconfirmed. `disable-slash-command: true` hides a skill
+from `/skills` and `/name` only, so the model is still offered it and it keeps
+an ordinary line. `agy` 1.5.20 mounts some built-in skills, such as
+`generative_ui`, only under server-side experiments that leave no trace on
+disk (its prompt templates test `BuiltinSkillMounted`), and its `/skills`
+omitted `generative_ui`, `mcp-app-development`, `permissioned-github` and
+`plugin` on a maintainer host, so a built-in skill's line may name one the
+model is not offered. `/context` lists no skills before a conversation's first
+generation.
+
+A rule file's uses follow its frontmatter `trigger`, which `agy plugin
+validate` (1.5.17) accepts as `always_on`, `model_decision`, `glob` or
+`manual`; it says a file with none of them never applies, and `GEMINI.md` and
+`AGENTS.md` take no frontmatter and are always on. An `always_on` rule is in
+every turn, so it counts each window conversation whose workspace it applies
+to, taken from `conversation_summaries.db`; a workspace that no longer exists
+has no rule files to find. agy's built-in customization guide says a
+`model_decision` rule, like a skill, is listed by name and description and
+loaded only when the model chooses it, so its uses are `read_file` calls on
+it, as a skill's are on its `SKILL.md`. A `glob` rule loads when a matching file
+is in play and a `manual` one when the user mentions it, and neither leaves a
+record beyond the prompt, which is not kept, so their uses are unrecorded
+rather than counted as none. A scratch `agy` 1.5.17 conversation with one rule
+per trigger bore this out: the model's first step read the `model_decision`
+rule with `read_file`, reading a file the `glob` rule matched left no step or
+call naming the rule, and an `@[name](file://…)` mention of the `manual` rule
+appeared only in the user's own prompt text, which token-max never reads. A
+`read_file` call on a `glob` or `manual` rule, as when the model finds it by
+listing the workspace, is not a load and isn't counted.
+
+Which files and fields load follows `agy plugin validate` on synthetic plugins
+(1.5.17): a manifest's directory entry loads the items directly inside it, or
+the entry itself when it is one item, and `include_only` and `exclude` name
+items literally, not as patterns. An Agent Plugins plugin loads its servers
+from `mcp.json` and ignores its root `mcp_config.json`, and a server its
+`com.google.antigravity/mcp_config.json` declares that `mcp.json` doesn't is
+ignored. A server's `tools` maps each tool's name to its settings, so
+`tools.<tool>.eager` marks one tool eager; `agy mcp disable` writes
+`"disabled": true` on the server. An agent is a Markdown file in an `agents/`
+folder or a directory holding its `AGENT.md`, and one whose frontmatter names
+none is skipped. Gemini's implicit cache lifetime is
 undocumented and has no setting, so no cache check replays an Antigravity
-profile. Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is not
-replayed either.
+profile.
+
+Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is replayed as
+[compaction windows](#compaction-windows) are. Each `CHECKPOINT` step is a
+compaction event on its own request, sized by that request's input, and with
+the request after it is a calibration sample: summary output and resumed
+prefix. Transcripts record whole seconds, so the checkpoint's step orders it
+among requests of its second, both for the sample and where the replay resets. Antigravity's normalized input
+already counts cache reads, so the prefix is the resumed request's input, as
+for Codex. A Gemini request records no cache writes, so a shorter prefix writes
+nothing; a Claude request records
+none either, so its unknown writes leave its session unpriced under the
+candidate. Before 1.5.15 the variable applied to only some models, so each
+request needs its agy version. Transcripts record none, but each run's log in
+the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
+`acp-server-<start>-<pid>.log`, records the language server's version and
+each conversation the run opens, with a time of day; the start in its name
+supplies the date, rolling to the next year past December. A request takes the
+version of the run that most recently opened its conversation at or before it,
+an open's time floored to the second, since transcripts record whole seconds. A
+subagent with no logged open of its own takes its nearest ancestor's runs,
+since it runs in its parent's process, whose log may name only the parent.
+A request no logged open precedes has no version. The newest run, the one whose
+log's start is latest, is the agy that will read the variable. Only a report
+reads the logs; the `sessions` export reads none. A percentage
+resolves against the catalog's context window for the model across every
+provider that priced its requests; providers that disagree, or none, leave it
+unresolved. A line whose history's models, before the window too, resolve it to
+different windows, or only some of them, shows no current window and is
+unpriced, since replacing it would move each one's threshold.
+
+Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
+cache is priced from the checkpoints the profile recorded. Every recorded
+first request after a checkpoint read its prefix uncached, so the first
+request after a modeled compaction does too. For each model, the longest gap
+after which a conversation's very next request, on the same model, provider and
+agent with no checkpoint between them in step order, read that fresh
+prefix back from the cache bounds how long a recorded hit on that model carries
+over to the shorter prefix: a later request on it within that gap of its
+conversation's previous one keeps its recorded hit, never reading more than
+the request recorded, since an implicit cache may match only part of a prefix.
+Any other recorded hit, such as one after a longer idle gap, on a model with
+no such evidence, or on a prefix another conversation warmed, is uncertain.
+Each window is priced twice: once with the current window keeping every
+uncertain hit and the candidate losing it, which saves least, and once the
+reverse, which saves most. A window gets a price only where both runs are
+priced and agree on whether it saves, taking the smaller saving; otherwise the
+comparison is unpriced and says why. A request that reaches either window, even
+one whose pass goes unmodeled, counts toward the version check.
 
 ## SSH hosts
 
@@ -1343,28 +1494,38 @@ the destination's `sh` to run `token-max doctor --ssh-scan`, or
 `token-max sessions --ssh-scan` for session lines or `token-max audit --ssh-scan`
 for an audit, with this build on Linux or
 macOS, x86_64 or arm64. The script first prints one short line:
-`run` before it execs the binary it found, or `copy`, `musl`, `download <target>`
-or `none` when it found none, after a `skipped <build> <path>` line for each
-stand-in that did not match. Separate `ssh` calls stream a copy of this
-binary or download this version's release archive, then run the audit.
-Provisioning checks that the binary runs before an atomic rename into the
-cache. The cache names a copy by the first 16 hex digits of its SHA-256 and
-a release by version and target. On the coordinator's platform the exact
-copy takes precedence. Linux can reuse a matching cached musl release or
-download it if a newly uploaded or cached copy fails to run. On another
-platform the script checks this version's cached release, then installed
-binaries, and requests a download when neither a matching binary nor a
-cached release is available. All stand-ins must print this
-build's analyzer fingerprint with `--ssh-build`. The fingerprint covers the
-sources, manifest and lockfile. When there is no match, the error names the
-skipped candidates and gives a way to use this build.
+`run` before it execs what it found, or `copy`, `nocrabx`, `oldlibc` or `none` when
+it found nothing to run, after a `skipped <build> <what it ran>` line for each
+stand-in that did not match and a `rejected` line when the coordinator's copy is
+cached there but does not run. A separate `ssh` call streams a copy of this
+binary, which is cached by an atomic rename once its SHA-256 matches, and then
+run with `--version`, exiting 4 if it does not run. A copy that does not run
+stays cached, so it is not sent again, and the script runs `--version` on a
+cached copy every time, so a cache shared between systems, or an upgrade there,
+decides by what runs where it is used. A `token-max` that is the same file as a
+`crabx` the search found is crabx's launcher and is not run directly. The cache
+names a copy by the first 16 hex digits of its SHA-256. On the coordinator's
+platform the exact copy takes precedence. Where no copy runs, or on another platform,
+the script looks for an installed `token-max` that is this build, then runs
+`crabx --require-attestation token-max@<version>`, then `npx -y @kixel/crabx
+--require-attestation token-max@<version>`, which fetch this version's release
+into their own cache, refusing one without a verified attestation. `nocrabx`
+means neither is there, and `none` that one was and neither fetched this build; a
+terminal run of `doctor` or `vibes` then asks whether to install crabx there, and
+every other run fails naming the commands. `oldlibc` is `nocrabx` where the copy
+did not run on Linux and `getconf GNU_LIBC_VERSION`, from an absolute `PATH`
+entry, reports no glibc or one older than 2.28, which crabx needs: it is not
+offered, and the run fails naming a static build and `cargo install`. All
+stand-ins must print this build's analyzer fingerprint with `--ssh-build`. The
+fingerprint covers the sources, manifest and lockfile. When there is no match,
+the error names the skipped candidates and gives a way to use this build.
 The stream's header still rejects one of another build. The destination's own discovery, frozen
 snapshots, readers, exposure extraction and checks produce the same report a
 local run there would, priced from the catalog the coordinator sends and dated
 by the destination's own clock once its scan ends. Its stderr is discarded, so
 login-script output cannot reach the report; failures come from the stream or
 from the exit status of `ssh` (255), the platform check or the copy and
-download steps.
+crabx install steps.
 
 The stream is private to one build. The destination writes a header naming the
 package version and a fingerprint of the stream's types. For `sessions` and
@@ -1380,7 +1541,7 @@ width, color and Unicode settings, `--details` and the host's label); for
 `sessions` it is the session export; for `audit` it is the audit, with the
 repository's remotes and the list limit. The destination then writes its printed
 report and whether it recommends a change, its session lines, or its ranked
-findings, each with its window, or its safe diagnostic, then ends the stream.
+findings, each with its window, or a failure category, then ends the stream.
 An audit with a ranked list longer than the limit fails the run. Each host
 sends every tool's total, since totals add across hosts, and the coordinator
 cuts them to the limit only after merging.
@@ -1396,7 +1557,8 @@ destination replays them, rejecting an index it never offered, and replies with
 its report marked with the answers and the masked diff of each file it would
 write. After the confirm, the coordinator sends the write; the destination
 writes its files as a local write does, finishing even if its stdin closes
-meanwhile, and replies with each file written or its diagnostic. It then keeps
+meanwhile, and replies with each file written, or a failure category with the
+files it wrote before failing. It then keeps
 reading: when `doctor` hands off to `vibes`, the coordinator asks for its
 cards, which the destination sends with their changes checked against its
 files as they are now, and the review, confirm and write repeat for them. Off
@@ -1644,9 +1806,38 @@ any `.codex/config.toml` above the directory that does, makes the line
 unknown, since history does not record which applied. T3 picks the model and effort for each thread, so its lines are
 unknown.
 
+Antigravity saves one default for both, `model` in the CLI's `settings.json`,
+which `/model` and `/effort` write as the model's label, such as
+`Gemini 4 Neon (High)`; a session's `--model` and `--effort` are not saved
+([CLI reference](https://antigravity.google/docs/cli/reference) and
+[`/effort`](https://antigravity.google/docs/cli/commands/effort), checked
+2026-11-30). The label's parenthesized effort is split off, and a slug such as
+`gemini-4-neon-high`, which `--model` also takes, is split as a recorded one
+is. A label with no effort, such as `Gemini 3.8 Flash`, runs at the server's
+default for that model, and with no saved `model` Antigravity runs the default
+model and effort the account's plan gives; neither is in any local file, so
+those lines are unknown. A Gemini label Antigravity offers is named by its
+catalog ID, `gemini-4-neon`, as the recorded pairs are. An Orchestrator model,
+such as `Orchestrator (Neon)`, plans and executes on two models that
+`orchestrator` in the same file sets; both default to `high` from agy 1.5.15,
+so the line names `orchestrator` and runs at `high` until it is set, when the
+newest run the root's logs show is 1.5.15 or later, and is unknown otherwise.
+Once set, `/model` saves each role's label under `orchestrator.planner` and
+`orchestrator.executor` (agy 1.5.20, checked 2026-11-30), split as `model`'s
+is, and the line names both roles' models and their efforts, as one level when
+they share it; `model` keeps a label such as `Orchestrator (Neon)` whatever
+planner is picked, so the roles name the models. A role missing, not a string,
+or with no effort leaves the line unknown. A
+`settings.json` saved with a byte order mark is read, as agy reads it; one that
+doesn't parse, or a `model` that isn't a string, leaves only this line
+unknown. Kixel picks no Antigravity default, so these lines get no
+`Main-session default` card.
+
 The recorded pairs come from main-session requests in the window: Claude's
-per-record `effort` or its request's `output_config.effort`, and Codex's turn
-context, priced like any request.
+per-record `effort` or its request's `output_config.effort`, Codex's turn
+context, and the effort Antigravity's recorded model ends in, priced like any
+request. An Orchestrator conversation's pairs show both its planner's and its
+executor's requests.
 
 ## Subagent models
 
@@ -1723,11 +1914,33 @@ a setting changed or a Codex `spawn_agent` call asked for another model.
 Agent files are read for their frontmatter `name`, `model` and `effort` only,
 as YAML scalars without trailing comments.
 
+An Antigravity subagent is named by its conversation's `agent_name` in
+`conversation_summaries.db`. A custom agent's file, wherever the scan finds
+Antigravity's customization roots (see
+[Antigravity](reference.md#antigravity)), names its model with a frontmatter
+`model:` tier, `flash` or `pro`, or `inherit`, the default, which runs on the
+parent's model ([subagent docs](https://antigravity.google/docs/subagents),
+checked 2026-11-30). A tier's model follows Antigravity's catalog, so a run is
+credited to its file's tier without checking the recorded model; an inherited
+one must match the parent's, and any other value leaves the run unknown. A
+workspace's agent files apply only to conversations in that workspace, ahead
+of those every conversation finds. The built-in `pro` and `flash` run their own tier
+and `self` clones the agent that started it; Antigravity documents no setting
+that changes a built-in's model, nor the models of `research`, `browser` and
+`image-generator`, whose runs are unknown. A run is unknown, too, when the
+agent files of its name that apply to it disagree, since Antigravity doesn't
+document which wins, or when one changed after it started. Agent files take no effort, and
+Antigravity has no default subagent effort setting, so no `Subagent default`
+card is shown.
+
 The cheapest current model is, among the provider's catalog models that are not
 deprecated, call tools and reply in text, the newest of each family with the
 lowest output then input rate: the newest Haiku for Anthropic, the cheapest
 current GPT for OpenAI (`Catalog::cheapest` in `src/prices.rs`, which also needs
-known input, output and cache-read rates). The reprice swaps only the model on each recorded part,
+known input, output and cache-read rates). For Antigravity only the Gemini
+models its [model docs](https://antigravity.google/docs/models) list, checked
+2026-11-30 (`OFFERED` in `src/antigravity.rs`), compete, which makes it
+Gemini 3.8 Flash. The reprice swaps only the model on each recorded part,
 keeping its tokens, cache categories, speed and geography, so it assumes the
 same turns. A type already on that model is not repriced. A lower effort changes
 the output tokens, so its cost is not measured.
@@ -1816,15 +2029,16 @@ such line, then to the lines below. A request counts when it recorded an `adviso
 each iteration is a call, and only those iterations are priced, at the model
 the iteration names (one that names none stays unknown, never the
 executor's). An iteration records no service tier, so it takes its
-executor's: standard when every tier recorded by an executor iteration of its
-request is (its message iterations, or its compaction ones only when it has
+executor's: standard when every executor iteration of its request records
+standard (its message iterations, or its compaction ones only when it has
 none, as in a summary request), since Priority Tier is committed per model, and
-unknown when one is another tier. When no executor iteration records a tier, such
+unknown when one is another tier. When an executor iteration records no tier, such
 as in a reply through a gateway that strips it, the call is standard only on a
 request priced as Anthropic's API (a custom `ANTHROPIC_BASE_URL` included, whose
-upstream the record does not name) that has an executor iteration and whose other
+upstream the record does not name) that has an executor iteration and whose
 iterations, a compaction one included, show no other tier; on another provider, or
-with no executor iteration, it is unknown. Unpriced requests are
+with no executor iteration, it is unknown. Its executor iterations follow the
+same rule, as [Replay semantics](#replay-semantics) states for Claude pricing. Unpriced requests are
 extrapolated from the priced ones, never below what each is known to cost.
 A T3 instance's requests count on the first line whose `advisorModel` its
 settings file owns, since its threads read that file; a line whose owner is

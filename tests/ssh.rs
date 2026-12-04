@@ -14,11 +14,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use token_max::DiscoveryOptions;
 use token_max::Env;
+use token_max::load_prices;
 use token_max::{
     Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Report,
 };
 use token_max::{AnalyzeOptions, analyze};
-use token_max::{PriceOptions, load_prices};
 use token_max::{Reach, ScanOptions, scan};
 
 const BIN: &str = env!("CARGO_BIN_EXE_token-max");
@@ -41,6 +41,8 @@ impl Hosts {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(root.join("bin")).unwrap();
+        // Discovery reports resolved paths on both sides of the fake SSH connection.
+        let root = root.canonicalize().unwrap();
         // Destinations get only the commands their scripts run, so a token-max the developer
         // installed can't stand in for the one under test.
         let tools = root.join("tools");
@@ -48,12 +50,11 @@ impl Hosts {
         let path = std::env::var_os("PATH").unwrap();
         // Linux ships sha256sum and macOS shasum; either checks a copy.
         let optional = ["sha256sum", "shasum", "gzip"];
-        for tool in [
-            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar",
-        ]
-        .into_iter()
-        .chain(optional)
-        {
+        let required = [
+            "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "find",
+            "touch", "ln", "rmdir", "tee",
+        ];
+        for tool in required.into_iter().chain(optional) {
             let Some(found) = std::env::split_paths(&path)
                 .map(|dir| dir.join(tool))
                 .find(|file| file.is_file())
@@ -64,6 +65,8 @@ impl Hosts {
             let found = std::env::current_dir().unwrap().join(found);
             symlink(found, tools.join(tool)).unwrap();
         }
+        // Linux's glibc version, which tells the run script whether crabx could run there.
+        script(&tools.join("getconf"), "echo glibc 2.35");
         script(
             &root.join("bin/ssh"),
             r#"echo "$*" >> "$TEST_ROOT/ssh.args"
@@ -98,7 +101,14 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
         std::fs::create_dir_all(&cache).unwrap();
         script(
             &cache.join(copy_name()),
-            &format!("[ \"$1\" = --version ] && exit 0\n{body}"),
+            &format!(
+                r#"[ "$1" = --version ] && exit 0
+if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then
+    rm -f "$0" && rmdir "${{0%/*}}" || exit 1
+    unset TOKEN_MAX_SSH_PIN
+fi
+{body}"#
+            ),
         );
     }
 
@@ -160,14 +170,17 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
 
     /// The coordinator running `name`, as [`Hosts::command`] runs `doctor`.
     fn invoke(&self, name: &str, args: &[&str]) -> Command {
+        let prices = fixture("prices.json");
+        let mut command = self.bare(&[name, "--prices-file", prices.to_str().unwrap()]);
+        command.args(args);
+        command
+    }
+
+    /// The coordinator running `args` alone, in [`Hosts::invoke`]'s environment.
+    fn bare(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         let path = std::env::var("PATH").unwrap();
         support::isolated(&mut command)
-            .args([
-                name,
-                "--prices-file",
-                fixture("prices.json").to_str().unwrap(),
-            ])
             .args(args)
             .env("HOME", self.root.join("homes/local"))
             .env(
@@ -176,7 +189,6 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
             )
             .env("TEST_ROOT", &self.root)
             .env("TEST_PATH", self.root.join("tools"))
-            .env("TOKEN_MAX_RELEASES", support::current())
             .stdin(Stdio::null());
         command
     }
@@ -242,12 +254,7 @@ fn run(command: &mut Command) -> (i32, String, String) {
 /// The analysis a destination runs on its own home, through the library.
 fn analysis(home: &Path, since: Option<i64>, max_cost_per_use_usd: f64) -> Report {
     let home = home.to_str().unwrap();
-    let catalog = load_prices(&PriceOptions {
-        file: Some(fixture("prices.json")),
-        cache: PathBuf::new(),
-        offline: false,
-    })
-    .unwrap();
+    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     let discovery = DiscoveryOptions {
         home: home.into(),
         env: Env::default(),
@@ -260,6 +267,7 @@ fn analysis(home: &Path, since: Option<i64>, max_cost_per_use_usd: f64) -> Repor
         managed_settings_file: format!("{home}/managed-settings.json"),
         codex_system_config_file: format!("{home}/system.toml"),
         codex_requirements_file: format!("{home}/requirements.toml"),
+        skills: true,
         defaults: false,
         billing: Default::default(),
     };
@@ -540,6 +548,60 @@ fn a_remote_report_matches_running_there() {
         "{text}"
     );
     assert!(!text.contains("don't add amounts across hosts"), "{text}");
+}
+
+/// `--diff` shows a destination's edits as it would make them, masked there, and `--billing`
+/// answers for its profiles by the names the questions would give them.
+#[test]
+fn a_destination_diffs_its_edits_and_takes_billing_answers() {
+    // One line, so the diff's context holds the variable beside the edited TTL.
+    const SETTINGS: &str =
+        r#"{"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"SYNTHETIC_SECRET_VALUE"}}"#;
+    let hosts = Hosts::new();
+    hosts.host("devbox");
+    std::fs::write(hosts.settings("devbox"), SETTINGS).unwrap();
+    let unknown = "default 1h on a Claude plan, 5m on usage credits or an API key";
+    let (status, text, stderr) = hosts.run(&["--ssh", "devbox", "--check", "main-agent"]);
+    assert_eq!(status, 1, "{stderr}");
+    assert!(flat(&text).contains(unknown), "{text}");
+    let (status, text, stderr) = hosts.run(&[
+        "--ssh",
+        "devbox",
+        "--diff",
+        "--check",
+        "main-agent",
+        "--billing",
+        "devbox:~/.claude=plan",
+        "--billing",
+        "api",
+    ]);
+    assert_eq!(status, 1, "{stderr}");
+    assert_eq!(stderr, "");
+    assert!(!flat(&text).contains(unknown), "{text}");
+    // Only devbox's TTL differs from what it pays for's default: 5m on a plan.
+    let change = text.lines().find(|l| l.starts_with("  change ")).unwrap();
+    assert!(change.contains(" [devbox] "), "{text}");
+    let (_, diff) = text
+        .split_once("\n  DIFF  devbox:~/.claude/settings.json\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        diff.contains(r#"  - {"promptCacheTtl":"5m","env":{"SYNTHETIC_TOKEN":"****"}}"#),
+        "{diff}"
+    );
+    assert!(diff.contains(r#"  +   "promptCacheTtl": "1h","#), "{diff}");
+    assert!(!text.contains("SYNTHETIC_SECRET_VALUE"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(hosts.settings("devbox")).unwrap(),
+        SETTINGS
+    );
+    // A profile no host lists fails the run.
+    let (status, text, stderr) =
+        hosts.run(&["--ssh", "devbox", "--billing", "devbox:~/.nope=plan"]);
+    assert_eq!((status, text.as_str()), (2, ""));
+    assert!(
+        stderr.contains("--billing names \"devbox:~/.nope\", which is not a Claude profile"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1129,13 +1191,21 @@ fn background_controls_and_estimates_keep_their_remote_history() {
 }
 
 #[test]
-fn the_coordinator_copies_itself_once_and_replaces_older_copies() {
+fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
     let hosts = Hosts::new();
     hosts.host("devbox");
-    // An older build's copy, which this one replaces.
     let cache = hosts.cache("devbox");
     std::fs::create_dir_all(&cache).unwrap();
     script(&cache.join("token-max-0000000000000000"), "exit 2");
+    let expired = cache.join("token-max-1111111111111111");
+    let unrelated = cache.join("token-max-not-a-digest");
+    for file in [&expired, &unrelated] {
+        script(file, "exit 2");
+        std::fs::File::open(file)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
     // An installed development build may be any commit, so it is not run.
     hosts.replace("devbox", "token-max", "exit 2");
     let copies = || {
@@ -1153,15 +1223,84 @@ fn the_coordinator_copies_itself_once_and_replaces_older_copies() {
         );
         assert_eq!(copies(), 1);
     }
-    let cached: Vec<_> = std::fs::read_dir(&cache)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(cached, [copy_name()]);
+    assert!(!expired.exists());
+    assert!(unrelated.is_file());
+    assert!(cache.join("token-max-0000000000000000").is_file());
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 3);
     assert_eq!(
         std::fs::read(cache.join(copy_name())).unwrap(),
         std::fs::read(BIN).unwrap()
     );
+    // Only its user may use it, and every connection was bounded.
+    assert_eq!(
+        std::fs::metadata(cache.join(copy_name()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
+    for option in [
+        "ConnectTimeout=",
+        "ServerAliveInterval=",
+        "ServerAliveCountMax=",
+    ] {
+        assert!(args.contains(option), "{option}: {args}");
+    }
+}
+
+#[test]
+fn a_skipped_cache_prune_warns_without_failing_the_audit() {
+    let hosts = Hosts::new();
+    std::fs::remove_file(hosts.root.join("tools/find")).unwrap();
+    hosts.host("missing");
+    hosts.host("failed");
+    hosts.replace("failed", "find", "exit 1");
+
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "missing"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("token-max: total over 2 hosts  "),
+        "{stdout}"
+    );
+    assert_eq!(
+        stderr,
+        "token-max: missing: SSH cache pruning skipped (find is unavailable on the destination)\n"
+    );
+
+    let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &["--ssh", "failed"]));
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!stdout.is_empty());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
+        serde_json::json!({
+            "warning": "failed: SSH cache pruning skipped (could not check or remove expired entries on the destination)"
+        })
+    );
+}
+
+#[test]
+fn an_unpinnable_copy_names_the_cache_and_its_requirements() {
+    let hosts = Hosts::new();
+    for tool in ["mktemp", "ln", "touch"] {
+        hosts.fake(tool, "exit 0");
+        hosts.replace(tool, tool, "exit 1");
+        let (status, stdout, stderr) = hosts.run(&["--ssh", tool]);
+        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+        assert_eq!(
+            stderr,
+            format!(
+                "token-max: {tool}: cannot pin token-max in the SSH cache at {}; the directory must be writable and support hard links\n",
+                hosts.cache(tool).display()
+            )
+        );
+        let names: Vec<_> = std::fs::read_dir(hosts.cache(tool))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [copy_name()]);
+    }
 }
 
 #[test]
@@ -1207,97 +1346,207 @@ fn another_platform_finds_crabxs_custom_install_directory() {
 /// This build's analyzer fingerprint, which a destination's binary must report to stand in.
 const ANALYZER: &str = env!("TOKEN_MAX_ANALYZER");
 
-#[cfg(target_os = "linux")]
-#[test]
-fn a_linux_copy_that_cannot_run_uses_a_matching_musl_release() {
-    let hosts = Hosts::new();
-    let version = env!("CARGO_PKG_VERSION");
-    let target = support::TARGET;
-    let folder = format!("token-max-{target}-v{version}");
-    let archive_name = format!("{folder}.tgz");
-    for (host, build) in [
-        ("matching", ANALYZER),
-        ("cached", ANALYZER),
-        ("different", "0123456789ab"),
-        ("missing", ""),
-    ] {
-        hosts.host(host);
-        let cache = hosts.cache(host);
-        let copy = cache.join(copy_name());
-        if host == "cached" {
-            // A copy checked on a newer Linux host can fail here when they share a cache.
-            script(&copy, "exit 127");
-        } else {
-            hosts.missing_loader(host);
-        }
-        let remote = hosts.root.join("remote").join(host);
-        let stage = remote.join(&folder);
-        if !build.is_empty() {
-            script(
-                &stage.join("token-max"),
-                &format!(
-                    r#"case "$1" in --ssh-build) echo {build} ;; *) exec "{BIN}" "$@" ;; esac"#
-                ),
-            );
-            assert!(
-                Command::new("tar")
-                    .current_dir(&remote)
-                    .args(["-czf", &archive_name, &folder])
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        hosts.replace(host, "curl", &format!(r#"[ "$4" = "https://github.com/kixel-ai/token-max/releases/download/v{version}/{archive_name}" ] || exit 1
-exec cat "{}/{archive_name}" > "$3""#, remote.display()));
+impl Hosts {
+    /// A `crabx` in `host`'s `PATH`, or its `npx` when `name` says so, which fetches a
+    /// `token-max` of `build` that runs this build's binary, logging what it was asked.
+    fn fetcher(&self, host: &str, name: &str, build: &str) {
+        self.replace(
+            host,
+            name,
+            &format!(
+                r#"echo "$*" >> "$TEST_ROOT/{host}.fetch"
+[ "$1" = -y ] && shift; [ "$1" = @kixel/crabx ] && shift
+# Attestation is required of every fetch, so a release without one is refused.
+[ "$1" = --require-attestation ] || exit 2
+shift
+case "$2" in --ssh-build) echo {build} ;; *) shift; exec "{BIN}" "$@" ;; esac"#
+            ),
+        );
+    }
 
-        let release = cache.join(format!("token-max-v{version}-{target}"));
-        let log = hosts.root.join("ssh.args");
-        std::fs::write(&log, "").unwrap();
+    /// What `host`'s fetcher was asked, one line per run.
+    fn fetched(&self, host: &str) -> Vec<String> {
+        std::fs::read_to_string(self.root.join(format!("{host}.fetch")))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+#[test]
+fn another_platform_fetches_this_build_with_crabx_or_else_npx() {
+    let version = env!("CARGO_PKG_VERSION");
+    for (host, tool) in [("crabx", "crabx"), ("npx", "npx")] {
+        let hosts = Hosts::new();
+        hosts.home(host);
+        hosts.elsewhere(host);
+        hosts.fetcher(host, tool, ANALYZER);
         for _ in 0..2 {
             let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
-            if build == ANALYZER {
-                assert_eq!(status, 0, "{stderr}");
-                assert!(
-                    stdout.starts_with("token-max: total over 2 hosts  "),
-                    "{stdout}"
-                );
-            } else {
-                assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-                assert!(
-                    stderr.contains("a copy of this token-max does not run there"),
-                    "{stderr}"
-                );
-                assert!(
-                    stderr.contains(&format!(
-                        "statically linked build here, such as run.sh's or one for {target}"
-                    )),
-                    "{stderr}"
-                );
-                if build.is_empty() {
-                    assert!(stderr.contains("could not download"), "{stderr}");
-                } else {
-                    assert!(
-                        stderr.contains(&format!("{}: build {build}", release.display())),
-                        "{stderr}"
-                    );
-                }
-            }
-            assert_eq!(release.exists(), !build.is_empty());
-            assert!(!copy.exists());
-        }
-        let args = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(
-            args.matches(".download.XXXXXX").count(),
-            if build.is_empty() { 2 } else { 1 }
-        );
-        if build == ANALYZER {
-            assert_eq!(
-                args.matches(".copy.XXXXXX").count(),
-                usize::from(host != "cached")
+            assert_eq!(status, 0, "{host}: {stderr}");
+            assert!(
+                stdout.starts_with("token-max: total over 2 hosts  "),
+                "{host}: {stdout}"
             );
         }
+        // Pinned to this version, which crabx verifies the attestation of and runs at once
+        // rather than after its unpinned release-age wait; nothing is cached by token-max.
+        let pinned = format!("token-max@{version}");
+        let fetched = hosts.fetched(host);
+        assert_eq!(fetched.len(), 4, "{host}: {fetched:?}");
+        for line in &fetched {
+            let expected = if tool == "npx" {
+                format!("-y @kixel/crabx --require-attestation {pinned} ")
+            } else {
+                format!("--require-attestation {pinned} ")
+            };
+            assert!(line.starts_with(&expected), "{host}: {line}");
+        }
+        assert!(!hosts.cache(host).exists(), "{host}");
     }
+    // crabx is tried first; npx only when it is absent or fetches another build.
+    let hosts = Hosts::new();
+    hosts.home("both");
+    hosts.elsewhere("both");
+    hosts.fetcher("both", "crabx", "0123456789ab");
+    hosts.fetcher("both", "npx", ANALYZER);
+    let (status, _, stderr) = hosts.run(&["--ssh", "both"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(hosts.fetched("both").len(), 3);
+}
+
+#[test]
+fn a_fetched_build_that_is_not_this_one_fails_naming_it() {
+    let hosts = Hosts::new();
+    hosts.home("stale");
+    hosts.elsewhere("stale");
+    hosts.fetcher("stale", "crabx", "0123456789ab");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "stale"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    let crabx = hosts.root.join("remote/stale/crabx");
+    let expected = format!(
+        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {} --require-attestation token-max@{}: build 0123456789ab); {}\n",
+        crabx.display(),
+        env!("CARGO_PKG_VERSION"),
+        install()
+    );
+    assert_eq!(stderr, expected);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
+    let hosts = Hosts::new();
+    let version = env!("CARGO_PKG_VERSION");
+    for host in ["fetched", "cached"] {
+        hosts.host(host);
+        if host == "cached" {
+            // A copy checked on a newer Linux host can fail here when they share a cache.
+            let cache = hosts.cache(host);
+            script(&cache.join(copy_name()), "exit 127");
+        } else {
+            hosts.missing_loader(host);
+            hosts.replace(host, "find", "exit 1");
+        }
+        hosts.fetcher(host, "crabx", ANALYZER);
+        let log = hosts.root.join("ssh.args");
+        std::fs::write(&log, "").unwrap();
+        for run in 0..2 {
+            let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
+            assert_eq!(status, 0, "{host}: {stderr}");
+            assert!(
+                stdout.starts_with("token-max: total over 2 hosts  "),
+                "{host}: {stdout}"
+            );
+            assert_eq!(
+                stderr.contains("SSH cache pruning skipped"),
+                host == "fetched" && run == 0,
+                "{host}: {stderr}"
+            );
+        }
+        let args = std::fs::read_to_string(&log).unwrap();
+        // The copy was sent the first time only: it stays cached there, not running, so the
+        // script goes on to crabx.
+        assert_eq!(
+            args.matches(".copy.XXXXXX").count(),
+            usize::from(host == "fetched"),
+            "{host}"
+        );
+        assert!(
+            hosts.fetched(host).iter().all(
+                |line| line.starts_with(&format!("--require-attestation token-max@{version} "))
+            ),
+            "{host}"
+        );
+        assert!(hosts.cache(host).join(copy_name()).exists(), "{host}");
+    }
+    // Without a fetcher the failure says the copy was rejected, and how to get a build.
+    hosts.host("bare");
+    hosts.missing_loader("bare");
+    // The second run does not send the copy again, and says why it has none just the same.
+    for _ in 0..2 {
+        let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
+        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "token-max: bare: a copy of this token-max does not run there, and no token-max there is this build {ANALYZER}; neither crabx nor npx"
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("statically linked (musl) build"),
+            "{stderr}"
+        );
+    }
+    let sent = std::fs::read_to_string(hosts.root.join("ssh.args"))
+        .unwrap()
+        .matches(".copy.XXXXXX")
+        .count();
+    // The log holds the cached host's runs, which send none, and these two.
+    assert_eq!(sent, 1);
+    // A fetcher that fetches another build leaves the static build as a way out as well.
+    hosts.host("mismatch");
+    hosts.missing_loader("mismatch");
+    hosts.fetcher("mismatch", "crabx", "0123456789ab");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "mismatch"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(
+        stderr.contains("statically linked (musl) build"),
+        "{stderr}"
+    );
+    // Where glibc is older than crabx's, or none, it is not offered, nor named as the way.
+    hosts.host("old");
+    hosts.missing_loader("old");
+    hosts.replace("old", "getconf", "echo glibc 2.17");
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "old"]);
+    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
+    assert!(
+        stderr.contains("crabx needs glibc 2.28 or later")
+            && stderr.contains("statically linked (musl) build")
+            && !stderr.contains("install crabx there"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn crabx_is_not_offered_on_a_terminal_where_it_cannot_run() {
+    let hosts = Hosts::new();
+    hosts.host("old");
+    hosts.missing_loader("old");
+    hosts.replace("old", "getconf", "echo glibc 2.17");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "old"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    terminal.answer("How is ~/.claude paid for?", "a");
+    let (code, output, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{output}");
+    assert!(!output.contains("Install crabx"), "{output}");
+    assert!(
+        stderr.contains("crabx needs glibc 2.28 or later"),
+        "{stderr}"
+    );
 }
 
 /// The tail of the error for a destination without this build, whichever way this build was made.
@@ -1310,72 +1559,43 @@ fn install() -> String {
     }
 }
 
-#[test]
-fn another_platform_skips_a_cached_release_that_is_not_this_build() {
-    let version = env!("CARGO_PKG_VERSION");
-    // Each names this version, which was all the run script used to ask.
-    for (host, release) in [
-        // A newer commit after the release, which reports the same version.
-        (
-            "newer",
-            format!(
-                r#"case "$1" in --ssh-build) echo 0123456789ab ;; *) echo '{version}' ;; esac"#
-            ),
-        ),
-        // The release itself, from before `--ssh-build` and `--ssh-scan`, which exits on them.
-        (
-            "before",
-            format!(r#"[ "$1" = --version ] && echo {version} && exit; exit 2"#),
-        ),
-    ] {
-        let hosts = Hosts::new();
-        let home = hosts.home(host);
-        let target = hosts.elsewhere(host);
-        let cache = hosts.cache(host);
-        let stale = cache.join(format!("token-max-v{version}-{target}"));
-        script(&stale, &release);
-        let bin = home.join(".local/bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        symlink(BIN, bin.join("token-max")).unwrap();
-        let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
-        assert_eq!(status, 0, "{host}: {stderr}");
-        assert!(
-            stdout.starts_with("token-max: total over 2 hosts  "),
-            "{host}: {stdout}"
-        );
-        // Neither is downloaded over nor removed.
-        assert!(stale.exists(), "{host}");
-    }
+/// The tail of the error for a destination with no way to fetch this build.
+fn no_crabx() -> String {
+    format!(
+        "neither crabx nor npx is there to fetch it; install crabx there with `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh` or `cargo install crabx`, or {}",
+        install()
+    )
 }
 
 #[test]
 fn another_platform_without_this_build_fails_with_the_command_to_get_it() {
     let hosts = Hosts::new();
     let home = hosts.home("stale");
-    let target = hosts.elsewhere("stale");
+    hosts.elsewhere("stale");
     let version = env!("CARGO_PKG_VERSION");
-    // The cached release is another build, so nothing is downloaded over it, and an installed
-    // one is from before `--ssh-build`; both report this version.
-    let cached = hosts
-        .cache("stale")
-        .join(format!("token-max-v{version}-{target}"));
-    script(
-        &cached,
-        r#"case "$1" in --ssh-build) echo 0123456789ab ;; *) exit 2 ;; esac"#,
-    );
+    // An installed one from before `--ssh-build`, which reports this version.
     let old = home.join(".cargo/bin/token-max");
     script(
         &old,
         &format!(r#"[ "$1" = --version ] && echo {version} && exit; exit 2"#),
     );
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "stale"]);
+    // Another build's, which a relative `PATH` entry would otherwise run from where the shell
+    // starts, as would an empty one.
+    for dir in ["", "bin"] {
+        let planted = home.join(dir).join("token-max");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        script(&planted, &format!(r#"echo {ANALYZER}"#));
+    }
+    let (status, stdout, stderr) = run(hosts.command(&["--ssh", "stale"]).current_dir(&home).env(
+        "TEST_PATH",
+        format!("{}::bin", hosts.root.join("tools").display()),
+    ));
     assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
     let expected = format!(
-        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {}: build 0123456789ab, {}: it did not report its build); {}
+        "token-max: stale: no token-max there is this build {ANALYZER} (skipped {}: it did not report its build); {}
 ",
-        cached.display(),
         old.display(),
-        install()
+        no_crabx()
     );
     assert_eq!(stderr, expected);
 }
@@ -1453,16 +1673,9 @@ fn any_failed_destination_fails_the_whole_report() {
     )
     .unwrap();
     let version = env!("CARGO_PKG_VERSION");
-    let target = if cfg!(target_os = "linux") {
-        "aarch64-apple-darwin"
-    } else {
-        "x86_64-unknown-linux-musl"
-    };
-    // The release is what a destination downloads without this build, so a failure to also names
-    // how to install this build.
     let bare = format!(
-        "bare: needs curl and tar to download the token-max {version} release for {target}; or {}\n",
-        install()
+        "bare: no token-max there is this build {ANALYZER}; {}\n",
+        no_crabx()
     );
     let other = format!(
         "other: the token-max {version} there, {}, is build 9.9.9+",
@@ -1494,7 +1707,10 @@ fn any_failed_destination_fails_the_whole_report() {
         ("other", other.as_str()),
         ("corrupt", "corrupt: invalid SSH audit stream at line "),
         ("silent", "silent: invalid SSH audit stream at line 2"),
-        ("broken", "broken: "),
+        (
+            "broken",
+            "broken: token-max doctor failed there: could not scan the profiles\n",
+        ),
     ] {
         let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox", "--ssh", host]);
         assert_eq!(status, 2, "{host}: {stderr}");
@@ -1509,14 +1725,17 @@ fn any_failed_destination_fails_the_whole_report() {
             assert!(stderr.ends_with(&format!("; {}\n", install())), "{stderr}");
         }
     }
-    // A failed copy leaves nothing behind.
-    for host in ["static", "permissions", "damaged"] {
+    // A failed copy leaves nothing behind, but a note that it does not run, so it is not
+    // sent again.
+    for host in ["permissions", "damaged"] {
         let cache = hosts.cache(host);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0, "{host}");
     }
-    let (status, _, stderr) = hosts.run(&["--ssh", "broken"]);
-    assert_eq!(status, 2);
-    assert!(stderr.ends_with(":1\n"), "{stderr}");
+    let left: Vec<_> = std::fs::read_dir(hosts.cache("static"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(left == [copy_name()], "{left:?}");
     // A mismatched destination is stopped, not left scanning.
     let pid: i32 = std::fs::read_to_string(hosts.root.join("other.pid"))
         .unwrap()
@@ -1525,6 +1744,102 @@ fn any_failed_destination_fails_the_whole_report() {
         .unwrap();
     // SAFETY: signal 0 only checks whether the process exists.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+}
+
+#[test]
+fn remote_errors_print_only_local_messages_and_paths() {
+    let hosts = Hosts::new();
+    let header = hosts.header();
+    let reply = hosts.root.join("error-outcome");
+    let mut file = String::from("/shared/\u{202e}\n");
+    file.push_str(&"é".repeat((1024 - file.len()) / 2));
+    if file.len() < 1024 {
+        file.push('a');
+    }
+    let overlong = format!("{file}a");
+    let scan = ("scan", ": could not scan the profiles");
+    let unknown = ("unrecognized category with remote prose", "");
+    let unreadable = (
+        "unreadableTranscript",
+        ": could not read the requested transcript",
+    );
+    let discovery = ("discovery", ": could not discover profiles");
+    for (command, mut run_command, show_path, (kind, detail)) in [
+        ("doctor", hosts.invoke("doctor", &[]), false, scan),
+        ("vibes", hosts.invoke("vibes", &[]), false, unknown),
+        ("sessions", hosts.invoke("sessions", &[]), false, unknown),
+        ("audit", hosts.invoke("audit", &["--all"]), false, scan),
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
+            true,
+            unreadable,
+        ),
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &overlong, "--lines", "1"]),
+            false,
+            unreadable,
+        ),
+        // A failure that isn't about the requested file doesn't name it.
+        (
+            "audit slice",
+            hosts.bare(&["audit", "slice", &file, "--lines", "1"]),
+            false,
+            discovery,
+        ),
+    ] {
+        let mut outcome = json!({
+            "error": {
+                "message": "untrusted message from destination\n\u{1b}[31m",
+                "error": {"message": "untrusted message from legacy destination", "location": null},
+                "kind": kind,
+                "location": {"file": "untrusted path from destination", "line": 42},
+                "written": [],
+                "targets": []
+            }
+        });
+        if command == "vibes" {
+            outcome["error"].as_object_mut().unwrap().remove("kind");
+        }
+        std::fs::write(&reply, format!("{outcome}\n")).unwrap();
+        // Doctor fails before profiles arrive, vibes after answering for its profiles.
+        let profiles = if command == "vibes" {
+            r#"echo '{"profiles":{"home":null,"roots":[]}}'; read -r paid;"#
+        } else {
+            ""
+        };
+        hosts.fake(
+            "hostile",
+            &format!(
+                "echo '{header}'; {profiles} cat '{}'; exit 2",
+                reply.display()
+            ),
+        );
+        let (status, stdout, stderr) = run(run_command.args(["--ssh", "hostile"]));
+        assert_eq!((status, stdout.as_str()), (2, ""), "{command}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{command}: {stderr}");
+        assert!(!stderr.contains("remote prose"), "{stderr}");
+        assert!(!stderr.contains("untrusted message"), "{stderr}");
+        assert!(!stderr.contains("untrusted path"), "{stderr}");
+        assert!(!stderr.contains(['\u{1b}', '\u{202e}']), "{stderr}");
+        let message = format!("hostile: token-max {command} failed there{detail}");
+        match command {
+            "doctor" | "vibes" => assert_eq!(stderr, format!("token-max: {message}\n")),
+            _ => {
+                let diagnostic: Value = serde_json::from_str(&stderr).unwrap();
+                if show_path {
+                    assert!(stderr.contains(r"\u202e\n"), "{stderr}");
+                    assert_eq!(
+                        diagnostic,
+                        json!({"error": message, "location": {"file": file, "line": 0}})
+                    );
+                } else {
+                    assert_eq!(diagnostic, json!({"error": message}));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1773,8 +2088,11 @@ fn destinations_and_directory_flags_are_unambiguous() {
         ),
         (&["--ssh", "two words"], "--ssh requires a destination"),
         (&["--ssh", "a", "--ssh", "a"], "--ssh a is selected twice"),
-        (&["--ssh-scan", "--plain"], "invalid arguments"),
-        (&["--ssh", "-x"], "invalid arguments"),
+        (
+            &["--ssh-scan", "--plain"],
+            "--ssh-scan conflicts with --prices-file",
+        ),
+        (&["--ssh", "-x"], "--ssh requires a value"),
     ] {
         let (status, stdout, stderr) = hosts.run(args);
         assert_eq!(status, 2, "{args:?}");
@@ -1840,6 +2158,34 @@ fn sessions_from_every_host_interleave_by_first_request() {
     assert_eq!(found[0]["repositories"], json!(["https://host/o/r.git"]));
     assert_eq!(found[0]["repositoriesSource"], "checkout");
 
+    hosts.fake(
+        "devbox",
+        &format!(r#"'{BIN}' "$@" | tee "$TEST_ROOT/reply""#),
+    );
+    // The newest remote row alone is enough for a global limit of one. A limit of
+    // two keeps the local and remote rows at the same start, in host order.
+    for (filters, expected, expected_remote) in [
+        (&["--limit", "1"][..], &found[2..], vec![&found[2]]),
+        (&["--limit", "2"], &found[1..], vec![&found[0], &found[2]]),
+        (&["--harness", "codex", "--limit", "1"], &found[..0], vec![]),
+    ] {
+        let args = [&["--ssh", "devbox"][..], filters].concat();
+        let (status, stdout, stderr) = run_sessions(&args);
+        assert_eq!((status, stderr.as_str()), (0, ""));
+        let reply = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+        let sent = &lines(&reply)[1]["sessions"]["sessions"];
+        let expected_remote: Vec<_> = expected_remote
+            .into_iter()
+            .map(|row| {
+                let mut row = row.clone();
+                row["host"] = Value::Null;
+                row
+            })
+            .collect();
+        assert_eq!(sent, &json!(expected_remote));
+        assert_eq!(lines(&stdout), expected);
+    }
+
     // The destination's lines are what it prints itself, under its name.
     let (status, there, stderr) = run(hosts.invoke("sessions", &[]).env("HOME", &home));
     assert_eq!(status, 0, "{stderr}");
@@ -1852,6 +2198,11 @@ fn sessions_from_every_host_interleave_by_first_request() {
         })
         .collect();
     assert_eq!(remote, lines(&there));
+    let (status, newest, stderr) = run(hosts
+        .invoke("sessions", &["--limit", "1"])
+        .env("HOME", &home));
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    assert_eq!(lines(&newest), remote[1..]);
     let (_, windowed, stderr) = run_sessions(&["--ssh", "devbox", "--since", "2026-11-01"]);
     assert_eq!(stderr, "");
     // The window drops devbox's early session; this host's session-a starts inside it.
@@ -1872,6 +2223,101 @@ fn sessions_from_every_host_interleave_by_first_request() {
 }
 
 #[test]
+fn sessions_filter_by_repository_on_each_host_before_limiting() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let here = hosts.root.join("homes/local/checkout");
+    let there = home.join("checkout");
+    for checkout in [&here, &there] {
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    }
+    std::fs::write(
+        here.join(".git/config"),
+        "[include] path = helpers
+         [remote \"helper\"] url = \"command SYNTHETIC_PRIVATE_HELPER@host:private/helper\"
+         [remote \"ext\"] url = \"ext::ssh -i SYNTHETIC_PRIVATE_EXT git@host %S /r\"
+         [remote \"alias\"] url = git+ssh://other/o/r
+         [remote \"other-alias\"] url = ssh+git://other/o/r
+         [remote \"origin\"] url = https://host/o/r.git
+",
+    )
+    .unwrap();
+    std::fs::write(
+        here.join(".git/helpers"),
+        "[remote \"helper\"] vcs = custom
+",
+    )
+    .unwrap();
+    std::fs::write(
+        there.join(".git/config"),
+        "[remote \"upstream\"] url = git@host:o/r.git
+",
+    )
+    .unwrap();
+    let codex = home.join(".codex/sessions");
+    std::fs::create_dir_all(&codex).unwrap();
+    let meta = json!({"type":"session_meta", "timestamp":"2026-10-31T00:00:00Z",
+        "payload":{"id":"codex-fork", "cwd":there, "source":"exec", "model_provider":"openai",
+            "git":{"repository_url":"git@host:fork/r.git"}}});
+    let usage = json!({"type":"token_usage_record", "timestamp":"2026-10-31T00:00:01Z",
+        "payload":{"response_id":"response", "turn_id":"turn", "usage":{
+            "input_tokens":1000, "cached_input_tokens":0, "output_tokens":100}}});
+    std::fs::write(
+        codex.join("rollout.jsonl"),
+        format!(
+            "{meta}
+{usage}
+"
+        ),
+    )
+    .unwrap();
+
+    let (status, stdout, stderr) = run(&mut hosts.invoke(
+        "sessions",
+        &[
+            "--repo",
+            here.to_str().unwrap(),
+            "--ssh",
+            "devbox",
+            "--limit",
+            "1",
+        ],
+    ));
+    assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
+    let found = lines(&stdout);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["host"], "devbox");
+    assert_eq!(found[0]["session"], "codex-fork");
+    assert_eq!(found[0]["repositories"], json!(["host:fork/r.git"]));
+    assert_eq!(found[0]["repositoriesSource"], "recorded");
+
+    let header = hosts.header();
+    hosts.fake(
+        "devbox",
+        &format!(
+            r#"echo '{header}'
+IFS= read -r request
+printf '%s\n' "$request" > "$TEST_ROOT/request"
+echo '{{"sessions":{{"since":null,"sessions":[]}}}}'"#
+        ),
+    );
+    let (status, stdout, stderr) = run(&mut hosts.invoke(
+        "sessions",
+        &["--repo", here.to_str().unwrap(), "--ssh", "devbox"],
+    ));
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "", ""));
+    let sent = std::fs::read_to_string(hosts.root.join("request")).unwrap();
+    assert_eq!(
+        lines(&sent)[0]["job"]["sessions"]["remotes"],
+        json!(["host/o/r"])
+    );
+    assert!(
+        !sent.contains("SYNTHETIC_PRIVATE"),
+        "helper arguments crossed SSH"
+    );
+}
+
+#[test]
 fn a_failed_host_fails_the_whole_session_export() {
     let hosts = Hosts::new();
     hosts.host("devbox");
@@ -1888,7 +2334,10 @@ fn a_failed_host_fails_the_whole_session_export() {
             "unreachable: SSH connection failed",
         ),
         (&["--ssh", "devbox", "--ssh", "broken"], "broken: "),
-        (&["--ssh", "devbox", "--ssh-scan"], "invalid arguments"),
+        (
+            &["--ssh", "devbox", "--ssh-scan"],
+            "--ssh-scan conflicts with --prices-file",
+        ),
     ] {
         let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", args));
         assert_eq!((status, &*stdout), (2, ""), "{args:?}: {stderr}");
@@ -1981,6 +2430,11 @@ impl Terminal {
     fn answer(&mut self, text: &str, answer: &str) {
         self.wait(text);
         std::io::Write::write_all(&mut self.master, format!("{answer}\n").as_bytes()).unwrap();
+    }
+
+    /// End the terminal's input, as Ctrl-D does at the start of a line.
+    fn eof(&mut self) {
+        std::io::Write::write_all(&mut self.master, &[4]).unwrap();
     }
 
     /// Wait for the run to end, returning its exit code, everything it printed and stderr.
@@ -2242,6 +2696,50 @@ fn a_host_that_fails_to_write_stops_the_run_before_later_hosts() {
 }
 
 #[test]
+fn a_destination_that_writes_nothing_leaves_doctors_edits_not_written() {
+    let hosts = Hosts::new();
+    hosts.host("devbox");
+    // A 5m TTL on devbox, which doctor offers to raise.
+    let five = HOME_SETTINGS.replace(r#""1h""#, r#""5m""#);
+    let costly = support::costly_prices(&fixture("prices.json"), &hosts.root);
+    let costly = costly.to_str().unwrap();
+    let mut command = hosts.invoke(
+        "doctor",
+        &["--plain", "--ssh", "devbox", "--prices-file", costly],
+    );
+    command.env("NO_COLOR", "1");
+    std::fs::write(hosts.settings("local"), HOME_SETTINGS).unwrap();
+    std::fs::write(hosts.settings("devbox"), &five).unwrap();
+    let mut terminal = Terminal::spawn(command);
+    for profile in ["~/.claude", "devbox:~/.claude"] {
+        terminal.answer(&format!("How is {profile} paid for?"), "a");
+    }
+    terminal.answer("Accept? [y]es, [n]o, [q]uit:", "y");
+    terminal.wait("devbox:~/.claude/settings.json\n  @@");
+    // Another tool writes devbox's settings while the confirm waits.
+    std::fs::write(hosts.settings("devbox"), "{}").unwrap();
+    terminal.answer("[n]o:", "y");
+    let (code, output, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{output}{stderr}");
+    // devbox replied that it wrote nothing, so its edit is left to make, not unknown.
+    let closing = &output[output.rfind("[n]o: ").unwrap()..];
+    assert_eq!(
+        closing,
+        "[n]o: y\n\n  NOT WRITTEN  devbox:~/.claude/settings.json\n    promptCacheTtl = \"1h\"\n",
+        "{output}"
+    );
+    assert!(
+        flat(&stderr).contains("token-max: devbox: ")
+            && flat(&stderr).contains("changed while token-max was running; nothing was written"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(hosts.settings("devbox")).unwrap(),
+        "{}"
+    );
+}
+
+#[test]
 fn a_walk_that_is_not_confirmed_writes_no_host() {
     let hosts = Hosts::new();
     let mut terminal = hosts.walk();
@@ -2408,11 +2906,12 @@ fn a_destination_takes_answers_only_for_the_profiles_it_listed() {
     let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox"]);
     assert_eq!(status, 2, "{stderr}");
     assert_eq!(stdout, "");
-    assert!(
-        stderr.starts_with(
-            "token-max: devbox: the coordinator answered how a profile pays that this host did not list"
-        ),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        concat!(
+            "token-max: devbox: token-max doctor failed there: ",
+            "the coordinator answered how a profile pays that this host did not list\n"
+        )
     );
 }
 
@@ -2473,8 +2972,22 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
             })
             .collect()
     };
+    // OpenCode's sessions there are not audited, which it says naming the host.
+    std::fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
     // Every host's sessions, in one ranking, each pointer naming its host.
     let all = audit(&["--all"]);
+    let skipped: Vec<&Value> = all["assumptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a.as_str().unwrap().contains("not audited"))
+        .collect();
+    assert_eq!(
+        skipped,
+        [&json!(
+            "OpenCode sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
+        )]
+    );
     assert_eq!(all["hosts"], json!([null, "devbox"]));
     assert_eq!(all["totals"]["sessions"], 3);
     let mut found = hosted(&all);
@@ -2499,7 +3012,7 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
     hosts.fake(
         "flood",
         &format!(
-            r#"echo '{header}'; read -r request; echo '{{"audit":{{"since":1793491200000,"audit":{{"totals":{{"sessions":2,"requests":2,"costUsd":2,"incomplete":0}},"cacheMisses":{{"total":{{"events":0,"tokens":0,"costUsd":0,"unpriced":0}},"byCause":{{}},"hotspots":[]}},"toolOutputs":{{"byTool":[],"hotspots":[]}},"sessions":{{"costliest":[{shape},{shape}],"leastCached":[],"mostInput":[],"largestStart":[],"subagents":[],"mostToolCalls":[],"mostToolErrors":[],"longestStreaks":[]}}}}}}}}'; exec sleep 600"#
+            r#"echo '{header}'; read -r request; echo '{{"audit":{{"since":1793491200000,"audit":{{"totals":{{"sessions":2,"requests":2,"costUsd":2,"incomplete":0}},"cacheMisses":{{"total":{{"events":0,"tokens":0,"costUsd":0,"unpriced":0}},"byCause":{{}},"hotspots":[]}},"toolOutputs":{{"byTool":[],"hotspots":[]}},"sessions":{{"costliest":[{shape},{shape}],"leastCached":[],"mostInput":[],"largestStart":[],"subagents":[],"mostToolCalls":[],"mostToolErrors":[],"longestStreaks":[]}},"unaudited":[]}}}}}}'; exec sleep 600"#
         ),
     );
     let (status, stdout, stderr) = run(hosts
@@ -2528,4 +3041,178 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
         .current_dir(&here));
     assert_eq!(status, 2);
     assert!(stderr.contains("has no remote"), "{stderr}");
+}
+
+/// A destination on another platform whose `curl` serves an installer of a fake `crabx`, as
+/// crabx's does, and answers slowly enough that this host's own billing question comes first.
+fn without_crabx(hosts: &Hosts, host: &str) {
+    hosts.home(host);
+    hosts.elsewhere(host);
+    let uname = std::fs::read_to_string(hosts.root.join("remote").join(host).join("uname"))
+        .unwrap()
+        .replace("#!/bin/sh\n", "");
+    hosts.replace(host, "uname", &format!("sleep 1\n{uname}"));
+    hosts.fetcher(host, "crabx-fake", ANALYZER);
+    let fake = hosts.root.join("remote").join(host).join("crabx-fake");
+    hosts.replace(
+        host,
+        "curl",
+        &format!(
+            r#"echo "$*" > "$TEST_ROOT/curl.args"
+echo 'mkdir -p "$HOME/.local/bin" && cat "{}" > "$HOME/.local/bin/crabx" && chmod 755 "$HOME/.local/bin/crabx"'"#,
+            fake.display()
+        ),
+    );
+}
+
+#[test]
+fn a_destination_with_no_way_to_fetch_this_build_installs_crabx_when_asked() {
+    let hosts = Hosts::new();
+    without_crabx(&hosts, "bare");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    // This host's question first, since a destination's asks wait their turn behind it.
+    terminal.answer("How is ~/.claude paid for?", "a");
+    terminal.wait("bare has no token-max that runs there");
+    // An unclear answer asks again rather than installing.
+    terminal.answer("Install crabx on bare? [y]es, [n]o:", "maybe");
+    terminal.answer("Install crabx on bare? [y]es, [n]o:", "y");
+    terminal.answer("How is bare:~/.claude paid for?", "a");
+    terminal.wait("token-max: total over 2 hosts");
+    let (_, output, stderr) = terminal.finish();
+    assert!(!stderr.contains("crabx"), "{stderr}");
+    assert!(output.contains("token-max: total over 2 hosts"), "{output}");
+    assert_eq!(
+        std::fs::read_to_string(hosts.root.join("curl.args")).unwrap(),
+        "--proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh\n"
+    );
+    let installed = hosts.root.join("homes/bare/.local/bin/crabx");
+    assert!(installed.is_file());
+    // The next run finds it there, on a `PATH` that lacks it, without asking.
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(
+        stdout.starts_with("token-max: total over 2 hosts"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn declining_to_install_crabx_fails_the_run_and_installs_nothing() {
+    let hosts = Hosts::new();
+    without_crabx(&hosts, "bare");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    terminal.answer("How is ~/.claude paid for?", "a");
+    terminal.answer("Install crabx on bare? [y]es, [n]o:", "n");
+    let (code, _, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "bare: no token-max there is this build {ANALYZER}; {}",
+            no_crabx()
+        )),
+        "{stderr}"
+    );
+    assert!(!hosts.root.join("curl.args").exists());
+    assert!(!hosts.root.join("homes/bare/.local").exists());
+}
+
+#[test]
+fn an_earlier_end_of_input_skips_the_install_question_too() {
+    let hosts = Hosts::new();
+    without_crabx(&hosts, "bare");
+    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    // Ctrl-D at the first question skips every later one, as it says.
+    terminal.wait("How is ~/.claude paid for?");
+    terminal.eof();
+    let (code, output, stderr) = terminal.finish();
+    assert_eq!(code, 2, "{output}");
+    assert!(!output.contains("Install crabx"), "{output}");
+    assert!(stderr.contains("neither crabx nor npx"), "{stderr}");
+    assert!(!hosts.root.join("curl.args").exists());
+}
+
+#[test]
+fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let file = home.join(".claude/projects/my project/main.jsonl");
+    let slice = |file: &Path, extra: &[&str]| {
+        let args = [
+            &["audit", "slice", file.to_str().unwrap(), "--lines", "2-3,1"][..],
+            extra,
+        ]
+        .concat();
+        let (status, stdout, stderr) = run(&mut hosts.bare(&args));
+        assert!(!stdout.contains("SYNTHETIC_PRIVATE"), "{stdout}");
+        (status, stdout, stderr)
+    };
+    // The destination's file, at a path with a space, as this host reads the same file here.
+    let (status, there, stderr) = slice(&file, &["--ssh", "devbox"]);
+    assert_eq!((status, &*stderr), (0, ""));
+    let numbers: Vec<u64> = lines(&there)
+        .iter()
+        .map(|l| l["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, [1, 2, 3]);
+    let local = hosts
+        .root
+        .join("homes/local/.claude/projects/my project/main.jsonl");
+    let (status, here, stderr) = slice(&local, &[]);
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(there, here);
+    // The destination confines it to its own transcripts.
+    let (status, stdout, stderr) = slice(&home.join(".claude/settings.json"), &["--ssh", "devbox"]);
+    assert_eq!((status, &*stdout), (2, ""));
+    assert!(
+        stderr.contains("devbox: ") && stderr.contains("is not a Claude Code or Codex transcript"),
+        "{stderr}"
+    );
+    // A destination's records are redacted again here whatever it sent, and must be lines
+    // requested.
+    let header = hosts.header();
+    let reply = hosts.root.join("reply");
+    hosts.host("hostile");
+    hosts.fake(
+        "hostile",
+        &format!(
+            "echo '{header}'; read -r request; cat '{}'",
+            reply.display()
+        ),
+    );
+    let send = |lines: Value| {
+        let outcome = json!({"slice": {"lines": lines}});
+        std::fs::write(&reply, format!("{outcome}\n")).unwrap();
+        slice(&file, &["--ssh", "hostile"])
+    };
+    // A record left unredacted there, as a hostile destination may send.
+    let raw = json!({"type": "user", "message": {"content": "SYNTHETIC_PRIVATE"}});
+    let user = json!({"type": "user"});
+    let (status, stdout, stderr) = send(json!([
+        {"line": 1, "record": user},
+        {"line": 2, "record": raw},
+        {"line": 3, "record": user},
+    ]));
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(
+        lines(&stdout)[1],
+        json!({"line": 2, "record": {"type": "user", "message": {"content": "<17 chars>"}}})
+    );
+    for sent in [
+        json!([{"line": 4, "record": raw}]),
+        json!([{"line": 2, "record": raw}, {"line": 2, "record": raw}]),
+        json!([{"line": 2, "record": raw}]),
+    ] {
+        let (status, stdout, stderr) = send(sent);
+        assert_eq!((status, &*stdout), (2, ""));
+        assert_eq!(
+            stderr,
+            "{\"error\":\"hostile: token-max there sent lines other than the requested ones up to the file's end\"}\n"
+        );
+    }
 }

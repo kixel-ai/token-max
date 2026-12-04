@@ -1,0 +1,15 @@
+{
+"a": {"models": {
+"m0": {"cost":{"input":1}},
+"m1": {"cost":{"input":1}},
+"m2": {"cost":{"input":1}},
+"m3": {"cost":{"input":1}},
+"m4": {"cost":{"input":1}},
+"m5": {"cost":{"input":1}},
+"m6": {"cost":{"input":1}},
+"m7": {"cost":{"input":1}},
+"m8": {"cost":{"input":1}},
+"m9": {"cost":{"input":1}},
+"old": {"cost":{"input":1},"status":"deprecated"}
+}}
+}

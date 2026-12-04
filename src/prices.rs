@@ -2,10 +2,9 @@
 
 use crate::collections::{HashMap, IndexSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -13,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Request, Text,
+    Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Pricing, Request, Text,
     TierScenario, Usd,
 };
 use crate::safe::{ScanError, iso, label, object, truthy};
@@ -33,6 +32,29 @@ pub const PRICE_SOURCES: [&str; 7] = [
 
 /// Why a conditional tier estimate cannot decide a cost comparison.
 pub const TIER_SENSITIVITY: &str = "effective service tier is absent or conflicting; project defaults and served tiers can differ from requests; tier sensitivity has no verified bounds, so affected cost-based recommendations are withheld";
+
+/// Why a tierless Claude message or compaction iteration is priced at standard.
+pub(crate) const STANDARD_ITERATION: &str = "this iteration records no service tier; priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier";
+/// Why an advisor call is priced at standard when no executor iteration records a tier.
+const STANDARD_ADVISOR_UNRECORDED: &str = "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change";
+/// Why an advisor call is priced at its executors' recorded standard tier.
+const STANDARD_ADVISOR: &str = "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change";
+
+/// What a card says when some charge it replays records no service tier and is priced at
+/// standard.
+pub const STANDARD_ASSUMED: &str = "some Claude charges record no service tier and are priced at standard, since nothing on their requests shows Priority Tier";
+
+/// Whether `cost` prices a Claude charge that records no service tier at standard.
+pub fn standard_assumed(cost: &Cost) -> bool {
+    cost.assumptions.iter().any(|s| {
+        [
+            STANDARD_ITERATION,
+            STANDARD_ADVISOR_UNRECORDED,
+            STANDARD_ADVISOR,
+        ]
+        .contains(&s.as_str())
+    })
+}
 
 /// Why a cost comparison priced at an assumed tier still decides: every priced session moved
 /// the same way.
@@ -118,18 +140,79 @@ pub(crate) fn tier_name(tier: &str) -> &str {
     }
 }
 
-/// The tier each executor iteration of `r` records, normalized. A summary request's executor
-/// iterations are compaction, so those count only when it has no message iteration.
+/// The executor's parts are messages, or summary parts for a standalone summary.
+fn executor_parts(r: &Request) -> impl Iterator<Item = &BillingPart> {
+    let has_messages = r.parts.iter().any(|e| e.kind == PartKind::Message);
+    r.parts.iter().filter(move |e| {
+        if has_messages {
+            e.kind == PartKind::Message
+        } else {
+            e.kind.is_compaction()
+        }
+    })
+}
+
 fn executor_tiers(r: &Request) -> impl Iterator<Item = Option<&str>> {
-    let kind = if r.parts.iter().any(|e| e.kind == PartKind::Message) {
-        PartKind::Message
-    } else {
-        PartKind::Compaction
-    };
-    r.parts
-        .iter()
-        .filter(move |e| e.kind == kind)
-        .map(|e| e.tier.as_deref().map(tier_name))
+    executor_parts(r).map(|p| p.tier.as_deref().map(tier_name))
+}
+
+fn nonstandard_tier<'a>(parts: impl Iterator<Item = &'a BillingPart>) -> Option<&'a Text> {
+    parts
+        .filter_map(|p| p.tier.as_ref())
+        .find(|t| tier_name(t) != "default")
+}
+
+fn standard_request(r: &Request) -> bool {
+    r.provider.as_deref() == Some("anthropic") && nonstandard_tier(r.parts.iter()).is_none()
+}
+
+/// Billing metadata an unmatched Claude compaction can borrow from its preceding reply.
+pub(crate) fn claude_proxy_pricing(r: &Request) -> Pricing {
+    let executor = || r.parts.iter().filter(|p| p.kind != PartKind::Advisor);
+    let tier = nonstandard_tier(executor())
+        .or_else(|| r.reply_tier.as_ref().filter(|t| tier_name(t) != "default"))
+        .or_else(|| executor().find_map(|p| p.tier.as_ref()))
+        .or(r.reply_tier.as_ref())
+        // A tierless executor cannot establish Standard if the reply shows another tier.
+        .or_else(|| nonstandard_tier(r.parts.iter()));
+    let speed = executor()
+        .filter_map(|p| p.speed.as_ref())
+        .min_by_key(|s| match s.as_ref() {
+            "standard" => 2,
+            "fast" => 1,
+            _ => 0,
+        });
+    Pricing {
+        model: r.model.clone().or_else(|| {
+            executor_parts(r)
+                .filter(|p| !p.kind.is_unknown())
+                .find_map(|p| p.model.clone())
+        }),
+        provider: r.provider.clone(),
+        tier: tier.cloned(),
+        speed: speed.cloned(),
+        geo: executor().find_map(|p| p.geo.clone()),
+    }
+}
+
+/// Whether `p` records no service tier yet prices at an assumed one: a Codex scenario tier, or
+/// standard for a Claude part on a request that shows no other tier.
+pub(crate) fn assumed_tier(r: &Request, p: &BillingPart) -> bool {
+    p.tier.is_none() && service_tier(r, p).is_ok()
+}
+
+/// Carry onto the tierless executor parts a replay keeps any other tier that a part it drops
+/// from `original` records, such as an idle summary's Priority, so they don't fall back to
+/// standard. An advisor call keeps resolving from its executors, as it did on `original`.
+pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
+    if let Some(tier) = nonstandard_tier(original.parts.iter()) {
+        for p in kept
+            .iter_mut()
+            .filter(|p| p.tier.is_none() && p.kind != PartKind::Advisor)
+        {
+            p.tier = Some(tier.clone());
+        }
+    }
 }
 
 /// Choose a pricing scenario without promoting requested controls into billing evidence.
@@ -144,29 +227,26 @@ fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'sta
         return Ok(tier);
     }
     // An advisor call records no tier of its own, and Priority Tier needs a commitment on
-    // each model, so the call takes its executor's: standard when no executor iteration
-    // records another tier, barring a commitment on the advisor model alone. A request
-    // that records no tier at all is standard only when priced as Anthropic's API and no
-    // other iteration of it, a compaction one included, shows another tier.
+    // each model, so the call takes its executor's: standard when every executor iteration
+    // records standard, barring a commitment on the advisor model alone. Otherwise, as for a
+    // message or compaction iteration that records no tier, such as through some gateways,
+    // a tierless part is standard only when its request is priced as Anthropic's API and no
+    // part of it, a compaction one included, shows another tier.
     if p.kind == PartKind::Advisor {
-        let mut recorded = executor_tiers(r).flatten().peekable();
-        let standard = if recorded.peek().is_some() {
-            recorded.all(|t| t == "default")
-        } else {
-            // Without an executor iteration, as when a replay drops the idle summary that
-            // held the request's tier, nothing is left to show it.
-            r.provider.as_deref() == Some("anthropic")
-                && executor_tiers(r).next().is_some()
-                && r.parts
-                    .iter()
-                    .filter_map(|e| e.tier.as_deref().map(tier_name))
-                    .all(|t| t == "default")
-        };
+        let mut executors = executor_tiers(r).peekable();
+        let standard = executors.peek().is_some()
+            && (executor_tiers(r).all(|t| t == Some("default")) || standard_request(r));
         return if standard {
             Ok("standard")
         } else {
             Err("an advisor call's service tier is not recorded")
         };
+    }
+    if r.harness == Harness::Claude
+        && matches!(p.kind, PartKind::Message | PartKind::Compaction)
+        && standard_request(r)
+    {
+        return Ok("standard");
     }
     if r.harness != Harness::Codex
         || r.provider.as_deref() != Some("openai")
@@ -228,6 +308,10 @@ struct ModelPrice {
     release: Option<String>,
     /// Not deprecated, replies in text and calls tools, so it could run an agent.
     agentic: bool,
+    /// The context window in tokens, which an Antigravity percentage threshold resolves
+    /// against.
+    #[serde(default)]
+    context: Option<u64>,
 }
 
 /// Catalog stores only numeric pricing metadata, keyed by exact provider and model.
@@ -238,12 +322,18 @@ pub struct Catalog {
     models: HashMap<String, HashMap<String, ModelPrice>>,
     pub source: String,
     pub fetched_at: Option<String>,
-    pub offline: bool,
+    /// From the snapshot this build bundles, rather than a `--prices-file`.
+    pub bundled: bool,
 }
 
 impl Catalog {
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
         self.models.get(provider)?.get(model)
+    }
+
+    /// An exact provider/model's context window in tokens, when the catalog gives one.
+    pub fn context(&self, provider: &str, model: &str) -> Option<u64> {
+        self.model(provider, model)?.context
     }
 
     /// The ascending input-token sizes above which an exact provider/model uses a higher context tier.
@@ -253,14 +343,22 @@ impl Catalog {
             .flat_map(|m| m.tiers.iter().map(|t| t.size))
     }
 
-    /// The provider's cheapest current model that can run an agent: of the newest
-    /// non-deprecated, tool-calling text model in each family, the one with the lowest
-    /// output then input rate.
-    pub fn cheapest(&self, provider: &str) -> Option<&str> {
+    /// Whether an exact provider/model has known pricing with no context tiers.
+    pub(crate) fn untiered(&self, provider: &str, model: &str) -> bool {
+        self.model(provider, model).is_some_and(|m| {
+            !m.invalid && m.base.input.is_some() && m.tiers.is_empty() && m.legacy.is_none()
+        })
+    }
+
+    /// The provider's cheapest current model that can run an agent, of those `among` names
+    /// when given: of the newest non-deprecated, tool-calling text model in each family, the
+    /// one with the lowest output then input rate.
+    pub fn cheapest(&self, provider: &str, among: Option<&[&str]>) -> Option<&str> {
         let mut newest: HashMap<&str, (&String, &ModelPrice)> = HashMap::default();
         for (name, price) in self.models.get(provider)? {
             let rates = price.base;
-            if !price.agentic
+            if among.is_some_and(|ids| !ids.contains(&name.as_str()))
+                || !price.agentic
                 || price.invalid
                 || rates.input.is_none()
                 || rates.output.is_none()
@@ -382,6 +480,10 @@ fn model_price(value: &Value) -> Result<ModelPrice, ScanError> {
         agentic: text_output
             && model.get("tool_call") == Some(&Value::Bool(true))
             && model.get("status").and_then(Value::as_str) != Some("deprecated"),
+        context: object(model.get("limit").unwrap_or(&Value::Null))
+            .get("context")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0),
     })
 }
 
@@ -532,170 +634,51 @@ pub(crate) fn parse_catalog(reader: impl Read) -> Result<Catalog, Failure> {
         models: parsed.models,
         source: PRICE_URL.to_string(),
         fetched_at: None,
-        offline: true,
+        bundled: false,
     })
 }
 
-/// Explicit offline and fixture modes never fetch prices.
-#[derive(Clone, Debug, Default)]
-pub struct PriceOptions {
-    /// A prices file to read instead of fetching.
-    pub file: Option<PathBuf>,
-    /// Where fetched prices are cached.
-    pub cache: PathBuf,
-    /// Read the file or cache without ever fetching.
-    pub offline: bool,
-}
+/// The models.dev catalog this build bundles, holding only the fields pricing reads; `just
+/// prices` refreshes it.
+const BUNDLED: &str = include_str!("prices/models.json");
 
-/// Copies every byte the parser reads into the cache file being written.
-struct Tee<R> {
-    body: R,
-    file: File,
-}
-
-impl<R: Read> Read for Tee<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.body.read(buf)?;
-        self.file.write_all(&buf[..n])?;
-        Ok(n)
-    }
-}
-
-/// Partial downloads that a cancelled process must delete itself, because it exits without
-/// waiting for a download that a stalled response may block indefinitely.
-struct Downloads {
-    cancelled: bool,
-    files: Vec<PathBuf>,
-}
-
-static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
-    cancelled: false,
-    files: Vec::new(),
-});
-
-fn downloads() -> MutexGuard<'static, Downloads> {
-    DOWNLOADS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Delete every partial download, of prices or a release, and refuse new ones, before a
-/// cancelled process exits.
-pub fn cancel_downloads() {
-    let mut downloads = downloads();
-    downloads.cancelled = true;
-    for file in downloads.files.drain(..) {
-        let _ = fs::remove_file(file);
-    }
-}
-
-/// Create a partial download, registered so cancellation can delete it.
-pub(crate) fn create_temporary(temporary: &Path) -> io::Result<File> {
-    let mut downloads = downloads();
-    if downloads.cancelled {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    // Cancellation deletes the file while the download still holds it open, which
-    // Windows allows only when every handle shares delete access.
-    #[cfg(windows)]
-    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0x7);
-    let file = options.open(temporary)?;
-    downloads.files.push(temporary.to_path_buf());
-    Ok(file)
-}
-
-/// Removes this operation's partial download however it ends; other downloads own other names.
-pub(crate) struct Discard(pub(crate) PathBuf);
-
-impl Drop for Discard {
-    fn drop(&mut self) {
-        let mut downloads = downloads();
-        downloads.files.retain(|file| file != &self.0);
-        let _ = fs::remove_file(&self.0);
-    }
-}
+/// When `just prices` fetched [`BUNDLED`].
+const BUNDLED_AT: &str = include_str!("prices/fetched");
 
 fn millis(time: SystemTime) -> Option<i64> {
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
-/// A name no concurrent download in this or another process will pick.
-pub(crate) fn unique() -> String {
-    use std::hash::{BuildHasher, RandomState};
-    let state = RandomState::new();
-    format!(
-        "{:016x}{:016x}",
-        state.hash_one(std::process::id()),
-        state.hash_one(SystemTime::now())
-    )
-}
-
 fn read_file(file: &Path) -> Result<Catalog, Failure> {
-    let mut catalog = parse_catalog(File::open(file)?)?;
-    let modified = millis(fs::metadata(file)?.modified()?).ok_or(Failure::Io)?;
+    // The open file's own time, so a catalog renamed over the path mid-read can't date it.
+    let file = File::open(file)?;
+    let modified = millis(file.metadata()?.modified()?).ok_or(Failure::Io)?;
+    let mut catalog = parse_catalog(&file)?;
     catalog.fetched_at = Some(iso(modified));
     Ok(catalog)
 }
 
-fn download(cache: &Path, temporary: &Path) -> Result<Catalog, Failure> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut response = agent.get(PRICE_URL).call().map_err(|_| Failure::Io)?;
-    // A redirect is a fetch failure, not an unsuccessful response.
-    if response.status().is_redirection() {
-        return Err(Failure::Io);
-    }
-    if !response.status().is_success() {
-        return Err(Failure::Scan(ScanError::new(
-            "public price fetch failed; use --offline with an existing cache",
-        )));
-    }
-    if let Some(parent) = cache.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file = create_temporary(temporary)?;
-    let catalog = parse_catalog(Tee {
-        body: response.body_mut().as_reader(),
-        file,
-    })?;
-    fs::rename(temporary, cache)?;
-    Ok(catalog)
-}
-
-/// Fetch only public prices, caching atomically after the complete catalog validates.
-pub fn load_prices(options: &PriceOptions) -> Result<Catalog, ScanError> {
-    if options.file.is_some() || options.offline {
-        let file = options.file.as_deref().unwrap_or(&options.cache);
-        return match read_file(file) {
-            Ok(mut catalog) => {
-                catalog.source = file.to_string_lossy().into_owned();
-                Ok(catalog)
-            }
+/// The public prices in `file`, a models.dev catalog, or else the ones this build bundles.
+/// Neither reaches a network.
+pub fn load_prices(file: Option<&Path>) -> Result<Catalog, ScanError> {
+    let Some(file) = file else {
+        return match parse_catalog(BUNDLED.as_bytes()) {
+            Ok(catalog) => Ok(Catalog {
+                fetched_at: Some(BUNDLED_AT.trim().to_string()),
+                bundled: true,
+                ..catalog
+            }),
             Err(Failure::Scan(error)) => Err(error),
-            Err(Failure::Io) => Err(ScanError::new(
-                "cannot read price file; fetch prices once before offline use",
-            )),
+            Err(Failure::Io) => unreachable!("reading a string cannot fail"),
         };
-    }
-    let mut temporary = options.cache.clone().into_os_string();
-    temporary.push(format!(".{}.tmp", unique()));
-    let temporary = PathBuf::from(temporary);
-    let _discard = Discard(temporary.clone());
-    match download(&options.cache, &temporary) {
-        Ok(catalog) => Ok(Catalog {
-            fetched_at: Some(iso(crate::reader::now())),
-            offline: false,
-            ..catalog
-        }),
+    };
+    match read_file(file) {
+        Ok(mut catalog) => {
+            catalog.source = file.to_string_lossy().into_owned();
+            Ok(catalog)
+        }
         Err(Failure::Scan(error)) => Err(error),
-        Err(Failure::Io) => Err(ScanError::new(
-            "cannot fetch or cache public prices; use --offline with an existing cache",
-        )),
+        Err(Failure::Io) => Err(ScanError::new("cannot read price file")),
     }
 }
 
@@ -1314,7 +1297,7 @@ fn selected_rates(
     if model.invalid {
         return Err("unsupported catalog tier dimensions");
     }
-    if p.kind == PartKind::Unknown {
+    if p.kind.is_unknown() {
         return Err("unknown sampling iteration semantics");
     }
     let mut assumptions = Vec::new();
@@ -1350,12 +1333,17 @@ fn selected_rates(
     }
     let mut factor = 1.0;
     let tier = service_tier(r, p)?;
-    if p.kind == PartKind::Advisor && p.tier.is_none() {
-        assumptions.push(if executor_tiers(r).all(|t| t.is_none()) {
-            "no executor iteration records a service tier; its advisor call is priced at standard because the request is priced as Anthropic's API and nothing on it shows Priority Tier, which a commitment on the advisor model alone would change".into()
-        } else {
-            "an advisor call records no service tier; priced at its executor's standard tier, which a Priority Tier commitment on the advisor model alone would change".into()
-        });
+    if p.tier.is_none() && (p.kind == PartKind::Advisor || r.harness == Harness::Claude) {
+        assumptions.push(
+            if p.kind != PartKind::Advisor {
+                STANDARD_ITERATION
+            } else if executor_tiers(r).all(|t| t.is_none()) {
+                STANDARD_ADVISOR_UNRECORDED
+            } else {
+                STANDARD_ADVISOR
+            }
+            .into(),
+        );
     }
     if conditional_tier(r, p) {
         assumptions.push(format!(
@@ -1551,7 +1539,7 @@ fn ordinary_charge(cost: &mut Cost, tokens: Option<i64>, rate: Option<f64>) {
 /// Price cache, ordinary input and output at the whole request's context tier.
 pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Components {
     let u = &p.usage;
-    let empty_cache = p.kind != PartKind::Unknown && u.read == Some(0) && u.write == Some(0);
+    let empty_cache = !p.kind.is_unknown() && u.read == Some(0) && u.write == Some(0);
     let selected =
         if u.input.is_none() && u.output.is_none() && u.read.is_none() && u.write.is_none() {
             Err("request usage is not recorded")
@@ -1942,6 +1930,119 @@ mod tests {
         assert_eq!(price_part(&catalog, &r, &advisor).total_usd, None);
     }
 
+    #[test]
+    fn a_tierless_claude_iteration_is_standard_only_when_nothing_shows_another_tier() {
+        let catalog = prices();
+        let request = |provider: &str, tiers: &[(PartKind, Option<&str>)]| {
+            let mut r = make_request();
+            let mut meta = (*r.meta).clone();
+            meta.provider = Some(provider.into());
+            r.meta = meta.into();
+            r.parts = tiers
+                .iter()
+                .map(|(kind, tier)| BillingPart {
+                    kind: *kind,
+                    tier: tier.map(Into::into),
+                    ..r.parts[0].clone()
+                })
+                .collect();
+            r
+        };
+        let (message, compaction) = (PartKind::Message, PartKind::Compaction);
+        let standard = request("anthropic", &[(message, Some("standard"))]);
+        let recorded = price_part(&catalog, &standard, &standard.parts[0]);
+        let r = request("anthropic", &[(message, None), (compaction, None)]);
+        for p in &r.parts {
+            let cost = price_part(&catalog, &r, p);
+            assert_eq!(cost.total_usd, recorded.total_usd);
+            assert!(
+                cost.assumptions
+                    .iter()
+                    .any(|a| a.starts_with("this iteration records no service tier"))
+            );
+        }
+        // Another provider, or Priority on any part, leaves the tier unknown.
+        let unpriced = [
+            request("amazon-bedrock", &[(message, None)]),
+            request(
+                "anthropic",
+                &[(message, None), (compaction, Some("priority"))],
+            ),
+            request(
+                "anthropic",
+                &[(compaction, None), (message, Some("priority"))],
+            ),
+        ];
+        for r in &unpriced {
+            assert_eq!(price_part(&catalog, r, &r.parts[0]).total_usd, None);
+        }
+        // An advisor checks every part once an executor iteration records no tier, so one
+        // standard message cannot outvote a Priority compaction iteration.
+        let advisor = (PartKind::Advisor, None);
+        let r = request(
+            "anthropic",
+            &[
+                (message, Some("standard")),
+                (message, None),
+                (compaction, Some("priority")),
+                advisor,
+            ],
+        );
+        assert_eq!(price_part(&catalog, &r, &r.parts[3]).total_usd, None);
+        let r = request(
+            "anthropic",
+            &[(message, Some("standard")), (message, None), advisor],
+        );
+        assert!(price_part(&catalog, &r, &r.parts[2]).total_usd.is_some());
+    }
+
+    /// A replay that drops a Priority summary keeps its evidence on the tierless parts it keeps.
+    #[test]
+    fn dropped_tier_evidence_stays_on_the_kept_parts() {
+        let catalog = prices();
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        r.parts.push(BillingPart {
+            kind: PartKind::Compaction,
+            tier: Some("priority".into()),
+            ..r.parts[0].clone()
+        });
+        let mut kept = r.clone();
+        kept.parts.retain(|p| p.kind != PartKind::Compaction);
+        assert!(
+            price_part(&catalog, &kept, &kept.parts[0])
+                .total_usd
+                .is_some()
+        );
+        keep_tier_evidence(&r, &mut kept.parts);
+        assert_eq!(price_part(&catalog, &kept, &kept.parts[0]).total_usd, None);
+        // An advisor beside a standard message keeps that executor's standard tier.
+        let advisor = BillingPart {
+            kind: PartKind::Advisor,
+            tier: None,
+            speed: None,
+            ..r.parts[0].clone()
+        };
+        let mut with_advisor = r.clone();
+        with_advisor.parts[0].tier = Some("standard".into());
+        with_advisor.parts.push(advisor);
+        let mut kept = with_advisor.clone();
+        kept.parts.retain(|p| p.kind != PartKind::Compaction);
+        keep_tier_evidence(&with_advisor, &mut kept.parts);
+        let original = price_part(&catalog, &with_advisor, &with_advisor.parts[2]);
+        assert!(original.total_usd.is_some());
+        assert_eq!(
+            price_part(&catalog, &kept, &kept.parts[1]).total_usd,
+            original.total_usd
+        );
+        // A dropped standard summary leaves the fallback in place.
+        r.parts[1].tier = Some("standard".into());
+        let mut kept = r.clone();
+        kept.parts.truncate(1);
+        keep_tier_evidence(&r, &mut kept.parts);
+        assert_eq!(kept.parts[0].tier, None);
+    }
+
     /// Recorded Codex usage, normalized as the reader does.
     fn codex(raw: Value) -> Usage {
         crate::reader::usage(&raw, Harness::Codex).unwrap()
@@ -2150,25 +2251,51 @@ mod tests {
         (a.unwrap() - b).abs() < 1e-10
     }
 
-    /// Cancellation is sticky for the process; no other test here downloads.
+    /// A refresh that drops a field pricing reads, or a provider the harnesses send to, fails
+    /// here rather than in a person's run.
     #[test]
-    fn cancellation_deletes_partial_downloads_and_refuses_new_ones() {
-        let workspace = crate::test_support::Workspace::new();
-        let dir = &workspace.home;
-        let partial = dir.join("models.json.partial.tmp");
-        let finished = dir.join("models.json.finished.tmp");
-        let mut file = create_temporary(&partial).unwrap();
-        file.write_all(b"{\"anthropic\":").unwrap();
-        create_temporary(&finished).unwrap();
-        drop(Discard(finished.clone()));
-        assert!(!finished.exists());
-        assert_eq!(downloads().files, vec![partial.clone()]);
-        cancel_downloads();
-        // Without POSIX delete semantics, Windows hides a deleted file only once its last handle closes.
-        drop(file);
-        assert!(!partial.exists());
-        assert!(create_temporary(&dir.join("models.json.late.tmp")).is_err());
-        assert!(!dir.join("models.json.late.tmp").exists());
+    fn the_bundled_snapshot_prices_each_provider_and_names_its_fetch() {
+        let catalog = load_prices(None).unwrap();
+        assert!(catalog.bundled);
+        assert_eq!(catalog.source, PRICE_URL);
+        let fetched = catalog.fetched_at.as_deref().unwrap();
+        assert!(fetched.parse::<jiff::Timestamp>().is_ok(), "{fetched}");
+        for provider in [
+            "anthropic",
+            "openai",
+            "amazon-bedrock",
+            "google",
+            "google-vertex",
+            "google-vertex-anthropic",
+        ] {
+            assert!(catalog.cheapest(provider, None).is_some(), "{provider}");
+        }
+        let file = crate::test_support::fixture_path("prices.json");
+        let local = load_prices(Some(&file)).unwrap();
+        assert!(!local.bundled);
+        assert_eq!(local.source, file.to_string_lossy());
+    }
+
+    /// `just prices` keeps every row a refresh drops in retired.json, and the bundled catalog
+    /// must price each at exactly those rates without ever recommending it.
+    #[test]
+    fn the_bundled_snapshot_prices_every_retired_row_at_its_last_rates() {
+        let catalog = load_prices(None).unwrap();
+        let retired: Value = serde_json::from_str(include_str!("prices/retired.json")).unwrap();
+        let providers = retired["models"].as_object().unwrap();
+        for (provider, rows) in providers {
+            for (model, row) in rows.as_object().unwrap() {
+                assert_eq!(row["status"], "deprecated", "{provider}/{model}");
+                assert!(row["fetched_at"].as_str().is_some(), "{provider}/{model}");
+                let expected = model_price(row).unwrap();
+                assert_eq!(
+                    catalog.model(provider, model),
+                    Some(&expected),
+                    "{provider}/{model}"
+                );
+                assert_eq!(catalog.cheapest(provider, Some(&[model])), None);
+            }
+        }
     }
 
     #[test]
@@ -2760,7 +2887,7 @@ mod tests {
     fn premium_tiers_on_gpt_5_5_and_earlier_are_priced_only_within_the_short_context() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         catalog["openai"]["models"]["gpt-5.5"] = json!({
             "family": "gpt",
             "release_date": "2026-04-23",
@@ -2812,7 +2939,7 @@ mod tests {
     fn a_legacy_context_rate_applies_only_above_a_documented_threshold() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         for model in ["gpt-5.5", "gpt-4.1"] {
             catalog["openai"]["models"][model] = json!({
                 "family": "gpt",
@@ -2832,6 +2959,7 @@ mod tests {
         let Ok(catalog) = parse_catalog(catalog.to_string().as_bytes()) else {
             panic!("the catalog parses");
         };
+        assert!(!catalog.untiered("openai", "gpt-5.5"));
         let r = codex_request();
         let at = |model: &str, input: i64| {
             let p = BillingPart {
@@ -2883,7 +3011,7 @@ mod tests {
     fn a_legacy_field_beside_tiers_prices_by_the_tiers() {
         let fixture = crate::test_support::fixture_path("prices.json");
         let mut catalog: Value =
-            serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
         catalog["openai"]["models"]["gpt-4.1"] = json!({
             "family": "gpt",
             "release_date": "2026-04-23",
@@ -3044,10 +3172,19 @@ mod tests {
         .ok()
         .unwrap();
         // The older, cheaper model of a family is no longer current.
-        assert_eq!(catalog.cheapest("p"), Some("small-new"));
-        assert_eq!(catalog.cheapest("other"), None);
+        assert_eq!(catalog.cheapest("p", None), Some("small-new"));
+        assert_eq!(catalog.cheapest("other", None), None);
+        // Only the models named compete, each family's newest of them.
+        assert_eq!(
+            catalog.cheapest("p", Some(&["small-old", "big"])),
+            Some("small-old")
+        );
+        assert_eq!(catalog.cheapest("p", Some(&["missing"])), None);
         let fixture = crate::test_support::prices();
-        assert_eq!(fixture.cheapest("anthropic"), Some("claude-haiku-5-5"));
-        assert_eq!(fixture.cheapest("openai"), Some("gpt-6.1-sol"));
+        assert_eq!(
+            fixture.cheapest("anthropic", None),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(fixture.cheapest("openai", None), Some("gpt-6.1-sol"));
     }
 }

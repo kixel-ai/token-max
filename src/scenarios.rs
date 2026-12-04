@@ -22,7 +22,9 @@ pub fn cache_bucket(r: &Request, p: &BillingPart) -> Option<Bucket> {
     }
     match p.kind {
         PartKind::Unknown => None,
-        PartKind::Compaction | PartKind::Advisor => Some(Bucket::Subagent),
+        PartKind::Compaction | PartKind::UnknownCompaction | PartKind::Advisor => {
+            Some(Bucket::Subagent)
+        }
         PartKind::Message => match r.agent {
             Agent::Main => Some(Bucket::Main),
             Agent::Subagent => Some(Bucket::Subagent),

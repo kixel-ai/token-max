@@ -34,8 +34,8 @@ The m2 code audit found these copies, each landed with its harness's support
   caller arms repeat each other. `Excluded.missing` and `.unsupported` are
   never both true, so they can be one enum.
 - "An environment variable if non-empty, else a path under home" is written
-  three times: `antigravity::gemini_home`, `opencode::data_home` and
-  `opencode::config_dir`. The two single-caller wrappers can be inlined.
+  twice: `opencode::data_home` and `opencode::config_dir`. The single-caller
+  wrapper can be inlined.
 - `opencode::modified` is a byte-for-byte copy of `subagents::modified`.
 - `prices::ordinary_charge` is `prices::charge` with a fixed label, since
   every call writes into a fresh zero `Cost`.
@@ -58,4 +58,3 @@ The m2 code audit found these copies, each landed with its harness's support
 ## Required
 
 - [OpenCode replays](/quest/m1/harnesses/opencode-replays.md) - edits the OpenCode profile and pricing this refactor shares
-- [Antigravity compaction](/quest/m1/harnesses/antigravity-compaction.md) - edits the Antigravity profile's compaction controls this refactor shares

@@ -3,6 +3,11 @@
 Every flag, report section and check. [Replay semantics](semantics.md) covers
 the accounting underneath.
 
+- [Running it](#running-it) · [Applying changes](#applying-changes) · [Profiles](#profiles) · [Other hosts over SSH](#other-hosts-over-ssh)
+- [Prices](#prices) · [Plans and API prices](#plans-and-api-prices) · [Window](#window) · [Exit codes](#exit-codes-and-unreadable-lines)
+- [Reading the report](#reading-the-report) · [Without questions](#without-questions) · [Evidence for each check](#what-each-line-does) · [Vibes](#vibes)
+- [Session export](#session-export) · [Transcript audit](#transcript-audit) · [Token audit skill](#token-audit-skill)
+
 ## Running it
 
 `token-max doctor` prints the report. When stdin and stdout are both a
@@ -14,90 +19,56 @@ which `doctor` leaves out.
 print JSON for other tools, and `token-max skill` installs and serves the
 [`token-audit` skill](#token-audit-skill). Bare
 `token-max` prints the commands and
-exits 2; options follow a command. Relative paths resolve from the working
+exits 2. Options follow a command. `--version` and `-v` print the package
+version on their own or after any command. Relative paths resolve from the working
 directory. Reports go to stdout; diagnostics go to stderr; exit codes are as
 described below. Ctrl-C cancels the running analysis: SIGINT or SIGTERM exits 2
 with no success report.
 
-`curl -LsSf https://max.kixel.me/run.sh | sh` and, on Windows,
-`irm https://max.kixel.me/run.ps1 | iex` run `token-max doctor` from the
-latest release without installing it. Each downloads the release archive for
-this platform (on Linux, the statically linked musl one), unpacks the binary
-with `tar` (Windows' own `tar.exe` there), and keeps it in `token-max/run`
-under `$XDG_CACHE_HOME` or `~/.cache`, beside the price cache. Neither checks
-the release's attestation, which `crabx` does; both trust GitHub's HTTPS, as a
-piped install does. Later runs reuse it while it is still the latest
-release; a newer one is downloaded beside it, and deleting the directory
-reclaims the space. `run.sh` hands `doctor` the
-terminal from `/dev/tty`, since its stdin is the piped script, so the changes
-are still offered. Options go after `sh -s --`, as in
-`curl -LsSf https://max.kixel.me/run.sh | sh -s -- --since 2026-11-01`, or
-in PowerShell,
-`& ([scriptblock]::Create((irm https://max.kixel.me/run.ps1))) --since 2026-11-01`.
-`install.sh` and `install.ps1` run [crabx](https://crabx.kixel.me)'s installers
-for `token-max`: they install `crabx` and then `crabx install token-max`, which
-checks each release's attestation and puts a `token-max` launcher in
-`~/.local/bin` (or `CRABX_INSTALL_DIR`). crabx won't replace a `token-max`
-there that it didn't install, such as 0.0.1's installer put there; delete
-that one first. crabx installs only on glibc Linux, so on musl, such as
-Alpine, use `run.sh` or `cargo install`.
+`npx @kixel/crabx token-max doctor` runs `token-max doctor` from the newest
+release at least a day old without installing it, and `crabx token-max doctor` does the same
+where [crabx](https://crabx.kixel.me) 0.2.0 or later is installed: crabx downloads the
+release archive for this platform, checks its attestation, caches it, and
+runs it with the terminal, so the changes are still offered. Unpinned, crabx
+skips releases less than a day old (its `--minimum-release-age`, default
+`24h`); `token-max@0.1.1` pins one. Run npx from the home directory or another
+directory you trust, since in a checkout it can run that checkout's own
+packages and registry; in PowerShell where scripts are disabled, type
+`npx.cmd`. Options follow
+`doctor`, as in `npx @kixel/crabx token-max doctor --since 2026-11-01`.
+`npx @kixel/crabx install token-max` (or `crabx install token-max`) installs
+`crabx` and a `token-max` launcher in `~/.local/bin` (or `CRABX_INSTALL_DIR`),
+and `install.sh` and `install.ps1` from max.kixel.me run crabx's installers to
+do the same without Node. On Windows crabx adds that directory to the user's
+`Path`, which terminals opened afterwards pick up (`install.ps1` also adds it to
+the running one); on macOS and Linux it only says when `PATH` lacks it, so add it there
+before running `token-max` by name. crabx won't replace a `token-max` there
+that it didn't install, such as 0.0.1's installer put there; delete that one
+first. crabx installs only on glibc Linux, so on musl, such as Alpine, use
+`cargo install`. `cargo binstall token-max` downloads the same release binary,
+`cargo install --locked token-max` builds it, and
+`nix run github:kixel-ai/token-max -- doctor` builds it from source on Linux
+and Apple silicon. 0.1.0's `run.sh` and `run.ps1` are retired: they now only
+print these commands and fail.
 
-### Newer releases
-
-Claude Code and Codex change fast enough that an older build's advice can be
-out of date, so `doctor` first asks
-`https://github.com/kixel-ai/token-max/releases/latest` for the latest
-release, as `run.sh` does, alongside finding this host's transcripts on a
-terminal and alongside the whole scan otherwise. Only `doctor` checks, and
-`--offline` skips it. No answer is remembered, so a
-declined release is offered again on the next run. The check gives up after 5
-seconds; when it cannot run, doctor says so on one line and goes on with this
-build.
-
-When the latest release is newer than this build, a terminal run asks before
-its opening: `Upgrade to v0.0.2 and rerun?`. A yes downloads that release's
-archive for this platform, unpacks the binary with `tar` (Windows' own
-`tar.exe` there), and checks that it runs and reports that version. Only then does it rename
-the new binary over the running one, from the same directory, and run it with
-the same options. A failure before the rename leaves the old binary as it
-was, and this run goes on with it. A rerun that cannot start leaves the new
-binary installed and ends the run with its error, asking to run doctor again,
-since the old binary is gone. Windows cannot replace a running
-program, so there the old binary moves aside to `token-max.exe.old` first,
-and a later run deletes it. Ctrl-C waits for the rename, then ends the run
-without rerunning. A download that stops answering for 30 seconds fails
-the upgrade. With `--defaults`, which changes nothing, doctor only says to run
-it without `--defaults` to upgrade.
-
-A binary under `/nix/store`, or in Cargo's `bin` directory (`$CARGO_HOME/bin`
-or `~/.cargo/bin`), belongs to that tool, so doctor prints the command that
-upgrades it instead of asking; so does one in the run scripts' cache, which
-names each binary for its release. One in the cache of
-[crabx](https://github.com/kixel-ai/crabx), which runs a crate's prebuilt
-binaries, is crabx's: a binary in a `bin` directory beside crabx's
-`record.json` whose `bins` list names it, wherever symlinks put it, or under
-any `crabx/v<n>` directory.
-Doctor says an unpinned `crabx token-max` picks up the release on its own and
-a pinned one stays on its version, and never replaces the file crabx
-verified. A binary in a directory this user cannot write, such as a root-owned `/usr/local/bin`, or on a platform with no
-prebuilt release, gets a link to the install methods instead. Telling that
-directory apart means creating and deleting a file in it, so only a terminal
-run about to ask does. Without a terminal, the same news is one line on
-stderr, which says to run doctor on a terminal to upgrade a binary it might
-replace. A declined or failed upgrade
-changes neither the report nor the exit code. `run.sh` and `run.ps1` always
-run the latest release, so they never see the offer.
+token-max never checks for a newer release, so upgrade it the way it was
+installed: an unpinned `crabx token-max`, and the launcher
+`crabx install token-max` puts in `~/.local/bin`, pick up each release a day
+after it is published,
+and Cargo and Nix upgrade it with their own commands. Supported harnesses change fast enough that an
+older build's advice, and the [prices](#prices) it bundles, can be out of date;
+the report dates its prices.
 
 ### Repeat runs
 
 `doctor` and `vibes` keep what reading each Claude Code and Codex transcript
 derived in `token-max/scan` under `$XDG_CACHE_HOME` or `~/.cache`, apart from
-the price cache and the downloaded binaries. An entry holds what the report
+the downloaded binaries. An entry holds what the report
 is built from: counts, times, IDs and digests, and metadata such as working
 directories, branch names, repository URLs, file, skill and tool names, and,
 with T3 Code, native session and message IDs. It never holds a prompt or a
 reply. Entries are compressed and, on Linux and macOS, readable only by you; on
-Windows they take the directory's permissions, as the price cache does. On a
+Windows they take the directory's permissions. On a
 large history they took about 6% of the transcripts' size.
 
 A later run applies an unchanged transcript's entry instead of reading the
@@ -106,7 +77,7 @@ modification time changed, or the subagent metadata beside it, and when its
 profiles, their roots, `--since` or the token-max build differ. Each
 transcript keeps one entry, so a run with another `--since` replaces it. A
 transcript that depended on an earlier one, such as a request that names a shape another
-transcript recorded, is read again when what it found there changed. One
+transcript recorded or a reply whose earlier copy prices the compactions after it, is read again when what it found there changed. One
 written in the 2 seconds before the scan began is read but not kept, since a
 later write in the same clock tick could leave it looking unchanged. An entry
 is replaced whole, so an interrupted or concurrent run leaves the old entry or
@@ -123,8 +94,9 @@ destinations keep none.
 
 On a terminal at least 48 columns by 20 rows, `doctor` shows its changes as an
 inline [checklist](#the-checklist) below the prompt. With `--plain` or
-`--details`, under `TERM=dumb`, or on a smaller terminal, it walks through them
-line by line, as the rest of this section says.
+`--details`, or on a smaller terminal, it walks through them line by line, as
+the rest of this section says. `--no-interactive`, `TERM=dumb` and a set `CI`
+print the report instead, as [Without questions](#without-questions) says.
 
 After the scan, the line-by-line walk opens with one header line naming what it read: the
 requests, the sessions they ran in (each subagent counted with the session
@@ -165,7 +137,9 @@ whose most-used copy stays. Each reason is its own section, so a yes to
 never-used features never also removes one in use, and so is each offered
 value: skills set to typed only and skills turned off are two sections. The
 main-agent and subagent prompt cache TTLs are one section, whose value names
-each change, such as `main 5m -> 1h, subagent 1h -> 5m`. Any other setting,
+each change, such as `main 5m -> 1h, subagent 1h -> 5m`, with its profile when
+the changes span several, and its host, such as `main (devbox) unset -> 1h`,
+when they span hosts under `--ssh`. Any other setting,
 such as auto memory, is a section of its own across profiles.
 
 A section is one question ranked by its combined saving. Its card names how
@@ -206,9 +180,18 @@ hand keeps its own line. Then the confirm shows how each settings file would cha
 a diff with a line of context around each change, removed lines in red and
 added ones in green. Values that may be secrets show as `••••` (`****`
 without Unicode), keeping their keys: each variable or header of an MCP server
-(`env` and `headers` in Claude Code, `env` and `http_headers` in Codex), each
-variable in a Claude settings file's `env` block that no accepted change sets,
-and each in Codex's `shell_environment_policy.set`. Then one question asks whether to write the accepted
+(`env` and `headers` in Claude Code, `env`, `http_headers` and `bearer_token`
+in Codex, a profile's servers included), each variable in a Claude settings
+file's `env` block that no accepted change sets, Claude Code's credential
+helpers (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
+`gcpAuthRefresh`, `otelHeadersHelper`) and signed-in `oauthAccount`, each Codex
+model provider's `http_headers`, `query_params` and
+`experimental_bearer_token`, and each variable in Codex's
+`shell_environment_policy.set`. In any URL in a value, such as a remote MCP
+server's, the userinfo, each query parameter's value and the fragment show
+masked too, and a URL whose userinfo can't be told from its query shows masked
+whole; comments show as written. A Codex `config.toml` that does not parse
+shows every line masked. Then one question asks whether to write the accepted
 changes, naming each file; nothing is written before that yes, end of input is a no,
 and a no says nothing was written. Each file is then written once, with every
 edit accepted for it. After the confirm, a `NOT WRITTEN` section per file
@@ -216,7 +199,13 @@ lists every edit left unwritten, whether declined at its question or at the
 confirm, one line per key as the report's closing sections show them, including
 the MCP server removals and `deniedMcpServers` entries offered after a yes and
 the cleanup of servers off already, then the steps by hand, so each can still be made by hand, which also suits a file
-another tool rewrites, such as a dotfiles manager. Either answer exits 0.
+another tool rewrites, such as a dotfiles manager. Either answer exits 0. A
+write that fails still prints the files written before it and these sections,
+then the error: an edit reads as not written only when it is known to be
+unapplied. A destination whose write fails names the files it wrote first, as
+this host does. An edit a destination was asked to write when its reply was lost
+or its write was cut short may or may not be made, so it is listed under
+`UNKNOWN IF WRITTEN` instead.
 
 Only a profile's own `settings.json` or Codex `config.toml` is edited,
 including Claude's `env` block. An edit sets the setting that decides the
@@ -291,11 +280,12 @@ checked, shows its rebuilt version, as the walk would ask it after a yes.
 `Enter` shows the checked edits as the diff the confirm above describes, its
 long lines wrapped. `y` writes them; `Esc` goes back and `q` leaves with
 nothing written. A held or repeated Enter never writes, since `y` is its own
-key. After a write the checklist prints what each host wrote; when a later
-host's write fails, the earlier hosts' receipts print before the error. `q`,
+key. After a write the checklist prints what each host wrote; when a write
+fails, the files written before it print before the error. `q`,
 `Esc` or Ctrl-C at the list writes nothing. Once the checklist closes, `doctor`
 asks whether to show `vibes`' advice, as the walk does, and a `y` opens it as a
-checklist of its own.
+checklist of its own. A card written from the `vibes` tab is neither counted
+nor shown again there, and a card rebuilt on it reads as rebuilt.
 
 ### Backups
 
@@ -303,16 +293,17 @@ Before replacing a settings file, `doctor` copies it as it was to
 `<file>.token-max.bak` beside it (beside the target of a symlink), so the last
 accepted change is undone by copying the backup back. There is one backup per
 file, overwritten on each write; an older change is not kept. The copy has the
-file's owner and permissions, since these files can hold secrets such as an MCP
-server's `env`. The confirm names each backup before the question, and the
-closing line names each one written.
+file's owner, and on Unix only the owner's read and write permissions (`0600`
+at most), since these files can hold secrets such as an MCP server's `env`. The
+confirm names each backup before the question, and the closing line names each
+one written.
 
-A file git tracks with no uncommitted changes gets no backup, since a `.bak`
-beside a project's `.claude/settings.json` would show up to be committed; the
-confirm says git keeps its previous version. A tracked file with uncommitted
-changes, a tracked one marked `skip-worktree` or `assume-unchanged` (whose
-changes git does not show), an untracked one, or any file when `git` is not
-installed is backed up. A file that does not exist yet has nothing to back up.
+Every existing file is backed up, even one git tracks with no uncommitted
+changes, so a `.bak` beside a project's `.claude/settings.json` shows up as a
+file git does not track. `doctor` never runs `git` to tell: a repository's
+config can make `git status` run a command, such as `core.fsmonitor` or a
+clean filter, and a cloned project is anyone's to configure. A file that does
+not exist yet has nothing to back up.
 
 Every backup is staged as a temporary sibling before any settings file is
 written, and each replaces the earlier `.bak` only once its own file is
@@ -496,8 +487,9 @@ change is written to the global file with the highest precedence that exists,
 or a new `opencode.json`, keeping its comments, key order and layout; a change
 the file's shape cannot take, such as a key under a value that is no object,
 is shown as a step by hand instead. Credentials in the file, anything under
-a `headers`, `env`, `environment` or `oauth` key and any API key, show masked
-in the confirm's diff. The `sessions` export, T3's `opencode` instances and
+a `headers`, `env`, `environment` or `oauth` key, any API key, and the
+userinfo, query values and fragment of any URL in a value, show masked in the
+confirm's diff. The `sessions` export, T3's `opencode` instances and
 `--ssh` hosts read OpenCode the same way; `audit` does not.
 
 Every assistant step OpenCode recorded usage for is one request, priced from
@@ -529,19 +521,20 @@ model came through the provider it names. Subagent model lines name `agents.<nam
 OpenCode 1's `agent.<name>.model` and `variant`. Requests OpenCode sent
 straight to Anthropic (provider `anthropic`) get an Anthropic prompt cache TTL
 line, which replays 5m against 1h and edits
-`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). The
-compaction, keepalive, audit and effort checks replay only Claude Code and
-Codex, so an OpenCode profile's spend counts in the report's totals but gets
-none of those lines.
+`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). An
+OpenCode profile's spend counts in the report's totals, but it gets no
+compaction window, keepalive, audit or effort line.
 See [Replay semantics](semantics.md#opencode) for what each piece assumes.
 
 ### Antigravity
 
-An Antigravity profile is the CLI's directory, `antigravity-cli` under
-`$GEMINI_HOME` or `~/.gemini`, or the `antigravity-acp` directory of a T3
-`antigravity` instance (see [T3](t3.md)); `--antigravity-dir` takes such a
-directory. A `GEMINI_HOME` without an `antigravity-cli` directory is skipped,
-since Gemini's other tools read it too. Its history is each conversation's
+An Antigravity profile is the CLI's directory, `~/.gemini/antigravity-cli`, or
+the `antigravity-acp` directory of a T3 `antigravity` instance (see
+[T3](t3.md)); `--antigravity-dir` takes such a directory. `agy` ignores the
+`GEMINI_HOME` variable: 1.5.17 and 1.5.20, checked 2026-11-30, keep the CLI's
+state in `~/.gemini` with it set, 1.5.20's `agy changelog` never names it, and
+only `agy acp`'s `--gemini-dir` flag moves the directory, so token-max reads
+`~/.gemini` whatever `GEMINI_HOME` says. Its history is each conversation's
 transcript, `brain/<id>/.system_generated/logs/transcript.jsonl`, and
 `conversation_summaries.db` beside them names each conversation's workspace,
 which is its `cwd`, and for a subagent the conversation that started it and its
@@ -553,44 +546,128 @@ not read.
 Every transcript step that records token counts is one request: each
 `PLANNER_RESPONSE`, and each `CHECKPOINT`, which compacts the conversation and
 counts as compaction. Only each step's type, index, time, model and counts,
-its tool calls' names, and the `SKILL.md` a `read_file` call names are read.
+its tool calls' names, and the Markdown file a `read_file` call names are read.
 Its model, such as `gemini-4-neon-high`, is split into the model,
 `gemini-4-neon`, and the effort, `high`, and priced at Google's catalog entry
 (see [Prices](#prices)). A main conversation and each subagent it started are
-split as Claude Code's are, and a subagent model line names no setting, since
-token-max reads none that chooses one.
+split as Claude Code's are. For the CLI, the
+[`Main-session effort`](#main-session-effort) line names `model` in the
+profile's `settings.json`, which `/model` and `/effort` save, and for an
+Orchestrator model `orchestrator` beside it, or once `/model` sets its roles,
+`orchestrator.planner` and `orchestrator.executor`, which then name the model
+too; a T3 instance's line is unknown,
+since T3 picks each thread's model. A [subagent model](#subagent-models) line
+names the custom agent file whose `model:` tier chose it.
 
 Each MCP server, skill and rule file Antigravity offers gets a line with the
 uses its transcripts record and says its cost is unmeasured, since no
 transcript records the prompt that carried it; none gets a verdict or a switch.
-Servers are those `config/mcp_config.json` under `GEMINI_HOME` and each enabled
-plugin's `mcp_config.json` declare, and those whose tools Antigravity cached in
-the profile's `mcp/`, as T3 Code's `t3-code` is; a server's uses are its
-`mcp_<server>_<tool>` calls. Skills are those in `config/skills` and
-`antigravity-cli/skills` under `GEMINI_HOME`, the profile's `builtin/skills`,
-each enabled plugin's `skills` and each conversation's workspace's
-`.agents/skills`; a skill's uses are `read_file` calls on its `SKILL.md`. Rule
-files are `GEMINI.md` and `AGENTS.md` in `GEMINI_HOME`, in each enabled
-plugin's `rules`, and in each directory from a conversation's workspace up to
-its repository's root; a rule file's uses are the window's conversations whose
-workspace it applies to now, with no date, since the file's history is not kept. A plugin is enabled unless `plugins.<dir>.enabled` in
-`config/config.json` turns it off or, with no entry there, its `plugin.json`
-ships it `disabled`; `--defaults` reads no `config.json`. `GEMINI_HOME` here is
-the parent of each path the directory was selected by, before any symlink to it
-is resolved, and a skill read through either spelling of its path counts. The
-`sessions` export reads none of these files. Its cache lifetime and compaction are not
+Each line names what adds it: the setting that declares a server, a skill's
+`SKILL.md`, or the manifest or plugin that adds a skill or rule file found
+elsewhere.
+
+What `agy` loads as of 1.5.20 is read from these places, where a customization
+root holds `skills/`, `rules/`, `agents/` and `plugins/` folders and the
+`skills.json`, `rules.json`, `agents.json` and `plugins.json` manifests beside
+them:
+
+- The Gemini directory, `~/.gemini` or a T3 instance's `--gemini-dir`:
+  `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
+  is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
+  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
+  the user's cross-tool skills, unless the Gemini directory or the profile offers a
+  skill of that name, wherever its manifest lists it from.
+- Each directory from a conversation's workspace up to its repository's root:
+  `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
+  `_agents/` and `_agent/`.
+- Each enabled plugin: its servers, and its own `skills/`, `rules/` and `agents/`
+  folders and their manifests. A plugin whose `plugin.json` (or
+  `.antigravity-plugin/plugin.json` or `.gemini-plugin/plugin.json`) declares
+  an Agent Plugins `$schema` declares its servers in `mcp.json`, and Antigravity's
+  own fields for them in `com.google.antigravity/mcp_config.json`; any other
+  declares them in `mcp_config.json`.
+
+A manifest's `entries` each name a directory whose items directly inside it
+load, or one item, or only the nested items its `include_only` names, less
+those its `exclude` names; `inherits` takes another manifest's entries, each
+read once. A path starting `~/` is in the user's home, and a relative one is
+under the manifest's directory, or in a workspace's own manifest, the directory
+holding its customization root, else the repository's root. A workspace's
+manifests and plugins load nothing that resolves, through `../`, an absolute
+path or a symlink, outside its repository's root, or its workspace outside a
+repository, and one that doesn't parse loads nothing, as Antigravity ignores
+it, while a malformed file in the Gemini directory fails the scan. Rule files are
+`GEMINI.md`, `AGENTS.md` and each other Markdown file whose frontmatter
+`trigger` is `always_on`, `model_decision`, `glob` or `manual`; a file reached
+through two paths, such as a symlink, is one rule. Custom agents, Markdown
+files whose frontmatter has a `name`, are found for the model settings but get
+no line. An `mcp_config.json` server that is `disabled` gets no line, even with
+tools cached, except under `--defaults`, though it still owns its tools' names,
+so another server whose name prefixes its own isn't credited with them; and a
+server's line names the tools its `tools.<tool>.eager` sends in every prompt
+rather than loading on use, among its `enabledTools` when it lists them.
+
+A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
+Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
+Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
+`always_on` rule file's uses are the window's conversations it applies to now,
+every one for the Gemini directory's and its plugins' and those in the
+workspace for a workspace's, with no date, since the file's history is not
+kept; a `model_decision` rule file's are `read_file` calls on it; and a `glob`
+or `manual` rule file's are unrecorded, since no transcript records when one
+loads. A plugin is enabled unless `plugins.<dir>.enabled` in
+`config/config.json` turns it off or, with no entry there, its manifest ships
+it `disabled`; `--defaults` reads no `config.json`. The Gemini directory here is the
+parent of each path the directory was selected by, before any symlink to it is
+resolved, and a skill or rule file read through either spelling of its path
+counts. Only names, paths, manifest entries and frontmatter `trigger`, `name` and
+`disable-model-invocation` values are read, never a rule's, skill's or agent's body. The
+`sessions` export reads none of these files. Its cache lifetime is not
 replayed, so its spend counts in the report's totals but gets no cache TTL,
-compaction, keepalive or effort line. See
+keepalive or effort line. Its compaction threshold gets a
+[compaction window](#compaction-window) line. See
 [Replay semantics](semantics.md#antigravity) for what each piece assumes.
 
 ## Prices
 
-The first online run fetches only `https://models.dev/api.json`, caching validated
-prices at `~/.cache/token-max/models.json` (or under `XDG_CACHE_HOME`).
-Use `--offline` for that cache, `--price-cache FILE` to choose its location, or
-`--prices-file FILE` for a local models.dev catalog instead of fetching one.
-A failed price fetch fails the run; offline use is explicit. Cached prices include
-their file timestamp, so an old catalog remains visible.
+Each build bundles a snapshot of `https://models.dev/api.json`, keeping every
+provider and model with only the fields pricing reads, plus each model's context
+window, which resolves a percentage compaction threshold, and prices with it
+without reaching a network; the report's footer names the day it was fetched,
+as `Prices: bundled from https://models.dev/api.json (2026-11-30).`, and
+`--details` its exact time. The binary holds no HTTP or TLS client, and
+`just zero-network` checks on Linux that `doctor`, `vibes`, `sessions` and
+`audit` open no IPv4 or IPv6 socket. `--prices-file FILE` prices with a
+models.dev catalog of your own instead, such as a newer download of
+`api.json`, and the footer names the file and its modification date. A file
+that can't be read or isn't a valid catalog fails the run. `just prices`
+refreshes the snapshot, which the release checklist runs before each release.
+
+A refresh keeps every provider and model the bundled snapshot prices and the
+new fetch lacks, so a transcript that used a retired model stays priced. The
+row keeps its last known rates and moves to `src/prices/retired.json`, dated by
+the fetch time of the snapshot it came from. A model models.dev lists again
+leaves `retired.json` and is priced at its fresh rates; if it leaves again, it
+returns with those newer rates and date. The refresh marks retired rows
+deprecated, so they price replays but no model recommendation picks them.
+
+A refresh fails, naming each change, when compared with the bundled snapshot
+a whole provider vanishes, more than a tenth of the rows models.dev listed last
+time vanish (the error lists them), or a rate above zero becomes zero. A genuine upstream change
+passes once `src/prices/accepted.json` names it, so the refresh's diff shows
+each acceptance:
+
+```json
+[
+  {"provider": "ai21", "change": "removed"},
+  {"provider": "baseten", "model": "some-model", "change": "zeroed"}
+]
+```
+
+An entry without `model` covers the whole provider. An accepted removal is not
+retained; rows the provider retired earlier stay. An accepted zeroing replaces the
+old rate. An entry that matches no change in the fetch fails the refresh, so
+empty the list before the next one.
 
 A Claude request that records no provider is priced at the catalog of the
 provider its profile sends requests to: Amazon Bedrock's for Bedrock or its
@@ -682,6 +759,17 @@ question, or a run without a terminal keeps naming both defaults. Nothing is
 stored: the next run asks again, so a profile that changes how it pays is
 never priced from a stale answer.
 
+`--billing` answers instead, on a terminal or off one, for `doctor` and
+`vibes`, and then no billing question is asked. `--billing plan` or
+`--billing api` answers for every profile; `--billing PROFILE=plan` or
+`PROFILE=api` answers for one, and is repeatable. `PROFILE` names it as the
+question would, such as `~/.claude` or `devbox:~/.claude`, by its full path
+after a destination's name, or on this host by any path that resolves to it.
+A named answer wins over the one for every profile, and a profile neither
+covers is left unknown, as a skip leaves it. A `PROFILE` that names no
+profile the question would be asked about, on any host, fails the run with
+exit `2` before any report.
+
 An answer holds only where every recorded project of the profile resolves the
 same default. A project whose settings send its requests to a cloud provider defaults to 5m under the same unset setting, so under a plan answer the
 profile's main default goes back to unknown: the line names both defaults and
@@ -693,8 +781,13 @@ them at 1h too, and the line and its `--details` uncertainty say so.
 
 ## Window
 
-`--since YYYY-MM-DD` means midnight UTC; ISO instants must include a timezone.
-Without it, each Claude bucket starts at its latest observed write-TTL transition,
+`--since YYYY-MM-DD` means midnight UTC. ISO instants must include a timezone.
+`doctor`, `vibes`, `sessions` and `audit` also accept positive whole hours or
+days ago, such as `24h`, `7d`, `14d` or `30d`. A day is 24 elapsed hours.
+For SSH runs, the coordinating host resolves the bound once and sends that
+instant to each destination.
+
+Without a bound, each Claude bucket starts at its latest observed write-TTL transition,
 or the available history when no transition is recorded. A transition can also be
 a billing or agent-policy change. Reports label today's settings applied to
 history and do not invent historical settings. Recommendations name the owning
@@ -702,12 +795,17 @@ setting or environment override.
 
 ## Exit codes and unreadable lines
 
-`vibes` exits `0`, or `2` for a failed scan, price fetch, invalid argument or
+When a downstream reader closes stdout while a report or export is being
+written, token-max returns the exit code it already computed without a
+diagnostic. A `doctor` report that recommends a change still exits `1`.
+
+`vibes` exits `0`, or `2` for a failed scan, unreadable or invalid `--prices-file`, invalid argument or
 cancellation: advice never sets an exit code, in `vibes` or in `doctor`.
 When `doctor` walks through the changes on a terminal, it exits `0`, or
 `2` for a failure or cancellation. Otherwise its exit codes are `0` for no applicable
-change, `1` for a recommended setting or feature change, and `2`
-for a failed scan, price fetch, invalid argument, or cancellation. A failed run emits no
+change, `1` for a recommended setting or feature change (with
+[`--check`](#without-questions), one among the lines shown), and `2`
+for a failed scan, unreadable or invalid `--prices-file`, invalid argument, or cancellation. A failed run emits no
 success report or partial recommendations. Invalid selected usage fails with only
 a file and line. Complete lines that are not JSON objects, which harnesses leave
 after crashes and concurrent writes, are skipped and counted in the report;
@@ -741,7 +839,8 @@ defaults](#savings-against-the-defaults). One dim line then counts what was left
 out or assumed: T3 states whose machine policy couldn't be read, which may move
 history homes outside the scan (always so on Windows), unsupported T3 instances, T3 instances its settings name whose
 history home doesn't exist, such as one on an unmounted volume, unattributed or removed T3 requests,
-requests with no recorded usage, unreadable lines, and requests priced at an
+requests with no recorded usage, unreadable lines, Claude Code or Codex project
+settings files that couldn't be read or parsed, and requests priced at an
 assumed service tier, such as "Left out or assumed: 2 unsupported T3 instances,
 12 unreadable lines. --details says why." It is left out when there is nothing
 to count. When a figure carries a `~`, one more line says what it assumes, and
@@ -823,7 +922,12 @@ separate samples, and the title shows it as `~$9,392 ± $4.72`. An unpriced
 request is never extrapolated below what it is known to cost, such as its tokens
 beside an unknown server fee. A profile that priced none of its requests adds
 only its known part, a lower bound, shown as `~$9,392 ± $4.72 plus at least
-$120`, so a share can read high; `--details`' line explaining the percents says so.
+$120`, so a share can read high, and every percent of such a spend says so where
+it is printed: it reads `~3%`, and a note under the headline says what the mark
+means. The mark claims no bound in either direction. Even when the rest of the
+spend is priced in full, the replay prices some requests at an assumed service
+tier and models some figures, such as session recaps, so the true share can
+still exceed one taken from a lower bound.
 A percent that would pass 100%, which only such a lower bound, an
 extrapolated figure, or a sum of overlapping savings can give, is left out;
 the line still ranks by it.
@@ -899,13 +1003,15 @@ no applicable changes does not imply complete visibility or optimal settings.
 
 ### Harness upgrades
 
-Some settings need a newer Claude Code or Codex than the profile's latest
+Some settings need a newer Claude Code, Codex or Antigravity than the profile's latest
 session ran: the cache TTLs Claude Code 2.1.242, the idle compaction toggle
 2.1.290 (2.1.314 without the server flag that earlier versions needed), a
 per-model compaction window 2.1.288 (2.1.304 for a `k` or `m` suffix), a
 `deniedMcpServers` entry 2.1.0 to 2.1.330 by the server's kind,
 `CLAUDE_CODE_SUBAGENT_EFFORT` 2.1.316, and Codex's turn-end compaction
-threshold 0.156.0. When the version is the only thing
+threshold 0.156.0, and Antigravity's `AGY_CLI_AUTO_COMPACT_OVERRIDE` 1.5.15,
+the release that applied it to every model. Antigravity's version is the one
+its newest log in the profile's `log/` records, since its transcripts record none. When the version is the only thing
 holding a verdict back, its line keeps its unknown mark and exit code, and the
 line under it says which version the setting needs, which version the latest
 session ran, and to upgrade. `vibes`' window cap and
@@ -917,16 +1023,30 @@ command, since that release may already meet it: a `doctor` line then gets no
 upgrade line, and a card or step by hand that explains the wait calls it "an
 unrecorded version" or "a version token-max cannot read".
 
-Every request on a settings file counts toward whether its setting applies,
-but only Claude Code's interactive clients (`cli`, `claude-vscode` and
-`ssh-remote`, main agent or subagent) say which version to upgrade: an Agent
-SDK app, remote session or MCP client on the same file pins its own Claude
-Code, which `claude update` doesn't reach. Such a client holds the line back
-without advising an upgrade, and while its own latest version is also too old
-the line advises none at all, since upgrading the interactive install alone
-would still leave it held back. The idle compaction toggle, which only an
-interactive client runs, is judged by interactive requests alone. A T3
-instance's own requests and every Codex request count.
+Every check reads one rule for which version a settings file's next session
+runs. Each install that reads the file is judged by its own latest request,
+from all of the profile's history, not only the `--since` window (Codex's
+earlier records are not attributed to a T3 instance, so Codex reads the window
+alone), and from every project, since a project's own setting doesn't change which binary
+runs. Claude Code's interactive clients (`cli`, `claude-vscode` and
+`ssh-remote`, main agent or subagent) and `claude -p` (`sdk-cli`) are one install, the one an upgrade
+reaches. An Agent SDK app, remote session or MCP client on the same file pins
+its own Claude Code, which `claude update` doesn't reach, so each such client
+counts as an install of its own. On a native Claude profile, a request that
+recorded no client takes the one client the rest of its session recorded.
+Otherwise it counts toward the interactive install, below any request that
+names its client, and advises no upgrade while it is the latest. Codex,
+OpenCode and T3 have one install each, so their latest request counts whatever
+client it recorded. OpenCode
+records the version that created a session, so its latest is the session
+created last, not the latest request. The setting applies only when every
+install meets the version it needs. A pinned client that is too old holds the line
+back, even when the interactive install ran later, and the line then advises
+no upgrade, since upgrading the interactive install alone would still leave
+it held back. The idle compaction toggle, which only an interactive client
+runs, counts interactive installs alone. A T3 instance's own requests and
+every Codex and OpenCode request, whatever its provider, count as the
+profile's install.
 
 It names an upgrade command only when it knows how the harness was installed:
 `claude update` when Claude Code's state file records a native install
@@ -939,7 +1059,7 @@ own version and advises nothing.
 ## Savings against the defaults
 
 Under the headline and its total, one line sums what this host's current settings save
-against the Claude Code and Codex defaults, such as "Compared with defaults,
+against each harness's defaults, such as "Compared with defaults,
 your settings save about $945/mo, 2% of this host's spend". Every line whose
 setting differs from its default gets a note under it naming the default and
 what the current value saves against it, such as `default 5m, saves $410/mo`,
@@ -962,7 +1082,7 @@ one that cannot be measured is counted, never priced at zero.
 | --- | --- | --- |
 | Subagent prompt cache TTL | 5m | The TTL replay's gap, when the line has a verdict; otherwise not measured. |
 | Main-agent prompt cache TTL | 1h on a Claude plan within its included usage, 5m on usage credits or an API key; 5m under a cloud provider | The replay's gap as "up to", saved only while the default would be the other value; against the answered default alone when `doctor` asked [how the profile pays](#how-a-profile-pays); under a cloud provider, the replay's gap against 5m. "Up to" savings and costs are bounded apart, never netted. |
-| Compaction window | The model's tuned window (see [Compaction window](#compaction-window)), or Codex's per-model limit | Not measured: a window smaller than the default can't be replayed at the default, since the detail its summaries dropped is gone. |
+| Compaction window | The model's tuned window (see [Compaction window](#compaction-window)), Codex's per-model limit, or the threshold Antigravity's server sends | Not measured: a window smaller than the default can't be replayed at the default, since the detail its summaries dropped is gone. |
 | Turn-end compaction | Off | Not measured: a threshold in force can't be replayed off, since the detail its summaries dropped is gone. |
 | Idle compaction | On | The on and off replay under the current settings. |
 | T3 idle compaction | `onReturn` | The difference between the two modes' replays. |
@@ -1141,6 +1261,44 @@ printed; skills synced from claude.ai share one line and one sentence. A
 feature with neither says it has no recorded description, and an MCP server
 without one names its tools instead.
 
+## Without questions
+
+`--no-interactive` makes `doctor` and `vibes` print as they do without a
+terminal, even when stdin and stdout are one: no billing question, no walk or
+checklist, no install question for an SSH destination, and no progress. A set
+`CI`, other than `0` or `false`, and `TERM=dumb` do the same, since a CI job's
+or an agent's pseudo-terminal has nobody to answer. Color still follows the
+terminal and `NO_COLOR`. [`--billing`](#how-a-profile-pays) answers how each
+Claude profile pays without a question. Progress that redraws more than its
+own row, the panel, also needs stdin to be a terminal, so a run whose input is
+piped, such as `< /dev/null`, shows at most the one progress line.
+
+Three more `doctor` options narrow or extend the report for a script or an
+agent, and print the report rather than walking through the changes, even on
+a terminal, where they still ask how a profile pays unless `--billing`
+answers:
+
+- `--diff` ends the report with a `DIFF` section for each file, showing it as
+  accepting every change listed would edit it, as the walk's confirm shows it:
+  the changed lines with one line of context, and values that may hold a
+  secret, such as an `env` variable no edit sets or an MCP server's headers,
+  masked as `****`, as are an MCP server's launch arguments. It leaves out
+  removing a never-used MCP server's configuration or adding it to
+  `deniedMcpServers`, further questions the walk asks after a yes. An SSH
+  destination makes its own diffs from its own files, masked there. Nothing is
+  written. It conflicts with `--defaults`, whose settings files are pretended
+  away.
+- `--changes-only` leaves out EVERYTHING ELSE, every line that is no change.
+- `--check NAME`, repeatable, prints only the lines whose name, section, such
+  as never-used skills, or kind, such as Skills, contains `NAME`, ignoring
+  case, and only the edits, steps and diffs of the changes on those lines. One
+  that matches no line fails the run
+  with exit `2`. The headline, total and comparison with the defaults still
+  cover every line, and a dim line under them says what was left out. The exit
+  code follows the lines shown, so `doctor --check "main-agent prompt cache"`
+  exits `1` only when that setting should change. `--details`' evidence cards
+  after the list still cover every check.
+
 ## Details and terminal layout
 
 Use `--details` for each line's What sentence and evidence under it, the sources, then evidence
@@ -1169,13 +1327,16 @@ the verdict in its color, the saving green, and labels dim. `NO_COLOR`
 disables color, and `--plain` also disables decorative Unicode, and either
 puts the verdict word back in place of the dot. Evidence cards keep their
 verdict words and only add color, and each names its claim. Redirected output
-is plain, and progress appears only on interactive stderr.
+is plain, and progress appears only on interactive stderr, never under
+[`--no-interactive`](#without-questions).
 Unicode decorations require a UTF-8 locale. Progress is one line that shows each
 phase in turn and clears itself before the report. With Unicode on a stderr at
-least 65 columns by 14 rows, it is instead a ten-row panel beside an animated
+least 65 columns by 14 rows, and stdin a terminal too, it is instead a ten-row panel beside an animated
 piggy bank: the phase, a bar of the bytes read or the checks done, the
-sessions, requests and spend, and what the changes found so far save; the rest
-of this section describes the line. While this host's
+sessions, requests and spend, and what the changes found so far save, with a
+saving that depends on how usage is paid on a row of its own, written short,
+such as `up to ~$200/mo ± $7.52 by billing`; the rest of this section
+describes the line. While this host's
 transcripts are read it is a bar of the bytes read out of the total discovery
 found, with the time left to read them at the rate so far; the analysis after
 reading has no measured fraction, so its phases show a spinner and how long
@@ -1197,15 +1358,17 @@ join them as its report arrives. The line `doctor` clears shows the header's
 figures, or the total across hosts. Under `vibes --ssh` the destinations send
 no usage, so the line counts this host alone and says so. On a narrow
 terminal the line keeps the most useful figures that fit: while reading, the
-spend, the requests, the time left to read, the sessions, the tokens, then
-the bytes read.
+spend, the requests, the time left to read, the sessions, the tokens, the
+bytes read, then the savings of SSH hosts whose reports have arrived, which
+stay last until the scan's step after reading, such as reading T3 Code's
+database, ends.
 A figure too wide for the room left is skipped, and narrower ones after it
 still show.
 
 While `doctor` checks settings, the line also counts the checks done, such as
 `7/11 checks`, one per kind of check however long each runs, and tallies two
 figures as each check lands: what the current
-settings save against the Claude Code and Codex defaults, as the report's
+settings save against their harness defaults, as the report's
 "Compared with defaults" line sums them, and what the changes found so far
 save, as the total under the report's headline sums them. Each figure keeps
 the report's kinds apart: a saving that depends on how usage is paid, such as
@@ -1252,8 +1415,19 @@ options, and `--ssh` as `doctor` does;
 
 ```sh
 token-max sessions --since 2026-11-01
-token-max sessions --ssh devbox
+token-max sessions --repo ~/src/project --ssh devbox
+token-max sessions --since 7d --harness codex --limit 20
 ```
+
+`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
+`--repo DIR` selects sessions for the Git checkout containing `DIR`, with the
+same [repository matching](#transcript-audit) as `audit`. If a session matches
+through its checkout, the export still shows the recorded repository when it has
+one. Omitting `--repo` leaves repository selection unrestricted.
+`--limit N` keeps the newest N matching sessions across all hosts, measured by
+their first request in the selected window. Each host scans its selected history
+and sends at most its newest N matching rows. The coordinator merges those rows,
+keeps the newest N overall, and prints them oldest first.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -1299,8 +1473,11 @@ longer exists or this user cannot read it (another user's, or a dropped network
 mount), is in no checkout, or the checkout has no remote or an unreadable
 config. URLs are read from the
 repository's own config file, in the order it lists them, without following
-includes or applying `insteadOf` rewrites, and are printed without userinfo, so
-a credential such as `https://user:token@host` never leaves the host. A config
+includes or applying `insteadOf` rewrites, and are printed without userinfo,
+query or fragment, so a credential such as `https://user:token@host` or
+`https://host/r.git?access_token=t` never leaves the host; a URL whose
+userinfo can't be told from its query, such as `https://host?x=a@b`, is left
+out. A config
 Git would reject fails the export, naming the file and line.
 
 Every string prints with terminal controls and direction overrides escaped as
@@ -1328,19 +1505,31 @@ token-max audit --repo ~/src/other --ssh devbox --limit 20
 
 It covers the sessions of the Git repository containing the current directory,
 or the checkout `--repo` names, or every session with `--all`; outside a
-checkout, it fails and says to pick one. A session belongs to the repository
-when Codex recorded one of its remotes, or when the checkout now containing the
-session's directory has one, compared without scheme, user, port, `.git` or
-trailing slash, so `git@host:o/r.git` matches `https://host/o/r`. A repository
-with no remote matches the sessions whose checkout shares its Git directory,
-any linked worktree included; that names a directory on this host alone, so it
-cannot be combined with `--ssh`. A session whose directory is gone or in no
+checkout, it fails and says to pick one. A session matches when its current
+checkout shares the selected Git directory (including linked worktrees), or
+when a remote from the transcript or current checkout matches a selected
+remote. Plain HTTPS, SSH, Git and scp-style remotes without whitespace compare
+without scheme, user, port, `.git` or trailing slash, so
+`git@host:o/r.git` matches `https://host/o/r`. An absolute scp-style path
+keeps its leading slash in the key, so `git@host:/o/r.git` uses `host//o/r`.
+
+On the coordinator, filesystem paths and local `file://` URLs compare as paths.
+Relative paths are based at the checkout root. Symlinks are resolved when
+possible, while Windows UNC remotes are compared without opening the share.
+Other remotes, including helper arguments and `git+ssh://` and `ssh+git://`
+addresses, compare as sanitized text. The matcher uses the checkout's own
+Git config, without following includes or applying `insteadOf` rewrites.
+SSH destinations receive only the canonical plain remote keys. A repository
+selection combined with `--ssh` requires at least one such remote.
+
+A session whose directory is gone or in no
 checkout, and that Codex recorded no remote for, is left out. Without `--since`
 the window is the last 14 days, and the object names the window it used.
 
 The object holds:
 
-- `since`, `scope` (`all`, the `remotes` matched, or the `gitDir` matched),
+- `since`, `scope` (`all`, the plain `remotes`, or the `gitDir` when there
+  are no plain remotes),
   `hosts` (null for this host, then each `--ssh` destination) and `limit`.
 - `totals`: the sessions, requests and cost in scope, and the sessions whose
   cost is a lower bound (`incomplete`).
@@ -1370,7 +1559,12 @@ The object holds:
   and lists the lines of its first requests in that file (`earlyLines`), to
   sample how it started, and of its first failed tool results (`errorLines`).
 - `assumptions`: what the prices assume, which
-  [the semantics](semantics.md#transcript-audit) explain.
+  [the semantics](semantics.md#transcript-audit) explain, and for each host
+  with OpenCode or Antigravity profiles in their default directories, or
+  enabled OpenCode or Antigravity instances in a selected T3 state, that their
+  sessions are not audited, since the audit reads only Claude Code and Codex
+  transcripts. Directory flags select this host's profiles, so with them this
+  host names only the T3 instances they select.
 
 Every list is ranked and keeps `--limit` entries, 10 by default, so the object
 fits an agent's context. A cost is a lower bound where `unpriced` counts
@@ -1388,6 +1582,49 @@ pointer's host. Any failed host fails the whole run. Errors go to
 stderr as JSON. Exit 0: printed. Exit 2: scan, pricing, argument or
 cancellation failure.
 
+### Reading a finding's lines
+
+`token-max audit slice` prints the lines a finding points at, without their
+text, for the skill to read:
+
+```sh
+token-max audit slice 'FILE' --lines '120-140,300-310'
+token-max audit slice 'FILE' --lines 120-140 --ssh devbox
+```
+
+It prints each selected line once, in file order, as `{"line": N, "record":
+...}`, at most 1000 lines per command; a range that runs past the end stops
+there, and one that starts past it fails. The record keeps a line's structure
+by where its fields sit in Claude Code's and Codex's records: types, times,
+models, effort, tool names, statuses, exit codes and numbers. From a tool
+call's input it keeps file paths, and each command's program, a known tool's
+subcommand such as `git commit`, and flags without their values, read only up
+to the command's first quote, escape, substitution, grouping, heredoc or
+comment, since `sh` and PowerShell delimit what follows differently. A shell
+given only a command string, as in `bash -lc 'make test'`, shows that script's
+shape; any other call to a shell, Windows' `cmd`, `powershell` and `pwsh`
+included, shows as `[shell, "?"]`, since each shell reads its
+arguments its own way and any of them can be a script. Every other string
+becomes its length, every key that could be data, such as a tool result's or
+an MCP server's, or one at a record's own level that isn't a field slice keeps,
+its length and position, and a line that is not JSON, such as one
+torn mid-write, `{"unparsed": N}`, so later lines still read. Containers nested
+past 100 levels show as their length, and a line over 256 MiB as
+`{"oversized": N}`, its bytes; lines not asked for are never held.
+
+`FILE` must be a Claude Code or Codex transcript that discovery finds in a
+selected profile's history, as the audit read it: it is resolved, following
+every link and `..`, before the check, so neither a path nor a link planted in a
+history directory reads any other file, and the file opened must be the one
+discovery found. A transcript in a project directory that links outside its
+history directory is refused for the same reason, though `audit` reads it; the
+skill hands such a finding to the person instead. The directory flags select profiles as `audit`'s do. With
+`--ssh`, the destination checks the file against its own discovery and sends
+the lines redacted, so no raw line leaves it, and this host checks each is
+one it asked for and redacts it again, which leaves a redacted record as it
+is, so what a destination sends shows no more than a transcript line would. Errors go to stderr as JSON. Exit 0: printed. Exit 2:
+argument, read or SSH failure.
+
 ## Token audit skill
 
 The `token-audit` skill has an agent run `token-max audit`, read the transcript
@@ -1398,50 +1635,42 @@ file, such as an `AGENTS.md` line, and applies it only after a yes. Settings are
 left to `doctor`.
 
 ```sh
-token-max skill install          # this host's Claude Code and Codex homes
+token-max skill install          # this host's Claude Code home and ~/.agents
 npx skills add kixel-ai/token-max --skill token-audit -g
 ```
 
 Then ask for `/token-audit` in Claude Code, `$token-audit` in Codex, or a
-transcript audit in any harness that reads Agent Skills.
+transcript audit in OpenCode, Antigravity or any harness that reads Agent
+Skills. Whichever harness runs it, the audit reads Claude Code's and Codex's
+transcripts.
 
 The installed `SKILL.md` only runs `token-max skill audit`, which prints the
 instructions from the installed `token-max`, so updating `token-max` updates
 the skill. When `token-max` is not on `PATH`, or is a release without
-`token-max skill`, the skill runs it through `npx @kixel/crabx` from the home
+`token-max audit slice`, the skill runs it through `npx @kixel/crabx` from the home
 directory, giving `token-max audit` the checkout with `--repo` unless it
 audits the whole host, since npx in a checkout resolves packages through that
 checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
 command: the skill pre-approves only an installed `token-max skill audit` and
-`token-max audit`, with or without arguments. When that fails too, it says it
-needs token-max 0.1.0 or newer, the first release with `token-max skill` and
-the first crabx runs. An earlier release's `SKILL.md` pre-approved the npx
-fallback, so `vibes` counts it as missing and `token-max skill install`
-replaces it. The agent needs `jq`.
+`token-max audit`, with or without arguments, `token-max audit slice` included.
+It first checks that `token-max audit slice --help` runs, since an older
+token-max's instructions need `jq`. When neither runs it, it says it needs
+token-max 0.1.2 or newer, the first release with `token-max audit slice`. An earlier release's
+`SKILL.md` pre-approved the npx fallback, so `vibes` counts it as missing and
+`token-max skill install` replaces it.
 
-The agent reads every transcript line through the `jq` program
-`token-max skill filter` prints, locally or piped from `ssh` for a remote
-pointer, as `f=$(token-max skill filter) && test -n "$f" && sed -n '120,140p' 'FILE' | jq -cR "$f"`,
-which reads nothing unless the filter printed, or through `Get-Content` and
-`Select-Object` in PowerShell, with the program in a temporary file since
-PowerShell can strip its quotes; Claude Code asks before each
-such read, so the person sees what is read. Each line parses alone, so a torn
-line shows as `{"unparsed": N}` and the lines after it still read. The filter
-keeps a record's own fields by where they sit in Claude Code's and Codex's
-records: types, times, models, effort, tool names, statuses, exit codes and
-numbers. From a tool call's input it keeps file paths, each command's program, a
-known tool's subcommand such as `git commit`, and flags without their values.
-It replaces every other string with its length, and of a tool's result or
-anything else it doesn't know keeps only the numbers, each key shown as its
-length, so prompts, replies, tool input
-and tool output never reach the agent's context. A finding that needs the raw
-text, or a file whose name holds shell syntax, is left to the person, with its
-file and line.
+The agent reads every transcript line with
+[`token-max audit slice`](#reading-a-findings-lines), on this host or, for a
+pointer with a `host`, with `--ssh`, so prompts, replies, tool input and tool
+output never reach its context, and needs no `jq` or shell recipe. A finding
+that needs the raw text, or a file `audit slice` refuses, is left to the
+person, with its file and line.
 
 `token-max skill install` writes `token-audit/SKILL.md` into the `skills`
 directory of Claude Code's home (`CLAUDE_CONFIG_DIR` or `~/.claude`) when it
-exists, and of `~/.agents` when it or a Codex home (`CODEX_HOME` or `~/.codex`)
-exists. Codex reads user skills from `~/.agents/skills` whatever its home, and
+exists, and of `~/.agents` when it, a Codex home (`CODEX_HOME` or `~/.codex`),
+or OpenCode's or Antigravity's default directory exists. OpenCode and
+Antigravity read user skills from `~/.agents/skills` too. Codex reads user skills from `~/.agents/skills` whatever its home, and
 still reads its deprecated `$CODEX_HOME/skills`, so a copy there too would list
 the skill twice. `--claude-dir` names the Claude Code homes instead and installs
 nowhere else. `--project` writes the current directory's `.agents`, and
@@ -1457,21 +1686,35 @@ argument, read or write failure.
 `token-max vibes` has a `Token audit skill` card for each host,
 Kixel's pick, since what the audit saves is not measured. It looks for
 `skills/token-audit/SKILL.md`, through any link, in each Claude Code
-home, and for Codex in `~/.agents` or its home. An earlier release's copy,
-which pre-approves the `npx` fallback a checkout can redirect, counts as
-missing; nothing else of a copy is read. A copy in a
+home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
+`~/.claude`, and for Antigravity where its inventory resolves the user skill
+for each `GEMINI_HOME` that selected it, or T3 gave it: that home's `config`
+and plugins and the root, else `~/.agents`, since Antigravity loads its own
+copy first. Every home must load a current copy. Only `doctor` and `vibes`
+look, since Antigravity's lookup reads its settings, which `sessions` and
+`audit` never open. An Antigravity config that doesn't parse leaves its
+install unknown, with no line on the card. An earlier stub, which pre-approves the `npx` fallback a checkout can
+redirect or needs `jq`, counts as missing; nothing else of a copy is read. A copy in a
 project's `.claude` or `.agents` serves only that project and doesn't count. A
 disabled T3 instance is left out. When every profile finds the skill, the card
 is quiet, so `doctor` doesn't offer `vibes` for it. Otherwise it names the
 profiles missing it and, as a step by hand, `token-max skill install` with
-`--claude-dir` for each Claude Code home missing it, quoted when its path needs
-it. A bare `token-max skill install` joins it only when Codex is missing the
-skill, since a bare install also writes `~/.agents` and refuses the whole run
+`--claude-dir` for each Claude Code home missing it, and for each directory
+whose earlier release's copy Antigravity loads in a `skills/token-audit`
+directory, quoted when its path needs it. Such a copy that is a link is named
+for removal first, since the install never writes through a link. One a
+manifest names elsewhere is to be replaced where it is, or the manifest
+changed, since others may read it. A bare `token-max skill install` joins it
+only when Codex or OpenCode is missing the skill, or an Antigravity home loads
+none or loads `~/.agents/skills/token-audit/SKILL.md`'s earlier copy, since a bare install also writes `~/.agents` and refuses the whole run
 when the copy there differs; the shell's own Claude Code home then rides along
 with it rather than being named, but a T3 instance's never does. When no home
-needs naming, `npx skills add` is offered beside it. When Codex is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, the step first creates
-`~/.agents`, which a bare install then writes.
+needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
+Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's, a
+T3 instance's, or one a directory flag selected, the step first creates
+`~/.agents`, which a bare install then writes. A host with only OpenCode or
+Antigravity gets the card too: the audit reads only Claude Code's and Codex's
+transcripts, but the skill there can audit them on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
 step also names `npx @kixel/crabx token-max` for a host where token-max isn't
 on the `PATH`, such as an `--ssh` destination holding only the cached copy
@@ -1538,8 +1781,13 @@ at that context window, as Claude Code caps it. Unresolved defaults, disabled
 compaction, unsupported versions/scopes, and ambiguous named Codex profiles stay
 advisory. A window that is set still gets its line when no selected request
 exists, such as under a `--since` that excludes every one: the value and its
-setting, with no verdict and no edit, since nothing replays it. An unset window,
-or Claude's `"auto"`, gets none. With no request to name a model, Claude gets one
+setting, with no verdict and no edit, since nothing replays it. Earlier
+requests still gate it on the version, as a replayed line is, so `vibes`'
+window cap card waits on the same upgrade; a profile with no recorded request
+at all has no version to wait on, except an Antigravity profile, whose newest
+run log still names one. Antigravity's override keeps its line even as a
+percentage or a value with no token count. An unset window, or Claude's
+`"auto"`, gets none. With no request to name a model, Claude gets one
 line per setting in force: the top-level `autoCompactWindow` and each
 `modelSettings` row that names a window, or the single override above them,
 such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, whose evidence names the settings it
@@ -1582,8 +1830,11 @@ no row holds their trigger. No recorded compaction shows a trigger under the
 changed settings, so an unset window there rests on the tuned default.
 
 Candidates come from current controls, price-tier boundaries, provider limits,
-and measured resumed-prefix geometry. Added compactions use observed summary and resumed-prefix sizes in matching
-cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
+and measured resumed-prefix geometry. For a setting that covers only models with
+untiered prices, the replay also tries up to three evenly spaced windows across
+the range of recorded input sizes above the resumed-prefix candidates and below
+the current threshold. Added compactions use observed summary and resumed-prefix
+sizes in matching cohorts; unsupported affected candidates stay unpriced. Observed compactions remain
 charged once, including when earlier hypothetical passes might replace them.
 Summary generation and cold resumed prefixes are included in net savings. Larger
 observed summaries/prefixes, cold-summary costs, and the extra re-read spend that
@@ -1591,6 +1842,29 @@ would erase a saving accompany the aggregate winner. Lost detail and changed wor
 remain unmeasured risks, not zero-cost observations. Requests priced at an
 assumed service tier decide only as
 [Tier-sensitive verdicts](#tier-sensitive-verdicts) describes.
+
+An [Antigravity](#antigravity) profile's window is `AGY_CLI_AUTO_COMPACT_OVERRIDE`,
+read from the shell that runs token-max for `~/.gemini/antigravity-cli`, and
+unset for any other root, or, for a T3 instance, from
+the instance's `environment` entry, else the shell. `agy changelog`
+(1.5.15, checked
+2026-11-29) documents a token count, `K` and `M` suffixes, and a percentage of
+the model's context window, which resolves against the price catalog's context
+window for the model, so a model the catalog gives none leaves the line
+advisory. Unset, agy compacts at a default its server sends, which no record
+shows, so the line stays advisory and names no default; so does a secret T3
+entry or a value agy doesn't document. Before 1.5.15 the variable applied only
+to some models, so the line also stays advisory when the newest log runs an
+older agy, with an upgrade line, or when a request the change affects ran one,
+or ran a version its logs don't show. Each request takes the version of the agy
+run that last opened its conversation, from the profile's `log/`;
+a subagent with none of its own takes its parent's. The change is a step by hand: export the value in
+the shell that starts agy, or set the T3 instance's entry, since token-max edits
+neither a shell profile nor T3's settings. Gemini's implicit cache has no
+documented lifetime, so each candidate is priced twice, once with the current
+window keeping every uncertain cache hit and the candidate losing it, and once
+the reverse, and only a saving both agree
+on counts; see [Replay semantics](semantics.md#antigravity).
 
 The line weighs cost alone. A smaller window for output quality is a
 [`vibes`](#auto-compact-window-cap) card beside it, which never changes the
@@ -1701,7 +1975,11 @@ including retained histories of disabled instances. An OpenCode instance owns
 the sessions its threads name and the subagent sessions they spawned; the rest
 of the database stays native OpenCode's. An OpenCode instance with a
 `serverUrl` runs on a server whose history token-max does not read, so its
-spend is an explicit coverage gap. An Antigravity instance owns every
+spend is an explicit coverage gap. An OpenCode instance reads
+`OPENCODE_CONFIG_CONTENT` from its own environment, never this shell's, and
+names that entry in T3's settings where the lifetime it sets is changed; a
+secret value leaves its cache TTL unknown. Only an enabled instance the settings
+name counts toward the missing history homes. An Antigravity instance owns every
 conversation in the private directory T3 gives it. Shared homes, Codex shadow-home
 symlinks and request identities are deduplicated. T3 Usage aggregates are never
 added to native billed requests. Unsupported providers are explicit coverage
@@ -1765,9 +2043,10 @@ and limits.
 
 `--ssh HOST` (repeatable) audits a machine you reach with OpenSSH, using your
 SSH configuration, keys and known hosts without prompting, along with this
-host, which every run audits. You install nothing
-there: each destination runs this build of token-max, which token-max puts
-there itself. Linux and macOS destinations on x86_64 or arm64 are supported.
+host, which every run audits. Each destination runs this build of token-max,
+which token-max puts there itself, or fetches there with
+[crabx](https://crabx.kixel.me) as below. Linux and macOS destinations on x86_64
+or arm64 are supported.
 `token-max sessions` takes the same flags, and each destination sends only its
 priced session lines; `token-max audit` too, and each destination sends only
 its ranked findings. `token-max vibes` takes them too, and each destination
@@ -1791,6 +2070,12 @@ findings, 256 MiB of its session lines, 1 MiB of its profiles or of the files it
 header. A destination that sends more fails the run, naming the limit it
 passed. For scale, a report from a host with ten gigabytes of transcripts is
 about 170 KB, and all of that host's session lines about 12 MB.
+When a destination reports an error, this host names the destination and the
+command you invoked. The message comes from a failure category, with a generic
+message for an unknown category. A slice failure the destination reports about
+the requested file includes that path if it is at most 1 KiB, escaped for
+output and intact when decoded from JSON, and identifies the file with line
+zero. Errors omit paths known only to the destination.
 
 Destinations connect while this host's profiles are asked about. For a report,
 each first sends the roots of the Claude profiles it asks about, waits for the
@@ -1801,44 +2086,71 @@ earlier questions are asked stops the run before the next question.
 Each run first asks the destination its OS and architecture, over the
 connection that then runs the audit:
 
-- **On this host's platform**, it prefers a copy of this exact binary.
-  Linux can reuse this version's cached static musl release if the copy
-  is absent or fails to start and the release's analyzer fingerprint matches.
-  Without a usable cached binary, token-max copies itself there over SSH and
-  checks its SHA-256, or skips the upload if a cached copy already failed to
-  start. If the copy fails to run on Linux, for example because the
-  destination has an older glibc or uses musl, the destination downloads
-  this version's static musl release and checks its analyzer fingerprint
-  before using it. If the release is unavailable or incompatible, the error
-  names the static target to run on this host.
-- **On another platform**, a binary there runs only when it is this build,
-  which `token-max --ssh-build` tells by a fingerprint of the analyzer: every
-  source file, the manifest and `Cargo.lock`, the same for a crates.io build
-  and a checkout of one commit, and not the version, which every build after a
-  release shares. It asks this version's cached release, then each installed
-  `token-max` on the non-interactive `PATH`, in `$CRABX_INSTALL_DIR` if set
-  in that shell, in `$XDG_BIN_HOME`,
-  `$XDG_DATA_HOME/../bin` and `~/.local/bin` (where crabx's installers and
-  0.0.1's put it), and in `$CARGO_HOME/bin` (default `~/.cargo/bin`), and runs
-  the first that matches. One that answers another fingerprint or none, such
-  as a release before `--ssh-build`, is skipped. With no match and no release
-  cached there, the destination downloads this version's release from GitHub
-  and runs it if it is this build.
-  Otherwise the run fails naming each
-  binary it skipped and the build each reported, with the command that
-  installs this build there: `cargo install --locked --git ... --rev <commit>`,
-  pinned to the commit this build was made from. A build cannot know whether
-  that commit was pushed, so the error also says to copy a checkout of it there
-  and run `cargo install --locked --path .` from its root. A build from a
-  modified tree, or without git, has no commit to name and says so.
+- **On this host's platform**, it prefers a copy of this exact binary. Without
+  one cached there, token-max sends itself over SSH and the destination checks
+  its SHA-256, caches it, and then checks that it runs, so this needs no
+  internet there. A copy that does not run, for example because the destination
+  has an older glibc or mounts its cache `noexec`, stays cached and is not sent
+  again; each run checks that it runs there, so a cache shared with another system, or a glibc upgrade, uses it
+  where it runs, and otherwise the next step applies.
+- **Where no copy runs, or on another platform**, a binary there runs only when
+  it is this build, which `token-max --ssh-build` tells by a fingerprint of the
+  analyzer: every source file, the manifest and `Cargo.lock`, the same for a
+  crates.io build and a checkout of one commit, and not the version, which every
+  build after a release shares. It asks each installed `token-max` on the
+  non-interactive `PATH` (absolute entries only; an empty or relative one names
+  the directory the login shell started in), in `$CRABX_INSTALL_DIR` if set in
+  that shell (taken as set, even relative), in `$XDG_BIN_HOME`, `$XDG_DATA_HOME/../bin` and `~/.local/bin`
+  (where crabx's installers and 0.0.1's put it), and in `$CARGO_HOME/bin`
+  (default `~/.cargo/bin`), and runs the first that matches. A `token-max` that
+  is the same file as a `crabx` the search finds is crabx's launcher, which runs the
+  release it saved without requiring an attestation, so it is not run; the
+  `crabx` step below covers it. One that answers
+  another fingerprint or none, such as a release before `--ssh-build`, is
+  skipped. With no match, the destination runs `crabx token-max@<version>`
+  from the same directories, or else `npx -y @kixel/crabx token-max@<version>`,
+  each with `--require-attestation`, and runs what it fetched if it is this
+  build. Pinning the version makes crabx skip its 24-hour wait on unpinned
+  releases, and requiring the attestation makes it refuse a release without a
+  verified GitHub Artifact Attestation, rather than only one whose attestation
+  fails. token-max never downloads anything on its own. crabx itself runs only on glibc
+  2.28 or later and does not retry with a build that fails to start, so for an
+  older or musl Linux destination, run a statically linked
+  (musl) build of token-max here, which copies there and runs, or install this
+  build there with `cargo install`. When a Linux copy did not run and the
+  destination reports no glibc, or one older than 2.28, through a `getconf` on
+  an absolute `PATH` entry, crabx is not offered and the run fails naming these
+  two.
+- **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
+  ask whether to install crabx on that destination, naming the command,
+  `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
+  which installs only crabx into that user's `~/.local/bin` (or
+  `$CRABX_INSTALL_DIR`), and carry on after a yes. After a no, at the end of
+  input (which also skips every later question), off a terminal, and for
+  `sessions` and `audit`, the run fails and
+  names the `curl` command, `cargo install crabx`, and the command that installs
+  this build there: `cargo install --locked --git ... --rev <commit>`, pinned to
+  the commit this build was made from. A build cannot know whether that commit
+  was pushed, so the error also says to copy a checkout of it there and run
+  `cargo install --locked --path .` from its root. A build from a modified tree,
+  or without git, has no commit to name and says so. The error also names each
+  binary it skipped and the build each reported.
 
-Release downloads require `curl` and `tar` with gzip support on the destination.
+Every SSH connection gives up on a destination that does not answer within 30
+seconds, or that stops answering keepalives for a minute.
 
-Copies and downloads are cached in `~/.cache/token-max/ssh` there (or under
-`$XDG_CACHE_HOME`): a copy named by its digest, a release by version and
-target. Later runs reuse them, and each new one replaces the binaries cached
-there before it. Either step checks that the binary runs there before caching
-it.
+Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
+when that is an absolute path; a relative one is ignored, as the XDG
+specification says), named by their digest and readable by their user only.
+Later runs refresh their last-used time. Each new upload attempts to prune
+digest-named copies, partial uploads, and abandoned launch links older than
+30 whole days. Older coordinators do not refresh timestamps, so they may
+need to upload their copies again after pruning. If `find` is unavailable or
+pruning fails, the audit continues with a warning on stderr. The `sessions`
+and `audit` commands write each warning as a JSON line with a `warning` string.
+The cache directory must be writable and support hard links. A temporary
+hard link keeps a copy available through launch, and an audit already
+underway can finish even if its cache entry is pruned.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 
@@ -2010,25 +2322,25 @@ an exit code.
 | --- | --- |
 | [Bash timeout cap](#bash-timeout-cap) | Every Claude settings file: the cap beside the long waits measured under it. |
 | [Transcript retention](#transcript-retention) | A Claude profile whose `cleanupPeriodDays` is under 365, the default of 30 included: the disk its transcripts take, and the change to 365. |
-| [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and 240K for Codex, beside `doctor`'s replay of it. |
-| [Main-session default](#main-session-default) | Every resolved main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
+| [Auto-compact window](#auto-compact-window-cap) | Every compaction window line: Kixel's cap of 400K for Claude and Antigravity and 240K for Codex, beside `doctor`'s replay of it. |
+| [Main-session default](#main-session-default) | Every resolved Claude Code and Codex main-session default: Kixel's pick of a model and effort beside what each recorded pair cost, and past `high` the provider's guidance. |
 | [Subagent default](#subagent-default) | A profile that sets `CLAUDE_CODE_SUBAGENT_EFFORT` or Codex's `agents.default_subagent_reasoning_effort`: past `high` the provider's guidance and the change to `high`, and an upgrade when the latest Claude Code ignores the variable. |
-| An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. |
+| An instruction file | A CLAUDE.md or CLAUDE.local.md of 200 lines or more, past Claude Code's [guidance](https://code.claude.com/docs/en/memory#write-effective-instructions), or an AGENTS.md at or above the byte budget Codex [loads](https://learn.chatgpt.com/docs/agent-configuration/agents-md), with what each 100 lines of it costs. An [Antigravity rule file](#antigravity-rule-file-size) past the 24,000 bytes Google documents. |
 | Explore subagent | Claude's built-in Explore ran off Haiku: what it cost, the same tokens on the cheapest model, the model guide's tip, and the agent file that follows it as a step by hand. |
 | Fable weekly use | Any Fable request in the window: what they cost, and Anthropic's [plan rule](https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan). |
 | [Advisor model](#advisor-model) | Every Claude settings file: with no `advisorModel`, the advisor one rank above the main-session default, citing Claude Code's [advisor page](https://code.claude.com/docs/en/advisor). |
 | [Auto memory](#auto-memory-in-vibes) | Every auto memory or Codex memories line: off is advised when most main sessions ran in a repository with a CLAUDE.md or AGENTS.md. |
 | [Code intelligence](#code-intelligence) | Claude sessions read or edited files of a typed language whose official language server plugin a new session wouldn't load: Anthropic's [costs page](https://code.claude.com/docs/en/costs#install-code-intelligence-plugins-for-typed-languages). |
 | OpenCode upgrade | An OpenCode profile whose latest session, by the creation time OpenCode recorded, was created by a version before 2.3.2 and sent a request to gpt-6.2-sol or gpt-6.2-astra, which never cache a Responses request's top-level instructions but do cache a leading developer message ([openai/codex#62312](https://github.com/openai/codex/issues/62312)); a [user's report](https://x.com/TekonBurns/status/2123525121168314876) says 2.3.2 moved OpenCode's system prompt there. A resumed older session is not the latest, since a session records the version that created it. It names the version alone, as for Codex, prices nothing, and a version that isn't plain digits gets no card. |
-| [Token audit skill](#token-audit-skill) | Every Claude Code and Codex profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
+| [Token audit skill](#token-audit-skill) | Every Claude Code, Codex, OpenCode and Antigravity profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
 
 The effort, instruction-file, subagent, Fable and advisor lines stay in `doctor`, where
 their costs are measured; only the advice about them is here.
 
 On a terminal, the cards are a [checklist](#the-checklist), each unchecked:
 Space checks a card that names the settings to change, Enter shows the checked
-edits as a diff of each file and `y` writes them. With `--plain`, under
-`TERM=dumb`, or on a terminal too small for the checklist, such a card ends with `Change`, the edit and its file, and asks
+edits as a diff of each file and `y` writes them. With `--plain`, or on a
+terminal too small for the checklist, such a card ends with `Change`, the edit and its file, and asks
 `Accept?` with `y`, `n` or `q` to stop, and the accepted edits are shown as a
 diff and written after a final yes. Every other card is shown with no question.
 Either way the write uses the checks, lock and [backups](#backups) `doctor`
@@ -2112,18 +2424,22 @@ lists no setting that deletes old `sessions/`.
 ### Auto-compact window cap
 
 Every [compaction window](#compaction-window) line gets a card capping the
-window at 400K tokens for Claude Code and 240K for Codex. The cap is for output
-quality, not cost, and it is Kixel's pick. For Claude the card also
+window at 400K tokens for Claude Code and Antigravity and 240K for Codex. The
+cap is for output quality, not cost, and it is Kixel's pick. For Claude the card also
 cites Anthropic's [context windows](https://platform.claude.com/docs/en/build-with-claude/context-windows)
 page, which says accuracy and recall degrade as a context grows. No OpenAI page
-says how Codex's output changes with the window, so its card rests on
-Kixel's pick alone and says so.
+says how Codex's output changes with the window, and Google's
+[long-context guide](https://aistudio.google.com/docs/long-context) (checked
+2026-11-30) speaks only of retrieving several facts at once, so those cards rest
+on Kixel's pick alone and say so. Gemini 4's 1M window matches Claude's
+native-1M models, hence the same cap.
 
 The card advises the cap when the window is above it, including an unset
 window on a native-1M Claude model, which compacts near 967K. A window at or
 under the cap, such as a 200K model's, gets a card that advises nothing, and
-so does one token-max can't resolve, such as an unset Codex limit: setting the
-cap there could raise a smaller default.
+so does one token-max can't resolve, such as an unset Codex limit or an unset
+`AGY_CLI_AUTO_COMPACT_OVERRIDE`, whose default Google's server sends and no
+record shows: setting the cap there could raise a smaller default.
 
 The card names the line's verdict, which weighs cost alone, and stays apart
 from it. Where the window is above the cap, the line's replay prices the cap
@@ -2141,7 +2457,12 @@ owner holds it, as a model's `modelSettings` row, or, under
 other model's trigger. A change the line would leave by hand is left by hand
 here too, and so is one that would move another model's trigger. So is a
 window the line can't rely on its owner to set, such as a Codex limit under
-named profiles or a `body_after_prefix` scope.
+named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
+step by hand, exporting the variable or setting a T3 instance's entry, after
+any agy upgrade the line names. When the cap's replay changes a request that
+ran agy before 1.5.15 or on a version its logs don't show, the card says what
+the cap costs is not measured and its step gives that reason, and the cap's
+row in `--details` shows the reason in place of its prices.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one
@@ -2152,12 +2473,30 @@ scan can't check, so the card advises nothing and asks for a fresh
 `token-max vibes`. A change declined, or never confirmed, leaves the card as
 the scan read it.
 
+### Antigravity rule file size
+
+Google's [rules page](https://antigravity.google/docs/rules) (checked
+2026-11-30) says Antigravity truncates any rule file past 24,000 bytes, counted
+after its `@[label](path)` includes expand, and `agy changelog` says the end was
+cut off silently on every turn. Each [rule file](#antigravity)
+larger than that on disk gets a card naming its size and how far past the
+limit it is; it never quotes the file. token-max doesn't expand includes, so
+the card says the end is cut off unless the includes expand to less than they
+take on disk, and a file under the limit whose includes take it over gets no
+card. What the
+cut-off rules cost or would have changed is not measured, so the card has no
+change to offer.
+
+Skills get no card: Google publishes no size limit for a `SKILL.md`, though
+`agy plugin validate` warns past 24 KB.
+
 ### Main-session default
 
 Kixel's pick of a main-session default is Claude Opus 5.5
 (`claude-opus-5-5`) at `medium` for Claude Code and Sol 6.2 (`gpt-6.2-sol`)
 at `high` for Codex; Opus 5.5 at `high` and Sol 6.2 at `xhigh` are fine
-defaults too (`PICKS` in `src/effort.rs`). Each resolved
+defaults too (`PICKS` in `src/effort.rs`); Kixel picks no Antigravity
+default. Each resolved Claude Code and Codex
 [`Main-session effort`](#main-session-effort) line gets a card comparing the
 model and the level it runs at with the pick. Any other default, a different
 model or a different level, is advised to move to the pick, and one
@@ -2222,8 +2561,9 @@ is left alone; the [subagent lines](#subagent-models) show it. At or below
 
 Claude Code reads `CLAUDE_CODE_SUBAGENT_EFFORT` from 2.1.316
 ([changelog](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md)).
-When a profile's latest request ran an older Claude Code, the card says the
-variable is ignored and, under the [harness upgrade](#harness-upgrades) rules,
+A profile with no recorded session gets no version caution.
+When an install on the profile's settings last ran an older Claude Code, the
+card says the variable is ignored and, under the [harness upgrade](#harness-upgrades) rules,
 advises upgrading; past `high` it still offers the change to `high`, which
 applies once Claude Code is upgraded. Profiles that
 share the setting but pair it with different subagent models get a card each.
@@ -2308,13 +2648,18 @@ directory and its user and managed settings, read when the report is built:
   directory (`CLAUDE_CODE_PLUGIN_CACHE_DIR`, `~` read as home, else `plugins`
   in the profile) holds a user or managed record of
   `<plugin>@claude-plugins-official`. A project or local record installs it
-  only for the project it names, which the card names too; one for every
-  project the sessions ran in, when each session recorded its directory,
-  serves them as well as a user install.
+  only for the project holding the directory it names, found as a session's
+  is, so a record made from a worktree, a subdirectory or a linked path counts
+  for its checkout; the card names the directory as recorded. Outside a Git
+  checkout, a record counts only for its own directory, and for none once
+  that directory is removed, as Claude Code matches it. Records for
+  every project the sessions ran in, when each session recorded its directory,
+  serve them as well as a user install.
 - **On**, for a user or managed install, by the `enabledPlugins` entry that
   wins: managed settings, then the user's. A project or local install is
-  turned on in that project's settings, which the card doesn't read. An entry may be `true`, `false` or a list of version constraints,
-  which keeps it on. With no entry, a plugin is on: its
+  turned on in that project's settings, which the card doesn't read. An entry
+  may be `true`, `false` or a list of version constraints; only `true` turns
+  the plugin on, as Claude Code loads it. With no entry, a plugin is on: its
   [`defaultEnabled`](https://code.claude.com/docs/en/plugins-reference#defaultenabled)
   defaults to `true`, and no official language server plugin sets it.
 
@@ -2369,24 +2714,32 @@ is repriced, no saving is claimed, and the line gives no verdict; `doctor`
 never offers to change it. A default token-max cannot resolve, such as a T3
 thread's selection, is unknown.
 
-Each resolved default gets a [`Main-session default`](#main-session-default)
-card in `vibes`, which suggests Kixel's pick and quotes the
-provider's guidance past `high`. See
+Each resolved Claude Code and Codex default gets a
+[`Main-session default`](#main-session-default) card in `vibes`, which
+suggests Kixel's pick and quotes the provider's guidance past `high`; Kixel
+picks no Antigravity default, so its line has no card. The Antigravity CLI's
+line names `model` in its `settings.json`, whose label, such as
+`Gemini 4 Neon (High)`, carries the effort, and is unknown when no model is
+saved, since the plan's default is in no local file; a T3 instance's is
+unknown, as T3 picks each thread's. See
 [default effort](semantics.md#main-session-effort) for how the default
 resolves.
 
 ## Subagent models
 
 The report gives every Claude Code subagent
-type (Explore, Plan, general-purpose, forks and each custom agent) and every
-Codex agent role its own line: what it cost over how many runs, the models and
-reasoning efforts it ran on, where its model came from, and what the same
-recorded tokens would cost on the provider's cheapest current model (the
-newest Haiku, or the cheapest current GPT). Like feature costs, these are
-totals over the whole window. Each line names the settings that change the
+type (Explore, Plan, general-purpose, forks and each custom agent), every
+Codex agent role and every Antigravity agent its own line: what it cost over
+how many runs, the models and reasoning efforts it ran on, where its model came
+from, and what the same recorded tokens would cost on the provider's cheapest
+current model (the newest Haiku, the cheapest current GPT, or the cheapest
+Gemini model Antigravity offers, Gemini 3.8 Flash). Like feature costs, these
+are totals over the whole window. Each line names the settings that change the
 model and the effort, such as `model:` and `effort:` in
-`~/.claude/agents/Explore.md`, or a Codex role file's `model` and `[agents]
-default_subagent_model`. A file that replaces a built-in such as Explore must
+`~/.claude/agents/Explore.md`, a Codex role file's `model` and `[agents]
+default_subagent_model`, or an Antigravity agent file's `model:` tier; an
+Antigravity built-in such as `pro` has no setting, and no Antigravity agent
+file sets an effort. A file that replaces a built-in such as Explore must
 restate its tool restriction and system prompt.
 
 The lines are evidence, never recommendations: their dot is dim, with no

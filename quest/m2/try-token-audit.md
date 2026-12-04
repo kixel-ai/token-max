@@ -9,7 +9,7 @@ promoted in the README and on max.kixel.me.
 
 The skill shipped in [kixel-ai/token-max#273](https://github.com/kixel-ai/token-max/pull/273)
 (`token-max audit`), [#275](https://github.com/kixel-ai/token-max/pull/275)
-(the skill, its filter and `token-max skill install`) and
+(the skill, `token-max audit slice` and `token-max skill install`) and
 [#278](https://github.com/kixel-ai/token-max/pull/278) (the `vibes` card).
 `docs/reference.md#token-audit-skill` documents it, and the README's Run and
 More sections carry one factual line each. The README has no section that

@@ -1,6 +1,6 @@
 //! The command line: arguments, progress, output streams, cancellation and exit codes.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,28 +12,30 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::ser::Formatter;
 
-use crate::audit::{Audit, Filter};
+use crate::audit::Audit;
 use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Fix, Found, Offers, Owner, Selection, Style, Total, Walking, ask,
-    ask_upgrade, confirm, finish, opening, preview, stale, upgrade_line, write, wrote,
+    BillingQuestions, Confirm, Event, Fix, Found, Landed, Offers, Owner, Selection, Style, Total,
+    Walking, ask, confirm, finish, opening, preview, write, wrote,
 };
-use crate::model::{Billing, Location, Millis, Scan, Verdict};
-use crate::prices::{Catalog, PriceOptions, cancel_downloads, load_prices};
+use crate::model::{Billing, Harness, Location, Millis, Scan, Verdict};
+use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
-use crate::report::{Listing, Origin, ReportOptions, format_report, opening_note, totals_section};
+use crate::report::{
+    Listing, Origin, ReportOptions, Select, format_report, opening_note, totals_section,
+};
+use crate::repository::{Checkout, Filter};
 use crate::safe::{ScanError, display};
-use crate::sessions::{Session, export};
+use crate::sessions::{Options as SessionOptions, Session, export};
 use crate::ssh::{self, Reply, Scope};
 use crate::terminal::{BOLD, BRAND, DIM, GREEN, Look, WrapOptions, paint, wrap_text};
 use crate::totals::{Counts, Totals};
 use crate::tui::{self, Bridge, DiffPreview, ExitKind, Hero, Tab, VibeRow, WriteResult};
-use crate::upgrade::{self, Check, Install};
 use crate::vibes::{self, Item};
-use crate::wire::{Format, Job, Paid, Request};
+use crate::wire::{AuditFilter, Format, Job, Paid, Request};
 
 const HELP: &str =
     "token-max: agent settings that use less of a Claude or ChatGPT plan, measured at API prices
@@ -45,7 +47,7 @@ Commands:
   vibes     Advice the transcripts can't price, with no verdict
   sessions  Each session's priced usage as JSON lines
   audit     A repository's priced transcript hotspots as JSON, for the token-audit skill
-  skill     The token-audit skill: its instructions, its transcript filter, or installing it
+  skill     The token-audit skill: its instructions, or installing it
 
   -v, --version  Show the package version
   -h, --help     Show this help
@@ -57,7 +59,7 @@ const DOCTOR_HELP: &str = "token-max doctor: agent settings that use less of a C
 
 Usage: token-max doctor [options]
 
-  --since YYYY-MM-DD|ISO  Select from midnight UTC or an instant with timezone
+  --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
@@ -68,29 +70,38 @@ Usage: token-max doctor [options]
   --details               Show grouped check evidence, assumptions, uncertainty and sources
   --defaults              Report as a user with no settings files would see it, offering nothing
   --plain                 Plain text without color or decorative Unicode, asking line by line
-  --offline               Use cached public prices and skip the release check, without network access
-  --prices-file FILE      Use a local models.dev catalog instead of fetching prices
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --no-interactive        Print the report and ask nothing, even on a terminal
+  --billing ANSWER        How Claude profiles pay, plan, api or PROFILE=plan|api, instead of asking (repeatable)
+  --diff                  End with each change's edits as a diff of its file, secrets masked
+  --changes-only          Leave out EVERYTHING ELSE, the lines that are no change
+  --check NAME            Show only lines whose name, section or kind contains NAME, ignoring case (repeatable)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
   -v, --version           Show the package version
   -h, --help              Show this help
 
-Unless --offline, it first asks GitHub for the latest token-max release. When that is
-newer, a terminal run offers to put it in place of this binary, once it runs here as
-that version, and rerun with the same options; a binary Cargo, Nix or crabx installed
-gets that tool's command instead. Without a terminal, or if the check cannot run, it
-says so on stderr and goes on with this build.
+It prices requests with the models.dev prices bundled in this build, dated in the report, and
+makes no network request of its own: only --ssh connects, to each destination, where `crabx`
+fetches this version's release when no binary of this build is there to run.
 
 Prints which settings to change, with the evidence for each. When stdin and stdout are
 both a terminal, it then offers the changes it can make in sections, such as never-used
 skills or the cache TTLs, as a checklist (Space checks, s splits a section, Enter shows
 the checked edits as a diff of each file, y writes, q stops), and writes the profile's own
-settings.json or config.toml only after that y. With --plain or --details, or under
-TERM=dumb, it asks about each section instead (y, n, s to split a section, or q to stop)
-and writes after a final yes. A change another owner would override, such as a shell variable,
-a project or managed settings file or T3, is listed to make by hand. Without a terminal it
-prints the report, each change or section naming its settings and the rest one line
-per kind of feature or setting, and edits nothing; --details lists every line under its
-row, and each edit's exact JSON or TOML.
+settings.json or config.toml only after that y. With --plain or --details it asks about
+each section instead (y, n, s to split a section, or q to stop) and writes after a final
+yes. A change another owner would override, such as a shell variable, a project or managed
+settings file or T3, is listed to make by hand. Without a terminal, or with --no-interactive,
+under TERM=dumb or when CI is set, it prints the report, each change or section naming its
+settings and the rest one line per kind of feature or setting, and edits nothing; --details
+lists every line under its row, and each edit's exact JSON or TOML. --diff, --changes-only
+and --check also print the report rather than offering changes, even on a terminal.
+
+--diff ends the report with each file as accepting every change shown would edit it, as the
+walk's confirm shows it, values that may be secrets masked; it leaves out removing a
+never-used MCP server's configuration or denying it, which the walk asks about after a yes. --check
+matches a line's name, its section's, such as never-used skills, or its kind's, and fails
+when one matches no line; the headline still counts every line, and the exit code follows
+the lines shown.
 
 With --defaults it reads every user, project and local settings file, T3 Code's settings
 and the shell's setting variables as unset, so each setting is at its Claude Code, Codex, OpenCode or Antigravity
@@ -109,7 +120,7 @@ checks can use different windows and baselines. Independent savings do not add.
 Examples:
   token-max doctor --since 2026-11-01
   token-max doctor --claude-dir ~/.claude-work --codex-dir ~/.codex --details
-  token-max doctor --offline --plain
+  token-max doctor --plain --prices-file api.json
   token-max doctor --ssh devbox --ssh user@laptop
 
 Dollars are public API prices, not an invoice: the closest public measure of what a request
@@ -117,9 +128,14 @@ uses of a Claude or ChatGPT plan's limits, and what Claude's usage credits bill 
 line notes where a provider documents that a plan counts something differently, such as fast
 mode. Which plan a profile is signed in to is never read; on a terminal, doctor asks how
 each Claude profile pays, to price its main-agent cache TTL against the one default that
-applies. Never retains or prints prompt, reply or component text. Color is automatic on
-terminals; NO_COLOR disables it. Progress goes to stderr only on interactive terminals,
-never with redirected output.
+applies, unless --billing answers: plan or api for every profile, or PROFILE=plan or
+PROFILE=api for one, named as the question names it, such as ~/.claude or
+devbox:~/.claude, or by its path. --billing replaces the questions, so a profile it
+doesn't name is left unknown. Never retains or prints prompt or reply text; of a tool or
+skill it keeps only the first sentence of the description it ships, which is
+configuration. Color is automatic on terminals; NO_COLOR disables it. Progress goes to
+stderr only on interactive terminals, never with redirected output, and redraws more than
+one row only while stdin is a terminal too.
 SIGINT/SIGTERM cancel with exit 2 and no success report; settings are written only after
 the list of accepted changes is confirmed.
 
@@ -136,7 +152,7 @@ const VIBES_HELP: &str = "token-max vibes: advice the transcripts can't price, w
 
 Usage: token-max vibes [options]
 
-  --since YYYY-MM-DD|ISO  Select from midnight UTC or an instant with timezone
+  --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
@@ -144,9 +160,10 @@ Usage: token-max vibes [options]
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also read an SSH destination, putting this build there first if needed (repeatable)
   --plain                 Plain text without color or decorative Unicode, asking line by line
-  --offline               Use cached public prices without network access
-  --prices-file FILE      Use a local models.dev catalog without network access
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --no-interactive        Print the cards and ask nothing, even on a terminal
+  --billing ANSWER        How Claude profiles pay, plan, api or PROFILE=plan|api, instead of asking (repeatable)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one card for each piece of advice token-max doctor leaves out because no transcript
@@ -161,10 +178,12 @@ checks a card that names the settings to change, Enter shows the checked edits a
 each file, and y writes the profile's own settings.json, one edit per file. With --plain,
 each such card asks instead (y, n, or q to stop), and a final yes writes. A change another
 owner would override is named to make by hand. Every other card is shown with no question.
-Without a terminal it prints the cards, each change naming its edit, and edits nothing.
+Without a terminal, or with --no-interactive, under TERM=dumb or when CI is set, it prints
+the cards, each change naming its edit, and edits nothing.
 
 It reads the hosts, profiles and window token-max doctor reads, with the same flags, and
-on a terminal it asks the same question about how each Claude profile pays.
+on a terminal it asks the same question about how each Claude profile pays, which
+--billing answers as it does for doctor.
 
 Exit 0: printed, or walked. Exit 2: scan, pricing, argument or cancellation failure.
 ";
@@ -174,16 +193,18 @@ const SESSIONS_HELP: &str =
 
 Usage: token-max sessions [options]
 
-  --since YYYY-MM-DD|ISO  Count requests from midnight UTC or an instant with timezone
+  --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
+  --harness NAME          Select claude, codex, opencode or antigravity
+  --repo DIR              Select sessions for the Git checkout at DIR
+  --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
   --antigravity-dir DIR   Select an Antigravity directory, such as ~/.gemini/antigravity-cli (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also export an SSH destination's sessions, putting this build there first if needed (repeatable)
-  --offline               Use cached public prices without network access
-  --prices-file FILE      Use a local models.dev catalog without network access
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one JSON object per line for each Claude Code, Codex, OpenCode or Antigravity session with a
@@ -203,7 +224,10 @@ skippedLines, the unreadable lines in its files; files. A cost is a lower bound 
 complete is false: a request could not be priced, or a file had unreadable or unfinished
 lines.
 
-This host's sessions are always exported, and directory flags select its profiles only.
+With --repo, recorded repositories and current checkouts can both match, as in audit.
+SSH destinations can match only plain network remotes.
+
+This host is always included, and directory flags select its profiles only.
 Each SSH destination exports its own sessions with this host's prices, and only its session
 lines cross SSH. A session found on several hosts is printed once per host. Any failed host
 fails the whole run.
@@ -216,25 +240,25 @@ Exit 0: printed. Exit 2: scan, pricing, argument or cancellation failure.
 const AUDIT_HELP: &str = "token-max audit: a repository's priced transcript hotspots as JSON
 
 Usage: token-max audit [options]
+       token-max audit slice FILE --lines RANGES [options]
 
   --all                   Audit every session, not only the current repository's
   --repo DIR              Audit the repository of the Git checkout at DIR instead
   --limit N               Keep N entries in each ranked list (default: 10)
-  --since YYYY-MM-DD|ISO  Select from midnight UTC or an instant with timezone (default: 14 days ago)
+  --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 7d, default: 14d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also audit an SSH destination, putting this build there first if needed (repeatable)
-  --offline               Use cached public prices without network access
-  --prices-file FILE      Use a local models.dev catalog without network access
-  --price-cache FILE      Cache path (default: ~/.cache/token-max/models.json)
+  --prices-file FILE      Price with this models.dev catalog instead of the prices bundled in this build
+  -v, --version           Show the package version
   -h, --help              Show this help
 
 Prints one JSON object of where Claude Code and Codex sessions spent tokens they need not
 have, priced at public API prices, for an agent such as the token-audit skill to inspect.
 Each finding points at its transcript as host, file and line, so the agent reads only those
 slices. By default it covers sessions in the current directory's Git repository, matched by
-remote URL, or by Git directory when the repository has no remote; --repo picks another
+remote URL or shared Git directory; --repo picks another
 checkout, and --all every session.
 
 cacheMisses lists requests that lost cache reuse against the one before them, by cause:
@@ -244,43 +268,73 @@ the cache's lifetime with none of those, from a changed prefix or an early evict
 toolOutputs lists tool results by tool and the ones later requests carried the most, with
 what carrying them cost. sessions lists the sessions that stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
 tool errors and repeated calls to one tool, each once with the lines of its first
-requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume.
+requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume,
+and each host whose OpenCode or Antigravity sessions the audit did not read.
 Each ranking keeps --limit entries.
 
 This host is always audited, and directory flags select its profiles only. Each SSH
 destination audits its own sessions with this host's prices, matching the repository by
 remote URL, and only its ranked findings cross SSH. Any failed host fails the whole run.
 
+audit slice reads the lines a finding points at; see token-max audit slice --help.
+
 Never prints or keeps prompt, reply, tool input or tool output text. Errors go to stderr as
 JSON. Exit 0: printed. Exit 2: scan, pricing, argument or cancellation failure.
+";
+
+const SLICE_HELP: &str = "token-max audit slice: transcript lines without their text, as JSON lines
+
+Usage: token-max audit slice FILE --lines RANGES [options]
+
+  --lines RANGES     Read these lines, such as 120-140,300-310 (at most 1000 in all)
+  --ssh HOST         Read FILE on this SSH destination, putting this build there first if needed
+  --claude-dir DIR   Select a Claude profile (repeatable)
+  --codex-dir DIR    Select a Codex home, including archived sessions (repeatable)
+  --t3-dir DIR       Select a T3 state directory (repeatable)
+  -v, --version      Show the package version
+  -h, --help         Show this help
+
+Prints each selected line of FILE, a transcript a token-max audit pointer names, as one JSON
+object, {\"line\": N, \"record\": ...}, in file order. The record keeps a line's structure:
+types, times, models, effort, tool names, statuses, exit codes and numbers, and from a tool
+call's input its file paths and each command's program, a known tool's subcommand and its
+flags without values, read only up to the command's first quote, escape, substitution or
+comment. Every other string becomes its length, every key that could be data its length and
+position, and a line that is not JSON {\"unparsed\": N}.
+
+FILE must be a Claude Code or Codex transcript that discovery finds in a selected profile's
+history, with its links resolved first, so no other file is read. With --ssh, the destination
+checks FILE against its own transcripts and sends the lines redacted, and this host redacts
+them again; directory flags select this host's profiles, so they conflict with --ssh.
+
+Never prints or keeps prompt, reply, tool input or tool output text. Errors go to stderr as
+JSON. Exit 0: printed. Exit 2: argument, read or SSH failure.
 ";
 
 const SKILL_HELP: &str = "token-max skill: the token-audit agent skill
 
 Usage: token-max skill audit
-       token-max skill filter
        token-max skill install [options]
 
   --claude-dir DIR  Install into this Claude Code home only (repeatable)
   --project         Install into the current directory's .agents, and .claude if it exists
   --force           Replace a token-audit SKILL.md that differs from this build's
+  -v, --version     Show the package version
   -h, --help        Show this help
 
 The token-audit skill has an agent such as Claude Code or Codex run token-max audit, read
-the transcript lines it points at through a jq filter that drops their text, and report what
-wasted tokens, ranked by dollars, offering each fix as an edit to approve. Its SKILL.md
+the transcript lines it points at with token-max audit slice, which drops their text, and
+report what wasted tokens, ranked by dollars, offering each fix as an edit to approve. Its SKILL.md
 only runs token-max skill audit, which prints the instructions from this build, so an
 installed skill never goes stale. npx skills add kixel-ai/token-max --skill token-audit
 installs it too.
 
-skill audit prints those instructions. skill filter prints the jq program the agent reads
-transcript lines through, which keeps record types, times, models, tool names, file paths,
-statuses, sizes and each command's program, a known tool's subcommand, and flags without
-their values, and replaces every other string with its length.
+skill audit prints those instructions.
 
 skill install writes token-audit/SKILL.md into the skills directory of this host's Claude
-Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex
-and other harnesses look, when it or a Codex home (CODEX_HOME or ~/.codex) exists; a
+Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex,
+OpenCode, Antigravity and other harnesses look, when it, a Codex home (CODEX_HOME or
+~/.codex), or OpenCode's or Antigravity's default directory exists; a
 directory two of them share through a symlink is written once. --claude-dir installs into
 the named Claude Code homes only. A SKILL.md that already matches is left as it is, and an
 earlier release's is replaced; one that differs otherwise is replaced only with --force,
@@ -381,9 +435,13 @@ fn show_progress_block(lines: &[String]) {
 /// The cells a progress line may take: one less than stderr's terminal is wide now, so
 /// neither the line nor the spaces blanking it wrap after the terminal shrinks.
 fn progress_room() -> usize {
-    let columns: usize =
-        terminal_size::terminal_size_of(io::stderr()).map_or(80, |(w, _)| w.0.into());
+    let (columns, _) = progress_size();
     columns.max(2) - 1
+}
+
+/// Dimensions for the progress drawn on stderr, with room for plain output off a terminal.
+fn progress_size() -> (usize, usize) {
+    crate::terminal::stream_size(&io::stderr()).unwrap_or((80, 24))
 }
 
 /// Clear the progress line or block, if one is showing, so what follows starts on a clean row.
@@ -434,6 +492,8 @@ struct Shown {
     /// advice is unmeasured.
     tally: bool,
     look: Look,
+    /// Whether the animated panel may replace the line; see [`Gather::panel`].
+    panel: bool,
 }
 
 impl Shown {
@@ -446,6 +506,7 @@ impl Shown {
             whose,
             tally,
             look,
+            panel: true,
         }
     }
 
@@ -547,7 +608,8 @@ impl Shown {
     }
 
     /// The figures that follow the phase on the line: this host's checks done, then the
-    /// tallies, then the counts.
+    /// tallies, then the counts. While this host reads, the only tallies are other hosts',
+    /// so they are kept last, after this host's reading figures.
     fn figures(&self) -> Vec<Piece> {
         let checked = self
             .reading
@@ -567,7 +629,11 @@ impl Shown {
         if self.tally
             && let Some((savings, credit)) = self.tally()
         {
-            pieces.extend(tallies(&savings, credit.as_ref()));
+            let reading = self.reading();
+            pieces.extend(tallies(&savings, credit.as_ref()).into_iter().map(|piece| {
+                let keep = if reading { 0 } else { piece.keep };
+                Piece { keep, ..piece }
+            }));
         }
         pieces.extend(self.counts().map(|c| figures(&c)).unwrap_or_default());
         pieces
@@ -607,10 +673,10 @@ impl Meter {
                     }
                     let total = shared.reading.total.load(Ordering::Relaxed);
                     let read = shared.reading.read.load(Ordering::Relaxed);
-                    let room = progress_room();
-                    let height = terminal_size::terminal_size_of(io::stderr())
-                        .map_or(24usize, |(_, h)| h.0.into());
-                    let rich_scan = shared.look.unicode && room >= 64 && height >= 14;
+                    let (cols, height) = progress_size();
+                    let room = cols.max(2) - 1;
+                    let rich_scan =
+                        shared.panel && shared.look.unicode && room >= 64 && height >= 14;
                     // The local scan may still be reading after the phase moves on, as
                     // when SSH hosts' prices or reports arrive first.
                     if read < total {
@@ -920,7 +986,7 @@ fn piggy_progress(
         "{}{}  {}",
         s(BOLD, "token-"),
         s(&brand, "max"),
-        s(DIM, crate::upgrade::VERSION)
+        s(DIM, crate::build_info::VERSION)
     );
 
     // Row 3: Active phase with braille spinner
@@ -969,7 +1035,7 @@ fn piggy_progress(
         String::new()
     };
 
-    // Rows 5 and 6: the plain progress line's counts, then its savings, each row dropping
+    // Rows 5 to 7: the plain progress line's counts, then its savings, each row dropping
     // the least useful figure first when they don't fit.
     let row = |pieces: Vec<Piece>, style: &str| {
         // Every piece follows two spaces, which the row's start doesn't need.
@@ -983,20 +1049,31 @@ fn piggy_progress(
         .counts()
         .map(|c| row(figures(&c), DIM))
         .unwrap_or_default();
-    let found_line = if shared.tally
+    // Rows 6 and 7: the savings, those that depend on billing on a row of their own.
+    let (found_line, billing_line) = if shared.tally
         && let Some((savings, credit)) = shared.tally()
     {
-        // The panel's column is narrow, so a billing qualifier takes its short form there and
-        // a saving that depends on billing still fits beside it on an 80-column terminal.
-        let mut pieces = tallies(&savings, credit.as_ref());
-        for piece in &mut pieces {
-            if let Some(amount) = piece.text.strip_suffix(crate::totals::BILLING) {
-                piece.text = format!("{amount} by billing");
+        let (mut measured, mut billing) = (vec![], vec![]);
+        for mut piece in tallies(&savings, credit.as_ref()) {
+            match piece.text.strip_suffix(crate::totals::BILLING) {
+                Some(amount) => {
+                    // The panel's column is 42 cells at 80 columns, so each figure here is
+                    // short: the changes' drops "found" and "more", to fit even
+                    // `~$10,000/mo ± $12,000`, and the defaults' keeps only its "saving" or
+                    // "costing", which tells the two apart.
+                    let amount = amount.strip_prefix("found ").unwrap_or(amount);
+                    let amount = amount.strip_suffix(" vs defaults").unwrap_or(amount);
+                    let amount = amount.strip_suffix(" more").unwrap_or(amount);
+                    piece.text = format!("{amount} by billing");
+                    billing.push(piece);
+                }
+                None => measured.push(piece),
             }
         }
-        row(pieces, &format!("{BOLD};{GREEN}"))
+        let style = format!("{BOLD};{GREEN}");
+        (row(measured, &style), row(billing, &style))
     } else {
-        String::new()
+        (String::new(), String::new())
     };
 
     let right = [
@@ -1008,7 +1085,7 @@ fn piggy_progress(
         bar_line,
         counts_line,
         found_line,
-        String::new(),
+        billing_line,
         String::new(),
     ];
 
@@ -1039,17 +1116,22 @@ fn enter(phase: Phase) {
 }
 
 /// The parsed flags: each string option's value, every value of a repeatable one, and each switch.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 struct Values {
     since: Option<String>,
     max_cost_per_use: Option<String>,
     repo: Option<String>,
     limit: Option<String>,
+    harness: Option<String>,
     all: bool,
-    offline: bool,
     plain: bool,
     details: bool,
     defaults: bool,
+    no_interactive: bool,
+    diff: bool,
+    changes_only: bool,
+    billing: Vec<String>,
+    checks: Vec<String>,
     version: bool,
     help: bool,
     project: bool,
@@ -1063,119 +1145,273 @@ struct Values {
     /// Run as an SSH audit destination; the coordinator passes this, not people.
     ssh_scan: bool,
     prices_file: Option<String>,
-    price_cache: Option<String>,
+    /// `audit slice`'s transcript, its one positional argument.
+    file: Option<String>,
+    lines: Option<String>,
 }
 
 impl Values {
-    /// The string option named `name`, or None for an unknown or boolean option.
-    fn string(&mut self, name: &str, value: String) -> Option<()> {
-        match name {
-            "since" => self.since = Some(value),
-            "max-cost-per-use" => self.max_cost_per_use = Some(value),
-            "repo" => self.repo = Some(value),
-            "limit" => self.limit = Some(value),
-            "claude-dir" => self.claude_dirs.push(value),
-            "codex-dir" => self.codex_dirs.push(value),
-            "opencode-dir" => self.opencode_dirs.push(value),
-            "antigravity-dir" => self.antigravity_dirs.push(value),
-            "t3-dir" => self.t3_dirs.push(value),
-            "ssh" => self.ssh.push(value),
-            "prices-file" => self.prices_file = Some(value),
-            "price-cache" => self.price_cache = Some(value),
-            _ => return None,
-        }
-        Some(())
-    }
+    fn option(&mut self, name: &str) -> Option<OptionValue<'_>> {
+        use OptionValue::{Flag, One, Repeat};
 
-    fn flag(&mut self, name: &str) -> Option<&mut bool> {
         Some(match name {
-            "all" => &mut self.all,
-            "offline" => &mut self.offline,
-            "plain" => &mut self.plain,
-            "details" => &mut self.details,
-            "defaults" => &mut self.defaults,
-            "version" => &mut self.version,
-            "help" => &mut self.help,
-            "project" => &mut self.project,
-            "force" => &mut self.force,
-            "ssh-scan" => &mut self.ssh_scan,
+            "since" => One(&mut self.since),
+            "max-cost-per-use" => One(&mut self.max_cost_per_use),
+            "repo" => One(&mut self.repo),
+            "limit" => One(&mut self.limit),
+            "harness" => One(&mut self.harness),
+            "claude-dir" => Repeat(&mut self.claude_dirs),
+            "codex-dir" => Repeat(&mut self.codex_dirs),
+            "opencode-dir" => Repeat(&mut self.opencode_dirs),
+            "antigravity-dir" => Repeat(&mut self.antigravity_dirs),
+            "t3-dir" => Repeat(&mut self.t3_dirs),
+            "ssh" => Repeat(&mut self.ssh),
+            "billing" => Repeat(&mut self.billing),
+            "check" => Repeat(&mut self.checks),
+            "prices-file" => One(&mut self.prices_file),
+            "lines" => One(&mut self.lines),
+            "all" => Flag(&mut self.all),
+            "plain" => Flag(&mut self.plain),
+            "details" => Flag(&mut self.details),
+            "defaults" => Flag(&mut self.defaults),
+            "no-interactive" => Flag(&mut self.no_interactive),
+            "diff" => Flag(&mut self.diff),
+            "changes-only" => Flag(&mut self.changes_only),
+            "version" => Flag(&mut self.version),
+            "help" => Flag(&mut self.help),
+            "project" => Flag(&mut self.project),
+            "force" => Flag(&mut self.force),
+            "ssh-scan" => Flag(&mut self.ssh_scan),
             _ => return None,
         })
     }
+}
 
-    fn is_string(name: &str) -> bool {
-        matches!(
-            name,
-            "since"
-                | "max-cost-per-use"
-                | "repo"
-                | "limit"
-                | "claude-dir"
-                | "codex-dir"
-                | "opencode-dir"
-                | "antigravity-dir"
-                | "t3-dir"
-                | "ssh"
-                | "prices-file"
-                | "price-cache"
-        )
+/// Where flags are being parsed, for command-specific diagnostics and help.
+#[derive(Clone, Copy)]
+enum Options {
+    Top,
+    Doctor,
+    Vibes,
+    Sessions,
+    Audit,
+    Slice,
+    Skill,
+    Install,
+}
+
+impl Options {
+    fn help(self) -> &'static str {
+        match self {
+            Self::Top => "--help",
+            Self::Doctor => "token-max doctor --help",
+            Self::Vibes => "token-max vibes --help",
+            Self::Sessions => "token-max sessions --help",
+            Self::Audit => "token-max audit --help",
+            Self::Slice => "token-max audit slice --help",
+            Self::Skill | Self::Install => "token-max skill --help",
+        }
+    }
+
+    fn error(self, message: impl std::fmt::Display) -> ScanError {
+        ScanError::new(format!("{message}; use {}", self.help()))
+    }
+
+    /// The commands that accept a known option, shown if it is used in the wrong place.
+    fn placement(self, name: &str) -> Result<(), ScanError> {
+        use Options::{Audit, Doctor, Install, Sessions, Slice, Vibes};
+
+        let (allowed, commands) = match name {
+            "help" | "version" => return Ok(()),
+            "ssh" | "codex-dir" | "t3-dir" => (
+                matches!(self, Doctor | Vibes | Sessions | Audit | Slice),
+                "doctor, vibes, sessions, audit or audit slice",
+            ),
+            "since" | "prices-file" => (
+                matches!(self, Doctor | Vibes | Sessions | Audit),
+                "doctor, vibes, sessions or audit",
+            ),
+            "claude-dir" => (
+                matches!(self, Doctor | Vibes | Sessions | Audit | Slice | Install),
+                "doctor, vibes, sessions, audit, audit slice or skill install",
+            ),
+            "opencode-dir" | "antigravity-dir" => (
+                matches!(self, Doctor | Vibes | Sessions),
+                "doctor, vibes or sessions",
+            ),
+            "limit" => (matches!(self, Sessions | Audit), "sessions or audit"),
+            "plain" | "no-interactive" | "billing" => {
+                (matches!(self, Doctor | Vibes), "doctor or vibes")
+            }
+            "all" => (matches!(self, Audit), "audit"),
+            "repo" => (matches!(self, Sessions | Audit), "sessions or audit"),
+            "harness" => (matches!(self, Sessions), "sessions"),
+            "details" | "defaults" | "max-cost-per-use" | "diff" | "changes-only" | "check" => {
+                (matches!(self, Doctor), "doctor")
+            }
+            "project" | "force" => (matches!(self, Install), "skill install"),
+            "lines" => (matches!(self, Slice), "audit slice"),
+            "ssh-scan" => {
+                return if matches!(self, Doctor | Sessions | Audit | Slice) {
+                    Ok(())
+                } else {
+                    Err(self.error("--ssh-scan is reserved for SSH destinations"))
+                };
+            }
+            _ => unreachable!("placement is only checked for known options"),
+        };
+        if allowed {
+            Ok(())
+        } else if matches!(self, Slice) {
+            Err(self.error(format_args!("audit slice does not take --{name}")))
+        } else {
+            Err(self.error(format_args!("--{name} goes after token-max {commands}")))
+        }
     }
 }
 
-/// Parse strictly: no positionals, no unknown options, no inline values for
-/// booleans, and a dash-led separate value is rejected as ambiguous.
-fn parse(args: &[String]) -> Option<Values> {
+enum OptionValue<'a> {
+    Flag(&'a mut bool),
+    One(&'a mut Option<String>),
+    Repeat(&'a mut Vec<String>),
+}
+
+/// Parse strictly: no positionals but `audit slice`'s file, no unknown options, no inline
+/// values for booleans, and a dash-led separate value is rejected as ambiguous.
+fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
+    let positional = |index: usize| {
+        let message = match options {
+            Options::Top => "unknown command",
+            Options::Skill => "unknown skill command or unexpected positional argument",
+            _ => "unexpected positional argument",
+        };
+        options.error(format_args!("{message} at position {}", index + 1))
+    };
     let mut values = Values::default();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
+    let mut rest = args.iter().enumerate();
+    let mut ssh_conflict = None;
+    // `audit slice` takes one positional, its file.
+    let file = |values: &mut Values, index: usize, arg: &String| {
+        if matches!(options, Options::Slice) && values.file.is_none() {
+            values.file = Some(arg.clone());
+            Ok(())
+        } else {
+            Err(positional(index))
+        }
+    };
+    while let Some((index, arg)) = rest.next() {
         if arg == "--" {
             // Everything after the terminator is positional.
-            return rest.next().is_none().then_some(values);
+            for (index, arg) in rest.by_ref() {
+                file(&mut values, index, arg)?;
+            }
+            break;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline) = match long.split_once('=') {
-                Some((name, value)) => (name, Some(value.to_string())),
-                None => (long, None),
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            if name == "json" {
+                let message =
+                    if matches!(options, Options::Sessions | Options::Audit | Options::Slice) {
+                        "--json is unnecessary here because this command already writes JSON"
+                    } else {
+                        "--json is unavailable. Use token-max sessions or token-max audit for JSON"
+                    };
+                return Err(options.error(message));
+            }
+            let target = values.option(name).ok_or_else(|| {
+                options.error(format_args!(
+                    "unknown option {}",
+                    display(&format!("--{name}"))
+                ))
+            })?;
+            options.placement(name)?;
+            let mut value = || {
+                inline
+                    .or_else(|| {
+                        rest.next()
+                            .map(|(_, value)| value.as_str())
+                            .filter(|v| v.len() == 1 || !v.starts_with('-'))
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(|| options.error(format_args!("--{name} requires a value")))
             };
-            if Values::is_string(name) {
-                let value = match inline {
-                    Some(value) => value,
-                    None => {
-                        let value = rest.next()?;
-                        if value.len() > 1 && value.starts_with('-') {
-                            return None;
-                        }
-                        value.clone()
-                    }
-                };
-                values.string(name, value)?;
-            } else {
-                if inline.is_some() {
-                    return None;
+            match target {
+                OptionValue::One(slot) => *slot = Some(value()?),
+                OptionValue::Repeat(items) => items.push(value()?),
+                OptionValue::Flag(flag) if inline.is_none() => *flag = true,
+                OptionValue::Flag(_) => {
+                    return Err(options.error(format_args!("--{name} does not take a value")));
                 }
-                *values.flag(name)? = true;
+            }
+            if !matches!(name, "ssh-scan" | "since" | "defaults" | "help" | "version") {
+                ssh_conflict.get_or_insert(name);
             }
         } else if let Some(shorts) = arg.strip_prefix('-')
             && !shorts.is_empty()
         {
             // A group of short booleans, such as `-vh`.
             for c in shorts.chars() {
-                let name = match c {
-                    'v' => "version",
-                    'h' => "help",
-                    _ => return None,
-                };
-                *values.flag(name)? = true;
+                match c {
+                    'v' => values.version = true,
+                    'h' => values.help = true,
+                    c => {
+                        return Err(options
+                            .error(format_args!("unknown option {}", display(&format!("-{c}")))));
+                    }
+                }
             }
         } else {
-            return None;
+            file(&mut values, index, arg)?;
         }
     }
-    Some(values)
+    if values.ssh_scan {
+        if let Some(name) = ssh_conflict {
+            return Err(options.error(format_args!("--ssh-scan conflicts with --{name}")));
+        }
+        if values.file.is_some() {
+            return Err(options.error("--ssh-scan conflicts with a file"));
+        }
+        if matches!(options, Options::Audit) && values.since.as_deref().is_none_or(str::is_empty) {
+            return Err(options.error("--ssh-scan requires --since"));
+        }
+    }
+    if values.all && values.repo.is_some() {
+        return Err(options.error("--all conflicts with --repo"));
+    }
+    if values.project && !values.claude_dirs.is_empty() {
+        return Err(options.error("--project conflicts with --claude-dir"));
+    }
+    // The settings files a diff would show are the ones `--defaults` pretends away.
+    if values.defaults && values.diff {
+        return Err(options.error("--diff conflicts with --defaults"));
+    }
+    if values.checks.iter().any(|c| c.trim().is_empty()) {
+        return Err(options.error("--check requires a name"));
+    }
+    Ok(values)
 }
 
-/// Parse `--since` as midnight UTC of a date or an ISO instant with an explicit offset.
-fn since(value: &str) -> Result<Millis, ScanError> {
+/// Parse a UTC date, a zoned ISO instant or elapsed hours or days before `now`.
+fn since(value: &str, now: Millis) -> Result<Millis, ScanError> {
+    const HOUR: Millis = 60 * 60 * 1000;
+    let span = value
+        .strip_suffix('h')
+        .map(|n| (n, HOUR))
+        .or_else(|| value.strip_suffix('d').map(|n| (n, 24 * HOUR)));
+    if let Some((number, unit)) = span {
+        return number
+            .parse::<Millis>()
+            .ok()
+            .filter(|&n| n > 0 && number.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.checked_mul(unit))
+            .and_then(|elapsed| now.checked_sub(elapsed))
+            .filter(|&start| jiff::Timestamp::from_millisecond(start).is_ok())
+            .ok_or_else(|| {
+                ScanError::new("--since requires an in-range positive span, such as 24h or 7d")
+            });
+    }
     let b = value.as_bytes();
     let date = b.len() >= 10
         && b[..4].iter().all(u8::is_ascii_digit)
@@ -1199,7 +1435,7 @@ fn since(value: &str) -> Result<Millis, ScanError> {
     };
     if !(date && (b.len() == 10 || instant())) {
         return Err(ScanError::new(
-            "--since requires YYYY-MM-DD (UTC) or an ISO instant with timezone",
+            "--since requires YYYY-MM-DD (UTC), an ISO instant with timezone, or a span such as 24h or 7d",
         ));
     }
     let invalid = || ScanError::new("invalid --since date");
@@ -1294,8 +1530,7 @@ fn width() -> Option<usize> {
     if !stdout.is_terminal() {
         return None;
     }
-    let columns = terminal_size::terminal_size_of(&stdout).map_or(0, |(w, _)| w.0);
-    Some(if columns == 0 { 80 } else { columns.into() })
+    Some(crate::terminal::stream_size(&stdout).map_or(80, |(cols, _)| cols))
 }
 
 fn help(text: &str) -> String {
@@ -1468,7 +1703,7 @@ enum Side {
     Here {
         owner: Owner,
         /// Its spend every 30 days.
-        monthly: f64,
+        monthly: crate::totals::Rate,
         /// The report lines whose changes the walk wrote, which can move what `vibes` advises.
         written: Vec<Origin>,
     },
@@ -1517,7 +1752,7 @@ fn join(hosts: &mut [WalkHost]) {
 /// One host before its job runs here: this host's scan, or a destination's reply.
 enum Scanned {
     Local(Box<Scan>),
-    Remote(Reply),
+    Remote(Reply, Option<&'static str>),
 }
 
 /// What reaches the coordinator while hosts scan, in whatever order it finishes.
@@ -1525,6 +1760,9 @@ enum Arrival {
     Prices(Result<Catalog, ScanError>),
     /// A report destination's profiles, which it scans once their answers are sent.
     Profiles(usize, ssh::Profiles),
+    /// A destination with no way to fetch this build asks whether to install `crabx` there;
+    /// the answer goes back on the sender, whose drop cancels the destination.
+    Install(usize, mpsc::Sender<bool>),
     Host(usize, Result<Scanned, ScanError>),
 }
 
@@ -1605,25 +1843,34 @@ pub(crate) fn render(scan: Scan, options: Render<'_>) -> Result<Rendered, ScanEr
     })
 }
 
-/// Whether options that only the coordinator decides were given to a destination, which scans
-/// with its own discovery while only the window crosses SSH.
-fn chosen_here(values: &Values) -> bool {
-    values.offline
-        || values.prices_file.is_some()
-        || values.price_cache.is_some()
-        || !values.claude_dirs.is_empty()
-        || !values.codex_dirs.is_empty()
-        || !values.opencode_dirs.is_empty()
-        || !values.antigravity_dirs.is_empty()
-        || !values.t3_dirs.is_empty()
-        || !values.ssh.is_empty()
+/// The shared help and version flags take precedence over command execution.
+fn information(values: &Values, text: &str) -> Option<(Output, u8)> {
+    if values.help {
+        Some((Output::Text(help(text)), 0))
+    } else if values.version {
+        Some((Output::Text(format!("{}\n", crate::build_info::VERSION)), 0))
+    } else {
+        None
+    }
+}
+
+fn positive_limit(value: Option<&str>) -> Result<Option<usize>, ScanError> {
+    value
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| ScanError::new("--limit requires a whole number above zero"))
+        })
+        .transpose()
 }
 
 /// The `--since` bound; an empty value is absent.
 fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
     match values.since.as_deref() {
         None | Some("") => Ok(None),
-        Some(value) => since(value).map(Some),
+        Some(value) => since(value, crate::reader::now()).map(Some),
     }
 }
 
@@ -1643,59 +1890,66 @@ fn cache_dir() -> Result<PathBuf, ScanError> {
     Ok(base.join("token-max"))
 }
 
-/// Where public prices come from.
-fn price_options(
-    prices_file: Option<String>,
-    price_cache: Option<String>,
-    offline: bool,
-) -> Result<PriceOptions, ScanError> {
-    let cache = match price_cache.filter(|cache| !cache.is_empty()) {
-        Some(cache) => PathBuf::from(cache),
-        None => cache_dir()?.join("models.json"),
-    };
-    Ok(PriceOptions {
-        file: prices_file
-            .filter(|file| !file.is_empty())
-            .map(PathBuf::from),
-        cache,
-        offline,
-    })
+/// The catalog `--prices-file` names, or None for the prices this build bundles; an empty value
+/// is absent.
+fn price_file(prices_file: Option<String>) -> Option<PathBuf> {
+    prices_file
+        .filter(|file| !file.is_empty())
+        .map(PathBuf::from)
 }
 
 /// `token-max sessions`: price each session on the selected hosts.
 fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
-    let invalid = || ScanError::new("invalid arguments; use token-max sessions --help");
-    let mut values = parse(args).ok_or_else(invalid)?;
-    if values.help {
-        return Ok((Output::Text(help(SESSIONS_HELP)), 0));
-    }
-    let report_only = values.plain
-        || values.details
-        || values.defaults
-        || values.version
-        || values.max_cost_per_use.is_some()
-        || audit_only(&values);
-    if report_only {
-        return Err(invalid());
+    let mut values = parse(args, Options::Sessions)?;
+    if let Some(output) = information(&values, SESSIONS_HELP) {
+        return Ok(output);
     }
     let since = window(&values)?;
     if values.ssh_scan {
-        if chosen_here(&values) {
-            return Err(invalid());
-        }
         return Ok((Output::Written, ssh::serve(since, Scope::Sessions)));
     }
+    let limit = positive_limit(values.limit.as_deref())?;
+    let harness = values
+        .harness
+        .as_deref()
+        .map(|name| {
+            [
+                Harness::Claude,
+                Harness::Codex,
+                Harness::OpenCode,
+                Harness::Antigravity,
+            ]
+            .into_iter()
+            .find(|harness| harness.as_str() == name)
+            .ok_or_else(|| {
+                ScanError::new("--harness requires claude, codex, opencode or antigravity")
+            })
+        })
+        .transpose()?;
+    let checkout = values
+        .repo
+        .take()
+        .map(|dir| repo_checkout(Some(dir), &values.ssh, "omit --repo"))
+        .transpose()?;
+    let remotes = checkout.as_ref().map(|found| found.plain().to_vec());
     let (discovery, destinations) = hosts(&mut values)?;
     let replies = gather(Gather {
         since,
         defaults: false,
         discovery,
         destinations,
-        prices: price_options(values.prices_file, values.price_cache, values.offline)?,
-        job: Job::Sessions,
+        prices: price_file(values.prices_file),
+        checkout: checkout.as_ref(),
+        job: Job::Sessions {
+            harness,
+            limit,
+            remotes,
+        },
         home: None,
         progress: None,
+        panel: false,
         ask: None,
+        pay: None,
     })?;
     let mut sessions: Vec<(jiff::Timestamp, Session)> = vec![];
     for (host, reply) in replies {
@@ -1715,8 +1969,9 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     }
     // Stable, so a tie keeps each host's own order, then the order hosts were selected in.
     sessions.sort_by_key(|(start, _)| *start);
+    let skip = limit.map_or(0, |limit| sessions.len().saturating_sub(limit));
     let mut lines = vec![];
-    for (_, session) in sessions {
+    for (_, session) in sessions.into_iter().skip(skip) {
         write_json(&mut lines, &session)
             .map_err(|_| ScanError::new("analysis failed; no report produced"))?;
     }
@@ -1724,44 +1979,23 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     Ok((Output::Text(lines), 0))
 }
 
-/// Whether any option only `token-max audit` or `token-max skill install` takes is set.
-fn audit_only(values: &Values) -> bool {
-    values.all || values.repo.is_some() || values.limit.is_some() || install_only(values)
-}
-
-/// Whether any option only `token-max skill install` takes is set.
-fn install_only(values: &Values) -> bool {
-    values.project || values.force
-}
-
 /// `token-max skill`: print the token-audit skill's instructions, or install its stub.
 fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
-    let invalid = || ScanError::new("invalid arguments; use token-max skill --help");
     let (command, rest) = match args.first().map(String::as_str) {
-        Some(command @ ("audit" | "filter" | "install")) => (Some(command), &args[1..]),
+        Some(command @ ("audit" | "install")) => (Some(command), &args[1..]),
         _ => (None, args),
     };
-    let values = parse(rest).ok_or_else(invalid)?;
-    let allowed = Values {
-        help: values.help,
-        project: values.project,
-        force: values.force,
-        claude_dirs: values.claude_dirs.clone(),
-        ..Values::default()
+    let options = if command == Some("install") {
+        Options::Install
+    } else {
+        Options::Skill
     };
-    if values != allowed {
-        return Err(invalid());
-    }
-    if values.help {
-        return Ok((Output::Text(help(SKILL_HELP)), 0));
+    let values = parse(rest, options)?;
+    if let Some(output) = information(&values, SKILL_HELP) {
+        return Ok(output);
     }
     match command {
-        Some("audit") if values == Values::default() => {
-            Ok((Output::Text(crate::skill::PROMPT.into()), 0))
-        }
-        Some("filter") if values == Values::default() => {
-            Ok((Output::Text(crate::skill::FILTER.into()), 0))
-        }
+        Some("audit") => Ok((Output::Text(crate::skill::PROMPT.into()), 0)),
         Some("install") => {
             let project = values.project.then(std::env::current_dir).transpose();
             let options = crate::skill::Install {
@@ -1771,89 +2005,129 @@ fn skill(args: &[String]) -> Result<(Output, u8), ScanError> {
                 home: std::env::home_dir(),
                 claude_env: env_nonempty("CLAUDE_CONFIG_DIR").map(PathBuf::from),
                 codex_env: env_nonempty("CODEX_HOME").map(PathBuf::from),
+                others: DiscoveryOptions::host()
+                    .is_ok_and(|host| !crate::discovery::unaudited(&host).is_empty()),
                 claude_dirs: values.claude_dirs.into_iter().map(PathBuf::from).collect(),
             };
-            if options.project.is_some() && !options.claude_dirs.is_empty() {
-                return Err(ScanError::new(
-                    "--project installs into the current directory, so it takes no --claude-dir",
-                ));
-            }
             Ok((Output::Text(crate::skill::install(&options)?), 0))
         }
-        _ => Err(invalid()),
+        _ => Err(Options::Skill.error("expected skill audit or install")),
     }
+}
+
+/// `token-max audit slice`: a transcript's selected lines, redacted, as JSON lines.
+fn slice(args: &[String]) -> Result<(Output, u8), ScanError> {
+    let mut values = parse(args, Options::Slice)?;
+    if let Some(output) = information(&values, SLICE_HELP) {
+        return Ok(output);
+    }
+    if values.ssh_scan {
+        return Ok((Output::Written, ssh::serve_slice()));
+    }
+    let file = values
+        .file
+        .take()
+        .ok_or_else(|| Options::Slice.error("audit slice requires a transcript file"))?;
+    let lines = values
+        .lines
+        .as_deref()
+        .ok_or_else(|| Options::Slice.error("audit slice requires --lines"))?;
+    let request = crate::slice::Request {
+        file,
+        lines: crate::slice::ranges(lines)?,
+    };
+    let read = match values.ssh.as_slice() {
+        [] => {
+            let (mut discovery, _) = hosts(&mut values)?;
+            discovery.unreplayed = false;
+            crate::slice::read(&discover(&discovery)?, &request)?
+        }
+        [destination] => {
+            ssh::destination(destination)?;
+            if !(values.claude_dirs.is_empty()
+                && values.codex_dirs.is_empty()
+                && values.t3_dirs.is_empty())
+            {
+                return Err(Options::Slice.error(
+                    "directory flags select this host's profiles, so they conflict with --ssh",
+                ));
+            }
+            let (lines, prune_warning) = ssh::slice(destination, &request)?;
+            if let Some(reason) = prune_warning {
+                let message = format!(
+                    "{}: SSH cache pruning skipped ({reason})",
+                    crate::safe::terminal_text(destination)
+                );
+                let _ = write_json(
+                    &mut io::stderr().lock(),
+                    &serde_json::json!({ "warning": message }),
+                );
+            }
+            lines
+        }
+        _ => return Err(Options::Slice.error("audit slice reads one host, so pass --ssh once")),
+    };
+    let mut text = vec![];
+    for line in &read {
+        write_json(&mut text, line).map_err(|_| ScanError::new("cannot print the lines"))?;
+    }
+    Ok((
+        Output::Text(String::from_utf8(text).expect("JSON is UTF-8")),
+        0,
+    ))
+}
+
+/// Resolve the selected checkout on this host before starting any scans.
+fn repo_checkout(repo: Option<String>, ssh: &[String], hint: &str) -> Result<Checkout, ScanError> {
+    let (dir, named) = match repo {
+        Some(dir) => (PathBuf::from(dir), true),
+        None => (
+            std::env::current_dir()
+                .map_err(|_| ScanError::new("cannot read the current directory"))?,
+            false,
+        ),
+    };
+    let absolute =
+        std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
+    let checkout = Checkout::select(&absolute.to_string_lossy())?.ok_or_else(|| {
+        if named {
+            ScanError::new(format!(
+                "--repo {} is not in a Git checkout",
+                display(&dir.to_string_lossy())
+            ))
+        } else {
+            ScanError::new(
+                "the current directory is not in a Git checkout; use --all or --repo DIR",
+            )
+        }
+    })?;
+    if !ssh.is_empty() && checkout.plain().is_empty() {
+        return Err(ScanError::new(format!(
+            "the repository has no remote that SSH hosts can match; {hint}"
+        )));
+    }
+    Ok(checkout)
 }
 
 /// `token-max audit`: rank the selected sessions' hotspots on every host.
 fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
-    let invalid = || ScanError::new("invalid arguments; use token-max audit --help");
-    let mut values = parse(args).ok_or_else(invalid)?;
-    if values.help {
-        return Ok((Output::Text(help(AUDIT_HELP)), 0));
+    if args.first().is_some_and(|a| a == "slice") {
+        return slice(&args[1..]);
     }
-    if values.plain
-        || values.details
-        || values.defaults
-        || values.version
-        || values.max_cost_per_use.is_some()
-        || install_only(&values)
-        // The audit reads Claude Code and Codex transcripts only.
-        || !values.opencode_dirs.is_empty()
-        || !values.antigravity_dirs.is_empty()
-        || (values.all && values.repo.is_some())
-    {
-        return Err(invalid());
+    let mut values = parse(args, Options::Audit)?;
+    if let Some(output) = information(&values, AUDIT_HELP) {
+        return Ok(output);
     }
-    let limit = match values.limit.as_deref() {
-        None => 10,
-        Some(value) => value
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n > 0 && value.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or_else(|| ScanError::new("--limit requires a whole number above zero"))?,
-    };
+    let limit = positive_limit(values.limit.as_deref())?.unwrap_or(10);
     if values.ssh_scan {
-        // The coordinator names the window and sends the filter and limit with its job.
-        if chosen_here(&values) || audit_only(&values) || values.since.is_none() {
-            return Err(invalid());
-        }
         return Ok((Output::Written, ssh::serve(window(&values)?, Scope::Audit)));
     }
-    let now = crate::reader::now();
-    let since = window(&values)?.unwrap_or(now - 14 * 24 * 60 * 60 * 1000);
-    let filter = if values.all {
-        Filter::All
+    let since = window(&values)?.unwrap_or_else(|| crate::reader::now() - 14 * 24 * 60 * 60 * 1000);
+    let checkout = if values.all {
+        None
     } else {
-        let (dir, named) = match values.repo.take() {
-            Some(dir) => (dir, true),
-            None => {
-                let cwd = std::env::current_dir()
-                    .map_err(|_| ScanError::new("cannot read the current directory"))?;
-                (cwd.to_string_lossy().into_owned(), false)
-            }
-        };
-        let absolute =
-            std::path::absolute(&dir).map_err(|_| ScanError::new("--repo requires a directory"))?;
-        let found = Filter::of(&absolute.to_string_lossy())?;
-        match found {
-            Some(filter) => filter,
-            None if named => {
-                return Err(ScanError::new(format!(
-                    "--repo {dir} is not in a Git checkout"
-                )));
-            }
-            None => {
-                return Err(ScanError::new(
-                    "the current directory is not in a Git checkout; use --all or --repo DIR",
-                ));
-            }
-        }
+        Some(repo_checkout(values.repo.take(), &values.ssh, "use --all")?)
     };
-    if matches!(filter, Filter::Common(_)) && !values.ssh.is_empty() {
-        return Err(ScanError::new(
-            "the repository has no remote, so SSH hosts cannot match it; use --all",
-        ));
-    }
     let (mut discovery, destinations) = hosts(&mut values)?;
     discovery.unreplayed = false;
     let hosts_named: Vec<Option<String>> = std::iter::once(None)
@@ -1864,17 +2138,23 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         defaults: false,
         discovery,
         destinations,
-        prices: price_options(values.prices_file, values.price_cache, values.offline)?,
+        prices: price_file(values.prices_file),
+        checkout: checkout.as_ref(),
         job: Job::Audit {
-            filter: filter.clone(),
+            filter: checkout.as_ref().map_or(AuditFilter::All, |found| {
+                AuditFilter::Remotes(found.plain().to_vec())
+            }),
             limit,
             since,
         },
         home: None,
         progress: None,
+        panel: false,
         ask: None,
+        pay: None,
     })?;
     let mut audits = vec![];
+    let mut assumptions: Vec<String> = crate::audit::ASSUMPTIONS.map(String::from).into();
     for (host, reply) in replies {
         let Reply::Audit(mut found) = reply else {
             unreachable!("an audit job gets audits");
@@ -1882,6 +2162,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         if let Some(host) = &host {
             found.on(host);
         }
+        assumptions.extend(crate::audit::unaudited(host.as_deref(), &found.unaudited));
         audits.push(*found);
     }
     #[derive(Serialize)]
@@ -1895,30 +2176,30 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         cache_misses: crate::audit::CacheMisses,
         tool_outputs: crate::audit::ToolOutputs,
         sessions: crate::audit::Ranked,
-        assumptions: &'a [&'a str],
+        assumptions: Vec<String>,
     }
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Selected<'a> {
         all: bool,
-        /// The remotes sessions were matched by, without scheme or user.
+        /// Plain remote keys, without scheme or user.
         remotes: Option<&'a [String]>,
-        /// The Git directory sessions were matched by, for a repository with no remote.
+        /// The Git directory, when there are no plain remote keys.
         git_dir: Option<&'a str>,
     }
     let audit = Audit::merge(audits, limit);
     let printed = Printed {
         since: crate::safe::iso(since),
         scope: Selected {
-            all: filter == Filter::All,
-            remotes: match &filter {
-                Filter::Remotes(remotes) => Some(remotes),
-                _ => None,
-            },
-            git_dir: match &filter {
-                Filter::Common(dir) => Some(dir),
-                _ => None,
-            },
+            all: checkout.is_none(),
+            remotes: checkout
+                .as_ref()
+                .map(Checkout::plain)
+                .filter(|keys| !keys.is_empty()),
+            git_dir: checkout
+                .as_ref()
+                .filter(|found| found.plain().is_empty())
+                .map(|found| found.common.as_str()),
         },
         hosts: hosts_named,
         limit,
@@ -1926,7 +2207,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         cache_misses: audit.cache_misses,
         tool_outputs: audit.tool_outputs,
         sessions: audit.sessions.ranked(),
-        assumptions: &crate::audit::ASSUMPTIONS,
+        assumptions,
     };
     let mut text = vec![];
     write_json(&mut text, &printed)
@@ -1956,25 +2237,8 @@ fn run(args: &[String]) -> Result<(Output, u8), ScanError> {
         }
         Some(_) => {}
     }
-    let invalid = || ScanError::new("invalid arguments; use --help");
-    let values = parse(args).ok_or_else(invalid)?;
-    let bare = Values {
-        help: values.help,
-        version: values.version,
-        ..Values::default()
-    };
-    if values != bare {
-        return Err(ScanError::new(
-            "options follow a command, such as token-max doctor --since 2026-11-01; use --help",
-        ));
-    }
-    if values.help {
-        return Ok((Output::Text(help(HELP)), 0));
-    }
-    if values.version {
-        return Ok((Output::Text(format!("{}\n", crate::upgrade::VERSION)), 0));
-    }
-    Err(invalid())
+    let values = parse(args, Options::Top)?;
+    information(&values, HELP).ok_or_else(|| Options::Top.error("expected a command"))
 }
 
 /// The selected hosts: this host's discovery, and the SSH destinations.
@@ -1999,31 +2263,177 @@ fn hosts(values: &mut Values) -> Result<(DiscoveryOptions, Vec<String>), ScanErr
 }
 
 /// A run across the selected hosts.
-struct Gather {
+struct Gather<'a> {
     since: Option<Millis>,
     /// Pretend the settings files away on every host, for `doctor --defaults`.
     defaults: bool,
     /// This host's discovery.
     discovery: DiscoveryOptions,
     destinations: Vec<String>,
-    prices: PriceOptions,
+    /// The `--prices-file` catalog, or None for the prices this build bundles.
+    prices: Option<PathBuf>,
+    /// The full repository selection, kept on this host.
+    checkout: Option<&'a Checkout>,
     /// What every host makes of its scan; a report's host label is set per host.
     job: Job,
     /// This host's home directory, which its report shows as `~`.
     home: Option<String>,
     /// Show each phase, and a bar while this host's transcripts are read, on stderr.
     progress: Option<Look>,
-    /// Ask on this terminal how each host's Claude profiles pay, before that host scans.
-    ask: Option<Ask>,
+    /// Let that progress be the animated panel, which redraws rows above the cursor: only
+    /// while stdin is a terminal too, since a run with its input piped is likely captured.
+    panel: bool,
+    /// Ask on this terminal, as these print: whether to install crabx on a destination, and
+    /// how each Claude profile pays unless `pay` gives the answers.
+    ask: Option<Style>,
+    /// How each host's Claude profiles pay, answered before that host scans; None leaves
+    /// each one's billing unknown.
+    pay: Option<Pay>,
 }
 
-/// The billing questions: how each Claude profile on the Anthropic API with transcripts pays,
-/// which picks its main TTL's default.
-struct Ask {
-    /// This host's profiles to ask about, by root.
+/// How each Claude profile on the Anthropic API with transcripts pays, which picks its main
+/// TTL's default.
+struct Pay {
+    /// This host's profiles, by root.
     roots: Vec<String>,
-    /// How the questions print, with this host's paths from its home.
+    /// How this host's paths print, from its home.
     style: Style,
+    /// The `--billing` answers; None asks on the terminal instead.
+    given: Option<Given>,
+}
+
+/// The `--billing` answers, which replace the billing questions: one for every profile, and
+/// one for each profile named. A profile neither covers is left unknown, as a skip leaves it.
+#[derive(Debug)]
+struct Given {
+    every: Option<Billing>,
+    /// Each profile named, as given, its answer, and whether it named a profile listed yet.
+    named: Vec<(String, Billing, bool)>,
+}
+
+impl Given {
+    /// Parse each `--billing` value, `plan`, `api`, `PROFILE=plan` or `PROFILE=api`; None
+    /// when there are none.
+    fn parse(values: &[String], options: Options) -> Result<Option<Given>, ScanError> {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        let mut given = Given {
+            every: None,
+            named: vec![],
+        };
+        for value in values {
+            let (profile, answer) = match value.rsplit_once('=') {
+                Some((profile, answer)) => (Some(profile), answer),
+                None => (None, value.as_str()),
+            };
+            let billing = match answer.to_ascii_lowercase().as_str() {
+                "plan" => Billing::Plan,
+                "api" => Billing::Api,
+                _ => {
+                    return Err(options.error(format_args!(
+                        "--billing takes plan, api, PROFILE=plan or PROFILE=api, not {}",
+                        display(value)
+                    )));
+                }
+            };
+            match profile {
+                None if given.every.is_some() => {
+                    return Err(options.error("--billing answers for every profile more than once"));
+                }
+                None => given.every = Some(billing),
+                Some("") => return Err(options.error("--billing requires a profile before =")),
+                Some(profile) => {
+                    // A directory reads the same with a trailing separator.
+                    let profile = match profile.trim_end_matches(['/', '\\']) {
+                        "" => profile,
+                        trimmed => trimmed,
+                    };
+                    if given.named.iter().any(|(named, ..)| named == profile) {
+                        return Err(options.error(format_args!(
+                            "--billing answers for {} more than once",
+                            display(profile)
+                        )));
+                    }
+                    given.named.push((profile.to_string(), billing, false));
+                }
+            }
+        }
+        Ok(Some(given))
+    }
+
+    /// The answer for each of `roots`, one host's profiles, whose paths print as `style`
+    /// prints them: the answer for the profile named, else the one for every profile.
+    /// Fails on a profile two answers name, however each spells it.
+    fn answer(
+        &mut self,
+        roots: &[String],
+        style: &Style,
+    ) -> Result<IndexMap<String, Billing>, ScanError> {
+        let mut answers = IndexMap::default();
+        for root in roots {
+            let mut named = self
+                .named
+                .iter_mut()
+                .filter(|(profile, ..)| names(profile, root, style));
+            let answer = match (named.next(), named.next()) {
+                (Some(_), Some(_)) => {
+                    return Err(ScanError::new(format!(
+                        "--billing answers for {} more than once; no report produced",
+                        display(&style.file(root))
+                    )));
+                }
+                (Some((_, billing, used)), None) => {
+                    *used = true;
+                    Some(*billing)
+                }
+                (None, _) => self.every,
+            };
+            if let Some(billing) = answer {
+                answers.insert(root.clone(), billing);
+            }
+        }
+        Ok(answers)
+    }
+
+    /// Fail on a profile named that no host listed, once every host has.
+    fn check(&self) -> Result<(), ScanError> {
+        match self.named.iter().find(|(.., used)| !used) {
+            Some((profile, ..)) => Err(ScanError::new(format!(
+                "--billing names {}, which is not a Claude profile on the Anthropic API with transcripts on any host read; no report produced",
+                display(profile)
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether `profile`, as given to `--billing`, names the profile at `root` on the host whose
+/// paths print as `style` prints them: as the billing question shows it, such as
+/// `~/.claude` or `devbox:~/.claude`, by its full path after any host, or here by any path
+/// that resolves to it.
+fn names(profile: &str, root: &str, style: &Style) -> bool {
+    if profile == style.file(root) {
+        return true;
+    }
+    match &style.host {
+        Some(host) => {
+            profile
+                .strip_prefix(host.as_str())
+                .and_then(|path| path.strip_prefix(':'))
+                == Some(root)
+        }
+        None => {
+            // `~` from this host's home, so `~/.claude` also names it where paths print `\`.
+            let path = match (profile.strip_prefix('~'), &style.home) {
+                (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                    format!("{home}{rest}")
+                }
+                _ => profile.to_string(),
+            };
+            profile == root || crate::discovery::realpath(&path).is_ok_and(|path| path == root)
+        }
+    }
 }
 
 /// The terminal failed, as when it closed.
@@ -2039,13 +2449,51 @@ struct Asking<'a> {
     profiles: Vec<Option<ssh::Profiles>>,
     /// Everything else, for the loop that renders.
     early: Vec<Arrival>,
+    /// The hosts by index, for naming one in a question.
+    hosts: Vec<Option<String>>,
+    /// How questions print, when this run asks any.
+    style: Option<Style>,
+    /// The `--billing` answers, which replace the billing questions.
+    given: Option<Given>,
 }
 
 impl Asking<'_> {
-    /// Keep `arrival`, failing on a host's or the prices' error.
-    fn keep(&mut self, arrival: Arrival) -> Result<(), ScanError> {
+    /// Keep `arrival`, failing on a host's or the prices' error, or answer a destination's
+    /// question, first stopping the `waiting` progress line that would draw over it.
+    fn keep(&mut self, arrival: Arrival, waiting: &mut Option<Meter>) -> Result<(), ScanError> {
         match arrival {
             Arrival::Profiles(at, profiles) => self.profiles[at] = Some(profiles),
+            Arrival::Install(at, answer) => {
+                let Some(style) = &self.style else {
+                    // Only a run with questions lets a destination ask one.
+                    return Ok(());
+                };
+                // Input that ended skips every later question, as it does the billing ones.
+                if self.questions.is_ended() {
+                    let _ = answer.send(false);
+                    return Ok(());
+                }
+                // Dropping the meter clears its line.
+                let resume = waiting.take().map(|meter| meter.shared.clone());
+                self.questions.asked();
+                let host = self.hosts[at].as_deref().unwrap_or("this host");
+                let yes = confirm_install(
+                    host,
+                    style,
+                    &mut io::stdin().lock(),
+                    &mut io::stdout().lock(),
+                )
+                .map_err(|_| terminal_failed())?;
+                if yes.is_none() {
+                    self.questions.end();
+                }
+                let _ = answer.send(yes == Some(true));
+                *waiting = resume.map(|shared| {
+                    let meter = Meter::start(shared);
+                    meter.phase("Connecting to SSH hosts");
+                    meter
+                });
+            }
             Arrival::Host(_, Err(error)) | Arrival::Prices(Err(error)) => return Err(error),
             arrival => self.early.push(arrival),
         }
@@ -2059,10 +2507,16 @@ impl Asking<'_> {
         roots: &[String],
         style: &Style,
     ) -> Result<IndexMap<String, Billing>, ScanError> {
+        while let Ok(arrival) = self.results.try_recv() {
+            self.keep(arrival, &mut None)?;
+        }
+        if let Some(given) = &mut self.given {
+            return given.answer(roots, style);
+        }
         let mut answers = IndexMap::default();
         for root in roots {
             while let Ok(arrival) = self.results.try_recv() {
-                self.keep(arrival)?;
+                self.keep(arrival, &mut None)?;
             }
             let answer = self
                 .questions
@@ -2080,8 +2534,13 @@ impl Asking<'_> {
         Ok(answers)
     }
 
-    /// Destination `index`'s profiles, waiting for them to arrive.
-    fn wait(&mut self, index: usize) -> Result<ssh::Profiles, ScanError> {
+    /// Destination `index`'s profiles, waiting for them to arrive under the progress line
+    /// `waiting`, which stops while a question is asked.
+    fn wait(
+        &mut self,
+        index: usize,
+        waiting: &mut Option<Meter>,
+    ) -> Result<ssh::Profiles, ScanError> {
         loop {
             if let Some(profiles) = self.profiles[index].take() {
                 return Ok(profiles);
@@ -2090,7 +2549,40 @@ impl Asking<'_> {
                 .results
                 .recv()
                 .map_err(|_| ScanError::new("cancelled; no report produced"))?;
-            self.keep(arrival)?;
+            self.keep(arrival, waiting)?;
+        }
+    }
+}
+
+/// Ask whether to install `crabx` on `host`, which has no way to fetch this build, and read the
+/// answer, none at the end of input, as with the billing questions, which is no.
+fn confirm_install(
+    host: &str,
+    style: &Style,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<Option<bool>> {
+    let host = crate::safe::terminal_text(host);
+    let note = format!(
+        "{host} has no token-max that runs there, and neither crabx nor npx to fetch one. \
+         `{}` installs crabx into that user's install directory (~/.local/bin, or $CRABX_INSTALL_DIR), and crabx then fetches an attested token-max {} release.",
+        ssh::CRABX_INSTALL,
+        crate::build_info::VERSION
+    );
+    let prompt = style.ask(&format!("Install crabx on {host}?"), "[y]es, [n]o");
+    write!(output, "{}", style.line(&note))?;
+    loop {
+        write!(output, "{prompt}")?;
+        output.flush()?;
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            writeln!(output)?;
+            return Ok(None);
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
+            _ => {}
         }
     }
 }
@@ -2101,29 +2593,45 @@ impl Asking<'_> {
 /// Destinations connect first, so their profiles arrive while this host's are asked about;
 /// each host scans once its own are answered. Destinations run the job on their own scans, so
 /// this host only ever holds its own.
-fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
+fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let Gather {
         since,
         defaults,
         mut discovery,
         destinations,
         prices,
+        checkout,
         job,
         home,
         progress,
+        panel,
         ask,
+        mut pay,
     } = run;
+    let filter = checkout.map_or(Filter::All, Filter::Local);
     let reading = Arc::new(Reading::default());
     // A destination's `vibes` sends no usage, so the line counts only this host's.
     let whose = (!destinations.is_empty() && matches!(job, Job::Report { vibes: true, .. }))
         .then_some("this host");
     let tally = matches!(job, Job::Report { vibes: false, .. });
-    let shown = progress.map(|look| Arc::new(Shown::new(look, reading.clone(), whose, tally)));
+    let shown = progress.map(|look| {
+        let mut shown = Shown::new(look, reading.clone(), whose, tally);
+        shown.panel = panel;
+        Arc::new(shown)
+    });
     let scope = match job {
-        Job::Report { .. } => Scope::Report { defaults },
-        Job::Sessions => Scope::Sessions,
+        Job::Report { vibes, .. } => Scope::Report { defaults, vibes },
+        Job::Sessions { .. } => Scope::Sessions,
         Job::Audit { .. } => Scope::Audit,
     };
+    // Only a report's card asks whether the token-audit skill is installed.
+    discovery.skills = matches!(
+        scope,
+        Scope::Report {
+            defaults: false,
+            ..
+        }
+    );
     let remote = !destinations.is_empty();
     // Each host's report is named once the run covers several.
     let labeled = |host: Option<&str>| match &job {
@@ -2141,8 +2649,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             walk: *walk,
             vibes: *vibes,
         },
-        Job::Sessions => Job::Sessions,
-        Job::Audit { .. } => job.clone(),
+        Job::Sessions { .. } | Job::Audit { .. } => job.clone(),
     };
     let (sender, results) = mpsc::channel();
     {
@@ -2151,7 +2658,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         // The progress line's counts price what the local scan has read once prices load.
         let counting = progress.map(|_| reading.clone());
         thread::spawn(move || {
-            let catalog = panic::catch_unwind(|| load_prices(&prices))
+            let catalog = panic::catch_unwind(|| load_prices(prices.as_deref()))
                 .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
             if let (Some(reading), Ok(catalog)) = (&counting, &catalog) {
                 let _ = reading.catalog.set(catalog.clone());
@@ -2167,42 +2674,53 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let sender = sender.clone();
         let index = hosts.len();
         let (request, receiver) = mpsc::channel();
-        let (pay, payment) = mpsc::channel();
+        let (answers, payment) = mpsc::channel();
         requests.push((request, labeled(Some(&destination))));
-        if ask.is_none() {
-            let _ = pay.send(Paid::default());
+        if pay.is_none() {
+            let _ = answers.send(Paid::default());
         }
-        payments.push(pay);
+        payments.push(answers);
         hosts.push(Some(destination.clone()));
         let shown = shown.clone();
+        let may_ask = ask.is_some();
         thread::spawn(move || {
             let audit = || {
-                let connected = ssh::connect(&destination, since, scope)?;
+                let cancelled = || ScanError::new("cancelled; no report produced");
+                let consent = || {
+                    let (answer, reply) = mpsc::channel();
+                    sender
+                        .send(Arrival::Install(index, answer))
+                        .map_err(|_| cancelled())?;
+                    reply.recv().map_err(|_| cancelled())
+                };
+                let consent: Option<ssh::Consent> = may_ask.then_some(&consent);
+                let connected = ssh::connect(&destination, since, scope, consent)?;
                 let paid = match connected.profiles() {
                     Some(profiles) => {
                         let _ = sender.send(Arrival::Profiles(index, profiles.clone()));
                         // Dropped unanswered when this host fails first.
-                        payment
-                            .recv()
-                            .map_err(|_| ScanError::new("cancelled; no report produced"))?
+                        payment.recv().map_err(|_| cancelled())?
                     }
                     None => Paid::default(),
                 };
-                connected.audit(paid, receiver)
+                let prune_warning = connected.prune_warning;
+                let reply = connected.audit(paid, receiver)?;
+                Ok(Scanned::Remote(reply, prune_warning))
             };
             let result = panic::catch_unwind(AssertUnwindSafe(audit))
                 .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
             // Counted as it arrives, even while this host's report is still being rendered.
-            if let (Some(shown), Ok(Reply::Report(printed) | Reply::Walk { printed, .. })) =
-                (&shown, &result)
+            if let (
+                Some(shown),
+                Ok(Scanned::Remote(Reply::Report(printed) | Reply::Walk { printed, .. }, _)),
+            ) = (&shown, &result)
             {
                 shown.settle(index, &printed.totals);
             }
-            let _ = sender.send(Arrival::Host(index, result.map(Scanned::Remote)));
+            let _ = sender.send(Arrival::Host(index, result));
         });
     }
     let stop = |error: ScanError| {
-        cancel_downloads();
         ssh::cancel();
         error
     };
@@ -2211,14 +2729,24 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         results: &results,
         profiles: hosts.iter().map(|_| None).collect(),
         early: vec![],
+        hosts: hosts.clone(),
+        style: ask.clone(),
+        given: pay.as_mut().and_then(|pay| pay.given.take()),
     };
-    if let Some(ask) = &ask {
-        enter(Phase::Asking);
-        discovery.billing = asking.ask(&ask.roots, &ask.style).map_err(stop)?;
+    if let Some(pay) = &pay {
+        if asking.given.is_none() {
+            enter(Phase::Asking);
+        }
+        discovery.billing = asking.ask(&pay.roots, &pay.style).map_err(stop)?;
     }
     // A lone local scan runs on this thread, so the analysis reuses the memory the scan
     // frees rather than leaving it to another thread's allocator arena.
     let mut inline = None;
+    // The harnesses this host's audit skips, which the audit names.
+    let unaudited = match scope {
+        Scope::Audit => crate::discovery::unaudited(&discovery),
+        _ => vec![],
+    };
     {
         let options = ScanOptions {
             // A report's scan keeps what it read from each transcript in a directory of its
@@ -2247,11 +2775,11 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             inline = Some((0, job));
         }
     }
-    if let Some(ask) = &ask {
+    if let Some(pay) = &pay {
         let asked = (|| {
-            for (index, pay) in (1..).zip(&payments) {
+            for (index, paying) in (1..).zip(&payments) {
                 // Shown while a destination still connects, or this host still reads.
-                let waiting = (asking.profiles[index].is_none())
+                let mut waiting = (asking.profiles[index].is_none())
                     .then_some(shown.clone())
                     .flatten()
                     .map(|shown| {
@@ -2259,17 +2787,17 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                         meter.phase("Connecting to SSH hosts");
                         meter
                     });
-                let profiles = asking.wait(index)?;
+                let profiles = asking.wait(index, &mut waiting)?;
                 drop(waiting);
                 let style = Style {
                     home: profiles.home,
                     host: hosts[index].clone(),
-                    ..ask.style.clone()
+                    ..pay.style.clone()
                 };
                 let profiles = asking.ask(&profiles.roots, &style)?;
-                let _ = pay.send(Paid { profiles });
+                let _ = paying.send(Paid { profiles });
             }
-            Ok(())
+            asking.given.as_ref().map_or(Ok(()), Given::check)
         })();
         asked.map_err(stop)?;
         enter(Phase::Running);
@@ -2296,6 +2824,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     });
     let local_job = labeled(remote.then_some("this host"));
     let mut replies: Vec<Option<Reply>> = hosts.iter().map(|_| None).collect();
+    let mut prune_warnings = vec![None; hosts.len()];
     let gathered = (|| {
         let inline = inline
             .map(|(index, job)| job().map(|scan| (index, scan)))
@@ -2306,8 +2835,9 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         let mut scanned: Vec<_> = inline.into_iter().collect();
         for arrival in early.into_iter().chain(results) {
             match arrival {
-                // Asked about already, or nobody is asked.
-                Arrival::Profiles(..) => {}
+                // Asked about already, or nobody is asked, and a destination that asks to
+                // install crabx has been asked before its profiles arrive.
+                Arrival::Profiles(..) | Arrival::Install(..) => {}
                 Arrival::Host(index, result) => scanned.push((index, result?)),
                 Arrival::Prices(loaded) => {
                     let loaded = loaded?;
@@ -2320,7 +2850,7 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     phase(match job {
                         Job::Report { .. } => "Checking settings",
-                        Job::Sessions => "Pricing sessions",
+                        Job::Sessions { .. } => "Pricing sessions",
                         Job::Audit { .. } => "Auditing sessions",
                     });
                     catalog = Some(loaded);
@@ -2358,21 +2888,29 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 },
                             )?))
                         }
-                        Job::Sessions => Reply::Sessions(export(&scan, catalog)?),
-                        Job::Audit {
-                            filter,
-                            limit,
-                            since,
-                        } => {
+                        Job::Sessions { harness, limit, .. } => {
+                            let options = SessionOptions {
+                                filter,
+                                harness: *harness,
+                                limit: *limit,
+                            };
+                            Reply::Sessions(export(&scan, catalog, &options)?)
+                        }
+                        Job::Audit { limit, since, .. } => {
                             let options = crate::audit::Options {
                                 filter,
                                 since: *since,
                                 limit: *limit,
                             };
-                            Reply::Audit(Box::new(crate::audit::audit(&scan, catalog, &options)?))
+                            let mut audit = crate::audit::audit(&scan, catalog, &options)?;
+                            audit.unaudited = crate::audit::skipped(&unaudited, &scan);
+                            Reply::Audit(Box::new(audit))
                         }
                     },
-                    Scanned::Remote(reply) => reply,
+                    Scanned::Remote(reply, warning) => {
+                        prune_warnings[index] = warning;
+                        reply
+                    }
                 });
                 // The line ends on what the report's header or total counts; a
                 // destination's totals counted when they arrived.
@@ -2384,10 +2922,22 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         Ok(())
     })();
     drop(meter);
-    gathered.inspect_err(|_| {
-        cancel_downloads();
-        ssh::cancel();
-    })?;
+    gathered.inspect_err(|_| ssh::cancel())?;
+    for (host, warning) in hosts.iter().zip(prune_warnings) {
+        if let (Some(host), Some(reason)) = (host, warning) {
+            let message = format!(
+                "{}: SSH cache pruning skipped ({reason})",
+                crate::safe::terminal_text(host)
+            );
+            let mut stderr = io::stderr().lock();
+            let _ = match scope {
+                Scope::Report { .. } => writeln!(stderr, "token-max: {message}"),
+                Scope::Sessions | Scope::Audit | Scope::Slice => {
+                    write_json(&mut stderr, &serde_json::json!({ "warning": message }))
+                }
+            };
+        }
+    }
     Ok(hosts
         .into_iter()
         .zip(replies)
@@ -2399,33 +2949,14 @@ fn gather(run: Gather) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
 /// command's changes when stdin and stdout are a terminal.
 fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     let advice = command == Command::Vibes;
-    let invalid = || {
-        ScanError::new(if advice {
-            "invalid arguments; use token-max vibes --help"
-        } else {
-            "invalid arguments; use token-max doctor --help"
-        })
+    let (options, text) = if advice {
+        (Options::Vibes, VIBES_HELP)
+    } else {
+        (Options::Doctor, DOCTOR_HELP)
     };
-    let mut values = parse(args).ok_or_else(invalid)?;
-    if audit_only(&values) {
-        return Err(invalid());
-    }
-    // Advice has no verdict to tune, evidence cards to expand or settings to pretend away.
-    if advice
-        && (values.details
-            || values.defaults
-            || values.version
-            || values.ssh_scan
-            || values.max_cost_per_use.is_some())
-    {
-        return Err(invalid());
-    }
-    if values.help {
-        let text = if advice { VIBES_HELP } else { DOCTOR_HELP };
-        return Ok((Output::Text(help(text)), 0));
-    }
-    if values.version {
-        return Ok((Output::Text(format!("{}\n", crate::upgrade::VERSION)), 0));
+    let mut values = parse(args, options)?;
+    if let Some(output) = information(&values, text) {
+        return Ok(output);
     }
     let since = window(&values)?;
     let max_cost_per_use_usd = match values.max_cost_per_use.as_deref() {
@@ -2433,30 +2964,31 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         Some(value) => max_cost_per_use(value)?,
     };
     if values.ssh_scan {
-        if values.plain
-            || values.details
-            || values.max_cost_per_use.is_some()
-            || chosen_here(&values)
-        {
-            return Err(invalid());
-        }
         return Ok((
             Output::Written,
             ssh::serve(
                 since,
                 Scope::Report {
                     defaults: values.defaults,
+                    vibes: advice,
                 },
             ),
         ));
     }
+    let given = Given::parse(&values.billing, options)?;
     let (mut discovery, destinations) = hosts(&mut values)?;
     if values.defaults {
         discovery.pretend_defaults();
     }
+    let stdin = io::stdin().is_terminal();
     let stdout = io::stdout().is_terminal();
-    let terminal = stdout && io::stdin().is_terminal();
     let term_dumb = env("TERM").as_deref() == Some("dumb");
+    // `--no-interactive`, a CI job and a dumb terminal print the report and ask nothing, even
+    // on a terminal, as an agent's or a script's pseudo-terminal would otherwise be asked.
+    let ci = env_nonempty("CI")
+        .is_some_and(|ci| !matches!(ci.to_ascii_lowercase().as_str(), "0" | "false"));
+    let interactive = !values.no_interactive && !ci && !term_dumb;
+    let terminal = interactive && stdout && stdin;
     let unicode_locale = env_nonempty("LC_ALL")
         .or_else(|| env_nonempty("LC_CTYPE"))
         .or_else(|| env_nonempty("LANG"))
@@ -2466,12 +2998,17 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         });
     let color = stdout && !values.plain && env_nonempty("NO_COLOR").is_none() && !term_dumb;
     let unicode = stdout && !values.plain && !term_dumb && unicode_locale;
-    // A report with the settings files pretended away has no changes to make.
-    let walk = terminal && !values.defaults;
+    // A report with the settings files pretended away has no changes to make, and one that
+    // shows its edits as diffs or only some of its lines is printed for reading.
+    let select = Select {
+        checks: values.checks.clone(),
+        changes_only: values.changes_only,
+    };
+    let walk = terminal && !values.defaults && !values.diff && select.is_all();
     // The walk is the inline TUI on a terminal big enough to draw one, unless `--plain` asks
     // for the line-by-line questions or `--details` for the report's full evidence, which
     // only the line-by-line walk prints.
-    let rich_tui = walk && !values.plain && !values.details && !term_dumb && tui::fits();
+    let rich_tui = walk && !values.plain && !values.details && tui::fits();
     let format = Format {
         width: width(),
         color,
@@ -2481,37 +3018,24 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     };
     let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
     let style = format.style(home.clone());
-    upgrade::tidy();
-    // `doctor` alone asks for the latest release, unless offline, alongside discovery on a
-    // terminal and alongside the whole scan otherwise.
-    let mut check = (!values.offline && command == Command::Doctor).then(|| {
-        thread::spawn(|| {
-            let releases = upgrade::releases();
-            let check = upgrade::check(&releases);
-            (releases, check)
-        })
-    });
-    // On a terminal, offer a newer release before anything else, then open with what the run
-    // is about to read, then ask how each host's Claude profiles on the Anthropic API pay,
-    // which picks each one's main TTL default and the advice that follows from it; without a
-    // terminal the report names both defaults.
-    let ask = if terminal {
+    // On a terminal, open with what the run is about to read, then ask how each host's Claude
+    // profiles on the Anthropic API pay, which picks each one's main TTL default and the
+    // advice that follows from it, unless `--billing` answers; with neither, the report names
+    // both defaults.
+    let pay = if terminal || given.is_some() {
         let found = discover(&discovery)?;
-        // A run reporting as a default user would changes nothing, so it only says how.
-        if let Some((releases, check)) = check.take().map(joined)
-            && let Some(code) = offer_upgrade(&releases, check, !values.defaults, &style)?
-        {
-            return Ok((Output::Written, code));
+        if terminal {
+            let failed = |_| ScanError::new("cannot use the terminal; no report produced");
+            let opening = opening(&Found::list(&found), &destinations, &style);
+            io::stdout()
+                .lock()
+                .write_all(opening.as_bytes())
+                .map_err(failed)?;
         }
-        let failed = |_| ScanError::new("cannot use the terminal; no report produced");
-        let opening = opening(&Found::list(&found), &destinations, &style);
-        io::stdout()
-            .lock()
-            .write_all(opening.as_bytes())
-            .map_err(failed)?;
-        Some(Ask {
+        Some(Pay {
             roots: found.billing_roots(),
             style: style.clone(),
+            given,
         })
     } else {
         None
@@ -2521,22 +3045,22 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         defaults: values.defaults,
         discovery,
         destinations,
-        prices: price_options(values.prices_file, values.price_cache, values.offline)?,
+        prices: price_file(values.prices_file),
+        checkout: None,
         job: Job::Report {
             max_cost_per_use_usd,
             format,
-            walk,
+            // A destination keeps its files open for a diff of its changes, as for a walk.
+            walk: walk || values.diff,
             vibes: advice,
         },
         home: home.clone(),
-        progress: (stdout && io::stderr().is_terminal() && !term_dumb)
+        progress: (interactive && stdout && io::stderr().is_terminal())
             .then_some(Look { color, unicode }),
-        ask,
+        panel: stdin,
+        ask: terminal.then(|| style.clone()),
+        pay,
     })?;
-    // Without a terminal the check ran alongside the scan, and the news goes to stderr.
-    if let Some((_, check)) = check.take().map(joined) {
-        warn_upgrade(check);
-    }
     let sections = replies.len();
     let mut code = 0;
     let mut hosts = vec![];
@@ -2545,6 +3069,8 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     // Each host's advice off a terminal, for `vibes` to print.
     let mut cards: Vec<(Option<String>, Vec<Item>, Style)> = vec![];
     let mut sum: Option<Totals> = None;
+    // Each host whose edits `--diff` shows, once the lines it shows are known.
+    let mut diffing: Vec<(Option<String>, Diffing)> = vec![];
     for (ssh, reply) in replies {
         let there = |theirs: &Option<String>| Style {
             home: theirs.clone(),
@@ -2564,23 +3090,40 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
                     fixes,
                     turned_off,
                 } = *rendered;
-                let monthly = printed.totals.monthly;
-                let side = walk.then(|| {
-                    let (fixes, turned_off) = if advice {
-                        (vibes::fixes(&printed.vibes), vec![])
-                    } else {
-                        (fixes, turned_off)
-                    };
-                    Side::Here {
-                        owner: Owner::new(fixes, turned_off, home.clone(), monthly),
-                        monthly,
-                        written: vec![],
-                    }
-                });
+                let monthly = printed.totals.rate();
+                // `--diff` is printed, never walked.
+                let side = if values.diff {
+                    let owner = Owner::new(fixes, turned_off, home.clone(), monthly);
+                    diffing.push((None, Diffing::Here(owner)));
+                    None
+                } else {
+                    walk.then(|| {
+                        let (fixes, turned_off) = if advice {
+                            (vibes::fixes(&printed.vibes), vec![])
+                        } else {
+                            (fixes, turned_off)
+                        };
+                        Side::Here {
+                            owner: Owner::new(fixes, turned_off, home.clone(), monthly),
+                            monthly,
+                            written: vec![],
+                        }
+                    })
+                };
                 let items = printed.vibes.clone();
                 (Some(printed), side, items)
             }
             Reply::Report(printed) => {
+                let items = printed.vibes.clone();
+                (Some(printed), None, items)
+            }
+            // A destination kept open only for `--diff`, which sends its diffs later.
+            Reply::Walk {
+                printed,
+                offers,
+                remote,
+            } if !walk => {
+                diffing.push((ssh.clone(), Diffing::There(offers, remote)));
                 let items = printed.vibes.clone();
                 (Some(printed), None, items)
             }
@@ -2609,10 +3152,7 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         };
         if let Some(printed) = printed {
             code = code.max(u8::from(printed.change));
-            match &mut sum {
-                Some(sum) => sum.merge(&printed.totals),
-                None => sum = Some(*printed.totals.clone()),
-            }
+            add(&mut sum, &printed.totals);
             listings.push((ssh.clone(), *printed.listing));
         }
         if let Some(side) = side {
@@ -2679,12 +3219,26 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
         }
         kept.sort_by(|a, b| crate::report::by_saving(a.saving_usd, b.saving_usd));
     }
-    let listing = match (listings.len(), &sum) {
+    let mut listing = match (listings.len(), &sum) {
         (0, _) => None,
         (1, _) => listings.pop().map(|(_, listing)| listing),
         (_, Some(sum)) => Some(Listing::join(listings, sum, options)),
         (_, None) => unreachable!("every report adds to the sum"),
     };
+    if let Some(listing) = &mut listing
+        && !select.is_all()
+    {
+        if let Some(check) = listing.select(select.clone()) {
+            return Err(Options::Doctor.error(format_args!(
+                "--check {} matches no line of the report",
+                display(&check)
+            )));
+        }
+        // The exit code follows the lines shown, so a script can ask about one setting.
+        if !select.checks.is_empty() {
+            code = u8::from(listing.change());
+        }
+    }
     if walk {
         // A walk opens with the report's title, or several hosts' total, and what the settings
         // save against the defaults, so the credit comes before any question.
@@ -2724,12 +3278,12 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             if let Some(sum) = &sum {
                 h.requests = sum.requests;
                 h.sessions = sum.sessions;
-                h.monthly_spend = sum.monthly;
+                h.monthly_spend = sum.rate();
                 h.spend_text = sum.spend.text();
                 h.credit = sum
                     .credit
                     .as_ref()
-                    .and_then(|c| c.short_text(sum.monthly));
+                    .and_then(|c| c.short_text(sum.rate()));
             }
             h
         });
@@ -2756,7 +3310,30 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
             .collect();
         return Ok((Output::Text(vibes::text(&hosts, &style)), 0));
     }
-    let text = listing.map_or_else(String::new, |l| l.text());
+    // Each host's diffs of the changes the report shows, each made on the host that owns
+    // its files.
+    let mut diffs = String::new();
+    for (host, diffing) in diffing {
+        let events = |offers: &Offers| {
+            every_change(offers, |fix| {
+                listing
+                    .as_ref()
+                    .is_some_and(|l| l.shows(host.as_deref(), &fix.origins))
+            })
+        };
+        match diffing {
+            Diffing::Here(owner) => {
+                let plan = owner.plan(&events(owner.offers()))?;
+                diffs += &crate::doctor::diffs(&plan, &style);
+            }
+            Diffing::There(offers, mut remote) => {
+                let shown = remote.diff(&events(&offers))?;
+                remote.end()?;
+                diffs += &crate::safe::remote_text(&shown, color);
+            }
+        }
+    }
+    let text = listing.map_or_else(String::new, |l| l.text()) + &diffs;
     // Off a terminal, the advice this report leaves out is one command away. Under
     // `--defaults` the count is of settings pretended away, which `vibes` reads as they are.
     let pending: usize = cards
@@ -2776,180 +3353,32 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     Ok((Output::Text(format!("{text}{hint}")), code))
 }
 
-/// The release check's result once its thread finishes, with the releases it asked.
-fn joined(handle: thread::JoinHandle<(String, Check)>) -> (String, Check) {
-    handle.join().unwrap_or_else(|_| {
-        let failed = Check::Failed("the check failed".into());
-        (upgrade::releases(), failed)
-    })
-}
-
-/// Say on a terminal what the release check found, offering to upgrade and rerun when `offer`
-/// and a newer release can replace this binary. Returns the rerun's exit code once it has run
-/// in this process's place, and fails when it cannot start; otherwise this run goes on with
-/// this build.
-fn offer_upgrade(
-    releases: &str,
-    check: Check,
-    offer: bool,
-    style: &Style,
-) -> Result<Option<u8>, ScanError> {
-    let failed = |_| ScanError::new("cannot use the terminal; no report produced");
-    let mut stdout = io::stdout().lock();
-    // A leading line break is a blank line before the text, which styling would escape.
-    let say = |stdout: &mut io::StdoutLock, text: &str, note: bool| {
-        let (gap, text) = text
-            .strip_prefix('\n')
-            .map_or(("", text), |text| ("\n", text));
-        let line = format!("{gap}{}", upgrade_line(text, note, style));
-        stdout
-            .write_all(line.as_bytes())
-            .and_then(|()| stdout.flush())
-            .map_err(failed)
-    };
-    let latest = match check {
-        Check::Current => return Ok(None),
-        // A failed check is a diagnostic, so it goes to stderr as it does without a terminal.
-        failed @ Check::Failed(_) => {
-            warn_upgrade(failed);
-            return Ok(None);
-        }
-        Check::Newer(latest) => latest,
-    };
-    let (exe, target) = match upgrade::install() {
-        Install::Replace { .. } if !offer => {
-            let how = "Run token-max doctor without --defaults to upgrade.";
-            let text = format!("\ntoken-max {} {how}", stale(&latest));
-            say(&mut stdout, &text, false)?;
-            return Ok(None);
-        }
-        // Only a run about to ask probes the directory, since probing writes beside the binary.
-        Install::Replace { exe, target } => match upgrade::writable(&exe) {
-            Ok(()) => (exe, target),
-            Err(why) => {
-                let text = format!("\ntoken-max {} {}", stale(&latest), reinstall(&why));
-                say(&mut stdout, &text, false)?;
-                return Ok(None);
-            }
-        },
-        Install::Manager(advice) => {
-            let text = format!("\ntoken-max {} {advice}", stale(&latest));
-            say(&mut stdout, &text, false)?;
-            return Ok(None);
-        }
-        Install::Reinstall(why) => {
-            let text = format!("\ntoken-max {} {}", stale(&latest), reinstall(&why));
-            say(&mut stdout, &text, false)?;
-            return Ok(None);
-        }
-    };
-    enter(Phase::Asking);
-    let yes = ask_upgrade(&latest, style, &mut unbuffered_stdin()?, &mut stdout).map_err(failed)?;
-    enter(Phase::Running);
-    if !yes {
-        return Ok(None);
+/// Add a host's `totals` to the `sum` of every host's so far.
+fn add(sum: &mut Option<Totals>, totals: &Totals) {
+    match sum {
+        Some(sum) => sum.merge(totals),
+        None => *sum = Some(totals.clone()),
     }
-    say(&mut stdout, &format!("Downloading {latest}..."), true)?;
-    let installed = upgrade::stage(releases, &latest, &exe, target).and_then(|staged| {
-        // Windows' swap is two renames, which a cancellation must not split.
-        enter(Phase::Writing);
-        let installed = staged.install();
-        enter(Phase::Running);
-        installed
-    });
-    if let Err(why) = installed {
-        let version = upgrade::VERSION;
-        let text = format!("Could not upgrade: {why}. Continuing with v{version}.");
-        say(&mut stdout, &text, false)?;
-        return Ok(None);
-    }
-    // A Ctrl-C during the swap waited for it to finish, so the upgrade stands but nothing reruns.
-    if ssh::cancelled() {
-        return Err(ScanError::new(format!(
-            "cancelled after upgrading to {latest}; no report produced"
-        )));
-    }
-    say(
-        &mut stdout,
-        &format!("Upgraded to {latest}; rerunning."),
-        false,
-    )?;
-    // This build's binary is gone, and an SSH audit copies the binary at its path, so a rerun
-    // that cannot start ends the run rather than go on with this build.
-    rerun(&exe).map(Some).map_err(|error| {
-        ScanError::new(format!(
-            "could not rerun {latest}: {error}; it is installed, so run token-max doctor again"
-        ))
-    })
 }
 
-/// Stdin read a byte at a time, so the answer takes no more than its own line: the rerun
-/// reads the same input, and anything typed ahead is its.
-fn unbuffered_stdin() -> Result<io::BufReader<std::fs::File>, ScanError> {
-    let failed = |_| ScanError::new("cannot use the terminal; no report produced");
-    #[cfg(unix)]
-    let owned = std::os::fd::AsFd::as_fd(&io::stdin())
-        .try_clone_to_owned()
-        .map_err(failed)?;
-    #[cfg(windows)]
-    let owned = std::os::windows::io::AsHandle::as_handle(&io::stdin())
-        .try_clone_to_owned()
-        .map_err(failed)?;
-    Ok(io::BufReader::with_capacity(1, std::fs::File::from(owned)))
+/// A host whose edits `--diff` shows: this one's offers, or a destination's kept open.
+enum Diffing {
+    Here(Owner),
+    There(Box<Offers>, ssh::Remote),
 }
 
-/// Run the upgraded binary at `exe` with this run's arguments, in this process's place.
-#[cfg(unix)]
-fn rerun(exe: &std::path::Path) -> io::Result<u8> {
-    use std::os::unix::process::CommandExt;
-    Err(std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .exec())
-}
-
-/// Run the upgraded binary at `exe` with this run's arguments, and wait for its exit code:
-/// Windows cannot replace a running process's program.
-#[cfg(windows)]
-fn rerun(exe: &std::path::Path) -> io::Result<u8> {
-    // The rerun owns the console and cancels itself on Ctrl-C, so this process only waits.
-    enter(Phase::Writing);
-    let status = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .status();
-    enter(Phase::Running);
-    Ok(status?
-        .code()
-        .map_or(2, |code| u8::try_from(code).unwrap_or(2)))
-}
-
-/// How to upgrade a binary this run cannot replace, for the reason `why`, and no package
-/// manager owns.
-fn reinstall(why: &str) -> String {
-    let mut why = why.to_string();
-    if let Some(first) = why.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    format!(
-        "{why}, so install it again as {} describes.",
-        upgrade::INSTALL
-    )
-}
-
-/// Say on stderr what the release check found when there is no terminal to offer an upgrade on.
-fn warn_upgrade(check: Check) {
-    let line = match check {
-        Check::Current => return,
-        Check::Failed(why) => format!("could not check for a newer release: {why}"),
-        Check::Newer(latest) => {
-            let how = match upgrade::install() {
-                Install::Replace { .. } => "Run token-max doctor on a terminal to upgrade.".into(),
-                Install::Manager(advice) => advice.into(),
-                Install::Reinstall(why) => reinstall(&why),
-            };
-            format!("{} {how}", stale(&latest))
-        }
-    };
-    eprintln!("token-max: {}", crate::safe::terminal_text(&line));
+/// The answers accepting each of `offers`' changes that `shown` keeps, which `--diff` shows
+/// as the walk's confirm would after a yes to each. Removing an MCP server's configuration
+/// or adding it to `deniedMcpServers` is a further question the walk asks, so a diff leaves
+/// both out.
+fn every_change(offers: &Offers, shown: impl Fn(&Fix) -> bool) -> Vec<Event> {
+    offers
+        .offers
+        .iter()
+        .enumerate()
+        .filter(|(_, offer)| shown(&offer.fix))
+        .map(|(offer, _)| Event::Choose { offer, yes: true })
+        .collect()
 }
 
 /// Walk through every host's changes, as the checklist or line by line; the line-by-line walk
@@ -2987,26 +3416,15 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             let settling = Settle {
                 listing: listing.as_deref(),
                 style: &style,
+                left: Some(ReportOptions {
+                    width: style.width,
+                    color: style.color,
+                    unicode: style.unicode,
+                    details,
+                    host: None,
+                }),
             };
             settle(&mut hosts, &selections, &settling, &mut stdin, &mut stdout)?;
-            // Every edit not written, declined at its card or at the confirm, so it can still
-            // be made by hand.
-            let options = ReportOptions {
-                width: style.width,
-                color: style.color,
-                unicode: style.unicode,
-                details,
-                host: None,
-            };
-            let unwritten: String = hosts
-                .iter()
-                .zip(&selections)
-                .map(|(h, s)| {
-                    let left = s.unwritten(h.offers(), h.wrote, &h.style);
-                    crate::report::closing(&left, "NOT WRITTEN", options)
-                })
-                .collect();
-            write!(stdout, "{unwritten}").map_err(|_| unusable(hosts.iter().any(|h| h.wrote)))?;
             let wrote = hosts.iter().any(|h| h.wrote);
             let pending = vibes_after(&mut hosts)?;
             if pending == 0 {
@@ -3041,13 +3459,17 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             let settling = Settle {
                 listing: None,
                 style: &style,
+                left: None,
             };
             settle(&mut hosts, &selections, &settling, &mut stdin, &mut stdout)?;
         }
         Ok(())
     })();
-    // A destination that wrote is told the audit is over, and must end it cleanly; the
-    // rest are dropped, which stops them.
+    walked.and(end_walk(hosts))
+}
+
+/// End every remote audit that wrote. Dropping the others stops them.
+fn end_walk(hosts: Vec<WalkHost>) -> Result<(), ScanError> {
     let mut ended = Ok(());
     for host in hosts {
         if let (Side::There { remote, .. }, true) = (host.side, host.wrote)
@@ -3057,7 +3479,7 @@ fn walk(walk: Walk) -> Result<(), ScanError> {
             ended = Err(error);
         }
     }
-    walked.and(ended)
+    ended
 }
 
 /// How many pieces of advice `vibes` has once `doctor`'s walk ends, none when the walk should
@@ -3113,62 +3535,9 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
     }
 
     impl WalkBridge<'_> {
-        fn preview_measured_events(
+        fn preview_events(
             &mut self,
-            events: &[Vec<crate::doctor::Event>],
-        ) -> Result<DiffPreview, ScanError> {
-            let mut text = String::new();
-            let mut plans = vec![];
-            let mut has_work = vec![];
-            let mut file_count = 0usize;
-            let mut change_count = 0usize;
-            for (host, host_events) in self.hosts.iter_mut().zip(events) {
-                let any_yes = host_events
-                    .iter()
-                    .any(|e| !matches!(e, crate::doctor::Event::Choose { yes: false, .. }));
-                if !any_yes {
-                    plans.push(None);
-                    has_work.push(false);
-                    continue;
-                }
-                let shown = match &mut host.side {
-                    Side::Here { owner, .. } => {
-                        let plan = owner.plan(host_events)?;
-                        let shown = preview(&plan, &host.style);
-                        file_count += plan.file_count();
-                        change_count += plan.change_count();
-                        plans.push(Some(plan));
-                        shown
-                    }
-                    Side::There { remote, .. } => {
-                        let reviewed = remote.review(host_events)?;
-                        let safe = crate::safe::remote_text(&reviewed.preview, self.style.color);
-                        file_count += reviewed.files;
-                        change_count += reviewed.changes;
-                        plans.push(None);
-                        safe
-                    }
-                };
-                if !shown.is_empty() {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(shown.trim_start_matches('\n'));
-                }
-                has_work.push(true);
-            }
-            self.measured_plans = plans;
-            self.measured_work = has_work;
-            Ok(DiffPreview {
-                text,
-                file_count,
-                change_count,
-                backups: vec![],
-            })
-        }
-
-        fn preview_vibes_events(
-            &mut self,
+            tab: Tab,
             events: &[Vec<crate::doctor::Event>],
         ) -> Result<DiffPreview, ScanError> {
             let mut text = String::new();
@@ -3185,35 +3554,31 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     has_work.push(false);
                     continue;
                 }
-                let shown = if let Some(owner) = self.vibes_owners.get(idx).and_then(Option::as_ref)
-                {
-                    let plan = owner.plan(host_events)?;
-                    let shown = preview(&plan, &host.style);
-                    file_count += plan.file_count();
-                    change_count += plan.change_count();
-                    plans.push(Some(plan));
-                    shown
-                } else {
-                    match &mut host.side {
-                        Side::Here { owner, .. } => {
-                            let plan = owner.plan(host_events)?;
-                            let shown = preview(&plan, &host.style);
-                            file_count += plan.file_count();
-                            change_count += plan.change_count();
-                            plans.push(Some(plan));
-                            shown
-                        }
-                        Side::There { remote, .. } => {
-                            let reviewed = remote.review(host_events)?;
-                            let safe =
-                                crate::safe::remote_text(&reviewed.preview, self.style.color);
-                            file_count += reviewed.files;
-                            change_count += reviewed.changes;
-                            plans.push(None);
-                            safe
-                        }
+                let (shown, plan) = match &mut host.side {
+                    Side::Here { owner, .. } => {
+                        let owner = if tab == Tab::Vibes {
+                            self.vibes_owners
+                                .get(idx)
+                                .and_then(Option::as_ref)
+                                .unwrap_or(owner)
+                        } else {
+                            owner
+                        };
+                        let plan = owner.plan(host_events)?;
+                        let shown = preview(&plan, &host.style);
+                        file_count += plan.file_count();
+                        change_count += plan.change_count();
+                        (shown, Some(plan))
+                    }
+                    Side::There { remote, .. } => {
+                        let reviewed = remote.review(host_events)?;
+                        let safe = crate::safe::remote_text(&reviewed.preview, self.style.color);
+                        file_count += reviewed.files;
+                        change_count += reviewed.changes;
+                        (safe, None)
                     }
                 };
+                plans.push(plan);
                 if !shown.is_empty() {
                     if !text.is_empty() {
                         text.push('\n');
@@ -3222,13 +3587,20 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                 }
                 has_work.push(true);
             }
-            self.vibes_plans = plans;
-            self.vibes_work = has_work;
+            match tab {
+                Tab::Measured => {
+                    self.measured_plans = plans;
+                    self.measured_work = has_work;
+                }
+                Tab::Vibes => {
+                    self.vibes_plans = plans;
+                    self.vibes_work = has_work;
+                }
+            }
             Ok(DiffPreview {
                 text,
                 file_count,
                 change_count,
-                backups: vec![],
             })
         }
 
@@ -3260,20 +3632,22 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     (Side::There { remote, .. }, None) => remote.write(),
                     _ => unreachable!("a plan for each local host"),
                 };
-                match result {
+                // A failed write's files written before it stand, so they print too.
+                let files = match result {
                     Ok(files) => {
                         host.wrote = true;
-                        files_written += files.len();
-                        let formatted = wrote(&files, &host.style);
-                        for line in formatted.lines() {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                lines.push(trimmed.to_string());
-                            }
-                        }
+                        files
                     }
                     Err(failed) => {
-                        error = Some(failed);
+                        error = Some(failed.error);
+                        failed.written
+                    }
+                };
+                files_written += files.len();
+                for line in wrote(&files, &host.style).lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        lines.push(trimmed.to_string());
                     }
                 }
             }
@@ -3297,7 +3671,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
             &mut self,
             events: &[Vec<crate::doctor::Event>],
         ) -> Result<DiffPreview, ScanError> {
-            self.preview_measured_events(events)
+            self.preview_events(Tab::Measured, events)
         }
 
         fn write_measured(&mut self) -> WriteResult {
@@ -3393,7 +3767,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
 
         fn preview_vibes(&mut self, rows: &[VibeRow]) -> Result<DiffPreview, ScanError> {
             let events = tui::vibes_events_from(rows, self.hosts.len());
-            self.preview_vibes_events(&events)
+            self.preview_events(Tab::Vibes, &events)
         }
 
         fn write_vibes(&mut self) -> WriteResult {
@@ -3481,15 +3855,7 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
     };
 
     let wrote = hosts.iter().any(|h| h.wrote);
-    let mut ended = Ok(());
-    for host in hosts {
-        if let (Side::There { remote, .. }, true) = (host.side, host.wrote)
-            && let Err(error) = remote.end()
-            && ended.is_ok()
-        {
-            ended = Err(error);
-        }
-    }
+    let ended = end_walk(hosts);
     match outcome {
         Ok(ExitKind::Done) => ended,
         Ok(ExitKind::Cancelled) => Err(cancelled(wrote)),
@@ -3520,11 +3886,14 @@ fn unusable(wrote: bool) -> ScanError {
 struct Settle<'a> {
     listing: Option<&'a Listing>,
     style: &'a Style,
+    /// How the edits left to make print after the write, for `doctor`'s walk.
+    left: Option<ReportOptions<'a>>,
 }
 
 /// Print the report with the walk's `selections` marked on it, show what the accepted changes
 /// would write, and write them once the person confirms: this host's first, then each
-/// destination's there, stopping at the first host that fails.
+/// destination's there, stopping at the first host that fails. Whatever the write came to,
+/// say what it wrote and, for `doctor`'s walk, what it left to make.
 fn settle(
     hosts: &mut [WalkHost],
     selections: &[Selection],
@@ -3588,12 +3957,16 @@ fn settle(
     let yes = confirm(&request, style, stdin, stdout).map_err(failed)?;
     enter(Phase::Writing);
     let mut written = vec![];
+    let mut landed = vec![];
     let mut error = None;
     // Hosts left unwritten after one fails.
     let mut skipped = vec![];
-    for ((host, plan), summary) in hosts.iter_mut().zip(plans).zip(&summaries) {
+    for (((host, plan), summary), selection) in
+        hosts.iter_mut().zip(plans).zip(&summaries).zip(selections)
+    {
         if !yes || !summary.accepted() {
             written.push(vec![]);
+            landed.push(Landed::default());
             continue;
         }
         // Ctrl-C while writing lets the write under way finish and starts no other.
@@ -3603,6 +3976,7 @@ fn settle(
         if error.is_some() {
             skipped.push(host.label.clone().unwrap_or_else(|| "this host".into()));
             written.push(vec![]);
+            landed.push(Landed::default());
             continue;
         }
         let result = match (&mut host.side, plan) {
@@ -3616,10 +3990,26 @@ fn settle(
             Ok(files) => {
                 host.wrote = true;
                 written.push(files);
+                landed.push(Landed {
+                    written: selection.targets(),
+                    unknown: vec![],
+                });
             }
             Err(failed) => {
-                written.push(vec![]);
-                error = Some(failed);
+                written.push(failed.written);
+                // A write cut short, such as a destination's whose reply was lost, may have
+                // made any change it was asked to.
+                landed.push(match failed.targets {
+                    Some(targets) => Landed {
+                        written: targets,
+                        unknown: vec![],
+                    },
+                    None => Landed {
+                        written: vec![],
+                        unknown: selection.targets(),
+                    },
+                });
+                error = Some(failed.error);
             }
         }
     }
@@ -3630,8 +4020,8 @@ fn settle(
         .map(|((summary, written), (_, style))| (summary, written.as_slice(), *style))
         .collect();
     // After a failure, only what was written for certain: the failed host may have written
-    // some of its files, which its error names, so nothing may read as nothing written.
-    let closing = if error.is_some() {
+    // some of its files, so nothing may read as nothing written.
+    let mut closing = if error.is_some() {
         let lines: String = done.iter().map(|(_, w, style)| wrote(w, style)).collect();
         if lines.is_empty() {
             lines
@@ -3641,16 +4031,30 @@ fn settle(
     } else {
         finish(&done, style)
     };
-    // The settings are written, so a failure to say so must not read as nothing changed.
-    let _ = stdout.write_all(closing.as_bytes());
-    let _ = stdout.flush();
+    // Every edit not written, declined at its card or at the confirm or left by a failed
+    // write, so it can still be made by hand, and every one a failed write may have made,
+    // listed first so a host's steps by hand close its sections.
+    if let Some(options) = settling.left {
+        for ((host, selection), landed) in hosts.iter().zip(selections).zip(&landed) {
+            let unknown = selection.unconfirmed(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
+            let left = selection.unwritten(host.offers(), landed, &host.style);
+            closing += &crate::report::closing(&left, "NOT WRITTEN", options);
+        }
+    }
+    // The settings are written, so a failure to say so must not read as nothing changed;
+    // only `doctor`'s edits left to make, which the person may still need, fail the run.
+    let said = stdout
+        .write_all(closing.as_bytes())
+        .and_then(|()| stdout.flush())
+        .or_else(|e| settling.left.map_or(Ok(()), |_| Err(e)));
     match error {
         Some(mut error) if !skipped.is_empty() => {
             error.message += &format!("; nothing was written on {}", skipped.join(", "));
             Err(error)
         }
         Some(error) => Err(error),
-        None => Ok(()),
+        None => said.map_err(|_| unusable(hosts.iter().any(|h| h.wrote))),
     }
 }
 
@@ -3682,10 +4086,9 @@ pub fn main() -> ExitCode {
             Phase::Running => "cancelled; no report produced",
         };
         // The analysis may be blocked in I/O, so exit now, holding the lock so nothing else
-        // is written, after deleting any partial price download it would have cleaned up.
+        // is written.
         // Always leave the terminal out of raw mode with cursor visible if TUI was active.
         tui::restore_if_active();
-        cancel_downloads();
         ssh::cancel();
         diagnose(json, &ScanError::new(message));
         std::process::exit(2);
@@ -3703,11 +4106,16 @@ pub fn main() -> ExitCode {
         _ => Phase::Writing,
     });
     let written = match result {
-        Ok((Output::Text(text), code)) => io::stdout()
-            .lock()
-            .write_all(text.as_bytes())
-            .and_then(|()| io::stdout().lock().flush())
-            .map(|()| code),
+        Ok((Output::Text(text), code)) => {
+            let mut stdout = io::stdout().lock();
+            match stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(code),
+                written => written.map(|()| code),
+            }
+        }
         Ok((Output::Usage(text), code)) => {
             let _ = io::stderr().lock().write_all(text.as_bytes());
             Ok(code)
@@ -3748,6 +4156,110 @@ pub fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    fn plain_style() -> Style {
+        Style {
+            color: false,
+            unicode: false,
+            width: None,
+            home: None,
+            host: None,
+        }
+    }
+
+    #[test]
+    fn installing_crabx_takes_a_yes_and_nothing_else_but_a_no() {
+        let answer = |input: &str| {
+            let mut output = vec![];
+            let yes = confirm_install("devbox", &plain_style(), &mut input.as_bytes(), &mut output)
+                .unwrap();
+            (yes, String::from_utf8(output).unwrap())
+        };
+        let (yes, shown) = answer("y\n");
+        assert_eq!(yes, Some(true));
+        // It names the host and the exact command, which says whose directory it installs into.
+        assert!(
+            shown.contains("devbox has no token-max that runs there"),
+            "{shown}"
+        );
+        assert!(shown.contains(ssh::CRABX_INSTALL), "{shown}");
+        assert!(
+            shown.ends_with("Install crabx on devbox? [y]es, [n]o: "),
+            "{shown}"
+        );
+        assert_eq!(answer("YES\n").0, Some(true));
+        assert_eq!(answer("n\n").0, Some(false));
+        // An unclear answer asks again, and the end of input is no answer, which skips every
+        // later question.
+        let (yes, shown) = answer("maybe\ny\n");
+        assert_eq!(yes, Some(true));
+        assert_eq!(shown.matches("Install crabx on devbox?").count(), 2);
+        assert_eq!(answer("").0, None);
+        assert_eq!(answer("maybe\n").0, None);
+    }
+
+    #[test]
+    fn billing_answers_name_a_profile_as_its_question_does_or_by_its_path() {
+        let values = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let mut given = Given::parse(
+            &values(&["api", "devbox:~/.claude-work/=plan", "/srv/team=plan"]),
+            Options::Doctor,
+        )
+        .unwrap()
+        .unwrap();
+        let here = Style {
+            home: Some("/home/me".into()),
+            ..plain_style()
+        };
+        let devbox = Style {
+            home: Some("/home/dev".into()),
+            host: Some("devbox".into()),
+            ..plain_style()
+        };
+        let roots = |roots: &[&str]| values(roots);
+        // This host's ~/.claude-work is not devbox's, so it takes the answer for every profile.
+        let answers = given
+            .answer(&roots(&["/home/me/.claude-work", "/srv/team"]), &here)
+            .unwrap();
+        assert_eq!(answers["/home/me/.claude-work"], Billing::Api);
+        assert_eq!(answers["/srv/team"], Billing::Plan);
+        assert!(given.check().is_err());
+        let answers = given
+            .answer(
+                &roots(&["/home/dev/.claude-work", "/home/dev/.claude"]),
+                &devbox,
+            )
+            .unwrap();
+        assert_eq!(answers["/home/dev/.claude-work"], Billing::Plan);
+        assert_eq!(answers["/home/dev/.claude"], Billing::Api);
+        given.check().unwrap();
+        // A destination's profile also goes by its full path after the host, and a profile
+        // with no answer for every profile is left out, unknown.
+        let mut given = Given::parse(&values(&["devbox:/home/dev/.claude=plan"]), Options::Vibes)
+            .unwrap()
+            .unwrap();
+        let answers = given
+            .answer(&roots(&["/home/dev/.claude", "/home/dev/.other"]), &devbox)
+            .unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers["/home/dev/.claude"], Billing::Plan);
+        given.check().unwrap();
+        // Two spellings of one profile are two answers for it.
+        let mut given = Given::parse(
+            &values(&["devbox:~/.claude=plan", "devbox:/home/dev/.claude=api"]),
+            Options::Doctor,
+        )
+        .unwrap()
+        .unwrap();
+        let error = given
+            .answer(&roots(&["/home/dev/.claude"]), &devbox)
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "--billing answers for \"devbox:~/.claude\" more than once; no report produced"
+        );
+        assert!(Given::parse(&[], Options::Doctor).unwrap().is_none());
+    }
+
     #[test]
     fn a_failed_host_stops_the_questions_before_the_next_one() {
         let (sender, results) = mpsc::channel();
@@ -3764,14 +4276,11 @@ mod tests {
             results: &results,
             profiles: vec![None, None, None],
             early: vec![],
+            hosts: vec![None, Some("devbox".into()), Some("laptop".into())],
+            style: None,
+            given: None,
         };
-        let style = Style {
-            color: false,
-            unicode: false,
-            width: None,
-            home: None,
-            host: None,
-        };
+        let style = plain_style();
         // Failing before it prompts, so this test never reads its own stdin.
         let error = asking
             .ask(&["/home/me/.claude".into()], &style)
@@ -3779,6 +4288,96 @@ mod tests {
         assert_eq!(error.message, "devbox: gone");
         // What arrived before the failure is kept.
         assert!(asking.profiles[2].is_some());
+    }
+
+    #[test]
+    fn a_write_that_fails_part_way_still_says_what_it_wrote_and_left() {
+        use crate::doctor::{Edit, Event, How, Op, Patch};
+        let w = crate::test_support::Workspace::new();
+        let settings = w.claude.join("settings.json");
+        let config = w.codex.join("config.toml");
+        std::fs::write(&settings, "{}\n").unwrap();
+        std::fs::write(&config, "a = 1\n").unwrap();
+        let set = |file: &std::path::Path, harness, name: &str| crate::vibes::Item {
+            name: name.into(),
+            value: "none -> 1".into(),
+            what: String::new(),
+            text: String::new(),
+            sources: vec![],
+            how: Some(How::Edit(Patch {
+                file: file.to_string_lossy().into_owned(),
+                harness,
+                edits: vec![Edit {
+                    path: vec![name.into()],
+                    value: 1.into(),
+                    op: Op::Set,
+                }],
+            })),
+            quiet: false,
+            after: vec![],
+            defers: None,
+        };
+        let items = [
+            set(&settings, crate::model::Harness::Claude, "first"),
+            set(&config, crate::model::Harness::Codex, "second"),
+        ];
+        let style = Style {
+            color: false,
+            unicode: false,
+            width: None,
+            home: Some(w.home.to_string_lossy().into_owned()),
+            host: None,
+        };
+        let owner = crate::vibes::owner(&items, style.home.clone(), 100.0.into());
+        let mut selection = Selection::default();
+        for offer in 0..2 {
+            let yes = Event::Choose { offer, yes: true };
+            selection.apply(owner.offers(), yes).unwrap();
+        }
+        let mut hosts = [WalkHost {
+            label: None,
+            side: Side::Here {
+                owner,
+                monthly: 100.0.into(),
+                written: vec![],
+            },
+            style: style.clone(),
+            items: vec![],
+            wrote: false,
+        }];
+        // Something already sits where the second file's new text is staged.
+        crate::safe::UNIQUE.set(Some("staged".into()));
+        let blocker = w.codex.join(".config.toml.token-max-staged");
+        std::fs::write(&blocker, "theirs").unwrap();
+        let settling = Settle {
+            listing: None,
+            style: &style,
+            left: Some(ReportOptions::default()),
+        };
+        let mut printed = vec![];
+        let error = settle(
+            &mut hosts,
+            &[selection],
+            &settling,
+            &mut "y\n".as_bytes(),
+            &mut printed,
+        )
+        .unwrap_err();
+        let printed = String::from_utf8(printed).unwrap();
+        assert!(error.message.starts_with("cannot write "), "{error:?}");
+        let sep = std::path::MAIN_SEPARATOR;
+        let shown = |dir: &str, file: &str| format!("~{sep}{dir}{sep}{file}");
+        // The first file is written and says so; the second's edit is left to make.
+        let tail = &printed[printed.find("\n  Wrote").expect(&printed)..];
+        assert_eq!(
+            tail,
+            format!(
+                "\n  Wrote 1 edit to {}. Backed up the old file to {}.\n\n  NOT WRITTEN  {}\n    second = 1\n",
+                shown(".claude", "settings.json"),
+                shown(".claude", "settings.json.token-max.bak"),
+                shown(".codex", "config.toml"),
+            ),
+        );
     }
 
     #[test]
@@ -3971,26 +4570,72 @@ mod tests {
             Some("1,234 requests  7 sessions  5.6M tokens")
         );
         assert_eq!(row(70).as_deref(), Some("1,234 requests  7 sessions"));
-        // A saving that holds only under one billing default still fits at 80 columns, its
-        // qualifier short.
-        let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
-        let mut checked = crate::totals::Checked::new(1, false);
-        let saved = crate::doctor::Saved {
-            saving: Some(20.0),
-            margin: None,
-            verb: crate::report::UP_TO,
+        // A saving that holds only under one billing default has a row of its own, short
+        // enough at 80 columns, whose room is 79, for the widest extrapolated figure.
+        let panel = |found: &[(f64, Option<f64>, crate::doctor::Known)],
+                     credit: &[crate::defaults::Baseline]| {
+            let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
+            let mut checked = crate::totals::Checked::new(1, false);
+            checked.credit = Some(Credit::of(credit));
+            checked.find(found.iter().map(|&(usd, margin, verb)| {
+                let saved = crate::doctor::Saved {
+                    saving: Some(usd),
+                    margin: margin.map(crate::model::Margin::Usd),
+                    verb,
+                };
+                let how = crate::doctor::How::Manual {
+                    step: String::new(),
+                    reason: String::new(),
+                };
+                crate::totals::Finding::new(saved, how)
+            }));
+            *shown.reading.checked.lock().unwrap() = Some(checked);
+            piggy_progress("Checking settings", None, &shown, 0, 79)
+                .into_iter()
+                .skip(7)
+                .take(2)
+                // The pig's art has no `$`, so a row without one shows no figure.
+                .map(|line| match line.contains('$') {
+                    true => line.trim_end().rsplit("   ").next().unwrap().to_string(),
+                    false => String::new(),
+                })
+                .collect::<Vec<_>>()
         };
-        let how = crate::doctor::How::Manual {
-            step: String::new(),
-            reason: String::new(),
+        let up_to = crate::report::UP_TO;
+        assert_eq!(
+            panel(&[(20.0, None, up_to)], &[]),
+            ["", "up to $20/mo by billing"]
+        );
+        assert_eq!(
+            panel(
+                &[(343.0, Some(12.0), "saves"), (200.0, Some(7.52), up_to)],
+                &[]
+            ),
+            [
+                "found ~$343/mo ± $12 more",
+                "up to ~$200/mo ± $7.52 by billing"
+            ]
+        );
+        assert_eq!(
+            panel(&[(10_000.0, Some(12_000.0), up_to)], &[]),
+            ["", "up to ~$10,000/mo ± $12,000 by billing"]
+        );
+        // The defaults' billing figures, a saving or a cost, keep the verb that tells them
+        // from the changes'.
+        use crate::defaults::{Baseline, Saving};
+        let baseline = |saving, margin: Option<f64>| Baseline {
+            default: "5m".into(),
+            saving,
+            margin: margin.map(crate::model::Margin::Usd),
         };
-        checked.find([crate::totals::Finding::new(saved, how)]);
-        *shown.reading.checked.lock().unwrap() = Some(checked);
-        let found = piggy_progress("Checking settings", None, &shown, 0, 80)
-            .into_iter()
-            .find(|line| line.contains("billing"))
-            .map(|line| line.trim_end().rsplit("   ").next().unwrap().to_string());
-        assert_eq!(found.as_deref(), Some("found up to $20/mo more by billing"));
+        assert_eq!(
+            panel(&[], &[baseline(Saving::UpTo(200.0), Some(7.52))]),
+            ["", "saving up to ~$200/mo ± $7.52 by billing"]
+        );
+        assert_eq!(
+            panel(&[], &[baseline(Saving::UpTo(-12.0), None)]),
+            ["", "costing up to $12/mo by billing"]
+        );
     }
 
     /// The line counts this host as its scan reads, then ends on the hosts' total as the
@@ -4103,6 +4748,57 @@ mod tests {
         assert_eq!(
             with(checking, shown.figures(), None, 200),
             "token-max: Checking settings... ⠸ 12s  11/11 checks  saving ~$1,000/mo ± $4.24 vs defaults  found $330/mo more  1,000 requests  0 sessions  0 tokens  $0"
+        );
+    }
+
+    /// While this host reads, another host's settled savings come after this host's reading
+    /// figures, so a narrow bar keeps the spend, the requests and the time left to read.
+    #[test]
+    fn other_hosts_savings_wait_behind_this_hosts_reading() {
+        use crate::doctor::Saved;
+        let mut savings = Total::default();
+        savings.count(&Saved {
+            saving: Some(320.0),
+            margin: None,
+            verb: "saves",
+        });
+        let there = Totals {
+            requests: 300,
+            savings,
+            ..Totals::default()
+        };
+        let look = Look {
+            color: false,
+            unicode: true,
+        };
+        let shown = Shown::new(look, Arc::new(Reading::default()), None, true);
+        shown.reading.total.store(10_000_000_000, Ordering::Relaxed);
+        shown.reading.read.store(4_500_000_000, Ordering::Relaxed);
+        shown.settle(1, &there);
+        let progress = Progress {
+            read: 4_500_000_000,
+            total: 10_000_000_000,
+            elapsed: Duration::from_secs(10),
+        };
+        let reading = |room| bar(&progress, shown.figures(), None, look, room).0;
+        assert_eq!(
+            reading(79),
+            "token-max: Reading ███▌░░░░  45%  ~13s left to read  300 requests  0 tokens  $0"
+        );
+        assert_eq!(
+            reading(200),
+            format!(
+                "token-max: Reading {}▊{}  45%  4.5 GB of 10 GB  ~13s left to read  found $320/mo  300 requests  0 sessions  0 tokens  $0",
+                "█".repeat(10),
+                "░".repeat(13)
+            )
+        );
+        // Once reading ends, the savings rank above the counts again.
+        shown.reading.read.store(10_000_000_000, Ordering::Relaxed);
+        let checking = busy("Checking settings", Duration::from_secs(12), 3, true);
+        assert_eq!(
+            with(checking, shown.figures(), None, 79),
+            "token-max: Checking settings... ⠸ 12s  found $320/mo  300 requests  $0"
         );
     }
 
@@ -4226,10 +4922,37 @@ mod tests {
         assert_eq!(serde_json::from_str::<String>(&line).unwrap(), text);
     }
 
+    #[test]
+    fn since_subtracts_elapsed_hours_and_days_and_rejects_invalid_spans() {
+        let now = 1_793_491_200_123;
+        for (text, hours) in [("24h", 24), ("7d", 168), ("14d", 336), ("30d", 720)] {
+            let expected = jiff::Timestamp::from_millisecond(now)
+                .unwrap()
+                .checked_sub(jiff::SignedDuration::from_hours(hours))
+                .unwrap();
+            assert_eq!(
+                since(text, now).unwrap(),
+                expected.as_millisecond(),
+                "{text}"
+            );
+        }
+        for text in [
+            "0h",
+            "1.5d",
+            "-1d",
+            "+1d",
+            "1w",
+            "10000000d",
+            "9223372036854775807d",
+        ] {
+            assert!(since(text, now).is_err(), "{text}");
+        }
+    }
+
     /// Expected instants are what Node's `Date.parse` returns for the same text.
     #[test]
     fn since_reads_dates_and_instants_like_javascript() {
-        let at = |text: &str| since(text).map_err(|e| e.message);
+        let at = |text: &str| since(text, 1_793_491_200_000).map_err(|e| e.message);
         for (text, millis) in [
             ("2026-11-01", 1_793_491_200_000),
             ("2026-11-01T00:00Z", 1_793_491_200_000),

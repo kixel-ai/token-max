@@ -27,6 +27,15 @@ use crate::version::{Needs, plain};
 /// Claude Code 2.1.198 made the built-in Explore inherit the main model; it ran on Haiku before.
 const EXPLORE_INHERITS: Needs = Needs::claude(1, 198);
 
+/// The environment variables subagent controls read by name.
+pub(crate) const VARIABLES: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_EFFORT",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP",
+];
+
 /// Model families that rank above Opus, whose Explore runs are capped at Opus.
 const ABOVE_OPUS: [&str; 2] = ["fable", "mythos"];
 
@@ -84,7 +93,7 @@ fn built_in(kind: &str) -> Option<&'static BuiltIn> {
 }
 
 /// Milliseconds since the epoch at which a file last changed.
-fn modified(path: &str) -> Option<Millis> {
+pub(crate) fn modified(path: &str) -> Option<Millis> {
     let time = fs::metadata(path).ok()?.modified().ok()?;
     Some(time.duration_since(UNIX_EPOCH).ok()?.as_millis() as Millis)
 }
@@ -169,7 +178,7 @@ fn frontmatter(text: &str) -> Option<(String, Option<String>, Option<String>)> {
 }
 
 /// A YAML plain or quoted scalar without its trailing comment.
-fn scalar(value: &str) -> &str {
+pub(crate) fn scalar(value: &str) -> &str {
     let value = value.trim();
     for quote in ['"', '\''] {
         if let Some(rest) = value.strip_prefix(quote) {
@@ -188,7 +197,8 @@ fn scalar(value: &str) -> &str {
 fn claude_definitions(dir: &str, project: Option<&str>) -> Result<Vec<AgentDefinition>, ScanError> {
     let mut definitions = vec![];
     for file in files(dir, ".md")? {
-        let text = fs::read(&file).map_err(|_| error("cannot read agent file", &file, 0))?;
+        let text = crate::safe::read_regular_capped(&file, crate::safe::MAX_CONFIG_BYTES)
+            .map_err(|_| error("cannot read agent file", &file, 0))?;
         let Some((name, model, effort)) = frontmatter(&String::from_utf8_lossy(&text)) else {
             continue;
         };
@@ -523,11 +533,25 @@ pub fn discover(
                     profile.t3.as_ref(),
                 );
                 for cwd in existing {
-                    let [project_file, legacy_file, local_file] =
-                        crate::discovery::claude_project_files(&cwd, options)?;
-                    let project = options.settings(&project_file, Harness::Claude)?;
-                    let legacy = options.settings(&legacy_file, Harness::Claude)?;
-                    let local = options.settings(&local_file, Harness::Claude)?;
+                    let [
+                        (project_file, project),
+                        (legacy_file, legacy),
+                        (local_file, local),
+                    ] = match crate::discovery::claude_project_settings(
+                        &cwd,
+                        options,
+                        &mut profile.unreadable_project_files,
+                    )? {
+                        Ok(read) => read,
+                        Err(broken) => {
+                            let unresolved = AgentControls {
+                                unresolved: Some(crate::discovery::unreadable_project(&broken)),
+                                ..agents.clone()
+                            };
+                            scoped_dirs.insert(cwd, unresolved);
+                            continue;
+                        }
+                    };
                     let scopes = [
                         user_scope,
                         SettingsScope {
@@ -563,9 +587,12 @@ pub fn discover(
                 }
                 agents
             }
-            // Discovery read the global layers; project layers do not change agents yet.
-            // Antigravity has no agent setting token-max reads.
-            Harness::OpenCode | Harness::Antigravity => profile.agents.clone(),
+            // Discovery read OpenCode's global layers, and the scan Antigravity's agent
+            // files with each workspace's own; OpenCode's project layers do not change agents yet.
+            Harness::OpenCode | Harness::Antigravity => {
+                scoped_dirs = profile.agents.directories.clone();
+                profile.agents.clone()
+            }
             Harness::Codex => {
                 let system_file = options.codex_system_config_file.as_str();
                 let system = settings(system_file, Harness::Codex)?;
@@ -621,12 +648,33 @@ pub fn discover(
                     }
                     let mut scoped = agents.clone();
                     let mut scoped_roles = roles.clone();
+                    let mut broken = vec![];
                     // The project root's layer first, the working directory's last.
                     for path in paths.iter().rev() {
                         let folder = join(&[path, ".codex"]);
                         let file = join(&[&folder, "config.toml"]);
-                        let config = options.settings(&file, Harness::Codex)?;
-                        codex_layer(&mut scoped, &mut scoped_roles, &config, &file, &folder)?;
+                        match options.project_settings(
+                            &file,
+                            Harness::Codex,
+                            &mut profile.unreadable_project_files,
+                        ) {
+                            Some(config) => codex_layer(
+                                &mut scoped,
+                                &mut scoped_roles,
+                                &config,
+                                &file,
+                                &folder,
+                            )?,
+                            None => broken.push(file),
+                        }
+                    }
+                    if !broken.is_empty() {
+                        let unresolved = AgentControls {
+                            unresolved: Some(crate::discovery::unreadable_project(&broken)),
+                            ..agents.clone()
+                        };
+                        scoped_dirs.insert(cwd, unresolved);
+                        continue;
                     }
                     if scoped == agents {
                         continue;
@@ -1043,6 +1091,123 @@ fn opencode_source(run: &Run<'_>, controls: &AgentControls, kind: &str) -> (Mode
     }
 }
 
+/// Antigravity's built-in subagents; `pro` and `flash` run the model tier of their name, and
+/// `self` clones the agent that started it.
+const ANTIGRAVITY_BUILT_INS: [&str; 6] = [
+    "pro",
+    "flash",
+    "self",
+    "research",
+    "browser",
+    "image-generator",
+];
+
+/// The Antigravity agent files named `kind`, from any customization root the scan found.
+fn antigravity_files<'a>(
+    controls: &'a AgentControls,
+    kind: &'a str,
+) -> impl Iterator<Item = &'a AgentDefinition> {
+    controls.definitions.iter().filter(move |d| d.name == kind)
+}
+
+/// Where an Antigravity run's model came from: an agent file's `model:` tier, `flash` or
+/// `pro`, or its default, `inherit`, the parent's model; the built-in `pro` or `flash`, which
+/// run their own tier; or the built-in `self`, which clones the agent that started it. A
+/// tier's model changes as Antigravity's catalog does, so only an inherited one is checked
+/// against the recorded model.
+fn antigravity_source(
+    run: &Run<'_>,
+    controls: &AgentControls,
+    kind: &str,
+) -> (ModelSource, String) {
+    let Some(recorded) = run.model else {
+        return (ModelSource::Unknown, "no model was recorded".into());
+    };
+    let files: Vec<&AgentDefinition> = antigravity_files(controls, kind).collect();
+    if let Some(changed) = files
+        .iter()
+        .find(|d| d.modified.is_none_or(|m| m > run.start))
+    {
+        return (
+            ModelSource::Unknown,
+            format!("{} changed after this run started", changed.file),
+        );
+    }
+    let tiers: IndexSet<String> = files
+        .iter()
+        .map(|d| d.model.as_deref().unwrap_or("inherit").to_ascii_lowercase())
+        .collect();
+    let detail = match (files.as_slice(), tiers.first()) {
+        (_, _) if tiers.len() > 1 => {
+            let files: Vec<&str> = files.iter().map(|d| d.file.as_str()).collect();
+            return (
+                ModelSource::Unknown,
+                format!(
+                    "agent files named {kind} give different models: {}",
+                    files.join(", ")
+                ),
+            );
+        }
+        ([file, ..], Some(tier)) if tier == "inherit" => match file.model {
+            Some(_) => format!("model: inherit in {}, the parent's model", file.file),
+            None => format!("{} names no model:, so it inherits the parent's", file.file),
+        },
+        ([file, ..], Some(tier)) if tier == "flash" || tier == "pro" => {
+            return (
+                ModelSource::Definition,
+                format!("model: {tier} in {}", file.file),
+            );
+        }
+        ([file, ..], Some(tier)) => {
+            return (
+                ModelSource::Unknown,
+                format!(
+                    "model: {tier} in {} is none of the tiers Antigravity documents, inherit, flash or pro",
+                    file.file
+                ),
+            );
+        }
+        _ if kind == "pro" || kind == "flash" => {
+            return (
+                ModelSource::Definition,
+                format!("the built-in {kind} runs the {kind} tier"),
+            );
+        }
+        _ if kind == "self" => "the built-in self clones the agent that started it".into(),
+        _ if kind == UNRECORDED => {
+            return (
+                ModelSource::Unknown,
+                "Antigravity recorded no agent name".into(),
+            );
+        }
+        _ if ANTIGRAVITY_BUILT_INS.contains(&kind) => {
+            return (
+                ModelSource::Unknown,
+                format!("Antigravity documents no model for the built-in {kind}"),
+            );
+        }
+        _ => {
+            return (
+                ModelSource::Unknown,
+                format!("no agent file named {kind} was found"),
+            );
+        }
+    };
+    if run.matches(&Expect::Parent) {
+        (ModelSource::Inherited, detail)
+    } else if run.parent.is_none() {
+        (
+            ModelSource::Unknown,
+            format!("{detail}, but the parent's model is not recorded"),
+        )
+    } else {
+        (
+            ModelSource::Unknown,
+            format!("ran on {recorded}, which current settings do not give ({detail})"),
+        )
+    }
+}
+
 /// The file a Codex setting's owner names, else `fallback`.
 fn owner_file<'a>(owned: Option<&'a Owned>, fallback: &'a str) -> &'a str {
     owned
@@ -1059,10 +1224,24 @@ fn settings_text(
     native: bool,
 ) -> (String, String) {
     let mut texts = match profile.harness {
-        Harness::Antigravity => (
-            "none token-max reads; each request records the model it ran".into(),
-            "none token-max reads; each request records the effort it ran at".into(),
-        ),
+        Harness::Antigravity => {
+            let files: Vec<&str> = antigravity_files(controls, kind)
+                .map(|d| d.file.as_str())
+                .collect();
+            let model = if !files.is_empty() {
+                format!("model: in {}", files.join(" and "))
+            } else if kind == UNRECORDED {
+                "model: in the agent file of the agent that ran".into()
+            } else if ANTIGRAVITY_BUILT_INS.contains(&kind) {
+                format!("none; the built-in {kind} chooses its own model")
+            } else {
+                format!("model: in an agent file named {kind}, which token-max did not find")
+            };
+            (
+                model,
+                "none; an agent file names only a model tier, and each request records the effort it ran at".into(),
+            )
+        }
         Harness::OpenCode => {
             let defined = definition(controls, kind);
             let file = defined.map_or(&*profile.settings_file, |d| &d.file);
@@ -1339,11 +1518,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                         (None, Harness::Claude) => claude_source(&run, controls, kind),
                         (None, Harness::Codex) => codex_source(&run, controls, kind),
                         (None, Harness::OpenCode) => opencode_source(&run, controls, kind),
-                        (None, Harness::Antigravity) => (
-                            ModelSource::Unknown,
-                            "Antigravity records no setting that chose its subagents' models"
-                                .into(),
-                        ),
+                        (None, Harness::Antigravity) => antigravity_source(&run, controls, kind),
                     }
                 }
             };
@@ -1402,13 +1577,17 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
             sample.add_cost(&c);
             cost.add(&c);
         }
-        // Google Cloud's catalog lists models Antigravity can't run, so its subagents compare
-        // with Gemini's cheapest, each Claude or GPT-OSS request's tokens priced as Gemini's.
-        let provider = match harness {
-            Harness::Antigravity => Some(crate::antigravity::PROVIDER),
-            _ => requests.iter().find_map(|r| r.provider.as_deref()),
+        // Google's catalogs list models Antigravity can't run, so its subagents compare with
+        // the cheapest Gemini model it offers, each Claude or GPT-OSS request's tokens priced
+        // as Gemini's.
+        let (provider, offered) = match harness {
+            Harness::Antigravity => (
+                Some(crate::antigravity::PROVIDER),
+                Some(&crate::antigravity::OFFERED[..]),
+            ),
+            _ => (requests.iter().find_map(|r| r.provider.as_deref()), None),
         };
-        let cheapest = provider.and_then(|p| catalog.cheapest(p));
+        let cheapest = provider.and_then(|p| catalog.cheapest(p, offered));
         let on_cheapest = |r: &&Request| {
             cheapest.is_some_and(|c| r.parts.iter().all(|p| p.model.as_deref() == Some(c)))
         };
@@ -1625,6 +1804,76 @@ mod tests {
         let (source, detail) = opencode_source(&through, &controls, "explore");
         assert_eq!(source, ModelSource::Unknown);
         assert!(detail.starts_with("ran on openrouter/gpt-5"), "{detail}");
+    }
+
+    #[test]
+    fn an_antigravity_run_takes_its_model_from_its_agent_file_tier_or_built_in() {
+        let controls = |defs: Vec<AgentDefinition>| AgentControls {
+            definitions: defs,
+            ..AgentControls::default()
+        };
+        let case = |kind: &str, model: &str, defs: Vec<AgentDefinition>| {
+            let subagent = spawn(kind);
+            antigravity_source(
+                &run(&subagent, model, "gemini-4-neon"),
+                &controls(defs),
+                kind,
+            )
+        };
+        // A tier's model changes with Antigravity's catalog, so it isn't checked.
+        let (source, detail) = case(
+            "scout",
+            "gemini-3.8-flash",
+            vec![defined("scout", Some("flash"), None)],
+        );
+        assert_eq!(source, ModelSource::Definition);
+        assert_eq!(detail, "model: flash in /home/.claude/agents/scout.md");
+        // No model: and `inherit` both run on the parent's model, which the run must match.
+        for model in [None, Some("inherit")] {
+            let defs = vec![defined("helper", model, None)];
+            assert_eq!(
+                case("helper", "gemini-4-neon", defs.clone()).0,
+                ModelSource::Inherited
+            );
+            let (source, detail) = case("helper", "gemini-4-argon", defs);
+            assert_eq!(source, ModelSource::Unknown);
+            assert!(detail.starts_with("ran on gemini-4-argon"), "{detail}");
+        }
+        assert_eq!(
+            case("pro", "gemini-4-argon", vec![]).0,
+            ModelSource::Definition
+        );
+        assert_eq!(
+            case("self", "gemini-4-neon", vec![]).0,
+            ModelSource::Inherited
+        );
+        for kind in ["research", UNRECORDED, "missing"] {
+            assert_eq!(
+                case(kind, "gemini-4-neon", vec![]).0,
+                ModelSource::Unknown,
+                "{kind}"
+            );
+        }
+        // Files of one name that disagree, or one changed since the run, settle nothing.
+        let disagree = vec![
+            defined("scout", Some("flash"), None),
+            defined("scout", Some("pro"), Some("/work")),
+        ];
+        assert_eq!(
+            case("scout", "gemini-3.8-flash", disagree).0,
+            ModelSource::Unknown
+        );
+        let other = vec![defined("scout", Some("gpt-oss"), None)];
+        assert_eq!(
+            case("scout", "gemini-4-neon", other).0,
+            ModelSource::Unknown
+        );
+        let mut changed = defined("scout", Some("flash"), None);
+        changed.modified = Some(2_000);
+        assert_eq!(
+            case("scout", "gemini-3.8-flash", vec![changed]).0,
+            ModelSource::Unknown
+        );
     }
 
     #[test]

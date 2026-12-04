@@ -26,7 +26,7 @@ fn premium(r: &Request, p: &BillingPart) -> Option<bool> {
     let tier = p.tier.as_deref().unwrap_or("");
     let standard_tier = matches!(tier, "standard" | "default");
     if r.harness == Harness::Claude {
-        if !standard_tier {
+        if !standard_tier && !crate::prices::assumed_tier(r, p) {
             return None;
         }
         return match p.speed.as_deref() {
@@ -240,7 +240,7 @@ fn check(
                 add(&mut estimated, zero_cost());
                 continue;
             }
-            if matches!(p.kind, PartKind::Advisor | PartKind::Unknown) {
+            if p.kind == PartKind::Advisor || p.kind.is_unknown() {
                 estimate_unknown += 1;
                 add(
                     &mut estimated,
@@ -340,7 +340,7 @@ fn check(
             break_even: None,
             assumptions: [
                 "worth considering off when the current setting's premium over recorded usage is above zero; the speed it buys is not valued",
-                "rate-only premium at present public API prices, not an invoice; a Claude plan pays fast mode from usage credits at these rates, and a ChatGPT plan counts Fast at 2.5x and Ultrafast at 8x standard against included usage, or 2x and 6x on credits",
+                "rate-only premium at public API prices, not an invoice; a Claude plan pays fast mode from usage credits at these rates, and a ChatGPT plan counts Fast at 2.5x and Ultrafast at 8x standard against included usage, or 2x and 6x on credits",
                 "recorded cache categories and context tiers held constant; Claude fast/standard have separate caches, so switching cold-cache effects are excluded",
                 "fixed behavior and work; latency value is not modeled; no summed per-check savings",
                 "current local files and active-profile environment supply defaults; historical session overrides never establish current session state",
@@ -375,6 +375,26 @@ mod tests {
     use super::*;
     use crate::model::{Api, CacheContext, ExposureScan, ScanCoverage, Ttl};
     use crate::test_support::{ClaudeUsage, claude_usage, make_profile, make_request, prices};
+
+    /// A Claude part that records fast speed but no tier is a premium at the standard tier the
+    /// request's evidence lets it assume, and unknown when another part shows Priority.
+    #[test]
+    fn a_tierless_claude_part_takes_its_assumed_tier() {
+        let mut r = make_request();
+        r.parts[0].tier = None;
+        r.parts[0].speed = Some("fast".into());
+        assert_eq!(premium(&r, &r.parts[0]), Some(true));
+        r.parts[0].speed = None;
+        assert_eq!(premium(&r, &r.parts[0]), None);
+        r.parts[0].speed = Some("fast".into());
+        let priority = BillingPart {
+            kind: PartKind::Compaction,
+            tier: Some("priority".into()),
+            ..r.parts[0].clone()
+        };
+        r.parts.push(priority);
+        assert_eq!(premium(&r, &r.parts[0]), None);
+    }
 
     const DAY_MS: Millis = 86_400_000;
 
@@ -734,6 +754,7 @@ mod tests {
                 managed_settings_file: native_path(w.managed_settings_file()),
                 codex_system_config_file: native_path(w.home.join("system.toml")),
                 codex_requirements_file: native_path(w.home.join("requirements.toml")),
+                skills: true,
                 defaults: false,
                 billing: Default::default(),
             }
@@ -1069,6 +1090,7 @@ mod tests {
             let speed = || {
                 scanned(DiscoveryOptions {
                     codex_requirements_file: native_path(&requirements),
+                    skills: true,
                     defaults: false,
                     ..codex_dirs(&w)
                 })
@@ -1274,6 +1296,7 @@ mod tests {
             let speed = || {
                 scanned(DiscoveryOptions {
                     codex_requirements_file: native_path(&requirements),
+                    skills: true,
                     defaults: false,
                     ..codex_dirs(&w)
                 })

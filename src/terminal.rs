@@ -3,6 +3,37 @@
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
+/// Size of this stream's terminal. Crossterm's size may come from a different stream.
+#[cfg(unix)]
+pub(crate) fn stream_size(
+    stream: &(impl std::os::fd::AsRawFd + std::io::IsTerminal),
+) -> Option<(usize, usize)> {
+    if !stream.is_terminal() {
+        return None;
+    }
+    let mut size = std::mem::MaybeUninit::<libc::winsize>::uninit();
+    // SAFETY: TIOCGWINSZ writes a winsize to the supplied pointer on success.
+    let size = unsafe {
+        if libc::ioctl(stream.as_raw_fd(), libc::TIOCGWINSZ, size.as_mut_ptr()) != 0 {
+            return None;
+        }
+        size.assume_init()
+    };
+    (size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col.into(), size.ws_row.into()))
+}
+
+/// Size of this stream's visible console window.
+#[cfg(windows)]
+pub(crate) fn stream_size(stream: &impl winapi_util::AsHandleRef) -> Option<(usize, usize)> {
+    let rect = winapi_util::console::screen_buffer_info(stream)
+        .ok()?
+        .window_rect();
+    Some((
+        (rect.right - rect.left + 1) as usize,
+        (rect.bottom - rect.top + 1) as usize,
+    ))
+}
+
 /// Bold text's SGR attribute.
 pub(crate) const BOLD: &str = "1";
 /// Dim text's SGR attribute.
@@ -98,6 +129,105 @@ pub(crate) fn tokens(text: &str) -> impl Iterator<Item = Token<'_>> {
             None => Token::Csi(seq),
         })
     })
+}
+
+/// Display cell width of `s`, ignoring ANSI SGR escape sequences.
+pub(crate) fn ansi_cells(s: &str) -> usize {
+    let plain: String = tokens(s)
+        .filter_map(|t| match t {
+            Token::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    cells(&plain)
+}
+
+/// Pad an ANSI-styled string on the right to exactly `target_cells` display cells, clipping if wider.
+pub(crate) fn pad_ansi(s: &str, target_cells: usize) -> String {
+    let trimmed = trim_ansi(s, target_cells);
+    let used = ansi_cells(&trimmed);
+    if used < target_cells {
+        format!("{trimmed}{}", " ".repeat(target_cells - used))
+    } else {
+        trimmed
+    }
+}
+
+/// Split an ANSI-styled line into rows of at most `max_cells` cells, so none of it is cut
+/// off; each row closes the style it ends in and the next reopens it.
+pub(crate) fn wrap_ansi(s: &str, max_cells: usize) -> Vec<String> {
+    let max_cells = max_cells.max(1);
+    let mut rows = vec![];
+    let mut row = String::new();
+    let mut used = 0usize;
+    // The SGR sequences in effect since the last reset.
+    let mut active = String::new();
+    for token in tokens(s) {
+        let text = match token {
+            Token::Text(text) => text,
+            Token::Sgr { seq, reset } => {
+                if reset {
+                    active.clear();
+                } else {
+                    active.push_str(seq);
+                }
+                row.push_str(seq);
+                continue;
+            }
+            Token::Csi(seq) => {
+                row.push_str(seq);
+                continue;
+            }
+        };
+        for cluster in text.graphemes(true) {
+            let w = cells(cluster);
+            if used + w > max_cells && used > 0 {
+                if !active.is_empty() {
+                    row.push_str(RESET);
+                }
+                rows.push(std::mem::take(&mut row));
+                row.push_str(&active);
+                used = 0;
+            }
+            row.push_str(cluster);
+            used += w;
+        }
+    }
+    rows.push(row);
+    rows
+}
+
+/// Clip an ANSI-styled string to at most `max_cells` display cells, closing any open SGR sequence.
+pub(crate) fn trim_ansi(s: &str, max_cells: usize) -> String {
+    if ansi_cells(s) <= max_cells {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut used = 0usize;
+    let mut in_style = false;
+    'cut: for token in tokens(s) {
+        match token {
+            Token::Text(text) => {
+                for cluster in text.graphemes(true) {
+                    let w = cells(cluster);
+                    if used + w > max_cells {
+                        break 'cut;
+                    }
+                    out.push_str(cluster);
+                    used += w;
+                }
+            }
+            Token::Sgr { seq, reset } => {
+                out.push_str(seq);
+                in_style = !reset;
+            }
+            Token::Csi(seq) => out.push_str(seq),
+        }
+    }
+    if in_style {
+        out.push_str(RESET);
+    }
+    out
 }
 
 /// How to wrap: without a width, lines are only indented.
@@ -359,6 +489,56 @@ fn wrap_line(input: &str, options: WrapOptions) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_diff_wrap_and_trim_keep_emoji_graphemes_whole() {
+        let emoji = "👩‍💻";
+        let styled = paint(&format!("a{emoji}b"), GREEN, true);
+        assert_eq!(ansi_cells(&styled), 4);
+        assert_eq!(
+            wrap_ansi(&styled, 3),
+            [
+                paint(&format!("a{emoji}"), GREEN, true),
+                paint("b", GREEN, true)
+            ]
+        );
+        assert_eq!(
+            trim_ansi(&styled, 3),
+            paint(&format!("a{emoji}"), GREEN, true)
+        );
+        assert_eq!(
+            pad_ansi(&styled, 2),
+            format!("{} ", paint("a", GREEN, true))
+        );
+    }
+
+    #[test]
+    fn a_long_diff_line_wraps_whole() {
+        let long = format!(
+            "{} tail",
+            paint(&format!("+ \"{}\"", "x".repeat(230)), GREEN, true)
+        );
+        let rows = wrap_ansi(&long, 80);
+        assert_eq!(rows.len(), 3);
+        let plain = |s: &str| {
+            tokens(s)
+                .filter_map(|t| match t {
+                    Token::Text(text) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        assert!(rows.iter().all(|r| ansi_cells(r) <= 80), "{rows:?}");
+        assert_eq!(
+            rows.iter().map(|r| plain(r)).collect::<String>(),
+            plain(&long)
+        );
+        // A row ending inside the style closes it, and the next reopens it.
+        assert!(
+            rows[0].ends_with(RESET) && rows[1].starts_with("\x1b[32m"),
+            "{rows:?}"
+        );
+    }
 
     fn wrap(text: &str, width: usize) -> String {
         wrap_text(

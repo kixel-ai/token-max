@@ -29,6 +29,15 @@ use crate::sessions::Native as Session;
 /// The database every OpenCode session is kept in, in its data directory.
 pub(crate) const DATABASE: &str = "opencode.db";
 
+/// The environment variables OpenCode discovery reads by name.
+pub(crate) const VARIABLES: &[&str] = &[
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_DB",
+];
+
 /// The `Profile::settings` key present when a global config orders its permissions as an
 /// OpenCode 2 `permissions` list.
 pub(crate) const RULES: &str = "permissions";
@@ -41,6 +50,9 @@ pub(crate) const REALLOWED: &str = "permissions.reallowed";
 /// keep caches warm and time themselves from `cache.ttl`, and no replay prices them, so the
 /// TTL line offers no edit.
 pub(crate) const WARMING: &str = "warming.anthropic";
+
+/// The variable holding inline config, which OpenCode reads after every file.
+pub(crate) const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 
 /// OpenCode's own Code Mode namespaces; any other is an MCP server's.
 pub(crate) const BUILT_IN: [&str; 2] = ["browser", "opencode"];
@@ -331,8 +343,8 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
     let rules = skill_rules(config.get(RULES));
     let named: IndexMap<&str, ()> = rules
         .iter()
-        .filter(|(resource, _)| !resource.contains(['*', '?']))
-        .map(|(resource, _)| (*resource, ()))
+        .filter(|rule| !rule.resource.contains(['*', '?']))
+        .map(|rule| (rule.resource, ()))
         .collect();
     for id in named.keys() {
         if effect(&rules, id) == Some("deny") {
@@ -342,56 +354,94 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
     result
 }
 
+/// A rule of a `permissions` list that can match the `skill` action.
+#[derive(Clone, Copy, Debug)]
+struct SkillRule<'a> {
+    resource: &'a str,
+    effect: &'a str,
+    /// Whether its action matches `skill`; None for one too long to tell.
+    skill: Option<bool>,
+}
+
 /// Each rule of a `permissions` list that can match the `skill` action, a wildcard
-/// action's included: its resource pattern and effect, in order.
-fn skill_rules(rules: Option<&Value>) -> Vec<(&str, &str)> {
+/// action's included, in order.
+fn skill_rules(rules: Option<&Value>) -> Vec<SkillRule<'_>> {
     let rules = rules.and_then(Value::as_array);
     rules
         .into_iter()
         .flatten()
-        .filter(|rule| {
-            rule.get("action")
-                .and_then(Value::as_str)
-                .is_some_and(|action| glob(action, "skill"))
-        })
         .filter_map(|rule| {
             let field = |key: &str| rule.get(key).and_then(Value::as_str);
-            Some((field("resource")?, field("effect")?))
+            let skill = glob(field("action")?, "skill");
+            // One too long to match could be a skill rule.
+            (skill != Some(false)).then_some(SkillRule {
+                resource: field("resource")?,
+                effect: field("effect")?,
+                skill,
+            })
         })
         .collect()
 }
 
 /// The effect of the last rule whose pattern matches `id`; OpenCode's last match wins.
-fn effect<'a>(rules: &[(&str, &'a str)], id: &str) -> Option<&'a str> {
-    rules
-        .iter()
-        .rev()
-        .find(|(pattern, _)| glob(pattern, id))
-        .map(|(_, effect)| *effect)
+/// None when no rule matches, a later one's pattern is too long to tell, or the deciding
+/// rule's action is too long to tell is `skill`.
+fn effect<'a>(rules: &[SkillRule<'a>], id: &str) -> Option<&'a str> {
+    let rule = last_match(rules.iter().rev(), |rule| glob(rule.resource, id))?;
+    rule.skill.map(|_| rule.effect)
+}
+
+/// The first of `items` that `matches`, or None at the first it can't tell.
+fn last_match<T>(
+    mut items: impl Iterator<Item = T>,
+    matches: impl Fn(&T) -> Option<bool>,
+) -> Option<T> {
+    items.find_map(|item| match matches(&item) {
+        Some(true) => Some(Some(item)),
+        Some(false) => None,
+        None => Some(None),
+    })?
 }
 
 /// Whether `text` matches `pattern` as OpenCode's permission wildcards do: `*` matches any
-/// run of characters and `?` any one.
-fn glob(pattern: &str, text: &str) -> bool {
-    let mut chars = pattern.chars();
-    match chars.next() {
-        None => text.is_empty(),
-        Some('*') => {
-            let rest = chars.as_str();
-            text.char_indices()
-                .map(|(i, _)| i)
-                .chain([text.len()])
-                .any(|i| glob(rest, &text[i..]))
-        }
-        Some(c) => {
-            let mut text_chars = text.chars();
-            match text_chars.next() {
-                Some(t) if c == '?' || c == t => glob(chars.as_str(), text_chars.as_str()),
-                _ => false,
+/// run of characters and `?` any one; None when either is past [`MAX_GLOB`], since the
+/// match takes time in proportion to the product of their lengths and a project's config
+/// is anyone's to write. It backtracks only to the last `*`, never exponentially.
+fn glob(pattern: &str, text: &str) -> Option<bool> {
+    if pattern.len() > MAX_GLOB || text.len() > MAX_GLOB {
+        return None;
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    // The last `*` seen, and the text position its run now ends at.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, t));
+                p += 1;
             }
+            Some(&c) if c == '?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            // Let the last `*` take one more character and retry from after it.
+            _ => match star {
+                Some((s, run)) => {
+                    star = Some((s, run + 1));
+                    p = s + 1;
+                    t = run + 1;
+                }
+                None => return Some(false),
+            },
         }
     }
+    Some(pattern[p..].iter().all(|c| *c == '*'))
 }
+
+/// The longest permission pattern or name matched, in bytes; any real one is far shorter.
+const MAX_GLOB: usize = 4096;
 
 /// Whether a rule after the one a change appends to `file`'s `permissions` could allow a
 /// skill again: an agent's own rules, which OpenCode appends after the global ones, or a
@@ -408,9 +458,7 @@ pub(crate) fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
 
 /// Whether a list of `permissions` holds a skill rule that is not a denial.
 fn allows(rules: Option<&Value>) -> bool {
-    skill_rules(rules)
-        .iter()
-        .any(|(_, effect)| *effect != "deny")
+    skill_rules(rules).iter().any(|rule| rule.effect != "deny")
 }
 
 /// Whether an agent a config defines has its own rule that could allow a skill.
@@ -479,19 +527,20 @@ pub(crate) fn edit(text: &str, edits: &[Edit], removals: &[&[String]]) -> Result
                 fn text<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
                     v.get(key).and_then(Value::as_str)
                 }
-                let held = match (text(&edit.value, "action"), text(&edit.value, "resource")) {
-                    // A permission rule is in force when the last rule matching its action
-                    // and resource, a wildcard's included, has its effect.
-                    (Some(action), Some(resource)) => elements
-                        .iter()
-                        .rev()
-                        .find(|v| {
-                            text(v, "action").is_some_and(|p| glob(p, action))
-                                && text(v, "resource").is_some_and(|p| glob(p, resource))
+                let held =
+                    match (text(&edit.value, "action"), text(&edit.value, "resource")) {
+                        // A permission rule is in force when the last rule matching its action
+                        // and resource, a wildcard's included, has its effect; one too long to
+                        // tell leaves it to be appended again.
+                        (Some(action), Some(resource)) => last_match(elements.iter().rev(), |v| {
+                            match (text(v, "action"), text(v, "resource")) {
+                                (Some(a), Some(r)) => Some(glob(a, action)? && glob(r, resource)?),
+                                _ => Some(false),
+                            }
                         })
                         .is_some_and(|v| text(v, "effect") == text(&edit.value, "effect")),
-                    _ => elements.contains(&edit.value),
-                };
+                        _ => elements.contains(&edit.value),
+                    };
                 if !held {
                     list.append(input(&edit.value));
                 }
@@ -718,57 +767,81 @@ fn cache_only(layer: &Layer) -> Layer {
     }
 }
 
+/// Where a profile's `OPENCODE_CONFIG_CONTENT` comes from.
+pub(crate) struct Inline<'a> {
+    /// The owner its settings are named under, such as a T3 instance's environment entry.
+    pub owner: &'a str,
+    /// Why its value can't be read, as a T3 instance's secret value can't.
+    pub secret: Option<&'a str>,
+}
+
+impl Inline<'_> {
+    /// The shell's own variable, as native OpenCode reads it.
+    pub(crate) const SHELL: Inline<'static> = Inline {
+        owner: CONFIG_CONTENT,
+        secret: None,
+    };
+}
+
 /// The layers a data directory's shell reads for the Anthropic prompt cache, around whichever
 /// project's files a session's directory adds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CacheStack {
     files: Vec<Layer>,
-    /// `OPENCODE_CONFIG_CONTENT`'s layer, read after every file; None when it is not a JSONC
-    /// object, so what it sets is unknown.
-    inline: Option<Vec<Layer>>,
+    /// `OPENCODE_CONFIG_CONTENT`'s layer, read after every file, or why what it sets is
+    /// unknown.
+    inline: Result<Vec<Layer>, String>,
+    /// The owner that names the inline layer's settings.
+    inline_owner: String,
     settings_file: String,
 }
 
 impl CacheStack {
-    /// The stack `files` and `env`'s inline config make, with user settings in `settings_file`.
-    fn of(files: &[Layer], env: &Env, settings_file: &str) -> Self {
-        let content = env.get("OPENCODE_CONFIG_CONTENT").filter(|c| !c.is_empty());
-        let inline = match content.map(|c| parse_config(c)) {
-            Some(Some(Value::Object(config))) => Some(vec![cache_only(&Layer {
-                file: "OPENCODE_CONFIG_CONTENT".into(),
+    /// The stack `files` and `env`'s inline config, from `source`, make, with user settings in
+    /// `settings_file`.
+    fn of(files: &[Layer], env: &Env, settings_file: &str, source: &Inline<'_>) -> Self {
+        let content = env.get(CONFIG_CONTENT).filter(|c| !c.is_empty());
+        let inline = match (source.secret, content.map(|c| parse_config(c))) {
+            (Some(why), _) => Err(format!("{why}, so the cache.ttl it may set is unknown")),
+            (None, Some(Some(Value::Object(config)))) => Ok(vec![cache_only(&Layer {
+                file: source.owner.into(),
                 config,
             })]),
-            Some(_) => None,
-            None => Some(vec![]),
+            (None, Some(_)) => Err(format!(
+                "{} is not a JSONC object, so the cache.ttl it may set is unknown",
+                source.owner
+            )),
+            (None, None) => Ok(vec![]),
         };
         Self {
             files: files.iter().map(cache_only).collect(),
             inline,
+            inline_owner: source.owner.into(),
             settings_file: settings_file.into(),
         }
     }
 
     /// Every layer in OpenCode's order with `project`'s between the files and the inline one.
-    fn with(&self, project: &[Layer]) -> Option<Vec<Layer>> {
-        let inline = self.inline.as_ref()?;
-        Some(
-            self.files
-                .iter()
-                .chain(project)
-                .chain(inline)
-                .cloned()
-                .collect(),
-        )
+    /// Or why the inline layer is unknown.
+    fn with(&self, project: &[Layer]) -> Result<Vec<Layer>, &str> {
+        let inline = self.inline.as_ref().map_err(String::as_str)?;
+        Ok(self
+            .files
+            .iter()
+            .chain(project)
+            .chain(inline)
+            .cloned()
+            .collect())
     }
 
     /// The Anthropic cache lifetime sessions under `project` run with.
     pub(crate) fn ttl(&self, project: &[Layer]) -> TtlControl {
         match self.with(project) {
-            Some(layers) => anthropic_ttl(&layers, &self.settings_file),
-            None => TtlControl {
+            Ok(layers) => anthropic_ttl(&layers, &self.settings_file),
+            Err(reason) => TtlControl {
                 value: None,
-                owner: "OPENCODE_CONFIG_CONTENT".into(),
-                reason: "OPENCODE_CONFIG_CONTENT is not a JSONC object, so the cache.ttl it may set is unknown".into(),
+                owner: self.inline_owner.clone(),
+                reason: reason.into(),
                 varies: false,
             },
         }
@@ -784,7 +857,7 @@ impl CacheStack {
     /// Whether warming may ping sessions under `project`; unknown inline content may.
     pub(crate) fn warms(&self, project: &[Layer]) -> bool {
         self.with(project)
-            .is_none_or(|layers| warms_anthropic(&layers))
+            .map_or(true, |layers| warms_anthropic(&layers))
     }
 }
 
@@ -836,12 +909,14 @@ fn anthropic_ttl(layers: &[Layer], settings_file: &str) -> TtlControl {
     }
 }
 
-/// One OpenCode data directory's current settings, without reading its history.
+/// One OpenCode data directory's current settings, without reading its history, with its
+/// `OPENCODE_CONFIG_CONTENT` from `inline`.
 pub(crate) fn profile(
     options: &crate::discovery::DiscoveryOptions,
     canonical: String,
     alias: String,
     key: &str,
+    inline: &Inline<'_>,
 ) -> Result<Profile, ScanError> {
     let env = &shell_env(options, &canonical);
     let layers = layers(options, env)?;
@@ -868,7 +943,7 @@ pub(crate) fn profile(
         }
     };
     // `OPENCODE_CONFIG_CONTENT` is read after every file, so it outranks them.
-    let cache = CacheStack::of(&layers, env, &settings_file);
+    let cache = CacheStack::of(&layers, env, &settings_file, inline);
     // One lifetime covers every agent, so both buckets hold it; the TTL line reads the main.
     let ttl = cache.ttl(&[]);
     let warms = cache.warms(&[]);
@@ -944,6 +1019,7 @@ pub(crate) fn profile(
             contexts: IndexMap::default(),
             percent: None,
             layers: None,
+            antigravity: None,
         },
         idle: None,
         speed: None,
@@ -968,6 +1044,7 @@ pub(crate) fn profile(
         instruction_budget_file: None,
         instruction_budget_unresolved: None,
         outranking_files,
+        unreadable_project_files: vec![],
         ttl_directories: IndexMap::default(),
         claude_config: None,
         updater: None,
@@ -1438,6 +1515,7 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
                 server_tools: None,
                 profiles: profiles.clone(),
                 attempt: None,
+                reply_tier: None,
                 requested_speed: None,
                 issues: vec![STANDARD_TIER.into(), WRITE_LIFETIME.into()],
             }),
@@ -1595,6 +1673,71 @@ mod tests {
 
     fn text(path: &std::path::Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn globs_match_as_the_recursive_definition_does() {
+        // The definition, which takes exponential time on repeated stars.
+        fn reference(pattern: &[u8], text: &[u8]) -> bool {
+            match pattern.split_first() {
+                None => text.is_empty(),
+                Some((b'*', rest)) => (0..=text.len()).any(|i| reference(rest, &text[i..])),
+                Some((&c, rest)) => text
+                    .split_first()
+                    .is_some_and(|(&t, tail)| (c == b'?' || c == t) && reference(rest, tail)),
+            }
+        }
+        // Every pattern over `a`, `*` and `?` up to five long, against every text over `a`
+        // and `b` up to five long.
+        let all = |alphabet: &[u8]| {
+            let mut words: Vec<Vec<u8>> = vec![vec![]];
+            let mut last = words.clone();
+            for _ in 0..5 {
+                last = last
+                    .iter()
+                    .flat_map(|w| alphabet.iter().map(move |c| [w.as_slice(), &[*c]].concat()))
+                    .collect();
+                words.extend(last.iter().cloned());
+            }
+            words
+        };
+        for pattern in all(b"a*?") {
+            for text in all(b"ab") {
+                let (p, t) = (
+                    str::from_utf8(&pattern).unwrap(),
+                    str::from_utf8(&text).unwrap(),
+                );
+                assert_eq!(glob(p, t), Some(reference(&pattern, &text)), "{p:?} {t:?}");
+            }
+        }
+        assert_eq!(
+            (glob("é?", "éa"), glob("?", "éa")),
+            (Some(true), Some(false))
+        );
+        // Repeated stars against a long miss finish at once rather than backtracking forever.
+        let stars = "a*".repeat(200) + "b";
+        assert_eq!(glob(&stars, &"a".repeat(4000)), Some(false));
+        assert_eq!(glob(&stars, &("a".repeat(4000) + "b")), Some(true));
+        // Past the cap the match is unknown, and a later rule too long to tell leaves the
+        // effect unknown rather than letting an earlier rule's stand.
+        let long = "*".repeat(MAX_GLOB + 1);
+        assert_eq!(glob(&long, "a"), None);
+        let rules = serde_json::json!([
+            {"action": "skill", "resource": "s", "effect": "allow"},
+            {"action": "skill", "resource": long, "effect": "deny"},
+        ]);
+        let rules = skill_rules(Some(&rules));
+        assert_eq!(effect(&rules, "s"), None);
+        assert_eq!(effect(&rules[..1], "s"), Some("allow"));
+        // So does a deciding rule whose action can't be told to match `skill`, rather than
+        // standing as a definite deny that may not apply.
+        let rules = serde_json::json!([
+            {"action": "skill", "resource": "s", "effect": "allow"},
+            {"action": long, "resource": "s", "effect": "deny"},
+        ]);
+        let rules = skill_rules(Some(&rules));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(effect(&rules, "s"), None);
     }
 
     #[test]
@@ -1946,7 +2089,10 @@ mod tests {
         let any_action = "{ \"permissions\": [{ \"action\": \"skill\", \"resource\": \"c\", \"effect\": \"deny\" }, { \"action\": \"*\", \"resource\": \"?\", \"effect\": \"allow\" }] }";
         let rules = parse_config(&edit(any_action, &edits, &[]).unwrap()).unwrap();
         assert_eq!(rules["permissions"].as_array().unwrap().len(), 3);
-        assert!(glob("do?s", "docs") && glob("*", "") && !glob("do?s", "dos"));
+        assert_eq!(
+            (glob("do?s", "docs"), glob("*", ""), glob("do?s", "dos")),
+            (Some(true), Some(true), Some(false))
+        );
         // A later wildcard allow outranks the denial, so it is appended again.
         let wildcard = "{ \"permissions\": [{ \"action\": \"skill\", \"resource\": \"c\", \"effect\": \"deny\" }, { \"action\": \"skill\", \"resource\": \"c*\", \"effect\": \"allow\" }] }";
         let rules = parse_config(&edit(wildcard, &edits, &[]).unwrap()).unwrap();
@@ -2031,9 +2177,15 @@ mod tests {
         let histories = |database: &str| {
             let mut options = w.scan_options().discovery;
             options.env.insert("OPENCODE_DB".into(), database.into());
-            profile(&options, canonical.clone(), canonical.clone(), "k")
-                .unwrap()
-                .histories
+            profile(
+                &options,
+                canonical.clone(),
+                canonical.clone(),
+                "k",
+                &Inline::SHELL,
+            )
+            .unwrap()
+            .histories
         };
         assert_eq!(
             histories("other.db"),
@@ -2189,6 +2341,71 @@ mod tests {
         assert_eq!(
             parse_config(&edited).unwrap(),
             json!({"providers": {"anthropic": {"settings": {"cache": {"ttl": "1h"}}}}})
+        );
+    }
+
+    #[test]
+    fn a_later_session_on_another_provider_shows_the_installed_version() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        anthropic_session(&file, "/work/repo", &[(0, 0, 10_000), (20, 0, 10_500)]);
+        let db = Connection::open(&file).unwrap();
+        db.execute(
+            "UPDATE session_v2 SET version = '1.14.0' WHERE id = 'ses_anthropic'",
+            [],
+        )
+        .unwrap();
+        // A later session that never reached Anthropic ran on the upgraded install.
+        let time = OPENCODE_START + 30 * 60_000;
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_other', NULL, '/work/repo', ?1, ?2)",
+            rusqlite::params!["2.4.1", time],
+        )
+        .unwrap();
+        let step = json!({"model": {"id": "gpt-6.2-sol", "providerID": "openai"},
+            "agent": "build", "time": {"created": time, "completed": time + 1_000},
+            "tokens": {"input": 100, "output": 50, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}}});
+        db.execute(
+            "INSERT INTO session_message VALUES ('msg_o0', 'ses_other', 'assistant', 0, ?1, ?2)",
+            rusqlite::params![time, step.to_string()],
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        assert_eq!(check.base.upgrade, None);
+        assert!(
+            !check
+                .base
+                .uncertainty
+                .iter()
+                .any(|u| u.contains("predates TTL controls")),
+            "{:?}",
+            check.base.uncertainty
+        );
+        // Before that upgrade, the line advises it.
+        db.execute(
+            "UPDATE session_v2 SET version = '1.14.0' WHERE id = 'ses_other'",
+            [],
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        let upgrade = check.base.upgrade.expect("an upgrade");
+        assert_eq!(upgrade.ran.as_deref(), Some("1.14.0"));
+        // A session records the version that created it, so resuming one created before the
+        // upgrade does not make the older version the latest.
+        db.execute_batch(
+            "UPDATE session_v2 SET version = '2.4.1' WHERE id = 'ses_anthropic';
+             UPDATE session_v2 SET time_created = 0 WHERE id = 'ses_other';",
+        )
+        .unwrap();
+        let (_, check) = anthropic_check(&w);
+        assert_eq!(check.base.upgrade, None);
+        assert!(
+            !check
+                .base
+                .uncertainty
+                .iter()
+                .any(|u| u.contains("predates TTL controls"))
         );
     }
 

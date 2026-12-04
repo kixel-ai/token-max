@@ -14,7 +14,123 @@ use crate::prices::premium_model;
 use crate::safe::{MAX_SAFE_INTEGER, ScanError, object};
 
 /// A process environment, from variable name to value.
-pub type Env = HashMap<String, String>;
+pub type Env = Variables<String>;
+
+/// Environment variables by name, holding only those some reader here reads, so a secret
+/// such as `ANTHROPIC_API_KEY` never enters a scan: building or extending one drops any
+/// other. Reading a variable no reader lists fails in debug builds, so a reader that forgets
+/// to list one fails its tests rather than silently seeing it unset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Variables<V>(HashMap<String, V>);
+
+impl<V> Default for Variables<V> {
+    fn default() -> Self {
+        Self(HashMap::default())
+    }
+}
+
+impl<V> Variables<V> {
+    /// Set `key` when a reader reads it, returning its earlier value; any other is dropped.
+    pub fn insert(&mut self, key: String, value: V) -> Option<V> {
+        match readable(&key) {
+            true => self.0.insert(key, value),
+            false => None,
+        }
+    }
+
+    /// Unset `key`, returning its value.
+    pub fn remove(&mut self, key: &str) -> Option<V> {
+        self.0.remove(key)
+    }
+
+    /// The value of `key`, which a reader must list.
+    pub fn get(&self, key: &str) -> Option<&V> {
+        debug_assert!(readable(key), "{key} is read but no reader lists it");
+        self.0.get(key)
+    }
+
+    /// Whether `key`, which a reader must list, is set.
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Keep only the variables `keep` accepts.
+    pub fn retain(&mut self, keep: impl FnMut(&String, &mut V) -> bool) {
+        self.0.retain(keep);
+    }
+}
+
+impl<V> std::ops::Deref for Variables<V> {
+    type Target = HashMap<String, V>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<V> FromIterator<(String, V)> for Variables<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
+        let mut variables = Self::default();
+        variables.extend(iter);
+        variables
+    }
+}
+
+impl<V> Extend<(String, V)> for Variables<V> {
+    fn extend<I: IntoIterator<Item = (String, V)>>(&mut self, iter: I) {
+        for (key, value) in iter {
+            self.insert(key, value);
+        }
+    }
+}
+
+impl<V> IntoIterator for Variables<V> {
+    type Item = (String, V);
+    type IntoIter = std::collections::hash_map::IntoIter<String, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, V> IntoIterator for &'a Variables<V> {
+    type Item = (&'a String, &'a V);
+    type IntoIter = std::collections::hash_map::Iter<'a, String, V>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// The variables this module's readers read by name; the providers' and feature-flag
+/// opt-outs' are in their own tables.
+pub(crate) const VARIABLES: &[&str] = &[
+    "ANTHROPIC_MODEL",
+    "BASH_DEFAULT_TIMEOUT_MS",
+    "BASH_MAX_TIMEOUT_MS",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_DISABLE_FAST_MODE",
+    "CLAUDE_CODE_ENABLE_AWAY_SUMMARY",
+    "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
+    "CLAUDE_CODE_GOAL_CHECKIN_MINUTES",
+    "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS",
+];
+
+/// Whether some reader reads the environment variable `key`: every reader's table, so
+/// the allowlist can't drift from what the readers read.
+pub(crate) fn readable(key: &str) -> bool {
+    let tables: [&[&str]; 9] = [
+        VARIABLES,
+        &WINDOW_ENVIRONMENT,
+        crate::discovery::VARIABLES,
+        crate::advisor::VARIABLES,
+        crate::effort::VARIABLES,
+        crate::subagents::VARIABLES,
+        crate::opencode::VARIABLES,
+        crate::antigravity::VARIABLES,
+        crate::t3::ENVIRONMENT,
+    ];
+    tables.iter().any(|table| table.contains(&key))
+        || CLAUDE_PROVIDERS.iter().any(|p| p.variable == key)
+        || CLAUDE_FLAGS_OFF.iter().any(|(k, _)| *k == key)
+}
 
 /// One parsed settings file; scopes are listed lowest precedence first.
 #[derive(Clone, Copy, Debug)]
@@ -23,10 +139,11 @@ pub struct SettingsScope<'a> {
     pub file: &'a str,
 }
 
-/// Settings environments merged in precedence order, with each effective key's owner.
+/// Settings environments merged in precedence order, with each effective key's owner; like
+/// [`Env`], only the variables some reader reads.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScopedEnvironment {
-    pub values: HashMap<String, Value>,
+    pub values: Variables<Value>,
     pub owners: HashMap<String, String>,
 }
 
@@ -99,7 +216,11 @@ pub fn scoped_environment(scopes: &[SettingsScope], env: &Env) -> ScopedEnvironm
         result.owners.insert(key.clone(), key.clone());
     }
     for scope in scopes {
-        for (key, value) in members(scope.config.get("env")) {
+        // A settings file's `env` block may hold a credential, which no reader needs.
+        for (key, value) in members(scope.config.get("env"))
+            .iter()
+            .filter(|(k, _)| readable(k))
+        {
             result.values.insert(key.clone(), value.clone());
             result
                 .owners
@@ -265,7 +386,7 @@ const CLAUDE_FLAGS_OFF: [(&str, bool); 5] = [
 pub(crate) fn claude_flags_off(environment: &ScopedEnvironment) -> Option<&'static str> {
     CLAUDE_FLAGS_OFF
         .iter()
-        .find(|(key, any)| match environment.values.get(*key) {
+        .find(|(key, any)| match environment.values.get(key) {
             Some(v) if *any => !js_string(Some(v)).is_empty(),
             Some(v) => env_flag(v) == Some(true),
             None => false,
@@ -718,6 +839,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
             contexts: IndexMap::default(),
             percent: None,
             layers: None,
+            antigravity: None,
         });
     }
     let env_key = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
@@ -830,6 +952,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
             shell: window_environment(env),
             instance: None,
         })),
+        antigravity: None,
     };
     date_percent(&mut controls);
     Ok(controls)
@@ -1188,7 +1311,7 @@ fn percent_override(
         files,
         timeless: TRIGGER_KEYS
             .iter()
-            .filter(|k| env.contains_key(**k))
+            .filter(|k| env.contains_key(k))
             .map(|k| k.to_string())
             .collect(),
         since: None,
@@ -2110,6 +2233,50 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn only_variables_a_reader_reads_enter_a_scan() {
+        let shell = env(&[
+            ("ANTHROPIC_API_KEY", "sk"),
+            ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("DISABLE_AUTO_COMPACT", "1"),
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("DO_NOT_TRACK", "1"),
+            ("OPENCODE_CONFIG_CONTENT", "{}"),
+        ]);
+        let mut kept: Vec<&str> = shell.keys().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                "CLAUDE_CODE_USE_VERTEX",
+                "DISABLE_AUTO_COMPACT",
+                "DO_NOT_TRACK",
+                "OPENCODE_CONFIG_CONTENT"
+            ]
+        );
+        // A settings file's `env` block is filtered the same way.
+        let config = map(json!({"env": {"GITHUB_TOKEN": "ghp", "BASH_MAX_TIMEOUT_MS": "1"}}));
+        let scopes = [SettingsScope {
+            config: &config,
+            file: "s.json",
+        }];
+        let environment = scoped_environment(&scopes, &shell);
+        assert_eq!(environment.values.len(), 5);
+        assert!(environment.is("BASH_MAX_TIMEOUT_MS", "1"));
+        assert!(!environment.owners.contains_key("GITHUB_TOKEN"));
+        // What a reader reads is kept, so the reader still sees it.
+        assert!(environment.is("DISABLE_AUTO_COMPACT", "1"));
+        let idle = idle_controls(&scopes, &shell).unwrap();
+        assert_eq!(idle.auto_compact, Some(false));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "ANTHROPIC_API_KEY is read but no reader lists it")]
+    fn reading_a_variable_no_reader_lists_fails_its_tests() {
+        Env::default().get("ANTHROPIC_API_KEY");
     }
 
     #[test]

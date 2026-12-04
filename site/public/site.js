@@ -1,15 +1,11 @@
 // Enhancements only: without this script the tabs still switch and the terminal shows its whole run.
 
-// Pick the install command for this OS.
-const platform = navigator.userAgentData?.platform ?? navigator.platform ?? "";
-if (/^win/i.test(platform)) document.getElementById("os-windows").checked = true;
-
 // Copy the visible command.
 const copy = document.querySelector(".copy");
 copy.hidden = false;
 copy.addEventListener("click", async () => {
-	const windows = document.getElementById("os-windows").checked;
-	const command = document.querySelector(windows ? ".windows .sel" : ".unix .sel");
+	const tab = document.querySelector(".install input:checked").value;
+	const command = document.querySelector(`#run .${tab} .sel`);
 	try {
 		await navigator.clipboard.writeText(command.textContent);
 		copy.textContent = "Copied";

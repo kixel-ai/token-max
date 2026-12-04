@@ -10,11 +10,12 @@ Code and Codex transcripts under other settings, at API prices, and shows
 which ones to change. Run this:
 
 ```sh
-curl -LsSf https://max.kixel.me/run.sh | sh
+npx @kixel/crabx token-max doctor
 ```
 
-On Windows, `irm https://max.kixel.me/run.ps1 | iex`. It changes nothing
-without a yes.
+Run it from your home directory, since npx in a checkout can run that
+checkout's own packages. It changes nothing without a yes. Without Node,
+[install it](#install).
 
 ## What it found
 
@@ -42,7 +43,7 @@ cache on usage credits, auto memory and unused or costly skills and tools.
 have each machine, the margins and how this compares with T3 Code's own
 count. Your sessions differ: run it to see yours.
 
-![token-max doctor checking off two measured changes, showing the cache replay behind one, writing them, then checking off vibes' advice, on synthetic transcripts](https://raw.githubusercontent.com/kixel-ai/token-max/main/assets/demo/walk.gif)
+![token-max doctor scanning synthetic transcripts, showing its checklist of measured changes, and writing the 1h prompt cache to settings.json](https://raw.githubusercontent.com/kixel-ai/token-max/main/assets/demo/social.gif)
 
 <sub>The recording runs on [synthetic transcripts](https://github.com/kixel-ai/token-max/blob/main/assets/demo/home.py), not a real host.</sub>
 
@@ -55,9 +56,9 @@ count. Your sessions differ: run it to see yours.
 2. **Replays the cache.** For every request it rebuilds what was cached, when
    it was written and whether it had expired by the next one, then plays the
    same sessions again under the other setting.
-3. **Prices both.** At public API prices from `https://models.dev/api.json`,
-   its only network request besides a check for a newer token-max release,
-   unless you name other machines with `--ssh`. What
+3. **Prices both.** At public API prices from a `https://models.dev/api.json`
+   snapshot built into the binary, which has no HTTP client and makes no
+   network request of its own unless you name other machines with `--ssh`. What
    it can't price stays unknown, never zero. Advice no transcript can price,
    such as a provider's guidance, is left to `token-max vibes`, which gives no
    verdict.
@@ -85,12 +86,13 @@ Each GitHub release has prebuilt binaries, built and attested by
 arm64, glibc and statically linked musl), macOS (Apple silicon and Intel) and
 Windows (x86_64 and arm64). `install.sh` and `install.ps1` run crabx's
 installers, which install `crabx` and then `token-max`, checking the release's
-attestation, in `~/.local/bin` by default; crabx needs glibc, so on Alpine
-use `run.sh` or Cargo. `npx @kixel/crabx token-max doctor`
-runs it without installing either. `run.sh` and `run.ps1` download the binary
-to a cache instead and run `token-max doctor`; the
-[reference](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#running-it)
-says how to pass it options.
+attestation, in `~/.local/bin` by default. On Windows that directory joins
+your `Path` (in the running window too with `install.ps1`, in new terminals
+otherwise); on macOS and Linux, add it to your `PATH` yourself if it's
+missing. With Node, and from your home directory as above for either
+command, `npx @kixel/crabx install token-max` does the same, and
+`npx @kixel/crabx token-max doctor` runs it without installing either; with crabx 0.2.0 or later installed, that's
+`crabx install token-max` and `crabx token-max doctor`. crabx needs glibc, so on Alpine use Cargo.
 
 `cargo binstall token-max` downloads the same binary, and
 `cargo install --locked token-max` builds it. On Linux and Apple silicon,

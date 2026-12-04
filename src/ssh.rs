@@ -1704,6 +1704,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         let reach = scope.reach();
         let scan = scan(&ScanOptions {
+            cache: None,
             discovery,
             since,
             reach,

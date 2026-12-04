@@ -19,7 +19,8 @@ use crate::discovery::{
     Discovery, DiscoveryOptions, discover, discover_claude_controls, discover_codex_controls,
     structural_settings,
 };
-use crate::exposure::{ExposureCollector, is_subagent, js_entries, js_space};
+use crate::evidence::Encoder;
+use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
     Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
     IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
@@ -30,7 +31,8 @@ use crate::prices::Catalog;
 use crate::safe::{
     MAX_SAFE_INTEGER, ScanError, count, digest, id, identity, iso, label, object, timestamp, truthy,
 };
-use crate::sessions::{Record, Sessions};
+use crate::sessions::{Names, Record, Sessions};
+use crate::t3::{Native, NativeIds};
 use crate::tally::{Basis, Tally};
 use crate::totals::{Checked, Counts};
 use crate::unreadable::ToolIds;
@@ -46,6 +48,9 @@ pub struct ScanOptions {
     pub reach: Reach,
     /// Where the scan counts the transcript bytes it has read, for a progress line.
     pub reading: Option<Arc<Reading>>,
+    /// The directory where the scan keeps what it read from each transcript, to reuse while
+    /// the transcript is unchanged; None reads every transcript.
+    pub cache: Option<std::path::PathBuf>,
 }
 
 /// Which transcripts a scan reads.
@@ -939,6 +944,8 @@ fn set(slot: &mut Option<Text>, value: Option<&str>) {
 /// Per-file reading state.
 struct FileState {
     context: Context,
+    /// The last native session ids read for T3, and the session they were read in.
+    native: Option<(String, Option<String>)>,
     subagent: bool,
     /// The raw Claude session ID that `context.session` was derived from.
     session_raw: Option<String>,
@@ -1015,6 +1022,7 @@ impl FileState {
             spawn: (subagent && snapshot.harness == Harness::Claude)
                 .then(|| Spawn::read(&snapshot.file)),
             subagent,
+            native: None,
             earlier_model: None,
             session_raw: None,
             previous_total: None,
@@ -1146,7 +1154,7 @@ fn line_key(snapshot: &Snapshot, location: &Location) -> String {
 }
 
 /// A compaction lineage link; conflicting copies leave the record unlinked.
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Link {
     parent: Option<Key>,
     boundary: Option<Id>,
@@ -1274,9 +1282,8 @@ impl Requests {
 /// State shared across every file of one scan.
 struct Reader {
     since: Option<Millis>,
-    /// Keep records before `since` too, as [`Reach::Replay`] reads them.
-    replay: bool,
     exposure: ExposureCollector,
+    native_ids: NativeIds,
     strings: Interner,
     requests: Requests,
     // Events in arrival order, and each one's position by id.
@@ -1297,27 +1304,120 @@ struct Reader {
     antigravity: Vec<crate::antigravity::Feature>,
 }
 
+/// Per-transcript reading: what a transcript's own records establish, which never depends on
+/// another transcript. Its effects on the cross-transcript state wait in `effects`.
+struct Normalizer {
+    since: Option<Millis>,
+    /// Keep records before `since` too, as [`Reach::Replay`] reads them.
+    replay: bool,
+    /// Whether T3 joins its metadata on native ids, which are read only then.
+    t3: bool,
+    exposure: ExposureReader,
+    /// Whether the cache keeps the current transcript's effects.
+    keep: bool,
+    /// Shares each transcript's profiles and, when kept, its records' metadata.
+    strings: Interner,
+    effects: Vec<Effect>,
+}
+
+/// One change a transcript's records make to what the scan holds across transcripts, in
+/// record order. A transcript's effects come from its own bytes alone, so applying them
+/// again in discovery order rebuilds what reading it would have.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Effect {
+    Issue(Text),
+    Request(Request),
+    Event(StructuralEvent),
+    /// An API request record by its reference.
+    Ref(Text, Request),
+    Spawned(Subagent),
+    /// A type a subagent's records name, which fills only one its metadata left unrecorded.
+    SubagentKind(Text, String),
+    CompactParent(Key, Link),
+    NoticeParent(Id, Option<Key>),
+    ModernTotal(String),
+    Earlier(Request),
+    Legacy(Request, String),
+    Session(crate::sessions::Record),
+    Native(crate::t3::Native),
+    Exposure(crate::exposure::Effect),
+}
+
 impl Reader {
-    /// Keep a pre-window Codex request, without usage, when it starts its transcript or changes
-    /// its model: subagent attribution needs a run's start and its parent's model at spawn.
-    fn earlier(
-        &mut self,
-        snapshot: &Snapshot,
-        file: &mut FileState,
-        location: &Location,
-        time: Option<Millis>,
-    ) {
-        let Some(time) = time else { return };
-        if file.earlier_model.as_ref() == Some(&file.context.model) {
-            return;
-        }
-        file.earlier_model = Some(file.context.model.clone());
-        let mut r = request(snapshot, location, &file.context, time, String::new());
-        r.requested_speed = None;
-        self.strings.request(&mut r);
-        self.earlier.push(r);
+    /// The request held under `id`.
+    fn request(&self, id: &Text) -> Option<&Request> {
+        let index = *self.requests.ids.get(id)?;
+        Some(&self.requests.list[index])
     }
 
+    /// Whether what a transcript's effects read from earlier transcripts still holds.
+    fn holds(&self, lookups: &crate::exposure::Lookups) -> bool {
+        self.exposure.holds(lookups)
+            && lookups
+                .replies
+                .iter()
+                .all(|(id, prior)| self.request(id) == prior.as_ref())
+    }
+
+    /// Apply one transcript effect to what every transcript read so far holds.
+    fn apply(&mut self, file: &Text, effect: Effect) {
+        match effect {
+            Effect::Issue(issue) => {
+                self.issues.insert(issue);
+            }
+            Effect::Request(r) => {
+                self.add(r);
+            }
+            Effect::Event(e) => self.add_event(e),
+            Effect::Ref(reference, mut pending) => {
+                if let Some(prior) = self.refs.records.get(&reference) {
+                    pending.profiles = self.strings.union(prior.profiles(), &pending.profiles);
+                }
+                self.strings.request(&mut pending);
+                self.refs.record(reference, pending);
+            }
+            Effect::Spawned(subagent) => self.spawned(subagent),
+            Effect::SubagentKind(session, kind) => {
+                if let Some(known) = self.subagents.get_mut(&session)
+                    && known.kind == UNRECORDED
+                {
+                    known.kind = kind;
+                }
+            }
+            Effect::CompactParent(record, link) => match self.compact_parents.get_mut(&record) {
+                Some(existing) if existing.as_ref() != Some(&link) => *existing = None,
+                _ => {
+                    self.compact_parents.insert(record, Some(link));
+                }
+            },
+            Effect::NoticeParent(notice, parent) => {
+                self.notice_parents
+                    .entry(notice)
+                    .or_default()
+                    .insert(parent);
+            }
+            Effect::ModernTotal(total) => {
+                if let Some(tally) = &mut self.requests.tally {
+                    tally.supersede(&total);
+                }
+                self.modern_totals.insert(total);
+            }
+            Effect::Earlier(mut r) => {
+                self.strings.request(&mut r);
+                self.earlier.push(r);
+            }
+            Effect::Legacy(mut r, total) => {
+                self.strings.request(&mut r);
+                self.legacy.push((r, total));
+            }
+            Effect::Session(record) => self.sessions.observe(file, record),
+            Effect::Native(native) => self.native_ids.apply(native),
+            Effect::Exposure(effect) => self.exposure.apply(file, effect),
+        }
+    }
+}
+
+impl Reader {
     /// Record a subagent session once; a later copy can only name a type the first left unrecorded.
     fn spawned(&mut self, mut subagent: Subagent) {
         subagent.session = self.strings.text(&subagent.session);
@@ -1363,6 +1463,7 @@ impl Reader {
         profiles: &mut [Profile],
         options: &crate::discovery::DiscoveryOptions,
         native: &mut crate::t3::NativeIds,
+        exposure: &mut ExposureReader,
     ) -> Result<(), ScanError> {
         let mut databases: IndexMap<String, Vec<String>> = IndexMap::default();
         for p in profiles.iter().filter(|p| p.harness == Harness::OpenCode) {
@@ -1497,7 +1598,10 @@ impl Reader {
                     (s.key.clone(), kept.chain(enabled).collect())
                 })
                 .collect();
-            self.exposure.opencode(&file, &ids, &servers, &history);
+            exposure.opencode(&file, &ids, &servers, &history);
+            for effect in exposure.effects.drain(..) {
+                self.exposure.apply(&file, effect);
+            }
             for subagent in history.subagents {
                 self.spawned(subagent);
             }
@@ -1620,9 +1724,100 @@ impl Reader {
             }
         }
     }
+}
+
+/// One record of a transcript being read, and where it is.
+struct RecordAt<'a> {
+    snapshot: &'a Snapshot,
+    raw: &'a Map<String, Value>,
+    location: &'a Location,
+    time: Option<Millis>,
+}
+
+/// Apply one effect, keeping it for the transcript's entry; an effect the entry can't encode
+/// drops the entry.
+fn emit(reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text, effect: Effect) {
+    if let Some(encoder) = kept
+        && encoder.push(&effect).is_err()
+    {
+        *kept = None;
+    }
+    reader.apply(file, effect);
+}
+
+impl Normalizer {
+    /// Apply the effects read so far, in order.
+    fn flush(&mut self, reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text) {
+        for effect in self.effects.drain(..) {
+            emit(reader, kept, file, effect);
+        }
+    }
+
+    /// Apply a Claude reply now and return its merged request, whose billing prices the
+    /// transcript's later records. That merge reads the copy earlier transcripts left, so the
+    /// copy is a lookup.
+    fn reply<'r>(
+        &mut self,
+        reader: &'r mut Reader,
+        kept: &mut Option<Encoder>,
+        file: &Text,
+        mut r: Request,
+    ) -> &'r Request {
+        self.flush(reader, kept, file);
+        if self.keep {
+            self.strings.request(&mut r);
+            if !self.exposure.lookups.replies.contains_key(&r.id) {
+                let prior = reader.request(&r.id).cloned();
+                self.exposure.lookups.replies.insert(r.id.clone(), prior);
+            }
+        }
+        let id = r.id.clone();
+        emit(reader, kept, file, Effect::Request(r));
+        reader.request(&id).expect("an applied request is held")
+    }
+
+    // Shared within a transcript the cache keeps, so its entry stores each shared value once.
+    fn add(&mut self, mut r: Request) {
+        if self.keep {
+            self.strings.request(&mut r);
+        }
+        self.effects.push(Effect::Request(r));
+    }
+
+    fn add_event(&mut self, mut e: StructuralEvent) {
+        if self.keep {
+            self.strings.event(&mut e);
+        }
+        self.effects.push(Effect::Event(e));
+    }
+
+    fn spawned(&mut self, subagent: Subagent) {
+        self.effects.push(Effect::Spawned(subagent));
+    }
+
+    /// Keep a pre-window Codex request, without usage, when it starts its transcript or changes
+    /// its model: subagent attribution needs a run's start and its parent's model at spawn.
+    fn earlier(
+        &mut self,
+        snapshot: &Snapshot,
+        file: &mut FileState,
+        location: &Location,
+        time: Option<Millis>,
+    ) {
+        let Some(time) = time else { return };
+        if file.earlier_model.as_ref() == Some(&file.context.model) {
+            return;
+        }
+        file.earlier_model = Some(file.context.model.clone());
+        let mut r = request(snapshot, location, &file.context, time, String::new());
+        r.requested_speed = None;
+        self.effects.push(Effect::Earlier(r));
+    }
 
     fn consume(
         &mut self,
+        reader: &mut Reader,
+        kept: &mut Option<Encoder>,
         snapshot: &Snapshot,
         file: &mut FileState,
         raw: &Map<String, Value>,
@@ -1633,19 +1828,32 @@ impl Reader {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        if let Err(error) = self.exposure.observe(raw, snapshot, location) {
+        let observed = self
+            .exposure
+            .observe(raw, snapshot, location, &reader.exposure);
+        self.effects
+            .extend(self.exposure.effects.drain(..).map(Effect::Exposure));
+        if let Err(error) = observed {
             if selected {
                 return Err(error);
             }
             self.exposure.invalidate();
-            self.issues.insert(
+            self.effects.push(Effect::Issue(
                 "invalid pre-window component metadata; subsequent exposure is incomplete".into(),
-            );
+            ));
         }
-        let kept = selected || self.replay;
+        let retained = selected || self.replay;
         let read = match snapshot.harness {
-            Harness::Claude => self.claude(snapshot, file, raw, location, time, kept),
-            Harness::Codex => self.codex(snapshot, file, raw, location, time, kept),
+            Harness::Claude => {
+                let at = RecordAt {
+                    snapshot,
+                    raw,
+                    location,
+                    time,
+                };
+                self.claude(reader, kept, file, at, retained)
+            }
+            Harness::Codex => self.codex(snapshot, file, raw, location, time, retained),
             Harness::OpenCode | Harness::Antigravity => {
                 unreachable!("OpenCode and Antigravity are read by their own modules")
             }
@@ -1671,28 +1879,37 @@ impl Reader {
                 .push("pre-window record is invalid; cache predecessor remains unknown".into());
             self.add(r);
         }
-        self.sessions.observe(Record {
-            harness: snapshot.harness,
-            session: &file.context.session,
+        self.effects.push(Effect::Session(Record {
+            session: file.context.session.clone(),
             subagent: file.subagent,
-            file: &location.file,
-            cwd: file.context.cwd.as_ref(),
-            raw,
+            cwd: file.context.cwd.clone(),
             time,
             selected,
-        });
+            names: Names::of(raw, snapshot.harness),
+        }));
+        if self.t3
+            && let Some(mut native) = Native::of(raw, snapshot.harness, &file.context.session)
+            && !native.repeats(&mut file.native)
+        {
+            self.effects.push(Effect::Native(native));
+        }
         Ok(())
     }
 
     fn claude(
         &mut self,
-        snapshot: &Snapshot,
+        reader: &mut Reader,
+        kept: &mut Option<Encoder>,
         file: &mut FileState,
-        raw: &Map<String, Value>,
-        location: &Location,
-        time: Option<Millis>,
+        at: RecordAt,
         selected: bool,
     ) -> Result<(), ScanError> {
+        let RecordAt {
+            snapshot,
+            raw,
+            location,
+            time,
+        } = at;
         let subagent = file.subagent;
         let context = &mut file.context;
         if let Some(cwd) = string(raw, "cwd")
@@ -1733,15 +1950,14 @@ impl Reader {
         }
         // Transcripts without a metadata file still name their agent type on records.
         if file.spawn.as_ref().is_some_and(|s| s.kind.is_none())
-            && let Some(known) = self.subagents.get_mut(&context.session)
-            && known.kind == UNRECORDED
             && let Some(kind) = label(member(raw, "attributionAgent")).or_else(|| {
                 string(raw, "querySource")
                     .and_then(|s| s.strip_prefix("agent:builtin:"))
                     .and_then(|kind| label(&Value::from(kind)))
             })
         {
-            known.kind = kind;
+            self.effects
+                .push(Effect::SubagentKind(context.session.clone(), kind));
         }
         if let Some(version) = label(member(raw, "version")) {
             set(&mut context.version, Some(&version));
@@ -1765,12 +1981,7 @@ impl Reader {
                 boundary: (kind == Some("system"))
                     .then(|| digest(&format!("claude:compaction:{uuid}"))),
             };
-            match self.compact_parents.get_mut(&record) {
-                Some(existing) if existing.as_ref() != Some(&link) => *existing = None,
-                _ => {
-                    self.compact_parents.insert(record, Some(link));
-                }
-            }
+            self.effects.push(Effect::CompactParent(record, link));
         }
         if kind == Some("api-request") {
             let time = time.ok_or_else(|| ScanError::new("missing request timestamp"))?;
@@ -1822,11 +2033,10 @@ impl Reader {
                 "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown"
                     .into(),
             );
-            if let Some(prior) = self.refs.records.get(&reference) {
-                pending.profiles = self.strings.union(prior.profiles(), &pending.profiles);
+            if self.keep {
+                self.strings.request(&mut pending);
             }
-            self.strings.request(&mut pending);
-            self.refs.record(reference, pending);
+            self.effects.push(Effect::Ref(reference, pending));
             return Ok(());
         }
         let assistant = kind == Some("assistant") && !is_true(raw, "isApiErrorMessage");
@@ -1890,7 +2100,7 @@ impl Reader {
                 r.issues.push("request usage is absent".into());
             }
             let request_id = r.id.clone();
-            let merged = self.add(r);
+            let merged = self.reply(reader, kept, &location.file, r);
             // A later boundary uses the reply's merged billing metadata, even before --since.
             let mut pricing = crate::prices::claude_proxy_pricing(merged);
             context.model = pricing.model.clone();
@@ -1968,10 +2178,10 @@ impl Reader {
             e.idle_attribution = IdleAttribution::Notice;
             let notice = e.id.clone();
             self.add_event(e);
-            self.notice_parents
-                .entry(notice)
-                .or_default()
-                .insert(parent.map(|parent| lineage(&context.session, parent)));
+            self.effects.push(Effect::NoticeParent(
+                notice,
+                parent.map(|parent| lineage(&context.session, parent)),
+            ));
         } else if kind == Some("user") {
             let Some(time) = time else { return Ok(()) };
             let m = nested(raw, "message");
@@ -2214,10 +2424,7 @@ impl Reader {
                     context.session,
                     serde_json::to_string(&total).expect("usage serializes")
                 );
-                if let Some(tally) = &mut self.requests.tally {
-                    tally.supersede(&total);
-                }
-                self.modern_totals.insert(total);
+                self.effects.push(Effect::ModernTotal(total));
             }
             self.add(r);
         } else if kind == Some("event_msg") && payload_kind == Some("token_count") {
@@ -2319,8 +2526,7 @@ impl Reader {
                 speed: None,
                 geo: None,
             }];
-            self.strings.request(&mut r);
-            self.legacy.push((r, total_key));
+            self.effects.push(Effect::Legacy(r, total_key));
         } else if kind == Some("compacted") && selected {
             let time = time.ok_or_else(|| ScanError::new("missing compaction timestamp"))?;
             let fallback = format!("{}:{time}", context.session);
@@ -2669,12 +2875,19 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         let total = snapshots.iter().map(|s| s.bytes).sum();
         reading.total.store(total, Ordering::Relaxed);
     }
-    let mut native_ids = crate::t3::NativeIds::default();
-    let has_t3 = profiles.iter().any(|p| p.t3.is_some());
-    let mut reader = Reader {
+    let mut normalizer = Normalizer {
         since,
         replay: options.reach == Reach::Replay,
-        exposure: ExposureCollector::new(since),
+        t3: profiles.iter().any(|p| p.t3.is_some()),
+        exposure: ExposureReader::new(since),
+        keep: false,
+        strings: Interner::default(),
+        effects: vec![],
+    };
+    let mut reader = Reader {
+        since,
+        exposure: ExposureCollector::new(),
+        native_ids: NativeIds::default(),
         strings: Interner::default(),
         requests: Requests {
             tally: options.reading.as_ref().map(|_| Tally::default()),
@@ -2693,14 +2906,67 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         sessions: Sessions::default(),
         antigravity: vec![],
     };
-    reader.exposure.roots(&profiles);
+    normalizer.exposure.roots(&profiles);
+    let profile_roots: HashMap<String, Vec<String>> = profiles
+        .iter()
+        .map(|p| {
+            let roots = std::iter::once(&p.root).chain(&p.aliases).cloned();
+            (p.id.clone(), roots.collect())
+        })
+        .collect();
+    let keyed = crate::evidence::Reading {
+        since,
+        replay: normalizer.replay,
+        t3: normalizer.t3,
+        roots: &profile_roots,
+    };
+    let mut cache = options.cache.clone().map(crate::evidence::Cache::new);
+    let started = SystemTime::now();
     // Bytes in the transcripts already read.
     let mut finished = 0;
     let mut pace = Pace::new(Instant::now());
     for snapshot in &mut snapshots {
+        let key = cache
+            .as_ref()
+            .and_then(|_| crate::evidence::Key::of(snapshot, &keyed));
+        if let (Some(cache), Some(key)) = (&mut cache, &key) {
+            // An entry holds only while what it read from earlier transcripts is unchanged.
+            let effects = cache
+                .load(key)
+                .filter(|entry| reader.holds(&entry.lookups))
+                .and_then(|entry| Some((cache.effects::<Effect>(&entry)?, entry.counts)));
+            if let Some((effects, counts)) = effects {
+                #[cfg(test)]
+                crate::evidence::HITS.with(|h| h.set(h.get() + 1));
+                let file = Text::from(snapshot.file.as_str());
+                for effect in effects {
+                    reader.apply(&file, effect);
+                }
+                counts.restore(snapshot);
+                finished += snapshot.bytes;
+                if let Some(reading) = &options.reading {
+                    reading.read.store(finished, Ordering::Relaxed);
+                    let now = Instant::now();
+                    let catalog = reading.catalog.get();
+                    if pace.due(now, catalog.is_some()) {
+                        reader.count(reading, catalog, &profiles);
+                        pace.counted(now, Instant::now(), catalog.is_some());
+                    }
+                }
+                continue;
+            }
+        }
+        // Each transcript's effects are kept as they are applied, for its entry.
+        let mut kept = key
+            .as_ref()
+            .filter(|key| key.settled(started))
+            .map(|_| crate::evidence::Encoder::default());
+        normalizer.keep = kept.is_some();
+        normalizer.strings = Interner::default();
+        normalizer.exposure.lookups = Default::default();
         // Records update the snapshot's counters while records are consumed against its metadata.
         let view = snapshot.clone();
-        let mut file = FileState::new(&view, &mut reader.strings);
+        let mut file = FileState::new(&view, &mut normalizer.strings);
         let mut ids = ToolIds::default();
         let mut records = read_snapshot(snapshot)?;
         let mut drained = 0;
@@ -2712,13 +2978,11 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 drained = records.drained;
                 file.context.forget_pricing();
             }
-            reader
-                .consume(&view, &mut file, &raw, &location)
-                .map_err(|error| ScanError::at(error.message, location))?;
+            normalizer
+                .consume(&mut reader, &mut kept, &view, &mut file, &raw, &location)
+                .map_err(|error| ScanError::at(error.message, location.clone()))?;
+            normalizer.flush(&mut reader, &mut kept, &location.file);
             ids.observe(&raw, view.harness);
-            if has_t3 {
-                native_ids.observe(&raw, view.harness, &file.context.session);
-            }
             // Counted by the chunk, so one large transcript still moves the bar.
             if let Some(reading) = &options.reading {
                 let read = finished + records.position;
@@ -2736,10 +3000,20 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             }
         }
         snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
+        // Kept only when the transcript was the same file, unchanged, before and after reading.
+        if let (Some(cache), Some(key), Some(kept)) = (&mut cache, &key, kept)
+            && crate::evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
+        {
+            let counts = crate::evidence::Counts::of(snapshot);
+            cache.store(key, &counts, &normalizer.exposure.lookups, kept);
+        }
         finished += snapshot.bytes;
         if let Some(reading) = &options.reading {
             reading.read.store(finished, Ordering::Relaxed);
         }
+    }
+    if let Some(cache) = cache {
+        cache.collect();
     }
     // The transcript audit, the only replay-reach scan, covers Claude Code and Codex alone.
     let unreplayed = options.reach != Reach::Replay;
@@ -2748,13 +3022,19 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             .iter()
             .any(|p| p.harness == harness && !p.histories.is_empty())
     };
+    let mut native_ids = std::mem::take(&mut reader.native_ids);
     if unreplayed {
         if let Some(reading) = &options.reading
             && any(&profiles, Harness::OpenCode)
         {
             reading.step(Some("Reading OpenCode's database"));
         }
-        reader.opencode(&mut profiles, &options.discovery, &mut native_ids)?;
+        reader.opencode(
+            &mut profiles,
+            &options.discovery,
+            &mut native_ids,
+            &mut normalizer.exposure,
+        )?;
         if let Some(reading) = &options.reading
             && any(&profiles, Harness::Antigravity)
         {
@@ -4880,5 +5160,295 @@ mod tests {
         before.since = Some(crate::safe::parse_instant("2026-11-01T00:01:00Z").unwrap());
         let data = scan(&before).unwrap();
         assert_eq!(attribution(&data.cache_context.boundaries), expected);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod cache_tests {
+    use super::*;
+    use crate::test_support::Workspace;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    /// Write `text` to `path` and date it `step` seconds after a fixed past instant, so the
+    /// scan keeps it and each step's change has its own time.
+    fn put(path: &Path, text: &str, step: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        date(path, step);
+    }
+
+    pub(crate) fn date(path: &Path, step: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + step))
+            .unwrap();
+    }
+
+    /// The scan without its snapshot times, which differ between any two scans.
+    fn timeless(mut scan: Scan) -> Scan {
+        scan.snapshot_started_at.clear();
+        scan.snapshot_finished_at.clear();
+        for state in &mut scan.t3 {
+            state.snapshot_started_at = None;
+            state.snapshot_finished_at = None;
+        }
+        scan
+    }
+
+    /// Scan with and without `cache`, twice with it, and require the same scan each time;
+    /// returns how many transcripts the second cached scan reused.
+    pub(crate) fn same(w: &Workspace, cache: &Path) -> u64 {
+        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let options = ScanOptions {
+            cache: Some(cache.to_path_buf()),
+            ..w.scan_options()
+        };
+        let first = timeless(scan(&options).unwrap());
+        assert!(fresh == first, "the first cached scan differs");
+        crate::evidence::HITS.with(|h| h.set(0));
+        let second = timeless(scan(&options).unwrap());
+        assert!(fresh == second, "the second cached scan differs");
+        crate::evidence::HITS.with(|h| h.replace(0))
+    }
+
+    fn lines(name: &str) -> String {
+        std::fs::read_to_string(crate::test_support::fixture_path(name)).unwrap()
+    }
+
+    fn shape(tool: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({ "type": "api-request-shape", "shapeHash": "shape",
+                "shape": { "system": [{ "type": "text", "text": "system" }],
+                           "tools": [{ "name": tool, "description": "d", "input_schema": {} }] } })
+        )
+    }
+
+    #[test]
+    fn cached_scans_match_fresh_scans_as_transcripts_change() {
+        let w = Workspace::new();
+        let cache = w.home.join("cache");
+        let project = w.claude.join("projects/project");
+        let claude = project.join("main.jsonl");
+        let codex = w.codex.join("sessions/main.jsonl");
+        put(&claude, &lines("claude.jsonl"), 0);
+        put(&codex, &lines("codex.jsonl"), 0);
+        // A shape one transcript records and a later one's request uses.
+        let shapes = project.join("a-shapes.jsonl");
+        put(&shapes, &shape("Bash"), 0);
+        let user = project.join("b-uses.jsonl");
+        let uses = lines("claude.jsonl").replace(
+            "\"params\":{\"model\":\"claude-opus-5-5\"}",
+            "\"shapeHash\":\"shape\",\"keep\":0,\"params\":{\"model\":\"claude-opus-5-5\"}",
+        );
+        put(&user, &uses.replace("session-a", "session-b"), 0);
+        // A reply one transcript records and a later one copies without its tier, which then
+        // comes from the earlier copy and prices the later one's compaction.
+        let fixture = lines("claude.jsonl");
+        let reply = fixture
+            .lines()
+            .nth(3)
+            .unwrap()
+            .replace("message-b", "message-y");
+        let boundary = fixture
+            .lines()
+            .nth(4)
+            .unwrap()
+            .replace("boundary-a", "boundary-d");
+        let earlier = project.join("a-reply.jsonl");
+        let tiered = |tier: &str| {
+            let tier = format!("\"service_tier\":\"{tier}\"");
+            let reply = reply.replace("session-a", "session-c");
+            format!(
+                "{}\n",
+                reply.replace("\"service_tier\":\"standard\"", &tier)
+            )
+        };
+        put(&earlier, &tiered("priority"), 0);
+        let untiered = reply.replace("\"service_tier\":\"standard\",", "");
+        let copy = format!("{untiered}\n{boundary}\n").replace("session-a", "session-d");
+        put(&project.join("c-copy.jsonl"), &copy, 0);
+        // A null tools map clears what the full world state listed but keeps the provided
+        // tool it named again, which the entry's views must carry.
+        let mut cleared: Vec<String> = lines("codex.jsonl")
+            .replace("thread-a", "thread-n")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let usage = cleared[4].replace("response-a", "response-n");
+        let at = "\"timestamp\":\"2026-11-01T00:00:01Z\"";
+        cleared.splice(
+            4..4,
+            [
+                format!(
+                    r#"{{"type":"response_item",{at},"payload":{{"type":"additional_tools","tools":[{{"name":"mcp__kept","description":"d"}}]}}}}"#
+                ),
+                format!(
+                    r#"{{"type":"world_state",{at},"payload":{{"full":true,"state":{{"tools":{{"mcp__a":"a","mcp__kept":"k"}}}}}}}}"#
+                ),
+            ],
+        );
+        cleared.extend([
+            format!(r#"{{"type":"world_state",{at},"payload":{{"full":false,"state":{{"tools":null}}}}}}"#),
+            usage,
+        ]);
+        put(
+            &w.codex.join("sessions/null-tools.jsonl"),
+            &(cleared.join("\n") + "\n"),
+            0,
+        );
+        let removed = |scan: &Scan| {
+            scan.exposure
+                .requests
+                .iter()
+                .any(|r| !r.view.removed.is_empty())
+        };
+        assert!(removed(&scan(&w.scan_options()).unwrap()));
+        let total = 7;
+        assert_eq!(same(&w, &cache), total, "unchanged transcripts are reused");
+        let entries = || -> Vec<PathBuf> {
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect()
+        };
+        for entry in entries() {
+            let bytes = crate::evidence::contents(&std::fs::read(&entry).unwrap());
+            assert!(
+                !bytes.windows(17).any(|w| w == b"SYNTHETIC_PRIVATE"),
+                "an entry holds no prompt or reply text"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&cache), 0o700, "other users can't list entries");
+            assert!(entries().iter().all(|e| mode(e) == 0o600));
+        }
+
+        // An entry cut short anywhere is no entry.
+        let smallest = entries()
+            .into_iter()
+            .min_by_key(|p| std::fs::metadata(p).unwrap().len())
+            .unwrap();
+        let whole = std::fs::read(&smallest).unwrap();
+        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let options = ScanOptions {
+            cache: Some(cache.clone()),
+            ..w.scan_options()
+        };
+        for length in (0..whole.len()).step_by(whole.len().div_ceil(300)) {
+            std::fs::write(&smallest, &whole[..length]).unwrap();
+            assert!(
+                timeless(scan(&options).unwrap()) == fresh,
+                "cut at {length}"
+            );
+        }
+
+        // An append rereads only its transcript.
+        let mut appended = lines("claude.jsonl");
+        appended.push_str(&lines("claude.jsonl").replace("message-a", "message-z"));
+        put(&claude, &appended, 1);
+        assert_eq!(same(&w, &cache), total);
+
+        // A record still being written is left for later, then read once complete.
+        let record = lines("codex.jsonl")
+            .lines()
+            .last()
+            .unwrap()
+            .replace("turn-a", "turn-z");
+        let (head, tail) = record.split_at(record.len() / 2);
+        put(&codex, &format!("{}{head}", lines("codex.jsonl")), 2);
+        assert_eq!(same(&w, &cache), total);
+        put(
+            &codex,
+            &format!("{}{head}{tail}\n", lines("codex.jsonl")),
+            3,
+        );
+        assert_eq!(same(&w, &cache), total);
+
+        // A same-length rewrite is a change.
+        let text = std::fs::read_to_string(&codex).unwrap();
+        let rewritten = text.replacen("gpt-6.1-sol", "gpt-6.1-sun", 1);
+        assert_eq!(rewritten.len(), text.len());
+        put(&codex, &rewritten, 4);
+        assert_eq!(same(&w, &cache), total);
+
+        // A changed shape changes the request that used it in another transcript.
+        put(&shapes, &shape("Read"), 5);
+        assert_eq!(same(&w, &cache), total);
+
+        // A changed reply changes what a later copy of it prices.
+        put(&earlier, &tiered("flex"), 5);
+        assert_eq!(same(&w, &cache), total);
+
+        // A subagent transcript's metadata is part of what reading it derived.
+        let agent = project.join("session-a/subagents/agent-x.jsonl");
+        put(
+            &agent,
+            &lines("claude.jsonl").replace("message-a", "message-x"),
+            6,
+        );
+        let meta = project.join("session-a/subagents/agent-x.meta.json");
+        put(&meta, r#"{"agentType":"explore"}"#, 6);
+        assert_eq!(same(&w, &cache), total + 1);
+        put(&meta, r#"{"agentType":"review"}"#, 7);
+        assert_eq!(same(&w, &cache), total + 1);
+
+        // A removed transcript's entry goes, and an interrupted write and a damaged entry
+        // are read as no entry. A file the cache didn't write stays.
+        std::fs::remove_file(&agent).unwrap();
+        let abandoned = cache.join(format!("{}.1.2.tmp", "0".repeat(64)));
+        std::fs::write(&abandoned, "partial").unwrap();
+        date(&abandoned, 0);
+        // Another running scan's write, which it will rename into place.
+        let running = cache.join(format!("{}.1.3.tmp", "0".repeat(64)));
+        std::fs::write(&running, "partial").unwrap();
+        let entries = || -> Vec<PathBuf> {
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect()
+        };
+        let damaged = entries()
+            .into_iter()
+            .find(|p| p.extension().is_none())
+            .unwrap();
+        let bytes = std::fs::read(&damaged).unwrap();
+        std::fs::write(&damaged, &bytes[..bytes.len() / 2]).unwrap();
+        let kept = cache.join("unrelated.txt");
+        std::fs::write(&kept, "kept").unwrap();
+        // Named like an entry, but no entry's.
+        let digest = cache.join("f".repeat(64));
+        std::fs::write(&digest, "not an entry").unwrap();
+        assert_eq!(same(&w, &cache), total);
+        std::fs::remove_file(&kept).expect("a file the cache didn't write stays");
+        std::fs::remove_file(&digest).expect("a file named like an entry stays");
+        std::fs::remove_file(&running).expect("another scan's write stays");
+        assert_eq!(entries().len() as u64, total, "only live entries remain");
+
+        // Scans sharing the cache at once each see a whole entry or none.
+        put(&claude, &lines("claude.jsonl"), 8);
+        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        std::thread::scope(|s| {
+            let scans: Vec<_> = (0..4)
+                .map(|_| {
+                    s.spawn(|| {
+                        timeless(
+                            scan(&ScanOptions {
+                                cache: Some(cache.clone()),
+                                ..w.scan_options()
+                            })
+                            .unwrap(),
+                        )
+                    })
+                })
+                .collect();
+            for scanned in scans {
+                assert!(scanned.join().unwrap() == fresh);
+            }
+        });
+        assert_eq!(same(&w, &cache), total);
     }
 }

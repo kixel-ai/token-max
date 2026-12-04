@@ -15,19 +15,82 @@ use crate::reader::CodexThread;
 use crate::repository::{Address, Filter, Scope, Source};
 use crate::safe::{ScanError, iso, label};
 
-/// What one transcript record says about its session.
-pub(crate) struct Record<'a> {
-    pub harness: Harness,
+/// What one transcript record says about its session, taken from the record so the raw
+/// record need not outlive its line.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Record {
     /// The reader's key for the record's session.
-    pub session: &'a Text,
+    #[serde(with = "crate::evidence::shared")]
+    pub session: Text,
     /// Whether the file is a nested Claude subagent transcript.
     pub subagent: bool,
-    pub file: &'a Text,
-    pub cwd: Option<&'a Text>,
-    pub raw: &'a Map<String, Value>,
+    #[serde(with = "crate::evidence::shared_option")]
+    pub cwd: Option<Text>,
     pub time: Option<Millis>,
     /// Whether the record falls in the selected window.
     pub selected: bool,
+    pub names: Names,
+}
+
+/// The native IDs and branch a record names.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Names {
+    Claude {
+        session: Option<String>,
+        agent: Option<String>,
+        branch: Option<String>,
+    },
+    /// Codex names them only in its `session_meta`.
+    Codex(Option<Box<CodexMeta>>),
+}
+
+/// What a Codex `session_meta` names.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct CodexMeta {
+    id: Option<String>,
+    parent: Option<String>,
+    forked_from: Option<String>,
+    review: bool,
+    repository: Option<Address>,
+    branch: Option<String>,
+}
+
+impl Names {
+    /// What `raw`, a record of `harness`, names.
+    pub(crate) fn of(raw: &Map<String, Value>, harness: Harness) -> Self {
+        match harness {
+            Harness::Claude => Names::Claude {
+                session: native(raw.get("sessionId")),
+                agent: native(raw.get("agentId")),
+                branch: branch(raw.get("gitBranch")).map(str::to_string),
+            },
+            Harness::Codex => {
+                if raw.get("type").and_then(Value::as_str) != Some("session_meta") {
+                    return Names::Codex(None);
+                }
+                let Some(meta) = raw.get("payload").and_then(Value::as_object) else {
+                    return Names::Codex(None);
+                };
+                let thread = CodexThread::parse(meta);
+                let git = meta.get("git");
+                Names::Codex(Some(Box::new(CodexMeta {
+                    id: native(thread.id.map(Value::from).as_ref()),
+                    parent: native(thread.parent.map(Value::from).as_ref()),
+                    forked_from: native(meta.get("forked_from_id")),
+                    review: thread
+                        .spawn
+                        .is_some_and(|s| s.native && s.kind.as_deref() == Some("review")),
+                    repository: git
+                        .and_then(|git| git.get("repository_url")?.as_str())
+                        .and_then(Address::parse),
+                    branch: branch(git.and_then(|git| git.get("branch"))).map(str::to_string),
+                })))
+            }
+            Harness::OpenCode | Harness::Antigravity => {
+                unreachable!("OpenCode and Antigravity sessions come from their own modules")
+            }
+        }
+    }
 }
 
 /// A session a harness's own module read whole: its own ID, the session that spawned it,
@@ -145,11 +208,12 @@ impl Sessions {
         }
     }
 
-    pub(crate) fn observe(&mut self, record: Record) {
+    /// Take in what one record of `file` says about its session.
+    pub(crate) fn observe(&mut self, file: &Text, record: Record) {
         let index = match self.facts.get_index(self.last) {
-            Some((key, _)) if key == record.session => self.last,
+            Some((key, _)) if *key == record.session => self.last,
             _ => {
-                let entry = self.facts.entry(record.session.clone());
+                let entry = self.facts.entry(record.session);
                 let index = entry.index();
                 entry.or_default();
                 index
@@ -157,28 +221,30 @@ impl Sessions {
         };
         self.last = index;
         let facts = &mut self.facts[index];
-        if facts.files.last() != Some(record.file) && !facts.files.contains(record.file) {
-            facts.files.push(record.file.clone());
+        if facts.files.last() != Some(file) && !facts.files.contains(file) {
+            facts.files.push(file.clone());
         }
         if facts.cwd.is_none() {
-            facts.cwd = record.cwd.cloned();
+            facts.cwd = record.cwd;
         }
-        let raw = record.raw;
         let earliest = |created: Option<Millis>| match (created, record.time) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let name = match record.harness {
+        let name = match record.names {
             // A subagent's records carry its parent's session ID and its own agent ID.
-            Harness::Claude => {
+            Names::Claude {
+                session,
+                agent,
+                branch,
+            } => {
                 facts.created = earliest(facts.created);
                 if facts.id.is_none() || (record.subagent && facts.parent.is_none()) {
-                    let session = native(raw.get("sessionId"));
                     if record.subagent {
                         facts.parent = facts.parent.take().or(session);
                         facts.id = facts.id.take().or_else(|| {
-                            native(raw.get("agentId")).or_else(|| {
-                                let name = record.file.rsplit(['/', '\\']).next()?;
+                            agent.or_else(|| {
+                                let name = file.rsplit(['/', '\\']).next()?;
                                 let stem = name.strip_suffix(".jsonl").unwrap_or(name);
                                 native(Some(&stem.strip_prefix("agent-").unwrap_or(stem).into()))
                             })
@@ -187,48 +253,32 @@ impl Sessions {
                         facts.id = session;
                     }
                 }
-                branch(raw.get("gitBranch"))
+                branch
             }
-            Harness::Codex => {
-                if raw.get("type").and_then(Value::as_str) != Some("session_meta") {
-                    return;
-                }
-                let Some(meta) = raw.get("payload").and_then(Value::as_object) else {
-                    return;
-                };
+            Names::Codex(None) => return,
+            Names::Codex(Some(meta)) => {
+                let CodexMeta {
+                    id,
+                    parent,
+                    forked_from,
+                    review,
+                    repository,
+                    branch,
+                } = *meta;
                 facts.created = earliest(facts.created);
-                let thread = CodexThread::parse(meta);
-                facts.id = facts
-                    .id
-                    .take()
-                    .or_else(|| native(thread.id.map(Value::from).as_ref()));
-                facts.parent = facts
-                    .parent
-                    .take()
-                    .or_else(|| native(thread.parent.map(Value::from).as_ref()));
-                facts.forked_from = facts
-                    .forked_from
-                    .take()
-                    .or_else(|| native(meta.get("forked_from_id")));
-                facts.review |= thread
-                    .spawn
-                    .is_some_and(|s| s.native && s.kind.as_deref() == Some("review"));
-                let git = meta.get("git");
-                facts.repository = facts.repository.take().or_else(|| {
-                    let url = git?.get("repository_url")?.as_str()?;
-                    Address::parse(url)
-                });
-                branch(git.and_then(|git| git.get("branch")))
-            }
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity sessions come from their own modules")
+                facts.id = facts.id.take().or(id);
+                facts.parent = facts.parent.take().or(parent);
+                facts.forked_from = facts.forked_from.take().or(forked_from);
+                facts.review |= review;
+                facts.repository = facts.repository.take().or(repository);
+                branch
             }
         };
         let (Some(time), Some(name)) = (record.time, name) else {
             return;
         };
         let at = || Branch {
-            name: name.to_string(),
+            name: name.clone(),
             first: time,
             last: time,
         };

@@ -47,13 +47,13 @@ fn url(value: &str) -> Option<String> {
 }
 
 /// A sanitized export value with its matching kind, classified before sanitizing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Address {
     pub(crate) printed: String,
     key: Key,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Key {
     Plain(String),
     Path(PathBuf),

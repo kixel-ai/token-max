@@ -276,6 +276,7 @@ fn analysis(
     let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
+            cache: None,
             discovery,
             since: None,
             reach: Reach::History,
@@ -766,6 +767,30 @@ fn a_tool_only_recommendation_sets_exit_one() {
         .find(|c| c.name == "mcp__docs__write")
         .unwrap();
     assert_eq!(write.verdict, Some(Verdict::Off));
+}
+
+#[test]
+fn doctor_keeps_scan_entries_unless_since_is_relative() {
+    let w = Workspace::new();
+    w.fixture();
+    // A transcript written in the 2 s before a scan is read but not kept.
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(w.transcript())
+        .unwrap();
+    file.set_modified(past).unwrap();
+    let scan = w.home.join(".cache/token-max/scan");
+    let entries = || std::fs::read_dir(&scan).map_or(0, |dir| dir.count());
+    let doctor = |extra: &[&str]| {
+        let args = [&["doctor", "--plain", "--no-interactive"], extra].concat();
+        let (status, _, stderr) = run(&mut command(&w, &args));
+        assert!(status < 2, "{stderr}");
+    };
+    doctor(&["--since", "7d"]);
+    assert_eq!(entries(), 0, "a relative window's bound moves every run");
+    doctor(&["--since", "2026-10-01"]);
+    assert_eq!(entries(), 1);
 }
 
 /// The synthetic fixture rewritten so one recorded summary precedes four large writes.
@@ -1691,6 +1716,7 @@ fn explicit_windows_match_the_library_replay() {
         std::fs::write(w.transcript(), lines).unwrap();
         let since = 18 * MIN;
         let selected = scan(&ScanOptions {
+            cache: None,
             discovery: DiscoveryOptions {
                 home: native_path(&w.home),
                 env: Env::default(),

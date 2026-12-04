@@ -112,8 +112,23 @@ pub const SERVERS: [Server; 8] = [
 ];
 
 /// A language of [`SERVERS`], by its index there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "u8")]
 pub struct Lsp(u8);
+
+impl TryFrom<u8> for Lsp {
+    type Error = &'static str;
+
+    fn try_from(index: u8) -> Result<Self, Self::Error> {
+        if usize::from(index) < SERVERS.len() {
+            Ok(Lsp(index))
+        } else {
+            Err("no language server has this index")
+        }
+    }
+}
 
 impl Lsp {
     /// The language of the file at `path`, read from its extension; None for any other file.
@@ -148,7 +163,7 @@ fn official(id: &str) -> bool {
 }
 
 /// What a tool event says for code intelligence and `audit`, never a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum File {
     /// The language of the file a Claude `Read`, `Edit`, `MultiEdit` or `Write` call named.
     Language(Lsp),

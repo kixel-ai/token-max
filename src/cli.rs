@@ -1395,14 +1395,18 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
     Ok(values)
 }
 
-/// Parse a UTC date, a zoned ISO instant or elapsed hours or days before `now`.
-fn since(value: &str, now: Millis) -> Result<Millis, ScanError> {
+/// A relative `--since` value's number and unit, such as 24h or 7d.
+fn span(value: &str) -> Option<(&str, Millis)> {
     const HOUR: Millis = 60 * 60 * 1000;
-    let span = value
+    value
         .strip_suffix('h')
         .map(|n| (n, HOUR))
-        .or_else(|| value.strip_suffix('d').map(|n| (n, 24 * HOUR)));
-    if let Some((number, unit)) = span {
+        .or_else(|| value.strip_suffix('d').map(|n| (n, 24 * HOUR)))
+}
+
+/// Parse a UTC date, a zoned ISO instant or elapsed hours or days before `now`.
+fn since(value: &str, now: Millis) -> Result<Millis, ScanError> {
+    if let Some((number, unit)) = span(value) {
         return number
             .parse::<Millis>()
             .ok()
@@ -1876,6 +1880,22 @@ fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
     }
 }
 
+/// token-max's cache directory, under `XDG_CACHE_HOME` or `~/.cache`.
+fn cache_dir() -> Result<PathBuf, ScanError> {
+    // The XDG spec ignores an empty or relative base, which would put the cache under
+    // whatever directory the command ran in.
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|base| base.is_absolute());
+    let base = match base {
+        Some(base) => base,
+        None => std::env::home_dir()
+            .ok_or_else(|| ScanError::new("cannot discover home directory"))?
+            .join(".cache"),
+    };
+    Ok(base.join("token-max"))
+}
+
 /// The catalog `--prices-file` names, or None for the prices this build bundles; an empty value
 /// is absent.
 fn price_file(prices_file: Option<String>) -> Option<PathBuf> {
@@ -1921,6 +1941,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     let (discovery, destinations) = hosts(&mut values)?;
     let replies = gather(Gather {
         since,
+        cache: false,
         defaults: false,
         discovery,
         destinations,
@@ -2121,6 +2142,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         .collect();
     let replies = gather(Gather {
         since: Some(since),
+        cache: false,
         defaults: false,
         discovery,
         destinations,
@@ -2251,6 +2273,8 @@ fn hosts(values: &mut Values) -> Result<(DiscoveryOptions, Vec<String>), ScanErr
 /// A run across the selected hosts.
 struct Gather<'a> {
     since: Option<Millis>,
+    /// Keep what this host's scan read from each transcript, to reuse while it's unchanged.
+    cache: bool,
     /// Pretend the settings files away on every host, for `doctor --defaults`.
     defaults: bool,
     /// This host's discovery.
@@ -2582,6 +2606,7 @@ fn confirm_install(
 fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let Gather {
         since,
+        cache,
         defaults,
         mut discovery,
         destinations,
@@ -2735,6 +2760,11 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     };
     {
         let options = ScanOptions {
+            // In a directory of its own, apart from the downloaded binaries.
+            cache: match cache {
+                true => Some(cache_dir()?.join("scan")),
+                false => None,
+            },
             discovery,
             since,
             reach: scope.reach(),
@@ -3022,6 +3052,11 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     };
     let replies = gather(Gather {
         since,
+        // A relative `--since` moves its bound, and so every entry's key, on each run.
+        cache: !values
+            .since
+            .as_deref()
+            .is_some_and(|value| span(value).is_some()),
         defaults: values.defaults,
         discovery,
         destinations,

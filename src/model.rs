@@ -1,5 +1,6 @@
-//! Shared data types. Only those `wire`, `sessions` and doctor carry derive serde, plus
-//! `Usage` for the reader's dedup key; the scan itself never leaves the process.
+//! Shared data types. Those `wire`, `sessions` and doctor carry derive serde, as do the
+//! scan's records the scan cache keeps (see `evidence.rs`) and `Usage` for the reader's
+//! dedup key; no scan leaves the host.
 
 use crate::collections::{HashSet, IndexMap};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ pub type Text = std::sync::Arc<str>;
 
 /// An opaque identifier. Nearly every one is a SHA-256 hex digest, held as its 32 bytes
 /// rather than 64 characters; any other text, such as a modeled event's, is kept as is.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Id {
     Digest([u8; 32]),
     Text(Box<str>),
@@ -398,13 +399,15 @@ pub enum Evidence {
 /// A safe source location without transcript content.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Location {
+    #[serde(with = "crate::evidence::shared")]
     pub file: Text,
     pub line: u64,
 }
 
 /// Normalized counts: reads and writes are subsets of input, reasoning of output. It
-/// serializes only for the reader to key and identify Codex's cumulative totals.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+/// serializes for the reader to key and identify Codex's cumulative totals, and for the scan
+/// cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input: Option<i64>,
     pub output: Option<i64>,
@@ -425,7 +428,7 @@ impl Usage {
 }
 
 /// What a billed part was sampled for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PartKind {
     Message,
     Compaction,
@@ -447,9 +450,10 @@ impl PartKind {
 }
 
 /// One non-overlapping billed sampling iteration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BillingPart {
     pub kind: PartKind,
+    #[serde(with = "crate::evidence::shared_option")]
     pub model: Option<Text>,
     pub usage: Usage,
     pub tier: Option<Text>,
@@ -458,7 +462,7 @@ pub struct BillingPart {
 }
 
 /// Whether a request's usage was recorded, estimated or missing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RequestEvidence {
     Measured,
     Estimated,
@@ -466,7 +470,7 @@ pub enum RequestEvidence {
 }
 
 /// Whether a request came from the main conversation or a sub-agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Agent {
     Main,
     Subagent,
@@ -474,7 +478,7 @@ pub enum Agent {
 }
 
 /// Which provider API a request used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Api {
     Responses,
     Messages,
@@ -482,13 +486,13 @@ pub enum Api {
 }
 
 /// Recorded API-attempt budget; this does not establish execution or billing.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Attempt {
     pub max_output_tokens: Option<i64>,
 }
 
 /// Requested controls never establish the billed response tier.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestedSpeed {
     pub tier: Option<Text>,
     pub speed: Option<Text>,
@@ -499,18 +503,23 @@ pub struct RequestedSpeed {
 /// A history holds a million requests, so each keeps only what differs per request and
 /// shares the rest, such as its session, model and profiles, with every request recorded
 /// alike. Shared fields read and write through `Deref`; a write copies them first.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub evidence: RequestEvidence,
+    /// Shared with the events its response records, which name it.
+    #[serde(with = "crate::evidence::shared")]
     pub id: Text,
     pub time: Millis,
     pub end_time: Millis,
     pub reference: Option<Text>,
+    #[serde(with = "crate::evidence::shared_option")]
     pub turn: Option<Text>,
     pub parts: Vec<BillingPart>,
     pub locations: Few<Location>,
     /// Shared with every request the same T3 provider turn ran.
+    #[serde(skip)]
     pub t3: Option<std::sync::Arc<T3Request>>,
+    #[serde(with = "crate::evidence::shared")]
     pub meta: std::sync::Arc<RequestMeta>,
 }
 
@@ -528,9 +537,10 @@ impl Request {
 }
 
 /// What requests recorded alike share: everything but their identity, time, usage and location.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestMeta {
     pub harness: Harness,
+    #[serde(with = "crate::evidence::shared")]
     pub session: Text,
     pub agent: Agent,
     /// The named agent that sent it, whose system prompt it opened with, such as OpenCode's
@@ -570,15 +580,16 @@ impl std::ops::DerefMut for Request {
 }
 
 /// A safe location under one conversation alias.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
+    #[serde(with = "crate::evidence::shared")]
     pub session: Text,
     pub location: Location,
 }
 
 /// A short list, such as an event's origins or a request's locations. Nearly every one
 /// holds exactly one item, which it keeps inline rather than in an allocation of its own.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub enum Few<T> {
     #[default]
     None,
@@ -699,7 +710,7 @@ impl<'a, T> IntoIterator for &'a mut Few<T> {
 }
 
 /// What a structural event marks in a session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EventKind {
     Compaction,
     TurnStart,
@@ -722,7 +733,7 @@ pub enum EventKind {
 }
 
 /// What tied an idle period to its cause, when anything did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IdleAttribution {
     Unknown,
     Notice,
@@ -730,7 +741,7 @@ pub enum IdleAttribution {
 }
 
 /// A scalar settings value as recorded.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Scalar {
     Bool(bool),
     Number(f64),
@@ -738,7 +749,7 @@ pub enum Scalar {
 }
 
 /// Preceding pricing metadata from the same file.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Pricing {
     pub model: Option<Text>,
     pub provider: Option<Text>,
@@ -751,7 +762,7 @@ pub struct Pricing {
 ///
 /// Like a request, an event keeps only what differs per event and shares the rest with
 /// every event recorded alike, through `Deref`; a write copies the shared fields first.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructuralEvent {
     pub id: Id,
     /// All observed conversation aliases and safe locations for a copied event.
@@ -759,6 +770,7 @@ pub struct StructuralEvent {
     pub time: Millis,
     pub kind: EventKind,
     pub location: Location,
+    #[serde(with = "crate::evidence::shared_option")]
     pub request: Option<Text>,
     pub tool_id: Option<Id>,
     pub settings: Settings,
@@ -770,14 +782,17 @@ pub struct StructuralEvent {
     pub file: Option<crate::lsp::File>,
     /// A tool result's text length in bytes, never the text; saturates at `u32::MAX`.
     pub bytes: Option<u32>,
+    #[serde(with = "crate::evidence::shared")]
     pub meta: std::sync::Arc<EventMeta>,
 }
 
 /// What events recorded alike share: their file's context and any rare per-kind details.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EventMeta {
     pub harness: Harness,
+    #[serde(with = "crate::evidence::shared")]
     pub session: Text,
+    #[serde(with = "crate::evidence::shared")]
     pub profiles: Profiles,
     pub model: Option<Text>,
     pub version: Option<Text>,
@@ -790,7 +805,9 @@ pub struct EventMeta {
     /// The context window Codex last recorded as usable in this file, in tokens.
     pub usable_window: Option<i64>,
     /// Preceding metadata from this file, retained even before the selected window.
+    #[serde(with = "crate::evidence::shared_option")]
     pub pricing: Option<std::sync::Arc<Pricing>>,
+    #[serde(skip)]
     pub t3: Option<std::sync::Arc<T3Request>>,
     /// The session key of the Codex thread a tool's completion names, which differs from
     /// `session` when a rollout copies another thread's record.
@@ -812,7 +829,7 @@ impl std::ops::DerefMut for StructuralEvent {
 }
 
 /// Recorded settings values by key; most events carry none, so they hold no map.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings(Option<Box<IndexMap<String, Scalar>>>);
 
 impl Settings {
@@ -854,7 +871,7 @@ pub type Profiles = std::sync::Arc<[String]>;
 
 /// Server-tool request counts by name, in recorded order. Nearly every request records the
 /// same counts, so requests share one copy.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ServerTools(std::sync::Arc<[(String, i64)]>);
 
 impl ServerTools {
@@ -871,7 +888,7 @@ impl FromIterator<(String, i64)> for ServerTools {
 }
 
 /// What a Claude Bash call asked for and how it ended, never its command or output.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellCall {
     /// Started with `run_in_background`, so the model did not wait on it.
     pub background: bool,
@@ -1583,7 +1600,7 @@ pub struct Snapshot {
 }
 
 /// One subagent transcript's type and what its spawn requested, never its task.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Subagent {
     pub harness: Harness,
     pub session: Text,
@@ -2659,7 +2676,7 @@ impl CheckResult {
 // Exposure: recurring context components and how they were used.
 
 /// What kind of recurring context a component is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Category {
     ToolSchema,
     SkillListing,
@@ -2700,28 +2717,28 @@ impl Category {
 }
 
 /// Measured size of one component.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Size {
     pub characters: Option<i64>,
     pub fingerprint: Id,
 }
 
 /// Which check reports a component: skills or context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Owner {
     Skills,
     Context,
 }
 
 /// Whether a component is one item or an aggregate of several.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Scope {
     Component,
     Aggregate,
 }
 
 /// One revision of one historical component, with no retained content but its shipped description.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Component {
     pub size: Size,
     /// The revision, sharing the copy that indexes it.
@@ -2749,20 +2766,20 @@ pub struct Component {
 }
 
 /// UTF-8 bytes and lines of recorded instruction text, including rendered wrappers.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InstructionSize {
     pub bytes: usize,
     pub lines: usize,
 }
 
 /// Whether a historical component is still sent; scans never resolve it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Current {
     Unresolved,
 }
 
 /// What kind of use an invocation records.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InvocationKind {
     SkillRequest,
     SkillReference,
@@ -2775,7 +2792,7 @@ pub enum InvocationKind {
 }
 
 /// How far an invocation got.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InvocationStatus {
     Requested,
     Called,
@@ -2785,7 +2802,7 @@ pub enum InvocationStatus {
 }
 
 /// How an invocation was made: typed, mentioned, by a tool, and so on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Via {
     Typed,
     Mention,
@@ -2796,7 +2813,7 @@ pub enum Via {
 }
 
 /// Actual calls, requested skills and weak script references are different evidence.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Invocation {
     pub id: String,
     pub target: String,
@@ -2816,7 +2833,7 @@ pub struct Invocation {
 }
 
 /// How a request's components were tied to it: on the wire, by time order, or not at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Linkage {
     Wire,
     Chronological,
@@ -2824,7 +2841,7 @@ pub enum Linkage {
 }
 
 /// Whether a request's text was recorded in full.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextCoverage {
     CompleteText,
     Partial,
@@ -2832,7 +2849,7 @@ pub enum TextCoverage {
 }
 
 /// A request's component identifiers, sharing a prefix with an earlier request's.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct References {
     pub base: Option<Id>,
     pub keep: Option<i64>,
@@ -2991,6 +3008,26 @@ impl Drop for IdsNode {
     }
 }
 
+/// Written to the scan cache as its nodes, each node once per entry.
+impl Serialize for Ids {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let node = &self.0;
+        crate::evidence::write_node(
+            self.address(),
+            (node.base.as_ref(), node.keep, &node.tail),
+            Box::new(self.clone()),
+            serializer,
+        )
+    }
+}
+
+impl<'de> Deserialize<'de> for Ids {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        crate::evidence::read_node(deserializer, |base: Option<Ids>, keep, tail| {
+            Ids::new(base.as_ref().map(|base| (base, keep)), tail)
+        })
+    }
+}
 impl PartialEq for Ids {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
@@ -3035,7 +3072,7 @@ pub struct ResultTotals {
 }
 
 /// The request-independent part of an exposure.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExposureView {
     pub components: Ids,
     pub candidates: Ids,
@@ -3050,6 +3087,7 @@ pub struct ExposureView {
     pub prefix: usize,
     pub wire_model: Option<Text>,
     /// Views repeat a few fixed reasons, so they share one copy of each list.
+    #[serde(with = "crate::evidence::shared")]
     pub reasons: std::sync::Arc<[String]>,
 }
 
@@ -3092,14 +3130,14 @@ pub struct ExposureScan {
 }
 
 /// Whether the agent read or wrote auto memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryAccess {
     Read,
     Write,
 }
 
 /// One read or write of auto memory by the agent.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryUse {
     pub harness: Harness,
     pub access: MemoryAccess,

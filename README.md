@@ -51,7 +51,10 @@ count. Your sessions differ: run it to see yours.
 
 1. **Reads every transcript.** Claude Code, Codex and T3 Code record each
    request's token counts. token-max streams them a line at a time and keeps
-   the counts, times and IDs, never a prompt or a reply.
+   the counts, times and IDs, never a prompt or a reply. It caches what it
+   reads from Claude Code and Codex in `~/.cache/token-max/scan`, so a rerun
+   usually skips their transcripts that haven't changed
+   ([details](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#repeat-runs)).
 2. **Replays the cache.** For every request it rebuilds what was cached, when
    it was written and whether it had expired by the next one, then plays the
    same sessions again under the other setting.

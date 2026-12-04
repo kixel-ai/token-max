@@ -5,9 +5,9 @@
 //! written. A record a crash cut off can lose its name, so a transcript with an
 //! unreadable line also counts the tool results whose call it never parsed: every call
 //! that ran leaves a result, so such a result shows a call is missing. Only hashes of
-//! the names and ids survive, in memory, and never in output.
+//! the names and ids survive, in memory and in the scan cache, and never in output.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use sha2::Digest as _;
 
 use serde_json::{Map, Value};
 
@@ -18,7 +18,7 @@ use crate::model::{ContextKind, Harness};
 const LONGEST_NAME: usize = 256;
 
 /// What one transcript's unreadable lines mention and which tool results lack a call.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Unreadable {
     /// Hashes of the names, MCP servers and ids in the unreadable lines' bytes.
     names: HashSet<u64>,
@@ -31,10 +31,11 @@ pub struct Unreadable {
     pub unmatched_results: u64,
 }
 
+// A fixed algorithm, since the scan cache keeps these across builds of one source, which
+// may use toolchains whose `DefaultHasher` differs.
 fn hash(text: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    hasher.finish()
+    let digest = sha2::Sha256::digest(text);
+    u64::from_le_bytes(digest[..8].try_into().expect("a digest has 8 bytes"))
 }
 
 /// The marker for an MCP server that a tool name `mcp__server__tool` mentions.

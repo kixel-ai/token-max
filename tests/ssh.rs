@@ -273,6 +273,7 @@ fn analysis(home: &Path, since: Option<i64>, max_cost_per_use_usd: f64) -> Repor
     };
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
+            cache: None,
             discovery,
             since,
             reach: Reach::History,

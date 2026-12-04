@@ -293,7 +293,7 @@ pub struct Session {
     /// The exact total of the models' costs, which can differ in the last digit from adding
     /// their rounded values.
     pub cost_usd: Usd,
-    /// False when any request could not be priced or a file had unreadable lines.
+    /// False when any request could not be priced or a file had unreadable or unfinished lines.
     pub complete: bool,
     pub skipped_lines: u64,
     /// Bytes of unfinished trailing lines this snapshot left out, which the writer may

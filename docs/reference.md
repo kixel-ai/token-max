@@ -1416,8 +1416,9 @@ bytes of unfinished trailing lines its transcripts' snapshot left out: a line
 the writer had only half written when the scan froze the file. It comes from
 the same snapshot as the session's totals, so it stays nonzero even if the
 writer finishes the line before a consumer looks, and a consumer can tell that
-the totals left it out; the next export reads the finished line and reports
-`0`. Both keep `complete` false while nonzero. An exporter older than
+the totals left it out; once the writer has finished the line, the next export
+reads it and reports `0`. Sessions that share a transcript, as a fork and its
+source do, each count its bytes. Both keep `complete` false while nonzero. An exporter older than
 `deferredBytes` omits the field, so a consumer should read an absent field as
 unknown, not `0`. Adding the field is additive.
 

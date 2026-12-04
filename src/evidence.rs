@@ -341,7 +341,7 @@ impl Key {
     pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading<'_>) -> Option<Self> {
         // Identity and times come from one handle, so a file swapped in between can't lend its
         // times to the snapshot's identity.
-        let file = std::fs::File::open(&snapshot.file).ok()?;
+        let file = crate::safe::open_regular(&snapshot.file).ok()?;
         let info = file.metadata().ok()?;
         let (device, inode) = crate::reader::file_identity(&file).ok()?;
         let modified = info
@@ -364,7 +364,10 @@ impl Key {
         let sidecar: Option<[u8; 32]> = subagent
             .then(|| snapshot.file.strip_suffix(".jsonl"))
             .flatten()
-            .and_then(|stem| std::fs::read(format!("{stem}.meta.json")).ok())
+            .and_then(|stem| {
+                let path = format!("{stem}.meta.json");
+                crate::safe::read_regular_capped(path, crate::safe::MAX_CONFIG_BYTES).ok()
+            })
             .map(|bytes| sha2::Sha256::digest(&bytes).into());
         Some(Key {
             analyzer: crate::build_info::ANALYZER.to_string(),
@@ -588,8 +591,8 @@ impl Cache {
         let _ = sender.send((name, header, body));
     }
 
-    /// Finish writing, then remove the entries of transcripts that are gone and any write an
-    /// interrupted scan left. An entry this scan didn't use, such as one a scan of other roots
+    /// Finish writing, then remove the entries of transcripts that are gone, this scan's
+    /// unfinished writes and any an interrupted scan left a day ago. An entry this scan didn't use, such as one a scan of other roots
     /// wrote, stays while its transcript does; no other file is touched.
     pub(crate) fn collect(mut self) {
         if let Some((sender, writing)) = self.writer.take() {
@@ -611,13 +614,25 @@ impl Cache {
                         key.name() == name && !std::fs::exists(&key.file).unwrap_or(true)
                     })
             } else {
-                // A temporary file is `<name>.<process>.<write>.tmp`.
+                // A temporary file is `<name>.<process>.<write>.tmp`. Another running scan's
+                // is about to be renamed into place, and a write takes far less than a day.
+                const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
                 let mut parts = name.split('.');
-                parts.next().is_some_and(is_name)
-                    && parts.next().is_some_and(|p| p.parse::<u32>().is_ok())
+                let process = parts
+                    .next()
+                    .filter(|n| is_name(n))
+                    .and_then(|_| parts.next()?.parse::<u32>().ok());
+                let temporary = process.is_some()
                     && parts.next().is_some_and(|w| w.parse::<u64>().is_ok())
                     && parts.next() == Some("tmp")
-                    && parts.next().is_none()
+                    && parts.next().is_none();
+                let abandoned = || {
+                    entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED))
+                };
+                temporary && (process == Some(std::process::id()) || abandoned())
             };
             if gone {
                 let _ = std::fs::remove_file(entry.path());

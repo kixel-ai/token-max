@@ -1393,14 +1393,18 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
     Ok(values)
 }
 
-/// Parse a UTC date, a zoned ISO instant or elapsed hours or days before `now`.
-fn since(value: &str, now: Millis) -> Result<Millis, ScanError> {
+/// A relative `--since` value's number and unit, such as 24h or 7d.
+fn span(value: &str) -> Option<(&str, Millis)> {
     const HOUR: Millis = 60 * 60 * 1000;
-    let span = value
+    value
         .strip_suffix('h')
         .map(|n| (n, HOUR))
-        .or_else(|| value.strip_suffix('d').map(|n| (n, 24 * HOUR)));
-    if let Some((number, unit)) = span {
+        .or_else(|| value.strip_suffix('d').map(|n| (n, 24 * HOUR)))
+}
+
+/// Parse a UTC date, a zoned ISO instant or elapsed hours or days before `now`.
+fn since(value: &str, now: Millis) -> Result<Millis, ScanError> {
+    if let Some((number, unit)) = span(value) {
         return number
             .parse::<Millis>()
             .ok()
@@ -1935,6 +1939,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     let (discovery, destinations) = hosts(&mut values)?;
     let replies = gather(Gather {
         since,
+        cache: false,
         defaults: false,
         discovery,
         destinations,
@@ -2135,6 +2140,7 @@ fn forensics(args: &[String]) -> Result<(Output, u8), ScanError> {
         .collect();
     let replies = gather(Gather {
         since: Some(since),
+        cache: false,
         defaults: false,
         discovery,
         destinations,
@@ -2265,6 +2271,8 @@ fn hosts(values: &mut Values) -> Result<(DiscoveryOptions, Vec<String>), ScanErr
 /// A run across the selected hosts.
 struct Gather<'a> {
     since: Option<Millis>,
+    /// Keep what this host's scan read from each transcript, to reuse while it's unchanged.
+    cache: bool,
     /// Pretend the settings files away on every host, for `doctor --defaults`.
     defaults: bool,
     /// This host's discovery.
@@ -2596,6 +2604,7 @@ fn confirm_install(
 fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     let Gather {
         since,
+        cache,
         defaults,
         mut discovery,
         destinations,
@@ -2749,11 +2758,10 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     };
     {
         let options = ScanOptions {
-            // A report's scan keeps what it read from each transcript in a directory of its
-            // own, apart from the prices and binaries, to reuse while the transcript is unchanged.
-            cache: match scope {
-                Scope::Report { .. } => Some(cache_dir()?.join("scan")),
-                _ => None,
+            // In a directory of its own, apart from the downloaded binaries.
+            cache: match cache {
+                true => Some(cache_dir()?.join("scan")),
+                false => None,
             },
             discovery,
             since,
@@ -3042,6 +3050,11 @@ fn audit(args: &[String], command: Command) -> Result<(Output, u8), ScanError> {
     };
     let replies = gather(Gather {
         since,
+        // A relative `--since` moves its bound, and so every entry's key, on each run.
+        cache: !values
+            .since
+            .as_deref()
+            .is_some_and(|value| span(value).is_some()),
         defaults: values.defaults,
         discovery,
         destinations,

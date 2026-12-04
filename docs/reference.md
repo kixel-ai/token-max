@@ -74,8 +74,10 @@ large history they took about 6% of the transcripts' size.
 A later run applies an unchanged transcript's entry instead of reading the
 transcript. It reads a transcript again when the file's identity, length or
 modification time changed, or the subagent metadata beside it, and when its
-profiles, their roots, `--since` or the token-max build differ. Each
-transcript keeps one entry, so a run with another `--since` replaces it. A
+profiles, their roots, `--since`, whether T3 Code is configured, or the
+token-max build differ. Each transcript keeps one entry, so a run with another
+`--since` replaces it. A relative `--since`, such as `7d`, moves its bound on
+every run, so it neither uses nor keeps entries. A
 transcript that depended on an earlier one, such as a request that names a shape another
 transcript recorded or a reply whose earlier copy prices the compactions after it, is read again when what it found there changed. One
 written in the 2 seconds before the scan began is read but not kept, since a

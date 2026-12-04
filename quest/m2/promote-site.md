@@ -35,7 +35,7 @@ Decided 2026-11-24 (maintainer, /quest-plan): ✅ promotion also waits for
 the crabx tabs (rejected: promoting without them).
 
 Decided 2026-11-29 (maintainer, /quest-plan after pre-release audit): ✅
-promotion also waits for [Release 0.1.1](/quest/m1/release-0.1.1.md) (zero-network
+promotion also waits for release 0.1.1 (zero-network
 with bundled prices and no HTTP client, `crabx`-only upgrades and SSH, and
 pre-launch security hardening) so the launch page can highlight zero-network
 (except `--ssh`) as a selling point (rejected: promote 0.1.0 first). The 0.1.1
@@ -46,7 +46,3 @@ deploy keeps the zero-network stub hidden in an HTML comment in
 ## Waiting
 
 - Maintainer (action): once 0.1.1 is released and https://max.kixel.me is deployed with the crabx tabs (opening on `node`), replace the zero-network HTML comment stub in `site/public/index.html` with your own marketing copy, redeploy `site/` (`nix shell nixpkgs#wrangler -c wrangler deploy` from `site/`), verify the live page on a desktop and a phone, and promote it; report anything to change as a new quest. Only the maintainer can judge the page and post as themselves.
-
-## Required
-
-- [Release 0.1.1](/quest/m1/release-0.1.1.md) - ships the zero-network binary, `crabx`-only flow, and security fixes, and deploys the page whose demo shows that binary

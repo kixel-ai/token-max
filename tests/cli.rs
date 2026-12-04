@@ -2499,10 +2499,18 @@ mod unix {
             while !String::from_utf8_lossy(&out).contains(text) {
                 match screen.read(&mut buf) {
                     Ok(n @ 1..) => out.extend_from_slice(&buf[..n]),
-                    _ => panic!(
-                        "stdout ended before {text:?}: {}",
-                        String::from_utf8_lossy(&out)
-                    ),
+                    _ => {
+                        // Closing the keyboard first ends any read the child is blocked on,
+                        // so reaping it cannot hang; a signal then fails in `exit_code`.
+                        drop(keyboard);
+                        let status = child.wait().unwrap();
+                        let stderr = err.join().unwrap();
+                        let code = exit_code(status, command, &stderr);
+                        panic!(
+                            "stdout ended before {text:?} (exit {code}): {}\nstderr:\n{stderr}",
+                            String::from_utf8_lossy(&out)
+                        )
+                    }
                 }
             }
             keyboard.write_all(keys).unwrap();

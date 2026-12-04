@@ -666,6 +666,8 @@ assume removing one entry shrinks the next listing by that entry's size.
 
 Codex full/delta `world_state` records supply rendered host skill listings,
 namespace descriptions, instruction text, removals and opaque schema identities.
+In a delta, an omitted `tools` or `top_level_tools` map keeps its recorded entries.
+An explicit `null` clears that map, and a `null` entry removes only that entry.
 Structured skill entries and policy flags retain unknown sizes. In particular,
 `top_level_tools` hashes are never tokenized. `response_item` items of type
 `additional_tools` supply actual provided schemas. Claude attachments supply

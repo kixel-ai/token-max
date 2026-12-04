@@ -1921,7 +1921,6 @@ fn a_fast_setting_with_no_recorded_usage_has_no_verdict_and_skips_unreadable_lin
 mod unix {
     use std::io::{Read, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
-    use std::os::unix::fs::OpenOptionsExt;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -2779,14 +2778,16 @@ mod unix {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
-            // The read is pending once the pipe has its reader; until then a nonblocking
-            // open to write fails with ENXIO.
+            // The read is pending once a blocking open to write returns. Polling a
+            // nonblocking open until it stops failing with ENXIO instead sometimes let the
+            // child's read end on macOS with no catalog, before any writer opened.
+            let (opened, open) = std::sync::mpsc::channel();
+            let at = pipe.clone();
+            std::thread::spawn(move || opened.send(std::fs::File::options().write(true).open(at)));
             let writer = loop {
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).custom_flags(libc::O_NONBLOCK);
-                match options.open(&pipe) {
-                    Ok(writer) => break writer,
-                    Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+                match open.try_recv() {
+                    Ok(writer) => break writer.unwrap(),
+                    Err(_) => {
                         if let Some(status) = child.try_wait().unwrap() {
                             let mut stderr = String::new();
                             child
@@ -2799,7 +2800,6 @@ mod unix {
                         }
                         past(&mut child, "never read its prices");
                     }
-                    Err(e) => panic!("{e}"),
                 }
             };
             signal(child.id(), sig);

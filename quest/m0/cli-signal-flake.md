@@ -18,17 +18,19 @@ Seen once at the head of
 so not the culprit) during `nix develop -c just check` on Darwin 25.6. It
 passed alone and in a second full run.
 
-1. Make `run` and `tty_with` in `tests/cli.rs` (every helper that unwraps
-   `status.code()`) fail with the arguments, the full
-   `ExitStatus` (`ExitStatusExt::signal()` and core dump on Unix) and the
-   captured stderr instead of unwrapping `code()`, keeping Windows working.
-2. Try to reproduce on a Mac by slowing only the code under test (one core,
-   injected delays), never by loading the host. Correlate any recurrence with
-   macOS crash reports (`~/Library/Logs/DiagnosticReports`) and memory
-   pressure.
-3. Fix the root cause. If it can't be reproduced, land step 1, then ask the
-   maintainer whether to delete this quest (accepting the risk) or keep it
-   waiting on the next occurrence. No retries or looser assertions.
+Done in [#390](https://github.com/kixel-ai/token-max/pull/390): `run`, `tty_with`
+and every other helper in `tests/cli.rs` that read `status.code()` now fail with
+the arguments, the `ExitStatus` (signal name and core dump on Unix) and stderr.
+
+Not reproduced on kixtop (Darwin 25.6, arm64) on 2026-12-03 under background
+QoS (`taskpolicy -b`): 135 full `cli` runs (95 with 16 test threads) and 300
+runs of the test alone. No token-max crash report or jetsam event exists near
+the failure (2026-12-02 14:28 PST), which points away from a crash in the
+binary; the unified log no longer reaches that time.
+
+Remaining: on the next occurrence, read the signal the new message names,
+correlate it with `~/Library/Logs/DiagnosticReports` and memory pressure, and
+fix the root cause. No retries or looser assertions.
 
 ## Hosts
 

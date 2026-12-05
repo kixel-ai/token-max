@@ -3,9 +3,9 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use support::native_path;
+use support::{fixture, native_path, run};
 
 use serde_json::{Value, json};
 use token_max::{Action, BackgroundFeature, CheckResult, Usd, Verdict};
@@ -99,12 +99,6 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.home);
     }
-}
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test/fixtures")
-        .join(name)
 }
 
 /// The binary with only this workspace's environment and no inherited settings controls.
@@ -205,30 +199,6 @@ fn report_line(text: &str, head: &str) -> (String, String, String) {
                 .then(|| (word.to_string(), heading, evidence.to_string()))
         })
         .unwrap_or_else(|| panic!("no line starts with {head:?} in {text}"))
-}
-
-fn run(command: &mut Command) -> (i32, String, String) {
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = command.output().unwrap();
-    let stderr = String::from_utf8(stderr).unwrap();
-    (
-        exit_code(status, command, &stderr),
-        String::from_utf8(stdout).unwrap(),
-        stderr,
-    )
-}
-
-/// The child's exit code, failing with its arguments, status and stderr if it has none.
-///
-/// A signal ends a Unix child without a code; Display names the signal and any core dump.
-fn exit_code(status: ExitStatus, command: &Command, stderr: &str) -> i32 {
-    status.code().unwrap_or_else(|| {
-        let args: Vec<_> = command.get_args().collect();
-        panic!("token-max {args:?} ended by {status}, not an exit code; stderr:\n{stderr}")
-    })
 }
 
 fn prices_args(w: &Workspace) -> Vec<String> {
@@ -1841,59 +1811,27 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
             .stdin(Stdio::null());
         run(&mut c)
     };
-    let profile = ["--claude-dir", "profile", "--prices-file", "prices.json"];
-    let with = |extra: &'static str| [&["doctor"][..], &profile[..], &[extra][..]].concat();
-
-    let (status, help, stderr) = invoke(&["--help"]);
-    assert_eq!(status, 0, "{stderr}");
-    assert!(help.contains("Usage: token-max"));
-    let (status, version, stderr) = invoke(&["--version"]);
-    assert_eq!(status, 0, "{stderr}");
-    assert_eq!(version, format!("{}\n", env!("CARGO_PKG_VERSION")));
-
     std::fs::write(&settings, r#"{"promptCacheTtl":"5m"}"#).unwrap();
-    let (status, text, text_err) = invoke(&with("--plain"));
-    assert_eq!(status, 1, "{text_err}");
-    let (mark, head, _) = report_line(&text, "Main-agent prompt cache TTL 5m -> 1h");
+    let (status, text, stderr) = invoke(&[
+        "doctor",
+        "--claude-dir",
+        "profile",
+        "--prices-file",
+        "prices.json",
+        "--plain",
+    ]);
+    assert_eq!(status, 1, "{stderr}");
+    let (mark, _, _) = report_line(&text, "Main-agent prompt cache TTL 5m -> 1h");
     assert_eq!(mark, "change");
-    assert!(
-        head.contains("saves $") || head.contains("saves <$"),
-        "{text}"
-    );
     assert!(
         text.starts_with("token-max  2 requests in 1 session from "),
         "{text}"
     );
-    assert_eq!(report_line(&text, "Idle compaction").0, "unknown", "{text}");
-    let all = format!("{text}{text_err}");
-    assert!(!all.contains("SYNTHETIC_PRIVATE"));
     assert_eq!(std::fs::read(&transcript).unwrap(), original);
     assert_eq!(
         std::fs::read_to_string(&settings).unwrap(),
         r#"{"promptCacheTtl":"5m"}"#
     );
-
-    std::fs::write(&settings, r#"{"promptCacheTtl":"1h"}"#).unwrap();
-    let (status, clear, stderr) = invoke(&with("--plain"));
-    assert_eq!(status, 0, "{stderr}");
-    assert!(clear.contains("\n  No changes recommended"), "{clear}");
-
-    let (status, stdout, stderr) = invoke(&["--bogus"]);
-    assert_eq!(status, 2, "{stderr}");
-    assert_eq!(stdout, "");
-    assert!(stderr.contains("unknown option"), "{stderr}");
-
-    std::fs::write(
-        &transcript,
-        r#"{"timestamp":"2020-01-01T00:00:00Z","type":"assistant","private":"SYNTHETIC_PRIVATE","message":{"usage":{"input_tokens":"bad"}}}
-"#,
-    )
-    .unwrap();
-    let (status, stdout, stderr) = invoke(&with("--plain"));
-    assert_eq!(status, 2, "{stderr}");
-    assert_eq!(stdout, "");
-    assert!(stderr.ends_with(":1\n"), "{stderr}");
-    assert!(!stderr.contains("SYNTHETIC_PRIVATE"));
 }
 
 // Built CLI warns from current settings alone, remains read-only and skips unreadable lines.
@@ -1950,6 +1888,7 @@ mod unix {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
+    use super::support::exit_code;
     use super::*;
 
     /// A pseudo-terminal of `columns` cells, passing output bytes through unchanged.

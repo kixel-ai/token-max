@@ -1,9 +1,9 @@
-//! Helpers the integration tests share: an isolated environment, costlier prices, and expected
-//! paths.
+//! Helpers the integration tests share: an isolated environment, fixtures, running a command,
+//! costlier prices, and expected paths.
 #![allow(dead_code, unused_imports, reason = "each test binary uses part of it")]
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Output};
 
 #[path = "../../src/test_support/paths.rs"]
 mod paths;
@@ -21,6 +21,38 @@ pub fn isolated(command: &mut Command) -> &mut Command {
         }
     }
     command
+}
+
+/// The checked-in fixture `name`.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test/fixtures")
+        .join(name)
+}
+
+/// Run `command` to its end: its exit code, stdout and stderr.
+pub fn run(command: &mut Command) -> (i32, String, String) {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = command.output().unwrap();
+    let stderr = String::from_utf8(stderr).unwrap();
+    (
+        exit_code(status, command, &stderr),
+        String::from_utf8(stdout).unwrap(),
+        stderr,
+    )
+}
+
+/// The child's exit code, failing with its arguments, status and stderr if it has none.
+///
+/// A signal ends a Unix child without a code; Display names the signal and any core dump.
+pub fn exit_code(status: ExitStatus, command: &Command, stderr: &str) -> i32 {
+    status.code().unwrap_or_else(|| {
+        let args: Vec<_> = command.get_args().collect();
+        panic!("token-max {args:?} ended by {status}, not an exit code; stderr:\n{stderr}")
+    })
 }
 
 /// The price catalog `catalog` with every price ten thousand times its own, written in `dir`,

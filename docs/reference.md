@@ -1529,11 +1529,7 @@ without scheme, user, port, `.git` or trailing slash, so
 `git@host:o/r.git` matches `https://host/o/r`. An absolute scp-style path
 keeps its leading slash in the key, so `git@host:/o/r.git` uses `host//o/r`.
 
-On the coordinator, filesystem paths and local `file://` URLs compare as paths.
-Relative paths are based at the checkout root. Symlinks are resolved when
-possible, while Windows UNC remotes are compared without opening the share.
-Other remotes, including helper arguments and `git+ssh://` and `ssh+git://`
-addresses, compare as sanitized text. The matcher uses the checkout's own
+The matcher uses the checkout's own
 Git config, without following includes or applying `insteadOf` rewrites.
 SSH destinations receive only the canonical plain remote keys. A repository
 selection combined with `--ssh` requires at least one such remote.

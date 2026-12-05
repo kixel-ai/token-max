@@ -288,8 +288,11 @@ fn host(address: &str) -> Option<(&str, &str)> {
 ///
 /// Includes are not followed, and `url.<base>.insteadOf` rewrites are not applied.
 fn remotes(text: &str) -> Result<Vec<String>, u64> {
-    let mut urls = vec![];
-    let mut remote = false;
+    // Each remote's URLs by name, and the names whose `vcs` helper takes the URL as its own
+    // argument, which may name anything and so never leaves this host as a key.
+    let mut urls: Vec<(String, String)> = vec![];
+    let mut helpers: Vec<String> = vec![];
+    let mut remote: Option<String> = None;
     let mut line = 1;
     // Git skips a leading UTF-8 byte order mark, as some Windows editors write.
     let mut chars = text
@@ -317,28 +320,29 @@ fn remotes(text: &str) -> Result<Vec<String>, u64> {
                     name.push(c);
                     chars.next();
                 }
-                let mut subsection = false;
+                let mut subsection = None;
                 if chars.peek().is_some_and(|c| *c == ' ' || *c == '\t') {
                     while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
                     if chars.next() != Some('"') {
                         return Err(line);
                     }
+                    let mut sub = String::new();
                     loop {
                         match chars.next() {
                             Some('"') => break,
                             Some('\\') => {
-                                chars.next().filter(|c| *c != '\n').ok_or(line)?;
+                                sub.push(chars.next().filter(|c| *c != '\n').ok_or(line)?);
                             }
                             Some('\n') | None => return Err(line),
-                            Some(_) => {}
+                            Some(c) => sub.push(c),
                         }
                     }
-                    subsection = true;
+                    subsection = Some(sub);
                 }
                 if chars.next() != Some(']') || name.is_empty() {
                     return Err(line);
                 }
-                remote = subsection && name.eq_ignore_ascii_case("remote");
+                remote = subsection.filter(|_| name.eq_ignore_ascii_case("remote"));
             }
             c if c.is_ascii_alphabetic() => {
                 let mut key = String::new();
@@ -358,17 +362,24 @@ fn remotes(text: &str) -> Result<Vec<String>, u64> {
                     }
                     Some(_) => return Err(line),
                 };
-                if remote
-                    && key.eq_ignore_ascii_case("url")
-                    && let Some(value) = value
-                {
-                    urls.push(value);
+                if let Some(name) = &remote {
+                    if key.eq_ignore_ascii_case("vcs") {
+                        helpers.push(name.clone());
+                    } else if key.eq_ignore_ascii_case("url")
+                        && let Some(value) = value
+                    {
+                        urls.push((name.clone(), value));
+                    }
                 }
             }
             _ => return Err(line),
         }
     }
-    Ok(urls)
+    Ok(urls
+        .into_iter()
+        .filter(|(name, _)| !helpers.contains(name))
+        .map(|(_, url)| url)
+        .collect())
 }
 
 type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
@@ -510,6 +521,13 @@ mod tests {
         assert_eq!(
             remotes("\u{feff}[remote \"o\"]\nurl = x\n"),
             Ok(vec!["x".into()])
+        );
+        // A helper's URL is its argument, whichever section of the remote names the helper.
+        assert_eq!(
+            remotes(
+                "[remote \"h\"]\nurl = https://h/x\n[remote \"h\"]\nvcs = hg\n[remote \"o\"]\nurl = y\n"
+            ),
+            Ok(vec!["y".into()])
         );
         for (config, line) in [
             // Only a leading byte order mark is skipped.

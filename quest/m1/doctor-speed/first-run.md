@@ -79,10 +79,60 @@ pages. The terminal runs used nearly the same total CPU time and
 read 16.88 versus 14.53 GiB. These diagnostics leave the size of
 any speedup unresolved.
 
-Next, use the host-noise procedure above to profile transcript
-reading, scan finalization and replay separately. Attribute data
-movement and hashing to their callers and target the largest
-remaining cost. If context pricing remains on the critical path,
-rebuild the overlap prototype from the description above and
-include it in the paired comparison. Compare the full report,
-evidence, and exits on synthetic histories before and after.
+### Measurements after the scan cache
+
+The new baseline includes the scan cache. Every comparison used an empty
+derived cache and included the cost of writing it. The filesystem cache was
+warm for the paired runs. Billing was fixed to plan, the price catalog was
+pinned, and the corpus used native transcript roots and excluded the live T3
+database. [Scan cache PR](https://github.com/kixel-ai/token-max/pull/317)
+
+The NixOS diagnostic read 7.93 GB in 9,339 pinned files, covering 330,085
+requests. The full report took 80.0 s across two pinned CPUs. Native reading
+took 45.8 s, and context calibration and pricing took 7.8 s. Paging prevented
+a comparable terminal measurement on that host.
+
+On the Mac mini, 7,735 files pinned by identity and byte boundary contained
+4.00 GB and yielded 144,216 requests. Each run wrote 7,735 cache entries.
+A baseline diagnostic took 16.4 s for the full report and 15.2 s to the first
+recommendation before the paired measurements.
+Five interleaved comparisons per mode followed a discarded warm-up group.
+One group ran again after an overlapping scan invalidated the attempt.
+
+| Variant | Full report, median and range | First terminal recommendation, median and range |
+| --- | ---: | ---: |
+| Current `main` | 15.17 s (14.93–15.28) | 15.41 s (15.23–15.74) |
+| Scoped context-pricing worker | 13.08 s (12.93–13.58) | 13.29 s (13.15–13.39) |
+| Direct escaped-character count in the serial reader | 15.09 s (14.78–15.35) | 15.27 s (15.13–15.43) |
+
+The scoped worker saved a paired median of 2.10 s (1.59–2.21) on the full
+report and 2.15 s (2.08–2.36) to the first recommendation. It covered the
+serial pricing phase's 2.09 s median and was done when replay joined it.
+Full-report median user CPU went from 14.65 s to 14.72 s, system CPU from
+1.70 s to 1.67 s, and peak RSS from 618 MiB to 616 MiB. Every measured run
+had 11 major faults and zero host swap-outs. The direct count saved paired
+medians of 0.05 s on the full report and 0.16 s to the first recommendation.
+
+The proposed code confirmed the prototype in separate warm-filesystem pairs.
+The full report went from 14.82 s to 13.10 s and the first recommendation
+from 15.44 s to 13.41 s. The first post-build full-report pair was discarded
+because filesystem reads differed by about 4 GB.
+
+A separate 10 ms stack sample on the same corpus captured 1,168 main-thread
+stacks. JSON parsing appeared in 257 stacks, exposure collection in 236,
+and context pricing in 160. JSON parsing accounted for 48 of the 89 samples
+ending in `memcpy` or `memmove`. Replay accounted for 48 of the 56 samples
+ending in foldhash's long-input function, including 22 in context pricing.
+The native read took about 9.0 s in the baseline, and replay took 5.6 s.
+
+The proposed worker and both scratch variants produced byte-identical full
+reports, detailed evidence, and terminal walks at a fixed clock across seven
+synthetic histories. Exit codes matched, including on a priced wire-context
+case. The worker also runs after a cache hit. Repeat-run benchmarks and cache
+work belong to [issue 393](https://github.com/kixel-ai/token-max/issues/393).
+
+## Waiting
+
+- Maintainer: Should doctor overlap context pricing with the other replay checks, or keep replay serial and pursue a larger change to native reading?
+  - Use the scoped worker (Recommended) - the proposal saves about 2.1 s in both modes on the pinned Mac corpus with similar CPU and memory use. It adds one worker per analysis.
+  - Keep replay serial and pursue native reading - reading accounts for about 9 s on that corpus. The direct escaped-character count tested so far gives a small improvement.

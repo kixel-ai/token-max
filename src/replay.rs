@@ -1,5 +1,8 @@
 //! Claude cache-TTL checks, compaction summary charges, and the shared report every check joins.
 
+use std::sync::Arc;
+use std::thread;
+
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 
 use crate::background::{BackgroundInput, background_checks};
@@ -976,6 +979,13 @@ pub struct AnalyzeOptions<'a> {
 
 /// Build the shared report without summing savings from independent checks.
 pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
+    thread::scope(|scope| analyze_scoped(options, scope))
+}
+
+fn analyze_scoped<'scope, 'env>(
+    options: AnalyzeOptions<'env>,
+    scope: &'scope thread::Scope<'scope, 'env>,
+) -> Result<Report, ScanError> {
     let AnalyzeOptions {
         mut scan,
         catalog,
@@ -995,7 +1005,26 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
     let compactions = compaction_charges(&mut scan, catalog);
     crate::t3::attribute_compactions(&mut scan, &compactions);
     crate::controls::tune_windows(&mut scan);
-    let scan = scan;
+    // Both branches use the finalized scan. Only the later memory check needs the
+    // context prices, so earlier checks can run while the worker computes them.
+    let scan = Arc::new(scan);
+    let context_scan = Arc::clone(&scan);
+    let pricing = thread::Builder::new()
+        .spawn_scoped(scope, move || {
+            let scan = context_scan;
+            let calibration = calibrate(&scan.exposure, &scan.requests);
+            let context = context_costs(&ContextInput {
+                scan: &scan.exposure,
+                requests: &scan.requests,
+                calibration: &calibration,
+                profiles: &scan.profiles,
+                catalog,
+                snapshots: &scan.snapshots,
+                max_cost_per_use_usd,
+            });
+            (calibration, context)
+        })
+        .map_err(|_| ScanError::new("cannot start context pricing"))?;
     let estimates = estimate_usage(&scan);
     let mut groups: IndexMap<String, Vec<&Request>> = IndexMap::default();
     for r in &scan.requests {
@@ -1232,16 +1261,9 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
     .map(CheckResult::T3Idle)
     .collect();
     checking.land(&t3_idle, &scan);
-    let calibration = calibrate(&scan.exposure, &scan.requests);
-    let context = context_costs(&ContextInput {
-        scan: &scan.exposure,
-        requests: &scan.requests,
-        calibration: &calibration,
-        profiles: &scan.profiles,
-        catalog,
-        snapshots: &scan.snapshots,
-        max_cost_per_use_usd,
-    });
+    let (calibration, context) = pricing
+        .join()
+        .map_err(|_| ScanError::new("context pricing failed"))?;
     checking.land_context(&context, &scan, now);
     let memory: Vec<CheckResult> = memory_checks(&MemoryInput {
         scan: &scan,
@@ -1322,7 +1344,7 @@ pub fn analyze(options: AnalyzeOptions) -> Result<Report, ScanError> {
         .into_iter()
         .map(String::from)
         .collect(),
-        scan,
+        scan: Arc::into_inner(scan).expect("context pricing worker has joined"),
     })
 }
 

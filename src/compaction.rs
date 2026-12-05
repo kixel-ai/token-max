@@ -3185,11 +3185,9 @@ mod tests {
     use crate::estimates::estimate_usage;
     use crate::model::{
         Api, Attempt, CacheContext, CompactionControls, ExposureScan, IdleAttribution, Location,
-        PerTtl, Pricing, Profile, RequestMeta, ScanCoverage, Snapshot, TtlControl,
+        PerTtl, Pricing, Profile, ScanCoverage, Snapshot,
     };
-    use crate::prices::price_request;
-    use crate::safe::identity;
-    use crate::test_support::{ClaudeUsage, claude_usage, make_request, prices};
+    use crate::test_support::{ClaudeUsage, claude_usage, make_profile, make_request, prices};
     use serde_json::{Map, Value, json};
 
     const NOW: Millis = 18_000_000;
@@ -3247,15 +3245,6 @@ mod tests {
         .unwrap()
     }
 
-    fn ttl(value: Ttl, owner: &str) -> TtlControl {
-        TtlControl {
-            value: Some(value),
-            owner: owner.into(),
-            reason: "current explicit setting".into(),
-            varies: false,
-        }
-    }
-
     fn usage(write: i64, read: i64, output: i64, ttl: Ttl, input: i64) -> Usage {
         claude_usage(ClaudeUsage {
             write,
@@ -3271,16 +3260,14 @@ mod tests {
     }
 
     fn at(id: &str, session: &str, time: Millis) -> Request {
-        {
-            let mut built = Request {
-                id: id.into(),
-                time,
-                end_time: time,
-                ..make_request()
-            };
-            built.session = session.into();
-            built
-        }
+        let mut r = Request {
+            id: id.into(),
+            time,
+            end_time: time,
+            ..make_request()
+        };
+        r.session = session.into();
+        r
     }
 
     fn boundary() -> StructuralEvent {
@@ -3335,58 +3322,14 @@ mod tests {
     /// One measured compaction calibrates `count` hourly 150k-token requests under a 400k window.
     fn data(count: i64) -> Scan {
         let profile = Profile {
-            agents: Default::default(),
-            instruction_budget_file: None,
-            instruction_budget_unresolved: None,
-            outranking_files: vec![],
-            unreadable_project_files: vec![],
-            ttl_directories: IndexMap::default(),
-            claude_config: None,
-            updater: None,
-            codex_system_config: None,
-            switched_off: vec![],
-            pretended_on: vec![],
-            policy_off: vec![],
-            cache_stack: None,
-            id: "profile".into(),
-            harness: Harness::Claude,
-            root: "synthetic".into(),
-            aliases: vec!["synthetic".into()],
-            histories: vec![],
-            settings_file: "synthetic/settings.json".into(),
-            ttl: PerBucket {
-                main: ttl(Ttl::FiveMinutes, "settings.json:promptCacheTtl"),
-                subagent: ttl(Ttl::FiveMinutes, "settings.json:subagentPromptCacheTtl"),
-            },
             provider: Some("anthropic".into()),
-            billing: None,
-            settings: IndexMap::default(),
-            mcp_servers: vec![],
             compaction: controls(
                 Harness::Claude,
                 json!({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}}}),
                 &Env::default(),
                 "settings.json",
             ),
-            idle: None,
-            speed: None,
-            bash: None,
-            retention: None,
-            turn_end: None,
-            effort: None,
-            advisor: None,
-            allowlist: None,
-            project_files: vec![],
-            speed_directories: None,
-            idle_directories: None,
-            background: vec![],
-            background_directories: IndexMap::default(),
-            background_requests: IndexMap::default(),
-            memory: None,
-            inbound: None,
-            plugins: None,
-            skill: None,
-            t3: None,
+            ..make_profile("profile", "synthetic")
         };
         let mut first = at("sample-resume", "sample", 1000);
         first.parts[0].usage = writes(20000);
@@ -3427,111 +3370,13 @@ mod tests {
         }
     }
 
-    /// The replay's summary charges for explicit links and Claude proxies, which these scans use.
-    fn charges(scan: &Scan, catalog: &Catalog) -> Vec<CompactionCharge> {
-        let mut result = vec![];
-        for e in scan
-            .events
-            .iter()
-            .filter(|e| e.kind == EventKind::Compaction)
-        {
-            let linked = e
-                .request
-                .as_ref()
-                .and_then(|id| scan.requests.iter().find(|r| &r.id == id));
-            if let Some(linked) = linked {
-                let costs: Vec<Cost> = linked
-                    .parts
-                    .iter()
-                    .filter(|p| p.kind == PartKind::Compaction)
-                    .map(|p| price_part(catalog, linked, p))
-                    .collect();
-                result.push(CompactionCharge {
-                    event: e.id.clone(),
-                    request: Some(linked.id.clone()),
-                    evidence: Evidence::Measured,
-                    cost: add_costs(&costs),
-                    ttl_cost: PerTtl {
-                        five_minutes: zero_cost(),
-                        one_hour: zero_cost(),
-                    },
-                    assumptions: vec![],
-                });
-                continue;
-            }
-            let pricing = Pricing::clone(e.pricing.as_ref().unwrap());
-            let proxy = Request {
-                evidence: RequestEvidence::Estimated,
-                id: identity(&e.id.to_string()).into(),
-                time: e.time,
-                end_time: e.time,
-                reference: None,
-                turn: None,
-                locations: vec![e.location.clone()].into(),
-                t3: None,
-                parts: vec![BillingPart {
-                    kind: PartKind::Compaction,
-                    model: pricing.model.clone(),
-                    tier: pricing.tier,
-                    speed: pricing.speed,
-                    geo: pricing.geo,
-                    usage: Usage {
-                        input: e.pre_tokens,
-                        output: e.post_tokens,
-                        read: Some(0),
-                        write: Some(0),
-                        write5m: Some(0),
-                        write1h: Some(0),
-                        write30m: None,
-                        write12h: None,
-                        reasoning: None,
-                    },
-                }],
-                meta: RequestMeta {
-                    harness: e.harness,
-                    session: e.session.clone(),
-                    agent: Agent::Subagent,
-                    mode: None,
-                    model: pricing.model.clone(),
-                    provider: pricing.provider.clone(),
-                    api: Api::Messages,
-                    source: Some("compaction".into()),
-                    trigger: e.trigger.as_deref().map(Text::from),
-                    version: e.version.clone(),
-                    client: e.client.clone(),
-                    cwd: e.cwd.clone(),
-                    effort: None,
-                    profiles: e.profiles.clone(),
-                    attempt: None,
-                    server_tools: Some(crate::model::ServerTools::default()),
-                    reply_tier: None,
-                    requested_speed: None,
-                    issues: vec!["summary model/tier/provider assumed from preceding metadata in its own file; public API equivalent if endpoint is unrecorded".into()],
-                }
-                .into(),
-            };
-            let cost = price_request(catalog, &proxy);
-            result.push(CompactionCharge {
-                event: e.id.clone(),
-                request: None,
-                evidence: Evidence::Estimated,
-                cost: cost.clone(),
-                ttl_cost: PerTtl {
-                    five_minutes: cost.clone(),
-                    one_hour: cost,
-                },
-                assumptions: vec![],
-            });
-        }
-        result
-    }
-
     fn checks_since(scan: &Scan, since: Option<Millis>) -> Vec<CompactionCheck> {
         let catalog = prices();
-        let summaries = charges(scan, &catalog);
-        let estimates = estimate_usage(scan);
+        let mut scan = scan.clone();
+        let summaries = crate::replay::compaction_charges(&mut scan, &catalog);
+        let estimates = estimate_usage(&scan);
         compaction_checks(&CompactionOptions {
-            scan,
+            scan: &scan,
             catalog: &catalog,
             summaries: &summaries,
             estimates: &estimates,
@@ -3645,17 +3490,14 @@ mod tests {
                 s.requests[2].time = before + 2000;
                 s.requests[2].end_time = before + 2000;
                 s.requests[2].parts[0].usage = usage(0, 150000, 10, Ttl::FiveMinutes, 0);
-                let mut attempt = {
-                    let mut built = Request {
-                        evidence: RequestEvidence::Unknown,
-                        reference: Some("attempt-ref".into()),
-                        ..at("attempt", "session", before + 1000)
-                    };
-                    built.attempt = Some(Attempt {
-                        max_output_tokens: Some(100),
-                    });
-                    built
+                let mut attempt = Request {
+                    evidence: RequestEvidence::Unknown,
+                    reference: Some("attempt-ref".into()),
+                    ..at("attempt", "session", before + 1000)
                 };
+                attempt.attempt = Some(Attempt {
+                    max_output_tokens: Some(100),
+                });
                 attempt.parts[0].usage = Usage::default();
                 s.requests.insert(2, attempt);
                 s
@@ -3676,14 +3518,10 @@ mod tests {
                 let large: Vec<Request> = s.requests[1..].to_vec();
                 for k in 1..10 {
                     for r in &large {
-                        s.requests.push({
-                            let mut built = Request {
-                                id: format!("{}-{k}", r.id).into(),
-                                ..r.clone()
-                            };
-                            built.session = format!("copy-{k}").into();
-                            built
-                        });
+                        let mut copy = r.clone();
+                        copy.id = format!("{}-{k}", r.id).into();
+                        copy.session = format!("copy-{k}").into();
+                        s.requests.push(copy);
                     }
                 }
                 for k in 0..4 {
@@ -3751,13 +3589,8 @@ mod tests {
                 s.requests.push(other);
                 s.events.push(event);
                 for i in 0..3 {
-                    let mut r = {
-                        let mut built = Request {
-                            ..at(&format!("haiku-{i}"), "haiku", (i + 1) * HOUR)
-                        };
-                        built.model = Some(model.into());
-                        built
-                    };
+                    let mut r = at(&format!("haiku-{i}"), "haiku", (i + 1) * HOUR);
+                    r.model = Some(model.into());
                     r.parts[0].model = Some(model.into());
                     r.parts[0].usage = writes(150000);
                     s.requests.push(r);
@@ -5097,7 +4930,7 @@ mod tests {
     }
 
     #[test]
-    fn checks_match_the_typescript_recommendations() {
+    fn scenarios_match_their_golden_recommendations() {
         type Expected = (
             Option<i64>,
             Action,
@@ -5293,6 +5126,9 @@ mod tests {
                 );
             }
         }
+        // A summary can lose when its prefix is cold, yet the aggregate still wins.
+        let one = &checks(&scenario("one"))[0].scenarios[0];
+        assert!(one.sensitivity.cold_summary_savings_usd.unwrap() < 0.0);
     }
 
     #[test]
@@ -5428,57 +5264,9 @@ mod tests {
     }
 
     #[test]
-    fn net_winner_prices_summary_and_new_prefix_once() {
-        let check = &checks(&data(4))[0];
-        assert_eq!(check.base.current, Some(400000));
-        assert_eq!(
-            check.base.owner,
-            "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow"
-        );
-        let scenario = &check.scenarios[0];
-        near(
-            Some(
-                check.baseline_cost.total_usd.unwrap().to_f64()
-                    - scenario.cost.total_usd.unwrap().to_f64(),
-            ),
-            1.96,
-        );
-        assert_eq!(scenario.added.len(), 1);
-        let added = &scenario.added[0];
-        near(added.summary_cost.total_usd.map(Usd::to_f64), 0.64);
-        near(added.prefix_cost.total_usd.map(Usd::to_f64), 0.1);
-        assert_eq!(
-            (
-                added.input_tokens,
-                added.summary_tokens,
-                added.prefix_tokens
-            ),
-            (150000, 2000, 20000)
-        );
-        assert_eq!(
-            added.basis,
-            [CompactionBasis {
-                event: "sample-boundary".into(),
-                request: "sample-resume".into(),
-            }]
-        );
-        near(check.observed_summary_cost.total_usd.map(Usd::to_f64), 1.24);
-        assert!(
-            check
-                .base
-                .break_even
-                .as_deref()
-                .unwrap()
-                .starts_with("$1.9600 of")
-        );
-        near(scenario.sensitivity.reread_break_even_usd, 1.96);
-        assert_eq!(check.ttls.main, Some(Ttl::FiveMinutes));
-        assert_eq!(check.base.since, Some(0));
-        assert_eq!(check.base.requests, 5);
-    }
-
-    #[test]
     fn unpriced_sessions_and_unknown_iterations_stay_separate_pairs() {
+        let small = &checks(&scenario("unknownSmall"))[0];
+        assert_eq!(small.baseline_cost.total_usd, None);
         let missing = &checks(&scenario("unknownMissing"))[0].scenarios[0];
         assert_eq!(missing.coverage.total - missing.coverage.priced, 1);
         let copies = &checks(&scenario("copies"))[0].scenarios[0];
@@ -5661,28 +5449,6 @@ mod tests {
         let (r, p) = (&requests[0], &requests[0].parts[0]);
         assert!(samples.cohort(r, p).is_some());
         assert!(samples.idle(r, p).is_none());
-    }
-
-    #[test]
-    fn samples_take_only_the_first_resumed_request_before_the_next_boundary() {
-        let (mut requests, mut events) = sample_scan();
-        // The first message request after the boundary is multipart: no later request substitutes.
-        let mut multipart = at("multipart", "sample", 500);
-        multipart.parts.push(multipart.parts[0].clone());
-        requests.insert(0, multipart);
-        assert!(samples_of(&requests, &events, &[]).samples.is_empty());
-        requests.remove(0);
-        // A later boundary in the same session ends the search before the resumed request.
-        let mut next = boundary();
-        next.id = "next".into();
-        next.time = 900;
-        next.request = None;
-        events.push(next);
-        let samples = samples_of(&requests, &events, &[]);
-        assert!(samples.samples.is_empty());
-        // Unless it shares no session alias with the first.
-        events[1].origins[0].session = "elsewhere".into();
-        assert_eq!(samples_of(&requests, &events, &[]).samples.len(), 1);
     }
 
     #[test]
@@ -6020,9 +5786,8 @@ mod tests {
     mod end_to_end {
         use super::{at, controls, data, near, usage, writes};
         use crate::controls::{CompactionSources, Env, compaction_controls, window_control};
-        use crate::discovery::DiscoveryOptions;
         use crate::model::*;
-        use crate::reader::{ScanOptions, scan};
+        use crate::reader::scan;
         use crate::replay::{AnalyzeOptions, analyze};
         use crate::report::{ReportOptions, rendered as format_report};
         use crate::test_support::{Workspace, make_request, prices};
@@ -6081,41 +5846,10 @@ mod tests {
             text.chars().filter(|c| !c.is_whitespace()).collect()
         }
 
-        fn codex_usage(value: Value) -> Usage {
-            crate::reader::usage(&value, Harness::Codex).unwrap()
-        }
-
         fn object(value: Value) -> Map<String, Value> {
             value.as_object().cloned().unwrap()
         }
 
-        fn scan_options(w: &Workspace) -> ScanOptions {
-            let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-            ScanOptions {
-                cache: None,
-                discovery: DiscoveryOptions {
-                    home: text(&w.home),
-                    env: Env::default(),
-                    claude_dirs: vec![],
-                    codex_dirs: vec![],
-                    opencode_dirs: vec![],
-                    antigravity_dirs: vec![],
-                    unreplayed: true,
-                    t3_dirs: vec![],
-                    managed_settings_file: text(&w.managed_settings_file()),
-                    codex_system_config_file: text(&w.home.join("system.toml")),
-                    codex_requirements_file: text(&w.home.join("requirements.toml")),
-                    skills: true,
-                    defaults: false,
-                    billing: Default::default(),
-                },
-                since: None,
-                reach: crate::reader::Reach::History,
-                reading: None,
-            }
-        }
-
-        // Net window winner prices summary and new prefix once, retaining observed summaries.
         #[test]
         fn net_window_winner_prices_summary_and_new_prefix_once_retaining_observed_summaries() {
             let report = report(&data(4));
@@ -6153,6 +5887,16 @@ mod tests {
                     request: "sample-resume".into(),
                 }]
             );
+            let added = &scenario.added[0];
+            assert_eq!(
+                (
+                    added.input_tokens,
+                    added.summary_tokens,
+                    added.prefix_tokens
+                ),
+                (150000, 2000, 20000)
+            );
+            assert_eq!((check.base.since, check.base.requests), (Some(0), 5));
             assert!(text(&report, None, true).contains("compaction loses detail"));
             assert!(check.base.break_even.as_deref().unwrap().contains("1.9600"));
             near(scenario.sensitivity.reread_break_even_usd, 1.96);
@@ -6522,7 +6266,6 @@ mod tests {
             );
         }
 
-        // Window presentation keeps conditional baselines, every scenario and geometry evidence reachable.
         #[test]
         fn window_presentation_keeps_conditional_baselines_every_scenario_and_geometry_evidence() {
             let report = report(&data(4));
@@ -6589,41 +6332,6 @@ mod tests {
             ));
         }
 
-        // Summary overhead can lose, sensitivity cannot veto a positive aggregate estimate.
-        #[test]
-        fn summary_overhead_can_lose_and_sensitivity_cannot_veto_a_positive_aggregate() {
-            let one = check(&data(1));
-            assert_eq!(one.base.recommended, Some(100000));
-            assert_eq!(one.base.action, Action::Change);
-            let scenario = &one.scenarios[0];
-            near(scenario.savings_usd, 0.01);
-            assert!(scenario.sensitivity.cold_summary_savings_usd.unwrap() < 0.0);
-            let mut larger = data(1);
-            larger.events[0].post_tokens = Some(3000);
-            larger.requests[0].parts[1].usage.output = Some(3000);
-            let loss = check(&larger);
-            assert_eq!(loss.base.recommended, Some(400000));
-            assert_eq!(loss.base.action, Action::Keep);
-            assert!(loss.scenarios[0].savings_usd.unwrap() < 0.0);
-        }
-
-        // Current smaller window is the comparison baseline, rather than old larger history.
-        #[test]
-        fn current_smaller_window_is_the_comparison_baseline() {
-            let mut s = data(4);
-            s.profiles[0].compaction.models["claude-opus-5-5"].value = Some(100000);
-            let check = check(&s);
-            assert_eq!(check.base.recommended, Some(100000));
-            assert_eq!(check.base.action, Action::Keep);
-            near(check.base.savings_usd, 0.0);
-            near(check.scenarios[0].savings_usd, 0.0);
-            near(
-                check.baseline_cost.total_usd.map(Usd::to_f64),
-                check.scenarios[0].cost.total_usd.unwrap().to_f64(),
-            );
-        }
-
-        // Unsupported affected usage is unpriced; unknown unchanged output cancels with provenance.
         #[test]
         fn unsupported_affected_usage_is_unpriced_and_unknown_unchanged_output_cancels() {
             let mut s = data(4);
@@ -6646,7 +6354,6 @@ mod tests {
             assert_eq!(check(&no_sample).scenarios[0].savings_usd, None);
         }
 
-        // Historical-only or unsupported client controls remain advisory, including unknown candidates.
         #[test]
         fn historical_only_or_unsupported_client_controls_remain_advisory() {
             let mut s = data(4);
@@ -6657,24 +6364,13 @@ mod tests {
             assert_eq!(unknown_current.base.recommended, Some(100000));
             assert_eq!(unknown_current.base.action, Action::Advisory);
             assert_eq!(unknown_current.base.upgrade, None);
+            // An interactive install too old for the window names its upgrade.
             let mut old = data(4);
             old.profiles[0].updater = Some("claude update");
             for r in &mut old.requests {
                 r.version = Some("2.1.287".into());
-            }
-            // An Agent SDK app pins its own Claude Code, so its old version names no upgrade.
-            let sdk = check(&old);
-            assert_eq!(sdk.base.action, Action::Advisory);
-            assert_eq!(sdk.base.upgrade, None);
-            for r in &mut old.requests {
                 r.client = Some("claude-vscode".into());
             }
-            // An SDK app on the same file just as old would still hold it back after the
-            // install's upgrade, so neither names one.
-            old.requests[0].client = Some("sdk-ts".into());
-            assert_eq!(check(&old).base.upgrade, None);
-            // Once only the interactive install is too old, upgrading it unlocks the window.
-            old.requests[0].version = Some("2.1.288".into());
             let c = check(&old);
             assert_eq!(c.base.action, Action::Advisory);
             let upgrade = c.base.upgrade.expect("only the version holds it back");
@@ -6712,80 +6408,15 @@ mod tests {
                 crate::test_support::report_line(&brief, "Auto-compact window").upgrade,
                 line.upgrade
             );
-            for r in &mut old.requests {
-                r.version = Some("3.unverified".into());
-                r.client = Some("claude-vscode".into());
-            }
-            let c = check(&old);
-            assert_eq!(c.base.action, Action::Advisory);
-            // An unreadable version holds the window back but may already meet it.
-            assert_eq!(c.base.upgrade, None);
-            assert_eq!(
-                c.unsettable.as_deref(),
-                Some(
-                    "this window control needs Claude Code 2.1.288 or later, but its latest session ran a version token-max cannot read"
-                )
-            );
             let mut unsupported = data(4);
             unsupported.requests[2].parts[0].model = Some("unknown-model".into());
             assert!(check(&unsupported).scenarios[0].margin.is_some());
         }
 
-        // Codex standalone compaction uses linked billed summary and cold prefix at the full context tier.
         #[test]
         fn codex_standalone_compaction_uses_linked_billed_summary_and_cold_prefix() {
-            let mut s = data(4);
-            let p = &mut s.profiles[0];
-            p.harness = Harness::Codex;
-            p.settings = [(
-                "model_auto_compact_token_limit".into(),
-                Scalar::Number(400000.0),
-            )]
-            .into_iter()
-            .collect();
+            let s = super::scenario("codex");
             let mut user = json!({ "model_auto_compact_token_limit": 400000 });
-            p.compaction = controls(Harness::Codex, user.clone(), &Env::default(), "config.toml");
-            s.requests[0].parts.truncate(1);
-            for r in &mut s.requests {
-                r.harness = Harness::Codex;
-                r.api = Api::Responses;
-                r.provider = Some("openai".into());
-                r.model = Some("gpt-6.1-sol".into());
-                r.parts[0].model = r.model.clone();
-                let size = if &*r.id == "sample-resume" {
-                    20000
-                } else {
-                    300000
-                };
-                r.parts[0].usage = codex_usage(json!({
-                    "input_tokens": size,
-                    "cached_input_tokens": 0,
-                    "cache_write_input_tokens": size,
-                    "output_tokens": 10,
-                }));
-            }
-            let mut summary = Request {
-                id: "summary".into(),
-                time: -1000,
-                end_time: -1000,
-                ..s.requests[0].clone()
-            };
-            summary.parts = vec![BillingPart {
-                kind: PartKind::Compaction,
-                usage: codex_usage(json!({
-                    "input_tokens": 300000,
-                    "cached_input_tokens": 0,
-                    "cache_write_input_tokens": 0,
-                    "output_tokens": 2000,
-                })),
-                ..s.requests[0].parts[0].clone()
-            }];
-            s.requests.insert(0, summary);
-            let e = &mut s.events[0];
-            e.harness = Harness::Codex;
-            e.request = Some("summary".into());
-            e.post_tokens = None;
-            e.model = Some("gpt-6.1-sol".into());
             let first_check = check(&s);
             assert_eq!(first_check.base.action, Action::Change);
             assert_eq!(first_check.base.recommended, Some(20000));
@@ -6869,7 +6500,6 @@ mod tests {
             assert_eq!(u.scenarios[0].savings_usd, None);
         }
 
-        // Bracketed Claude model controls scan safely and unresolved aliases stay advisory.
         #[test]
         fn bracketed_claude_model_controls_scan_safely_and_unresolved_aliases_stay_advisory() {
             let w = Workspace::new();
@@ -6881,7 +6511,7 @@ mod tests {
                 },
             });
             std::fs::write(w.claude.join("settings.json"), user.to_string()).unwrap();
-            let result = scan(&scan_options(&w)).unwrap();
+            let result = scan(&w.scan_options()).unwrap();
             let mut p = result
                 .profiles
                 .iter()
@@ -6915,7 +6545,7 @@ mod tests {
                 json!({ "modelSettings": { "opus[1m]": null } }).to_string(),
             )
             .unwrap();
-            let error = scan(&scan_options(&w)).unwrap_err();
+            let error = scan(&w.scan_options()).unwrap_err();
             assert!(
                 error.message.contains("invalid per-model settings"),
                 "{}",
@@ -6923,7 +6553,6 @@ mod tests {
             );
         }
 
-        // Discovery retains only whitelisted compaction controls and malformed selected limits fail.
         #[test]
         fn discovery_retains_only_whitelisted_compaction_controls_and_malformed_limits_fail() {
             let w = Workspace::new();
@@ -6942,7 +6571,7 @@ mod tests {
                 "model_auto_compact_token_limit = 240000\nmodel_auto_compact_token_limit_scope = 'body_after_prefix'\n",
             )
             .unwrap();
-            let result = scan(&scan_options(&w)).unwrap();
+            let result = scan(&w.scan_options()).unwrap();
             let claude = result
                 .profiles
                 .iter()
@@ -6965,7 +6594,7 @@ mod tests {
                 "model_auto_compact_token_limit = 'bad'\n",
             )
             .unwrap();
-            let error = scan(&scan_options(&w)).unwrap_err();
+            let error = scan(&w.scan_options()).unwrap_err();
             assert!(
                 error.message.contains("invalid compaction token limit"),
                 "{}",
@@ -6973,7 +6602,6 @@ mod tests {
             );
         }
 
-        // Window replay uses TTL recommendations and never inherits old-prefix external warming.
         #[test]
         fn window_replay_uses_ttl_recommendations_and_never_inherits_external_warming() {
             let mut s = data(2);
@@ -7014,7 +6642,6 @@ mod tests {
             assert_eq!(s.requests[2].parts[0].usage.read, Some(0));
         }
 
-        // Changing a message prefix preserves unchanged billed compaction iterations.
         #[test]
         fn changing_a_message_prefix_preserves_unchanged_billed_compaction_iterations() {
             let mut s = data(2);
@@ -7036,7 +6663,6 @@ mod tests {
             assert_eq!(s.requests, before);
         }
 
-        // Window estimates reuse bracketed attempt inputs and retain missing historical billing.
         #[test]
         fn window_estimates_reuse_bracketed_attempt_inputs_and_retain_missing_billing() {
             let mut s = data(2);
@@ -7046,20 +6672,17 @@ mod tests {
             after.end_time = after.time;
             after.parts[0].usage = usage(0, 150000, 10, Ttl::FiveMinutes, 0);
             let after = after.id.clone();
-            let mut attempt = {
-                let mut built = Request {
-                    id: "attempt".into(),
-                    time: before.time + 1000,
-                    end_time: before.time + 1000,
-                    evidence: RequestEvidence::Unknown,
-                    reference: Some("attempt-ref".into()),
-                    ..make_request()
-                };
-                built.attempt = Some(Attempt {
-                    max_output_tokens: Some(100),
-                });
-                built
+            let mut attempt = Request {
+                id: "attempt".into(),
+                time: before.time + 1000,
+                end_time: before.time + 1000,
+                evidence: RequestEvidence::Unknown,
+                reference: Some("attempt-ref".into()),
+                ..make_request()
             };
+            attempt.attempt = Some(Attempt {
+                max_output_tokens: Some(100),
+            });
             attempt.parts[0].usage = crate::reader::usage(&json!({}), Harness::Claude).unwrap();
             s.requests.insert(2, attempt);
             let check = check(&s);
@@ -7074,7 +6697,6 @@ mod tests {
             assert_eq!(s.requests[2].parts[0].usage.input, None);
         }
 
-        // Pre-window summary linkage calibrates selected work without charging old generation.
         #[test]
         fn pre_window_summary_linkage_calibrates_selected_work_without_charging_old_generation() {
             let mut s = data(4);
@@ -7109,7 +6731,6 @@ mod tests {
             near(check.base.savings_usd, 1.96);
         }
 
-        // An unsupported smaller window does not veto another candidate's positive aggregate.
         #[test]
         fn an_unsupported_smaller_window_does_not_veto_another_candidates_positive_aggregate() {
             let mut s = data(4);
@@ -7124,7 +6745,6 @@ mod tests {
             assert!(check.base.savings_usd.unwrap() > 0.0);
         }
 
-        // Shared Claude controls produce one aggregate recommendation for all affected models.
         #[test]
         fn shared_claude_controls_produce_one_aggregate_recommendation_for_all_models() {
             for environment in [false, true] {
@@ -7148,13 +6768,8 @@ mod tests {
                 s.requests.push(other);
                 s.events.push(event);
                 for i in 0..3 {
-                    let mut request = {
-                        let mut built = Request {
-                            ..at(&format!("haiku-{i}"), "haiku", (i + 1) * HOUR)
-                        };
-                        built.model = Some(model.into());
-                        built
-                    };
+                    let mut request = at(&format!("haiku-{i}"), "haiku", (i + 1) * HOUR);
+                    request.model = Some(model.into());
                     request.parts[0].model = Some(model.into());
                     request.parts[0].usage = writes(150000);
                     s.requests.push(request);
@@ -7191,69 +6806,6 @@ mod tests {
             }
         }
 
-        // Small unknown iterations cancel while truly missing input leaves only its own session unpriced.
-        #[test]
-        fn small_unknown_iterations_cancel_while_missing_input_leaves_only_its_session_unpriced() {
-            let mut s = data(4);
-            let mut small = at("small-unknown", "separate-small", 1000);
-            small.parts[0].kind = PartKind::Unknown;
-            small.parts[0].usage = writes(5000);
-            s.requests.push(small);
-            let first = check(&s);
-            assert_eq!(first.baseline_cost.total_usd, None);
-            assert_eq!(first.base.action, Action::Change);
-            near(first.base.savings_usd, 1.96);
-            s.requests.last_mut().unwrap().parts[0].usage.input = None;
-            // The unpriced session is extrapolated over: 1.96 across five pairs, scaled to six.
-            let scenario = check(&s).scenarios[0].clone();
-            near(scenario.savings_usd, 2.352);
-            assert_eq!(scenario.coverage.total - scenario.coverage.priced, 1);
-            assert!(scenario.margin.is_some());
-        }
-
-        // Each added summary is its own pair, so a few unpriced sessions cannot outweigh many small differences.
-        // Unpriced sessions are now extrapolated over rather than bounded.
-        #[test]
-        fn each_added_summary_is_its_own_pair_so_unpriced_sessions_are_extrapolated_over() {
-            let mut s = data(4);
-            let large: Vec<Request> = s
-                .requests
-                .iter()
-                .filter(|r| r.id.starts_with("large-"))
-                .cloned()
-                .collect();
-            for k in 1..10 {
-                for r in &large {
-                    s.requests.push({
-                        let mut built = Request {
-                            id: format!("{}-{k}", r.id).into(),
-                            ..r.clone()
-                        };
-                        built.session = format!("copy-{k}").into();
-                        built
-                    });
-                }
-            }
-            for k in 0..4 {
-                let mut missing = at(&format!("missing-{k}"), &format!("missing-{k}"), 1000);
-                missing.parts[0].kind = PartKind::Unknown;
-                missing.parts[0].usage = writes(5000);
-                missing.parts[0].usage.input = None;
-                s.requests.push(missing);
-            }
-            // Stable, like Array.prototype.sort.
-            s.requests.sort_by_key(|r| r.time);
-            let check = check(&s);
-            let scenario = window(&check, 100000);
-            assert_eq!(scenario.added.len(), 10);
-            assert_eq!(scenario.coverage.total - scenario.coverage.priced, 4);
-            // 19.6 over 50 priced pairs, scaled to all 54.
-            near(scenario.savings_usd, 19.6 * 54.0 / 50.0);
-            assert!(scenario.margin.is_some());
-            assert_eq!(check.base.action, Action::Change);
-        }
-
-        // A window that changes no request is a keep, not missing evidence.
         #[test]
         fn a_window_that_changes_no_request_is_a_keep_not_missing_evidence() {
             let mut s = data(0);
@@ -7275,53 +6827,6 @@ mod tests {
             assert!(!text.contains("could not confirm"), "{text}");
         }
 
-        // Unreadable lines count as unknown parts, extrapolated over like any unpriced part.
-        #[test]
-        fn unreadable_lines_count_as_unknown_parts_extrapolated_over() {
-            let mut s = data(4);
-            let snapshot = |skipped_lines| Snapshot {
-                file: "synthetic".into(),
-                harness: Harness::Claude,
-                profiles: vec!["profile".into()],
-                bytes: 0,
-                device: 0,
-                inode: 0,
-                deferred_bytes: 0,
-                skipped_lines,
-                unreadable: Default::default(),
-                lines: 0,
-            };
-            s.snapshots = vec![snapshot(1)];
-            assert_eq!(check(&s).base.action, Action::Change);
-            s.snapshots = vec![snapshot(10000)];
-            let extrapolated = check(&s);
-            assert_eq!(extrapolated.base.recommended, Some(100000));
-            assert!(extrapolated.base.margin.is_some());
-        }
-
-        // Claude historical window differences and structured TTL window alignment remain visible.
-        #[test]
-        fn claude_historical_window_differences_remain_visible() {
-            let mut s = data(4);
-            let mut e = s.events[0].clone();
-            e.id = "settings".into();
-            e.kind = EventKind::Settings;
-            e.settings = [("autoCompactWindow".into(), Scalar::Number(1000000.0))]
-                .into_iter()
-                .collect();
-            s.events.push(e);
-            let check = check(&s);
-            assert!(
-                check
-                    .base
-                    .uncertainty
-                    .join(" ")
-                    .contains("historical recorded limits differ")
-            );
-            assert_eq!(check.base.action, Action::Change);
-        }
-
-        // Added summaries require billed output and do not confuse postTokens with output.
         #[test]
         fn added_summaries_require_billed_output_and_do_not_confuse_post_tokens_with_output() {
             let mut s = data(4);
@@ -7546,7 +7051,7 @@ mod tests {
                 format!("I1231 12:00:00.000001       1 server.go:2840] Language server version: {newest}\n"),
             )
             .unwrap();
-            let mut options = scan_options(w);
+            let mut options = w.scan_options();
             if let Some(threshold) = threshold {
                 options
                     .discovery

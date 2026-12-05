@@ -84,6 +84,7 @@ mod tests {
     use std::path::Path;
 
     use super::analyzer;
+    use crate::test_support::Workspace;
 
     /// A tree of the inputs, each file holding its own name unless `edit` says otherwise.
     fn tree(root: &Path, edit: &[(&str, &str)]) {
@@ -107,23 +108,9 @@ mod tests {
     }
 
     fn fingerprint(edit: &[(&str, &str)]) -> String {
-        let dir = tempdir();
-        tree(&dir, edit);
-        let digest = analyzer(&dir).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        digest
-    }
-
-    fn tempdir() -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "token-max-fingerprint-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        let w = Workspace::new();
+        tree(&w.home, edit);
+        analyzer(&w.home).unwrap()
     }
 
     #[test]
@@ -147,16 +134,16 @@ mod tests {
 
     #[test]
     fn line_endings_and_hidden_files_do_not_change_it() {
-        let dir = tempdir();
-        tree(&dir, &[("src/lib.rs", "a\nb\n")]);
-        let lf = analyzer(&dir).unwrap();
+        let w = Workspace::new();
+        let dir = &w.home;
+        tree(dir, &[("src/lib.rs", "a\nb\n")]);
+        let lf = analyzer(dir).unwrap();
         std::fs::write(dir.join("src/lib.rs"), "a\r\nb\r\n").unwrap();
         std::fs::write(dir.join("src/.DS_Store"), "noise").unwrap();
-        assert_eq!(analyzer(&dir).unwrap(), lf);
+        assert_eq!(analyzer(dir).unwrap(), lf);
         // A lone carriage return is text.
         std::fs::write(dir.join("src/lib.rs"), "a\rb\n").unwrap();
-        assert_ne!(analyzer(&dir).unwrap(), lf);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(analyzer(dir).unwrap(), lf);
     }
 
     #[test]
@@ -169,16 +156,14 @@ mod tests {
 
     #[test]
     fn a_packaged_crate_matches_its_checkout() {
-        let checkout = tempdir();
-        tree(&checkout, &[("Cargo.toml", "original")]);
+        let (checkout, packaged) = (Workspace::new(), Workspace::new());
+        let (checkout, packaged) = (&checkout.home, &packaged.home);
+        tree(checkout, &[("Cargo.toml", "original")]);
         // `cargo package` rewrites the manifest and keeps the original beside it.
-        let packaged = tempdir();
-        tree(&packaged, &[("Cargo.toml", "rewritten")]);
+        tree(packaged, &[("Cargo.toml", "rewritten")]);
         std::fs::write(packaged.join("Cargo.toml.orig"), "original").unwrap();
-        assert_eq!(analyzer(&checkout).unwrap(), analyzer(&packaged).unwrap());
+        assert_eq!(analyzer(checkout).unwrap(), analyzer(packaged).unwrap());
         std::fs::write(packaged.join("Cargo.toml.orig"), "edited").unwrap();
-        assert_ne!(analyzer(&checkout).unwrap(), analyzer(&packaged).unwrap());
-        std::fs::remove_dir_all(&checkout).unwrap();
-        std::fs::remove_dir_all(&packaged).unwrap();
+        assert_ne!(analyzer(checkout).unwrap(), analyzer(packaged).unwrap());
     }
 }

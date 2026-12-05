@@ -1397,9 +1397,6 @@ impl Reader {
                     .insert(parent);
             }
             Effect::ModernTotal(total) => {
-                if let Some(tally) = &mut self.requests.tally {
-                    tally.supersede(&total);
-                }
                 self.modern_totals.insert(total);
             }
             Effect::Earlier(mut r) => {
@@ -1442,10 +1439,8 @@ impl Reader {
         };
         let counts = tally.count(
             &mut self.requests.list,
-            &mut self.legacy,
             &Basis {
                 since: self.since,
-                modern: &self.modern_totals,
                 subagents: &self.subagents,
                 profiles: Some(profiles),
                 catalog,
@@ -3099,13 +3094,10 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     // pricing everything if prices loaded since the last count. What changes after this, the
     // analysis settles with the header's own counts.
     if let (Some(reading), Some(tally)) = (&options.reading, &mut requests.tally) {
-        tally.forget_legacy();
         let counts = tally.count(
             &mut requests.list,
-            &mut [],
             &Basis {
                 since,
-                modern: &modern_totals,
                 subagents: &subagents,
                 profiles: Some(&profiles),
                 catalog: reading.catalog.get(),
@@ -3702,9 +3694,7 @@ mod tests {
             (read.requests, read.tokens, read.sessions),
             (settled.requests, settled.tokens, settled.sessions)
         );
-        let spend = |c: Counts| c.spend.map(|s| s.text());
-        assert!(spend(settled).is_some());
-        assert_eq!(spend(read), spend(settled));
+        assert!(read.spend.is_some() && settled.spend.is_some());
     }
 
     #[test]

@@ -208,9 +208,9 @@ another tool rewrites, such as a dotfiles manager. Either answer exits 0. A
 write that fails still prints the files written before it and these sections,
 then the error: an edit reads as not written only when it is known to be
 unapplied. A destination whose write fails names the files it wrote first, as
-this host does. An edit a destination was asked to write when its reply was lost
-or its write was cut short may or may not be made, so it is listed under
-`UNKNOWN IF WRITTEN` instead.
+this host does. When a destination's reply to its write is lost or its write is
+cut short, none of its accepted edits is listed, and the error says it may have
+written its settings files and to run `doctor` again.
 
 Only a profile's own `settings.json` or Codex `config.toml` is edited,
 including Claude's `env` block. An edit sets the setting that decides the
@@ -311,11 +311,11 @@ clean filter, and a cloned project is anyone's to configure. A file that does
 not exist yet has nothing to back up.
 
 Every backup is staged as a temporary sibling before any settings file is
-written, and each replaces the earlier `.bak` only once its own file is
+written, and each replaces the earlier `.bak` just before its own file is
 written. A failure to stage one writes nothing and leaves every earlier backup
-as it was; the run fails with the reason. If the last step fails after its file
-was written, such as a directory sitting at the `.bak` path, the error names the
-staged copy, which is kept as the file's previous text. For `~/.claude.json`, the backup
+as it was; one that cannot replace its `.bak`, such as a directory sitting at
+that path, leaves its file unwritten. Either way the run fails with the reason.
+For `~/.claude.json`, the backup
 holds the text re-read under Claude Code's lock, the text the removal was made
 to, not what the walk read at the start.
 
@@ -387,7 +387,7 @@ line it removes, with secret values masked. Claude Code rewrites `~/.claude.json
 not refused when it changed during the walk, unless an entry it would remove
 now holds something other than what the diff showed. It is written before any other
 file, under Claude Code's own lock (`~/.claude.json.lock`), taken before any
-backup is staged and held until it is replaced and its backup committed, and the removal is made to its
+backup is staged and held until its backup is committed and it is replaced, and the removal is made to its
 current text. A lock held for over 5 seconds stops the run before anything is
 written. A stale lock, one not refreshed for 10 seconds, is not taken over:
 the error asks to remove it if no Claude Code is running, since Claude Code
@@ -428,13 +428,13 @@ host already wrote, and the error names the host that failed and the hosts left
 unwritten. A destination's write is done once it reports its files: one that
 fails after that fails the run when every host has been walked, and stops no
 later host's write. If the connection drops while a destination writes, its files may or
-may not have changed, and the error says to check them and their backups.
+may not have changed, and the error says to run `doctor` again.
 
 Ctrl-C before the confirm stops every destination with nothing written. After
 the yes, Ctrl-C starts no further host's write. A write already under way on
 this host finishes. A destination's write may still finish there after this
-host stops waiting for it, so the error says to check that host's files and
-backups. The run exits 2 when the Ctrl-C left a host unwritten or stopped
+host stops waiting for it, so the error says it may have written its settings
+files and to run `doctor` again. The run exits 2 when the Ctrl-C left a host unwritten or stopped
 waiting for one, naming each. A Ctrl-C that lands as the last write finishes
 cuts nothing short, so the run reports what it wrote and exits 0.
 
@@ -2109,10 +2109,7 @@ connection that then runs the audit:
   2.28 or later and does not retry with a build that fails to start, so for an
   older or musl Linux destination, run a statically linked
   (musl) build of token-max here, which copies there and runs, or install this
-  build there with `cargo install`. When a Linux copy did not run and the
-  destination reports no glibc, or one older than 2.28, through a `getconf` on
-  an absolute `PATH` entry, crabx is not offered and the run fails naming these
-  two.
+  build there with `cargo install`.
 - **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
   ask whether to install crabx on that destination, naming the command,
   `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
@@ -2134,15 +2131,11 @@ seconds, or that stops answering keepalives for a minute.
 Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
 when that is an absolute path; a relative one is ignored, as the XDG
 specification says), named by their digest and readable by their user only.
-Later runs refresh their last-used time. Each new upload attempts to prune
-digest-named copies, partial uploads, and abandoned launch links older than
-30 whole days. Older coordinators do not refresh timestamps, so they may
-need to upload their copies again after pruning. If `find` is unavailable or
-pruning fails, the audit continues with a warning on stderr. The `sessions`
-and `audit` commands write each warning as a JSON line with a `warning` string.
-The cache directory must be writable and support hard links. A temporary
-hard link keeps a copy available through launch, and an audit already
-underway can finish even if its cache entry is pruned.
+Later runs refresh their last-used time. Each new upload removes
+digest-named copies and partial uploads older than 30 whole days, so it needs
+`find` there, and a prune that fails fails the run. Older coordinators do not
+refresh timestamps, so they may need to upload their copies again after
+pruning. An audit already underway finishes even if its cache entry is pruned.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

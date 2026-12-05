@@ -1859,8 +1859,7 @@ impl Normalizer {
             }
         };
         if let Err(error) = read {
-            // Only a replay keeps records before the window; any other scan fails on one as
-            // it always has.
+            // Only a replay keeps records before the window; any other scan fails on one.
             if selected || !self.replay {
                 return Err(error);
             }

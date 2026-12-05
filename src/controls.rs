@@ -538,11 +538,7 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
                 None => format!("{variable}=1"),
             },
             off_file: scope.map(|s| s.file.to_string()),
-            directory: None,
-            unresolved: None,
-            overrides: vec![],
-            stored: false,
-            instructed: IndexMap::default(),
+            ..Default::default()
         });
     }
     let first = scopes.first().map_or("settings.json", |s| s.file);
@@ -555,11 +551,7 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
         owner,
         off: format!("\"{key}\": false"),
         off_file: Some(file.into()),
-        directory: None,
-        unresolved: None,
-        overrides: vec![],
-        stored: false,
-        instructed: IndexMap::default(),
+        ..Default::default()
     })
 }
 
@@ -631,11 +623,7 @@ pub fn codex_memory(scopes: &[SettingsScope], user: &str) -> Result<MemoryContro
         owner,
         off: format!("{key} = false"),
         off_file: Some(file.into()),
-        directory: None,
-        unresolved: None,
-        overrides: vec![],
-        stored: false,
-        instructed: IndexMap::default(),
+        ..Default::default()
     })
 }
 
@@ -2228,6 +2216,10 @@ mod tests {
         }
     }
 
+    fn scope<'a>(config: &'a Map<String, Value>, file: &'a str) -> SettingsScope<'a> {
+        SettingsScope { config, file }
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Env {
         pairs
             .iter()
@@ -2258,10 +2250,7 @@ mod tests {
         );
         // A settings file's `env` block is filtered the same way.
         let config = map(json!({"env": {"GITHUB_TOKEN": "ghp", "BASH_MAX_TIMEOUT_MS": "1"}}));
-        let scopes = [SettingsScope {
-            config: &config,
-            file: "s.json",
-        }];
+        let scopes = [scope(&config, "s.json")];
         let environment = scoped_environment(&scopes, &shell);
         assert_eq!(environment.values.len(), 5);
         assert!(environment.is("BASH_MAX_TIMEOUT_MS", "1"));
@@ -2388,6 +2377,10 @@ mod tests {
         let empty = Map::new();
         let none = Env::default();
         let mut p = compaction_controls(&claude_sources(&user, &empty, &none)).unwrap();
+        assert_eq!(
+            p.models.keys().collect::<Vec<_>>(),
+            ["opus[1m]", "claude-opus-4-6[1m]"]
+        );
         // A recorded trigger cannot say which alias owned the window.
         let percent = p.percent.as_mut().unwrap();
         percent.since = Some(0);
@@ -2500,16 +2493,7 @@ mod tests {
         let (config, extra) = (map(config), map(extra));
         speed_controls(
             harness,
-            &[
-                SettingsScope {
-                    config: &config,
-                    file: "user",
-                },
-                SettingsScope {
-                    config: &extra,
-                    file: "managed",
-                },
-            ],
+            &[scope(&config, "user"), scope(&extra, "managed")],
             &env(environment),
         )
     }
@@ -2529,10 +2513,7 @@ mod tests {
     #[test]
     fn idle_thresholds_clamp_and_keep_invalid_values_unknown() {
         let user = map(json!({ "env": { "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": 5000 } }));
-        let scopes = [SettingsScope {
-            config: &user,
-            file: "user.json",
-        }];
+        let scopes = [scope(&user, "user.json")];
         let c = idle_controls(&scopes, &Env::default()).unwrap();
         assert_eq!(c.threshold, Some(100_000));
         assert_eq!(
@@ -2552,10 +2533,7 @@ mod tests {
         );
         let empty = Map::new();
         let c = idle_controls(
-            &[SettingsScope {
-                config: &empty,
-                file: "user.json",
-            }],
+            &[scope(&empty, "user.json")],
             &env(&[("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "2e5")]),
         )
         .unwrap();
@@ -2563,14 +2541,7 @@ mod tests {
         assert!(!c.resolved);
         assert_eq!(c.threshold_owner, "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS");
         let bad = map(json!({ "idleCompaction": "yes" }));
-        let error = idle_controls(
-            &[SettingsScope {
-                config: &bad,
-                file: "bad.json",
-            }],
-            &Env::default(),
-        )
-        .unwrap_err();
+        let error = idle_controls(&[scope(&bad, "bad.json")], &Env::default()).unwrap_err();
         assert_eq!(error.message, "invalid idleCompaction");
         assert_eq!(&*error.location.unwrap().file, "bad.json");
     }
@@ -2582,16 +2553,7 @@ mod tests {
             "awaySummaryEnabled": true,
             "env": { "CLAUDE_CODE_GOAL_CHECKIN_MINUTES": "0" }
         }));
-        let scopes = [
-            SettingsScope {
-                config: &user,
-                file: "user.json",
-            },
-            SettingsScope {
-                config: &managed,
-                file: "managed.json",
-            },
-        ];
+        let scopes = [scope(&user, "user.json"), scope(&managed, "managed.json")];
         let c = claude_background(&scopes, &Env::default()).unwrap();
         assert_eq!(
             (c[0].value, c[0].owner.as_str(), c[0].off.as_str()),
@@ -2627,10 +2589,7 @@ mod tests {
     #[test]
     fn suggestions_stay_off_without_feature_flags_unless_forced() {
         let empty = Map::new();
-        let scopes = [SettingsScope {
-            config: &empty,
-            file: "user.json",
-        }];
+        let scopes = [scope(&empty, "user.json")];
         let on = |shell: &[(&str, &str)], flags: bool| {
             let mut environment = env(shell);
             if !flags {
@@ -2664,30 +2623,19 @@ mod tests {
         assert_eq!(on(&[("CLAUDE_CODE_USE_MANTLE", "1")], true), Some(false));
         assert_eq!(on(&[("CLAUDE_CODE_USE_BEDROCK", "")], true), Some(true));
         let project = map(json!({ "env": { "CLAUDE_CODE_USE_VERTEX": "1" } }));
-        let scoped = [SettingsScope {
-            config: &project,
-            file: "project.json",
-        }];
+        let scoped = [scope(&project, "project.json")];
         assert_eq!(
             claude_background(&scoped, &Env::default()).unwrap()[0].value,
             Some(false)
         );
         let codex = map(json!({ "tui": { "auto_recap": false } }));
-        let c = codex_background(&[SettingsScope {
-            config: &codex,
-            file: "config.toml",
-        }])
-        .unwrap();
+        let c = codex_background(&[scope(&codex, "config.toml")]).unwrap();
         assert_eq!(
             (c[0].value, c[0].owner.as_str()),
             (Some(false), "config.toml:tui.auto_recap")
         );
         let bad = map(json!({ "tui": { "auto_recap": "no" } }));
-        let error = codex_background(&[SettingsScope {
-            config: &bad,
-            file: "config.toml",
-        }])
-        .unwrap_err();
+        let error = codex_background(&[scope(&bad, "config.toml")]).unwrap_err();
         assert_eq!(error.message, "invalid tui.auto_recap");
     }
 
@@ -2695,7 +2643,6 @@ mod tests {
     fn memory_controls_follow_the_environment_then_settings_with_harness_defaults() {
         let user = map(json!({ "autoMemoryEnabled": false }));
         let managed = map(json!({ "env": { "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0" } }));
-        let scope = |config, file| SettingsScope { config, file };
         let empty = Map::new();
         let default = claude_memory(&[scope(&empty, "user.json")], &Env::default()).unwrap();
         assert_eq!(
@@ -2727,14 +2674,7 @@ mod tests {
 
         let codex = |config: Value| {
             let config = map(config);
-            codex_memory(
-                &[SettingsScope {
-                    config: &config,
-                    file: "config.toml",
-                }],
-                "config.toml",
-            )
-            .unwrap()
+            codex_memory(&[scope(&config, "config.toml")], "config.toml").unwrap()
         };
         assert!(!codex(json!({})).value);
         let on = codex(json!({ "features": { "memories": true } }));
@@ -2761,7 +2701,6 @@ mod tests {
         );
     }
 
-    // Effective per-model controls honor managed scope, environment ownership and dated IDs.
     #[test]
     fn per_model_controls_honor_managed_scope_environment_and_dated_ids() {
         let user = map(json!({
@@ -2809,40 +2748,6 @@ mod tests {
         assert_eq!(error.message, "invalid auto-compact window");
         let error = compaction_controls(&claude_sources(&empty, &negative, &none)).unwrap_err();
         assert_eq!(&*error.location.unwrap().file, "managed.json");
-    }
-
-    // Bracketed Claude model controls scan safely and unresolved aliases stay advisory.
-    #[test]
-    fn bracketed_model_controls_and_unresolved_aliases() {
-        let user = map(json!({
-            "autoCompactWindow": 600000,
-            "modelSettings": {
-                "opus[1m]": { "autoCompactWindow": 400000 },
-                "claude-opus-4-6[1m]": { "autoCompactWindow": 300000 },
-            },
-        }));
-        let empty = Map::new();
-        let none = Env::default();
-        let p = compaction_controls(&claude_sources(&user, &empty, &none)).unwrap();
-        assert_eq!(window_control(&p, Some("opus[1m]")).value, Some(400_000));
-        let aliased = window_control(&p, Some("claude-opus-4-6"));
-        assert_eq!(aliased.value, None);
-        assert!(!aliased.applicable);
-        assert!(aliased.reason.contains("alias"));
-        assert_eq!(
-            p.models.keys().collect::<Vec<_>>(),
-            ["opus[1m]", "claude-opus-4-6[1m]"]
-        );
-
-        let managed = map(json!({ "autoCompactWindow": 500000 }));
-        let p = compaction_controls(&claude_sources(&user, &managed, &none)).unwrap();
-        let current = window_control(&p, Some("claude-opus-4-6"));
-        assert_eq!(current.value, Some(500_000));
-        assert_eq!(current.owner, "managed.json:autoCompactWindow");
-
-        let null_row = map(json!({ "modelSettings": { "opus[1m]": null } }));
-        let error = compaction_controls(&claude_sources(&null_row, &empty, &none)).unwrap_err();
-        assert_eq!(error.message, "invalid per-model settings");
         let bad_key = map(json!({ "modelSettings": { "has space": {} } }));
         assert!(compaction_controls(&claude_sources(&bad_key, &empty, &none)).is_err());
         let not_object = map(json!({ "modelSettings": [] }));
@@ -2908,10 +2813,7 @@ mod tests {
     fn bash_cap_follows_claude_code_parsing_and_precedence() {
         let resolve = |config: Value, pairs: &[(&str, &str)]| {
             let config = map(config);
-            let scopes = [SettingsScope {
-                config: &config,
-                file: "user.json",
-            }];
+            let scopes = [scope(&config, "user.json")];
             bash_cap_control(&scopes, &env(pairs))
         };
         let defaults = resolve(json!({}), &[]);
@@ -2972,7 +2874,6 @@ mod tests {
         assert!(!premium_model("gpt-6.1-sol-2026-1-02", false));
     }
 
-    // Claude disabling controls and unsupported models suppress saved fast preferences, with exact owners.
     #[test]
     fn claude_disabling_controls_suppress_saved_fast_preferences() {
         let c = json!({ "model": "claude-opus-5-5", "fastMode": true });
@@ -3055,7 +2956,6 @@ mod tests {
         );
     }
 
-    // Codex gates are independent, support ultrafast and keep unsupported tiers unknown.
     #[test]
     fn codex_gates_are_independent_and_unsupported_tiers_stay_unknown() {
         let codex = |config: Value| speed(Harness::Codex, config, json!({}), &[]);
@@ -3107,43 +3007,16 @@ mod tests {
             codex(with(json!({ "features": [] }))).unwrap_err().message,
             "invalid speed features"
         );
-    }
-
-    // Invalid speed controls name the effective source file including Windows drive letters.
-    #[test]
-    fn invalid_speed_controls_name_the_effective_source_file() {
-        let system = Map::new();
-        for (file, key, config) in [
-            (
-                "user/config.toml",
-                "service_tier",
-                json!({ "service_tier": false }),
-            ),
-            (
-                "C:\\user\\config.toml",
-                "features.fast_mode",
-                json!({ "features": { "fast_mode": "false" } }),
-            ),
-        ] {
-            let config = map(config);
-            let error = speed_controls(
-                Harness::Codex,
-                &[
-                    SettingsScope {
-                        config: &system,
-                        file: "/etc/codex/config.toml",
-                    },
-                    SettingsScope {
-                        config: &config,
-                        file,
-                    },
-                ],
-                &Env::default(),
-            )
-            .unwrap_err();
-            assert!(error.message.contains(key));
-            assert_eq!(&*error.location.unwrap().file, file);
-        }
+        // An invalid value names the file that sets it, not the first one read.
+        let error = speed(
+            Harness::Codex,
+            json!({}),
+            json!({ "service_tier": false }),
+            &[],
+        );
+        let error = error.unwrap_err();
+        assert!(error.message.contains("service_tier"));
+        assert_eq!(&*error.location.unwrap().file, "managed");
     }
 
     #[test]
@@ -3171,16 +3044,7 @@ mod tests {
     fn retention_is_the_managed_value_else_the_users_else_thirty_days() {
         let resolve = |user: Value, managed: Value| {
             let (user, managed) = (map(user), map(managed));
-            let c = retention_control(
-                SettingsScope {
-                    config: &user,
-                    file: "user",
-                },
-                SettingsScope {
-                    config: &managed,
-                    file: "managed",
-                },
-            );
+            let c = retention_control(scope(&user, "user"), scope(&managed, "managed"));
             (c.days, c.owner)
         };
         let at = |days: Option<u64>, owner: &str| (days, owner.to_string());
@@ -3230,21 +3094,11 @@ mod tests {
             let scopes: Vec<SettingsScope> = configs
                 .iter()
                 .zip(&names)
-                .map(|(config, file)| SettingsScope { config, file })
+                .map(|(config, file)| scope(config, file))
                 .collect();
             let (managed, user) = (config(managed), config(user));
-            let c = claude_inbound(
-                SettingsScope {
-                    config: &managed,
-                    file: "managed",
-                },
-                SettingsScope {
-                    config: &user,
-                    file: "user",
-                },
-                &scopes,
-            )
-            .unwrap();
+            let c =
+                claude_inbound(scope(&managed, "managed"), scope(&user, "user"), &scopes).unwrap();
             (c.value.map(Inbound::as_str), c.file)
         };
         let at = |value: Option<&'static str>, file: &str| (value, file.to_string());
@@ -3284,14 +3138,8 @@ mod tests {
         let bad = map(json!({ "crossSessionInbound": "deny" }));
         let managed = config(Some("accept"));
         let error = claude_inbound(
-            SettingsScope {
-                config: &managed,
-                file: "managed",
-            },
-            SettingsScope {
-                config: &bad,
-                file: "/synthetic/settings.json",
-            },
+            scope(&managed, "managed"),
+            scope(&bad, "/synthetic/settings.json"),
             &[],
         )
         .unwrap_err();

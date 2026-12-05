@@ -1341,13 +1341,13 @@ fn assumed_tier_charge(catalog: &Catalog, r: &Request) -> bool {
 mod tests {
     use super::*;
     use crate::model::{
-        Attempt, CacheContext, EstimateEvidence, ExposureScan, IdleAttribution, KnownState,
-        Location, Margin, Origin, PrefixEvidence, ReplayOutcome, ScanCoverage, Snapshot,
+        Attempt, EstimateEvidence, KnownState, Margin, PrefixEvidence, ReplayOutcome, ScanCoverage,
+        Snapshot,
     };
     use crate::reader::{ScanOptions, scan, usage};
     use crate::report::{ReportOptions, rendered as format_report};
     use crate::test_support::{
-        ClaudeUsage, Workspace, claude_usage, make_profile, make_request, prices,
+        ClaudeUsage, Workspace, claude_usage, make_event, make_profile, make_request, prices,
     };
     use serde_json::{Value, json};
 
@@ -1376,26 +1376,18 @@ mod tests {
         window.applicable = false;
         let n = requests.len() as u64;
         Scan {
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
             snapshot_started_at: iso(0),
             snapshot_finished_at: iso(0),
-            since: None,
-            roots: vec![],
             profiles: vec![profile],
-            snapshots: vec![],
             requests,
             events,
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
             coverage: ScanCoverage {
                 requests: n,
                 source_known: n,
                 tier_known: n,
                 ..ScanCoverage::default()
             },
+            ..Default::default()
         }
     }
 
@@ -1474,46 +1466,10 @@ mod tests {
     }
 
     fn boundary(id: &str, session: &str, time: Millis) -> StructuralEvent {
-        let location = Location {
-            file: "synthetic".into(),
-            line: 1,
-        };
-        StructuralEvent {
-            id: id.into(),
-            origins: vec![Origin {
-                session: session.into(),
-                location: location.clone(),
-            }]
-            .into(),
-            time,
-            kind: EventKind::Compaction,
-            location,
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: session.into(),
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: Some("2.1.314".into()),
-                client: None,
-                cwd: None,
-                trigger: Some("auto".into()),
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        }
+        let mut e = make_event(id, session, time, EventKind::Compaction);
+        e.version = Some("2.1.314".into());
+        e.trigger = Some("auto".into());
+        e
     }
 
     fn details(report: &Report) -> String {

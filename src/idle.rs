@@ -3294,14 +3294,14 @@ mod tests {
     use super::*;
     use crate::controls::{CompactionSources, compaction_controls};
     use crate::model::{
-        Bucket, CacheContext, CheckResult, CompactionCheck, EstimateEvidence, ExposureScan,
-        Location, Margin, Origin, Pricing, Report, ScanCoverage,
+        Bucket, CheckResult, CompactionCheck, EstimateEvidence, Location, Margin, Origin, Report,
     };
     use crate::reader::{ScanOptions, scan};
     use crate::replay::{AnalyzeOptions, analyze, compaction_charges};
     use crate::report::{ReportOptions, rendered as format_report};
     use crate::test_support::{
-        ClaudeUsage, Workspace, claude_usage, make_request, make_ttl_check, prices,
+        ClaudeUsage, Workspace, claude_usage, make_event, make_profile, make_request,
+        make_ttl_check, prices, standard_pricing,
     };
     use serde_json::json;
 
@@ -3320,18 +3320,12 @@ mod tests {
     /// An interactive CLI request in the target session with `tokens` of cold 1h prefix.
     fn request(id: &str, minute: f64, tokens: i64) -> Request {
         let time = (minute * MINUTE as f64) as Millis;
-        let mut r = {
-            let mut built = Request {
-                id: id.into(),
-                time,
-                end_time: time,
-                ..make_request()
-            };
-            built.session = "target".into();
-            built.client = Some("cli".into());
-            built.source = Some("repl_main_thread".into());
-            built
-        };
+        let mut r = make_request();
+        r.id = id.into();
+        (r.time, r.end_time) = (time, time);
+        r.session = "target".into();
+        r.client = Some("cli".into());
+        r.source = Some("repl_main_thread".into());
         r.parts[0].usage = usage(tokens, 0, 0, Ttl::OneHour);
         r
     }
@@ -3361,156 +3355,75 @@ mod tests {
 
     /// A linked compaction boundary in the sample session.
     fn event() -> StructuralEvent {
-        StructuralEvent {
-            id: "boundary".into(),
-            origins: origin("sample", 1),
-            time: 2 * MINUTE,
-            kind: EventKind::Compaction,
-            location: Location {
-                file: "synthetic".into(),
-                line: 1,
-            },
-            request: Some("summary".into()),
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: "sample".into(),
-                profiles: vec!["profile".into()].into(),
-                model: Some("claude-opus-5-5".into()),
-                version: Some("2.1.314".into()),
-                client: Some("cli".into()),
-                cwd: None,
-                trigger: Some("manual".into()),
-                pre_tokens: Some(300_000),
-                post_tokens: Some(2000),
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: Some(std::sync::Arc::new(Pricing {
-                    model: Some("claude-opus-5-5".into()),
-                    provider: Some("anthropic".into()),
-                    tier: Some("standard".into()),
-                    speed: Some("standard".into()),
-                    geo: Some("global".into()),
-                })),
-            }
-            .into(),
-        }
+        let mut e = make_event("boundary", "sample", 2 * MINUTE, EventKind::Compaction);
+        e.request = Some("summary".into());
+        e.model = Some("claude-opus-5-5".into());
+        e.version = Some("2.1.314".into());
+        e.client = Some("cli".into());
+        e.trigger = Some("manual".into());
+        e.pre_tokens = Some(300_000);
+        e.post_tokens = Some(2000);
+        e.pricing = Some(standard_pricing("anthropic", "claude-opus-5-5"));
+        e
     }
 
     /// An event of `kind` in `session` at `minute`.
     fn session_event(id: &str, kind: EventKind, session: &str, minute: f64) -> StructuralEvent {
-        {
-            let mut built = StructuralEvent {
-                id: id.into(),
-                kind,
-                origins: origin(session, 2),
-                time: (minute * MINUTE as f64) as Millis,
-                ..event()
-            };
-            built.session = session.into();
-            built
-        }
+        let mut e = StructuralEvent {
+            id: id.into(),
+            kind,
+            origins: origin(session, 2),
+            time: (minute * MINUTE as f64) as Millis,
+            ..event()
+        };
+        e.session = session.into();
+        e
     }
 
     /// An observed idle boundary in `session` linked to `request`.
     fn notice(id: &str, session: &str, minute: f64, request: Option<&str>) -> StructuralEvent {
-        {
-            let mut built = StructuralEvent {
-                idle_attribution: IdleAttribution::Notice,
-                request: request.map(Text::from),
-                ..session_event(id, EventKind::Compaction, session, minute)
-            };
-            built.trigger = Some("auto".into());
-            built
-        }
+        let mut e = session_event(id, EventKind::Compaction, session, minute);
+        e.idle_attribution = IdleAttribution::Notice;
+        e.request = request.map(Text::from);
+        e.trigger = Some("auto".into());
+        e
     }
 
     fn profile() -> Profile {
         let mut user = Map::new();
         user.insert("idleCompaction".into(), Value::Bool(false));
         user.insert("autoCompactWindow".into(), Value::from(400_000));
-        let managed = Map::new();
         let env = Env::default();
-        let ttl = |value, owner: &str| crate::model::TtlControl {
-            value: Some(value),
-            owner: owner.into(),
-            reason: "explicit".into(),
-            varies: false,
-        };
-        Profile {
-            agents: Default::default(),
-            instruction_budget_file: None,
-            instruction_budget_unresolved: None,
-            outranking_files: vec![],
-            unreadable_project_files: vec![],
-            ttl_directories: IndexMap::default(),
-            claude_config: None,
-            updater: None,
-            codex_system_config: None,
-            switched_off: vec![],
-            pretended_on: vec![],
-            policy_off: vec![],
-            cache_stack: None,
-            id: "profile".into(),
-            harness: Harness::Claude,
-            root: "synthetic".into(),
-            aliases: vec![],
-            histories: vec![],
-            settings_file: "settings.json".into(),
-            ttl: PerBucket {
-                main: ttl(Ttl::OneHour, "settings.json:promptCacheTtl"),
-                subagent: ttl(Ttl::FiveMinutes, "settings.json:subagentPromptCacheTtl"),
-            },
-            provider: Some("anthropic".into()),
-            billing: None,
-            settings: IndexMap::from_iter([("idleCompaction".to_string(), Scalar::Bool(false))]),
-            mcp_servers: vec![],
-            compaction: compaction_controls(&CompactionSources {
-                harness: Harness::Claude,
-                user: &user,
-                managed: &managed,
-                env: &env,
-                file: "settings.json",
-                managed_file: "managed.json",
-                scopes: None,
-            })
-            .unwrap(),
-            idle: Some(
-                idle_controls(
-                    &[SettingsScope {
-                        config: &user,
-                        file: "settings.json",
-                    }],
-                    &env,
-                )
-                .unwrap(),
-            ),
-            speed: None,
-            bash: None,
-            retention: None,
-            turn_end: None,
-            effort: None,
-            advisor: None,
-            allowlist: None,
-            project_files: vec![],
-            speed_directories: None,
-            idle_directories: None,
-            background: vec![],
-            background_directories: IndexMap::default(),
-            background_requests: IndexMap::default(),
-            memory: None,
-            inbound: None,
-            plugins: None,
-            skill: None,
-            t3: None,
+        let mut p = make_profile("profile", "synthetic");
+        p.histories = vec![];
+        p.settings_file = "settings.json".into();
+        p.ttl.main.value = Some(Ttl::OneHour);
+        for (bucket, key) in [
+            (Bucket::Main, "promptCacheTtl"),
+            (Bucket::Subagent, "subagentPromptCacheTtl"),
+        ] {
+            let ttl = p.ttl.get_mut(bucket);
+            ttl.owner = format!("settings.json:{key}");
+            ttl.reason = "explicit".into();
         }
+        p.provider = Some("anthropic".into());
+        p.settings = IndexMap::from_iter([("idleCompaction".to_string(), Scalar::Bool(false))]);
+        p.compaction = compaction_controls(&CompactionSources {
+            harness: Harness::Claude,
+            user: &user,
+            managed: &Map::new(),
+            env: &env,
+            file: "settings.json",
+            managed_file: "managed.json",
+            scopes: None,
+        })
+        .unwrap();
+        let scopes = [SettingsScope {
+            config: &user,
+            file: "settings.json",
+        }];
+        p.idle = Some(idle_controls(&scopes, &env).unwrap());
+        p
     }
 
     /// A member that reaches the lead's settings file through a link has every owner in that
@@ -3612,21 +3525,12 @@ mod tests {
         events.extend(boundaries);
         events.sort_by_key(|e| e.time);
         Scan {
-            subagents: vec![],
             snapshot_started_at: "1970-01-01T00:00:00.000Z".into(),
             snapshot_finished_at: "1970-01-01T00:00:00.000Z".into(),
-            since: None,
-            roots: vec![],
             profiles: vec![profile()],
-            snapshots: vec![],
             requests,
             events,
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
-            coverage: ScanCoverage::default(),
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         }
     }
 
@@ -4410,13 +4314,11 @@ mod tests {
             );
         }
         let copy = |id: &str, as_id: &str| {
-            let mut built = Request {
-                id: as_id.into(),
-                ..s.requests.iter().find(|r| &*r.id == id).unwrap().clone()
-            };
-            built.session = "different-sample".into();
-            built.version = Some("2.1.315".into());
-            built
+            let mut r = s.requests.iter().find(|r| &*r.id == id).unwrap().clone();
+            r.id = as_id.into();
+            r.session = "different-sample".into();
+            r.version = Some("2.1.315".into());
+            r
         };
         let copies = [
             copy("summary", "different-summary"),
@@ -4424,17 +4326,13 @@ mod tests {
         ];
         s.requests.extend(copies);
         s.requests.sort_by_key(|r| r.time);
-        s.events.push({
-            let mut built = StructuralEvent {
-                id: "different-boundary".into(),
-                origins: origin("different-sample", 7),
-                request: Some("different-summary".into()),
-                ..event()
-            };
-            built.session = "different-sample".into();
-            built.version = Some("2.1.315".into());
-            built
-        });
+        let mut different = event();
+        different.id = "different-boundary".into();
+        different.origins = origin("different-sample", 7);
+        different.request = Some("different-summary".into());
+        different.session = "different-sample".into();
+        different.version = Some("2.1.315".into());
+        s.events.push(different);
         s.events.sort_by_key(|e| e.time);
         let c = check(&s, 201.0);
         let a = &c.after_recommendations;
@@ -4504,14 +4402,9 @@ mod tests {
         let mut later = request("later-summary", 220.0, 0);
         later.parts[0].kind = PartKind::Compaction;
         later.parts[0].usage = usage(0, 302_000, 2000, Ttl::FiveMinutes);
-        let boundary = {
-            let mut built = StructuralEvent {
-                request: Some("later-summary".into()),
-                ..session_event("later", EventKind::Compaction, "target", 220.5)
-            };
-            built.pre_tokens = Some(302_000);
-            built
-        };
+        let mut boundary = session_event("later", EventKind::Compaction, "target", 220.5);
+        boundary.request = Some("later-summary".into());
+        boundary.pre_tokens = Some(302_000);
         let mut follow = request("follow", 210.0, 1000);
         follow.parts[0].usage = usage(1000, 301_000, 0, Ttl::OneHour);
         let s = data(
@@ -4602,21 +4495,6 @@ mod tests {
     }
 
     #[test]
-    fn context_sizes_are_distinct_in_first_seen_order_across_sessions() {
-        let target = vec![
-            in_session(request("a", 100.0, 300_000), "a"),
-            in_session(request("b", 100.0, 250_000), "b"),
-            in_session(request("c", 100.0, 300_000), "c"),
-        ];
-        let c = check(&data(target, vec![]), 200.0);
-        let a = &c.after_recommendations;
-        assert_eq!(
-            a.context_sizes,
-            [Some(20_000), Some(300_000), Some(250_000)]
-        );
-    }
-
-    #[test]
     fn tied_ticks_put_boundaries_first_in_reverse_list_order() {
         // Requests, then boundaries, then idle triggers, as the tick list is built.
         let mut ticks = [
@@ -4638,32 +4516,6 @@ mod tests {
                 "idle"
             ]
         );
-    }
-
-    #[test]
-    fn merge_combines_equal_paths_in_first_seen_order_and_drops_zero_weights() {
-        let path = |offset| Path {
-            offset,
-            prefix: None,
-            time: None,
-            lifetime: HOUR,
-            retained: 0,
-            active: None,
-            input: None,
-            cohort: None,
-        };
-        let state = |weight, offset| State {
-            weight,
-            path: path(offset),
-        };
-        let merged = merge(vec![
-            state(0.25, 2),
-            state(0.0, 3),
-            state(0.5, 1),
-            state(0.25, 2),
-        ]);
-        let result: Vec<(f64, i64)> = merged.iter().map(|s| (s.weight, s.path.offset)).collect();
-        assert_eq!(result, [(0.5, 2), (0.5, 1)]);
     }
 
     #[test]

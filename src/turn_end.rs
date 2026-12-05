@@ -439,12 +439,9 @@ mod tests {
     use super::*;
     use crate::controls::turn_end_control;
     use crate::controls::{CompactionSources, Env, SettingsScope, compaction_controls};
-    use crate::model::{
-        Api, CacheContext, CheckResult, ExposureScan, IdleAttribution, Location, Origin, PartKind,
-        Pricing, ScanCoverage, StructuralEvent, Usage,
-    };
+    use crate::model::{Api, CheckResult, PartKind, Pricing, ScanCoverage, StructuralEvent, Usage};
     use crate::replay::{AnalyzeOptions, analyze};
-    use crate::test_support::{make_profile, make_request, prices};
+    use crate::test_support::{make_event, make_profile, make_request, prices, standard_pricing};
     use serde_json::{Map, Value, json};
 
     const MINUTE: Millis = 60_000;
@@ -490,52 +487,13 @@ mod tests {
     }
 
     fn event(id: &str, session: &str, time: Millis, kind: EventKind) -> StructuralEvent {
-        let location = Location {
-            file: "synthetic".into(),
-            line: 1,
-        };
-        StructuralEvent {
-            id: id.into(),
-            origins: vec![Origin {
-                session: session.into(),
-                location: location.clone(),
-            }]
-            .into(),
-            time,
-            kind,
-            location,
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Codex,
-                session: session.into(),
-                profiles: vec!["profile".into()].into(),
-                model: Some(MODEL.into()),
-                version: Some("0.171.0".into()),
-                client: None,
-                cwd: None,
-                trigger: None,
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: Some(200_000),
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: Some(std::sync::Arc::new(Pricing {
-                    provider: Some("openai".into()),
-                    model: Some(MODEL.into()),
-                    tier: Some("standard".into()),
-                    speed: Some("standard".into()),
-                    geo: Some("global".into()),
-                })),
-            }
-            .into(),
-        }
+        let mut e = make_event(id, session, time, kind);
+        e.harness = Harness::Codex;
+        e.model = Some(MODEL.into());
+        e.version = Some("0.171.0".into());
+        e.usable_window = Some(200_000);
+        e.pricing = Some(standard_pricing("openai", MODEL));
+        e
     }
 
     fn turn_end(session: &str, time: Millis) -> StructuralEvent {
@@ -608,30 +566,22 @@ mod tests {
         }
         let n = requests.len() as u64;
         Scan {
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
             snapshot_started_at: crate::safe::iso(0),
             snapshot_finished_at: crate::safe::iso(0),
-            since: None,
-            roots: vec![],
             profiles: vec![profile(user)],
-            snapshots: vec![],
             requests,
             events: vec![
                 boundary,
                 turn_end("session", HOUR + 1000),
                 turn_end("session", HOUR + gap + 3 * MINUTE + 1000),
             ],
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
             coverage: ScanCoverage {
                 requests: n,
                 source_known: n,
                 tier_known: n,
                 ..ScanCoverage::default()
             },
+            ..Default::default()
         }
     }
 

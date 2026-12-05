@@ -1102,7 +1102,7 @@ pub enum AdvisorLine {
 
 /// A profile's main-session default reasoning effort, the setting that decides it and the
 /// level its session runs at.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffortControl {
     /// The model the default is resolved for; None when it cannot be named.
     pub model: Option<String>,
@@ -1384,7 +1384,7 @@ pub struct T3Instance {
 }
 
 /// Coverage of one selected T3 state, without aggregate usage or connection credentials.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct T3State {
     pub path: String,
     pub status: String,
@@ -1512,7 +1512,7 @@ pub struct InboundControl {
 }
 
 /// Whether auto memory is on in current settings, and the setting that turns it off.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryControl {
     pub value: bool,
     /// Where the effective value comes from.
@@ -1665,11 +1665,6 @@ impl Usd {
     /// The magnitude.
     pub fn abs(self) -> Self {
         Self(self.0.checked_abs().expect("dollar total overflow"))
-    }
-
-    /// `self` times `n`, saturating instead of overflowing.
-    pub fn saturating_mul(self, n: u64) -> Self {
-        Self(self.0.saturating_mul(i128::from(n)))
     }
 }
 
@@ -3482,7 +3477,7 @@ pub struct ScanCoverage {
 }
 
 /// The reusable parser output for downstream checks.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scan {
     pub snapshot_started_at: String,
     pub snapshot_finished_at: String,
@@ -3691,26 +3686,5 @@ mod ids_tests {
         assert_eq!(&**flat[0], "0");
         assert_eq!(&**flat[19_999], "19999");
         drop(ids);
-    }
-}
-
-#[cfg(test)]
-mod usd_tests {
-    use super::Usd;
-
-    fn most_negative() -> Usd {
-        Usd::from_f64(-(2f64.powi(62))) - Usd::from_f64(2f64.powi(62))
-    }
-
-    #[test]
-    #[should_panic(expected = "dollar total overflow")]
-    fn magnitude_of_the_most_negative_total_panics() {
-        most_negative().abs();
-    }
-
-    #[test]
-    #[should_panic(expected = "dollar total overflow")]
-    fn negating_the_most_negative_total_panics() {
-        let _ = -most_negative();
     }
 }

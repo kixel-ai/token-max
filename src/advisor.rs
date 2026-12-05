@@ -664,15 +664,7 @@ mod tests {
             p.effort = Some(EffortControl {
                 model: Some(main.into()),
                 model_owner: "/synthetic/claude/settings.json:model".into(),
-                level: None,
-                owner: String::new(),
-                effective: None,
-                lowered: None,
-                caps: vec![],
-                default: None,
-                unresolved: None,
-                picked: None,
-                provider: None,
+                ..Default::default()
             });
             p
         };
@@ -689,24 +681,12 @@ mod tests {
             r
         };
         let mut scan = Scan {
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
-            since: None,
-            roots: vec![],
             profiles: vec![
                 advised("a", "claude-sonnet-5-5"),
                 advised("b", "claude-haiku-5-5"),
             ],
-            snapshots: vec![],
             requests: vec![request("a", 2), request("a", 0), request("b", 1)],
-            events: vec![],
-            exposure: Default::default(),
-            cache_context: Default::default(),
-            coverage: Default::default(),
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         };
         let catalog = prices();
         let lines = advisor_use(&scan, &catalog, None);
@@ -787,18 +767,8 @@ mod tests {
         scan.t3.push(crate::model::T3State {
             path: "/state".into(),
             status: "selected".into(),
-            exclusions: vec![],
-            metadata: String::new(),
-            snapshot_started_at: None,
-            snapshot_finished_at: None,
-            ambiguous_requests: 0,
-            unresolved: IndexMap::default(),
             removed: IndexMap::from_iter([("gone".into(), 1)]),
-            unsupported: 0,
-            missing: 0,
-            instances: Default::default(),
-            text_generation: None,
-            unaudited: vec![],
+            ..Default::default()
         });
         scan.requests.push(request(&gone, 1));
         let lines = advisor_use(&scan, &catalog, None);
@@ -840,22 +810,10 @@ mod tests {
             r
         };
         let scan = Scan {
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
-            since: None,
-            roots: vec![],
             profiles: vec![advised("a", "/synthetic/a"), advised("b", "/synthetic/b")],
-            snapshots: vec![],
             // Two config roots read one projects directory: both name the second request.
             requests: vec![request(&["a"]), request(&["a", "b"]), request(&["b"])],
-            events: vec![],
-            exposure: Default::default(),
-            cache_context: Default::default(),
-            coverage: Default::default(),
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         };
         let catalog = prices();
         let lines = advisor_use(&scan, &catalog, None);
@@ -918,21 +876,9 @@ mod tests {
             .to_f64();
         assert!(floor > priced);
         let scan = Scan {
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
-            since: None,
-            roots: vec![],
             profiles: vec![p],
-            snapshots: vec![],
             requests: vec![small, large],
-            events: vec![],
-            exposure: Default::default(),
-            cache_context: Default::default(),
-            coverage: Default::default(),
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         };
         let estimate = advisor_use(&scan, &catalog, None)[0].estimate.unwrap();
         assert!(

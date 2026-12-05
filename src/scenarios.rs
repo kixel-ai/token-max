@@ -255,8 +255,8 @@ impl<'b, 'o> PartReplay<'b, 'o> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{EventKind, IdleAttribution, Location, Origin, StructuralEvent};
-    use crate::test_support::{ClaudeUsage, claude_usage, make_request, prices};
+    use crate::model::{EventKind, StructuralEvent};
+    use crate::test_support::{ClaudeUsage, claude_usage, make_event, make_request, prices};
 
     fn at(id: &str, session: &str, time: Millis, read: i64, write: i64) -> Request {
         let mut r = {
@@ -278,46 +278,7 @@ mod tests {
     }
 
     fn boundary(id: &str, session: &str, time: Millis) -> StructuralEvent {
-        let location = Location {
-            file: "synthetic".into(),
-            line: 1,
-        };
-        StructuralEvent {
-            id: id.into(),
-            origins: vec![Origin {
-                session: session.into(),
-                location: location.clone(),
-            }]
-            .into(),
-            time,
-            kind: EventKind::Compaction,
-            location,
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: session.into(),
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: None,
-                client: None,
-                cwd: None,
-                trigger: None,
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        }
+        make_event(id, session, time, EventKind::Compaction)
     }
 
     /// Splitting boundaries across a prebuilt index and an extra layer replays like one index.

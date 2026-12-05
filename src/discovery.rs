@@ -404,107 +404,7 @@ pub(crate) fn absent(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
-/// Collapse `.`, `..` and repeated separators like Node's `path.normalize`, without a trailing slash.
-#[cfg(not(windows))]
-fn normalize_segments(path: &str, above_root: bool) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else if above_root {
-                    parts.push("..");
-                }
-            }
-            part => parts.push(part),
-        }
-    }
-    parts.join("/")
-}
-
-/// Node's POSIX `path.join`.
-#[cfg(not(windows))]
-pub(crate) fn join(parts: &[&str]) -> String {
-    let joined = parts
-        .iter()
-        .filter(|p| !p.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join("/");
-    if joined.is_empty() {
-        return ".".into();
-    }
-    let absolute = joined.starts_with('/');
-    let trailing = joined.ends_with('/');
-    let mut path = normalize_segments(&joined, !absolute);
-    if path.is_empty() {
-        return match (absolute, trailing) {
-            (true, _) => "/".into(),
-            (false, true) => "./".into(),
-            (false, false) => ".".into(),
-        };
-    }
-    if trailing {
-        path.push('/');
-    }
-    if absolute { format!("/{path}") } else { path }
-}
-
-/// Node's POSIX `path.resolve` for one path, relative to the process working directory.
-#[cfg(not(windows))]
-pub(crate) fn resolve(path: &str) -> String {
-    let full = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        let cwd = std::env::current_dir()
-            .map(|cwd| cwd.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        format!("{cwd}/{path}")
-    };
-    format!("/{}", normalize_segments(&full, false))
-}
-
-/// Node's POSIX `path.dirname`.
-#[cfg(not(windows))]
-pub(crate) fn dirname(path: &str) -> &str {
-    let bytes = path.as_bytes();
-    if bytes.is_empty() {
-        return ".";
-    }
-    let root = bytes[0] == b'/';
-    let mut end = None;
-    let mut matched_slash = true;
-    for i in (1..bytes.len()).rev() {
-        if bytes[i] == b'/' {
-            if !matched_slash {
-                end = Some(i);
-                break;
-            }
-        } else {
-            matched_slash = false;
-        }
-    }
-    match end {
-        None if root => "/",
-        None => ".",
-        Some(1) if root => "//",
-        Some(end) => &path[..end],
-    }
-}
-
-/// `fs.realpath`, as a string; a non-UTF-8 target cannot name a file Node could open either.
-#[cfg(not(windows))]
-pub(crate) fn realpath(path: &str) -> std::io::Result<String> {
-    fs::canonicalize(path)?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| ErrorKind::InvalidData.into())
-}
-
-/// Node's win32 `path.join`: join the non-empty parts and normalize them lexically.
-#[cfg(windows)]
+/// Join the non-empty parts and normalize them lexically, as Node's `path.join` does.
 pub(crate) fn join(parts: &[&str]) -> String {
     let mut path = std::path::PathBuf::new();
     for part in parts.iter().filter(|p| !p.is_empty()) {
@@ -513,8 +413,7 @@ pub(crate) fn join(parts: &[&str]) -> String {
     lexical(&path)
 }
 
-/// Collapse `.` and `..` without touching the file system, as Node's win32 `path.normalize` does.
-#[cfg(windows)]
+/// Collapse `.` and `..` without touching the file system, as Node's `path.normalize` does.
 pub(crate) fn lexical(path: &std::path::Path) -> String {
     use std::path::Component;
     let mut out: Vec<Component> = Vec::new();
@@ -538,16 +437,14 @@ pub(crate) fn lexical(path: &std::path::Path) -> String {
     }
 }
 
-/// Node's win32 `path.resolve` for one path, relative to the process working directory.
-#[cfg(windows)]
+/// Node's `path.resolve` for one path, relative to the process working directory.
 pub(crate) fn resolve(path: &str) -> String {
     std::path::absolute(path)
         .map(|absolute| lexical(&absolute))
         .unwrap_or_else(|_| path.to_string())
 }
 
-/// Node's win32 `path.dirname`: a root is its own parent.
-#[cfg(windows)]
+/// Node's `path.dirname`: a root is its own parent.
 pub(crate) fn dirname(path: &str) -> &str {
     match std::path::Path::new(path).parent().and_then(|p| p.to_str()) {
         Some("") => ".",
@@ -557,7 +454,6 @@ pub(crate) fn dirname(path: &str) -> &str {
 }
 
 /// `fs.realpath`, as a string. Canonical Windows paths carry a `\\?\` prefix Node never shows.
-#[cfg(windows)]
 pub(crate) fn realpath(path: &str) -> std::io::Result<String> {
     let canonical = fs::canonicalize(path)?
         .into_os_string()
@@ -1942,14 +1838,7 @@ pub fn discover_claude_controls(
                 managed_file,
                 scopes: Some(&scopes),
             })?;
-            crate::controls::t3_percent(
-                &mut compaction,
-                &environment,
-                &t3_file,
-                &instance,
-                false,
-                &options.env,
-            );
+            crate::controls::t3_percent(&mut compaction, &environment, &t3_file, &instance, false);
             directories_controls.insert(
                 cwd.to_string(),
                 IdleControl {
@@ -3936,22 +3825,6 @@ mod tests {
         assert_eq!(dirname(r"C:\"), r"C:\");
         assert_eq!(dirname("a"), ".");
         assert!(!realpath(".").unwrap().starts_with(r"\\?\"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn node_path_semantics() {
-        assert_eq!(join(&["/a/b/", "../c", "d"]), "/a/c/d");
-        assert_eq!(join(&["a", "..", ".."]), "..");
-        assert_eq!(join(&["", ""]), ".");
-        assert_eq!(resolve("/a//b/./c/.."), "/a/b");
-        assert_eq!(resolve("/.."), "/");
-        assert_eq!(dirname("/a/b/"), "/a");
-        assert_eq!(dirname("/a"), "/");
-        assert_eq!(dirname("/"), "/");
-        assert_eq!(dirname("//a"), "//");
-        assert_eq!(dirname("a"), ".");
-        assert_eq!(dirname(""), ".");
     }
 
     #[test]

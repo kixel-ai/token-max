@@ -2063,6 +2063,7 @@ mod tests {
         r
     }
 
+    /// The context rows of `requests`, each of whose profiles is a synthetic one.
     fn costs(scan: &ExposureScan, requests: &[Request], limit: f64) -> Vec<ContextCost> {
         let ids: HashSet<&str> = requests
             .iter()
@@ -2072,11 +2073,20 @@ mod tests {
             .into_iter()
             .map(|id| crate::test_support::make_profile(id, "/synthetic"))
             .collect();
+        costs_of(scan, requests, &profiles, limit)
+    }
+
+    fn costs_of(
+        scan: &ExposureScan,
+        requests: &[Request],
+        profiles: &[Profile],
+        limit: f64,
+    ) -> Vec<ContextCost> {
         context_costs(&ContextInput {
             scan,
             requests,
             calibration: &calibrate(scan, requests),
-            profiles: &profiles,
+            profiles,
             catalog: &prices(),
             snapshots: &[],
             max_cost_per_use_usd: limit,
@@ -2375,15 +2385,7 @@ mod tests {
             crate::test_support::make_t3_profile("agent", "/synthetic/.claude"),
             crate::test_support::make_profile("work", "/synthetic/.claude-work"),
         ];
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: &profiles,
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let rows = costs_of(&scan, &requests, &profiles, 1.0);
         let agent: Vec<&ContextCost> = rows.iter().filter(|c| c.name == "Agent").collect();
         assert_eq!(agent.len(), 3);
         // Native Claude Code and T3 share ~/.claude's row, so the T3 calls keep it on.
@@ -2469,15 +2471,7 @@ mod tests {
             crate::test_support::make_profile("native", "/synthetic/.claude"),
             crate::test_support::make_t3_profile("agent", "/synthetic/.claude"),
         ];
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: &profiles,
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let rows = costs_of(&scan, &requests, &profiles, 1.0);
         // T3 carried it through its whole history with no call on the row, which proves
         // nonuse whatever native sent first.
         let tool = row(&rows, "EnterWorktree");
@@ -2495,15 +2489,7 @@ mod tests {
         let (scan, mut requests) = attachments();
         let profile = crate::test_support::make_profile("profile", "/synthetic");
         requests[0].profiles = vec!["t3:/state:removed".into()].into();
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: std::slice::from_ref(&profile),
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let rows = costs_of(&scan, &requests, std::slice::from_ref(&profile), 1.0);
         assert_eq!(row(&rows, "/repo/CLAUDE.md").requests, 2);
         assert!(rows.iter().all(|c| c.profiles == ["profile"]));
     }
@@ -2776,15 +2762,12 @@ mod tests {
                     r.parts[0].tier = None;
                     r.parts[0].speed = None;
                 }
-                let costs = context_costs(&ContextInput {
-                    scan: &scan,
-                    requests: std::slice::from_ref(&r),
-                    calibration: &calibrate(&scan, std::slice::from_ref(&r)),
-                    profiles: std::slice::from_ref(&profile),
-                    catalog: &prices(),
-                    snapshots: &[],
-                    max_cost_per_use_usd: 1.0,
-                });
+                let costs = costs_of(
+                    &scan,
+                    std::slice::from_ref(&r),
+                    std::slice::from_ref(&profile),
+                    1.0,
+                );
                 let server = &costs[0];
                 let tool = &server.details[0];
                 assert_eq!(tool.control.is_some(), raw == Some(exposed));
@@ -2865,15 +2848,7 @@ mod tests {
         let profiles = homes.map(|(_, home)| {
             crate::test_support::make_profile(home, &format!("/synthetic/.claude-{home}"))
         });
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: &profiles,
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let rows = costs_of(&scan, &requests, &profiles, 1.0);
         let mut described: Vec<(&str, Option<&str>)> = rows
             .iter()
             .filter(|c| c.name == "Mystery")
@@ -3097,35 +3072,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn codex_context_uses_config_switches() {
-        let codex = |id: &str, time: Millis, input: i64, read: i64| {
-            let mut r = make_request();
-            r.id = id.into();
-            r.time = time;
-            r.harness = Harness::Codex;
-            r.provider = Some("openai".into());
-            r.model = Some("gpt-6.1-sol".into());
-            r.api = crate::model::Api::Responses;
-            r.parts[0].model = r.model.clone();
-            r.parts[0].tier = Some("standard".into());
-            r.parts[0].usage = Usage {
-                input: Some(input),
-                output: Some(100),
-                read: Some(read),
-                write: Some(0),
-                write5m: None,
-                write1h: None,
-                reasoning: Some(60),
-                ..r.parts[0].usage
-            };
-            r
+    /// A standard-tier Codex request on `model` that read `read` of its `input` tokens.
+    fn codex(id: &str, model: &str, input: i64, read: i64, write: Option<i64>) -> Request {
+        let mut r = make_request();
+        r.id = id.into();
+        r.harness = Harness::Codex;
+        r.provider = Some("openai".into());
+        r.model = Some(model.into());
+        r.api = crate::model::Api::Responses;
+        r.parts[0].model = r.model.clone();
+        r.parts[0].tier = Some("standard".into());
+        r.parts[0].usage = Usage {
+            input: Some(input),
+            output: Some(100),
+            read: Some(read),
+            write,
+            write5m: None,
+            write1h: None,
+            reasoning: Some(60),
+            ..r.parts[0].usage
         };
-        let state = ["apps", "docs", "agents", "skills"];
-        let chronological = |id: &str| Exposure {
+        r
+    }
+
+    /// A request whose exposure is linked only by time, with `state` as its candidates.
+    fn chronological(id: &str, state: &[&str]) -> Exposure {
+        Exposure {
             view: Arc::new(ExposureView {
                 components: ids(&[]),
-                candidates: ids(&state),
+                candidates: ids(state),
                 linkage: Linkage::Chronological,
                 coverage: TextCoverage::Partial,
                 complete_characters: None,
@@ -3134,7 +3109,12 @@ mod tests {
                 ..(*exposure(id, &[], 0, 0).view).clone()
             }),
             ..exposure(id, &[], 0, 0)
-        };
+        }
+    }
+
+    #[test]
+    fn codex_context_uses_config_switches() {
+        let state = ["apps", "docs", "agents", "skills"];
         let scan = ExposureScan {
             components: vec![
                 component(
@@ -3148,7 +3128,7 @@ mod tests {
                 component("agents", Category::Instructions, "agents_md", 2000, &[]),
                 component("skills", Category::SkillListing, "host_skills", 4000, &[]),
             ],
-            requests: vec![chronological("r1"), chronological("r2")],
+            requests: vec![chronological("r1", &state), chronological("r2", &state)],
             tool_calls: vec![ToolCalls {
                 name: "mcp__codex_apps__github.fetch".into(),
                 profiles: vec!["profile".into()],
@@ -3160,16 +3140,12 @@ mod tests {
         let mut profile = crate::test_support::make_profile("profile", "/codex");
         profile.harness = Harness::Codex;
         profile.mcp_servers = vec!["docs-server".into(), "unused".into()];
-        let requests = [codex("r1", 1, 4000, 0), codex("r2", 2, 5000, 4100)];
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: std::slice::from_ref(&profile),
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let at = |id, time, input, read| Request {
+            time,
+            ..codex(id, "gpt-6.1-sol", input, read, Some(0))
+        };
+        let requests = [at("r1", 1, 4000, 0), at("r2", 2, 5000, 4100)];
+        let rows = costs_of(&scan, &requests, std::slice::from_ref(&profile), 1.0);
         // A quarter token per character. The first request read nothing from cache;
         // the second read past everything the first one sent.
         let (input, read) = (2e-6, 0.1e-6);
@@ -3224,15 +3200,7 @@ mod tests {
                     speed: None,
                 });
             }
-            let rows = context_costs(&ContextInput {
-                scan: &scan,
-                requests: &requests,
-                calibration: &calibrate(&scan, &requests),
-                profiles: std::slice::from_ref(&profile),
-                catalog: &prices(),
-                snapshots: &[],
-                max_cost_per_use_usd: 1.0,
-            });
+            let rows = costs_of(&scan, &requests, std::slice::from_ref(&profile), 1.0);
             let apps = row(&rows, "codex_apps");
             assert_eq!(apps.priced, if mode == "conditional" { 2 } else { 1 });
             assert_eq!(apps.conditional_requests, u64::from(mode == "conditional"));
@@ -3245,41 +3213,11 @@ mod tests {
     #[test]
     fn codex_opaque_pieces_and_switches_per_profile() {
         // gpt-5.4 bills no cache writes, so its usage may omit them.
-        let codex = |id: &str, profiles: &[&str]| {
-            let mut r = make_request();
-            r.id = id.into();
+        let at = |id: &str, profiles: &[&str]| {
+            let mut r = codex(id, "gpt-5.4", 4000, 0, None);
             r.session = id.into();
             r.profiles = profiles.iter().map(|p| p.to_string()).collect();
-            r.harness = Harness::Codex;
-            r.provider = Some("openai".into());
-            r.model = Some("gpt-5.4".into());
-            r.api = crate::model::Api::Responses;
-            r.parts[0].model = r.model.clone();
-            r.parts[0].tier = Some("standard".into());
-            r.parts[0].usage = Usage {
-                input: Some(4000),
-                output: Some(100),
-                read: Some(0),
-                write: None,
-                write5m: None,
-                write1h: None,
-                reasoning: Some(60),
-                ..r.parts[0].usage
-            };
             r
-        };
-        let chronological = |id: &str, state: &[&str]| Exposure {
-            view: Arc::new(ExposureView {
-                components: ids(&[]),
-                candidates: ids(state),
-                linkage: Linkage::Chronological,
-                coverage: TextCoverage::Partial,
-                complete_characters: None,
-                prefix: 0,
-                wire_model: None,
-                ..(*exposure(id, &[], 0, 0).view).clone()
-            }),
-            ..exposure(id, &[], 0, 0)
         };
         let opaque = |id: &str, category: Category, name: &str| {
             let mut c = component(id, category, name, 0, &[]);
@@ -3312,20 +3250,13 @@ mod tests {
             p.mcp_servers = vec![server.into()];
             p
         };
-        let requests = [
-            codex("r1", &["a"]),
-            codex("r2", &["b"]),
-            codex("r3", &["a", "b"]),
-        ];
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: &[profile("a", "docs-server"), profile("b", "docs_server")],
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let requests = [at("r1", &["a"]), at("r2", &["b"]), at("r3", &["a", "b"])];
+        let rows = costs_of(
+            &scan,
+            &requests,
+            &[profile("a", "docs-server"), profile("b", "docs_server")],
+            1.0,
+        );
         let of = |name: &str, profile: &str| {
             rows.iter()
                 .find(|c| c.name == name && c.profiles.join("+") == profile)
@@ -3575,15 +3506,7 @@ mod tests {
             deny("WebFetch".into()).unwrap(),
         )];
         let other = crate::test_support::make_profile("other", "/other");
-        let rows = context_costs(&ContextInput {
-            scan: &scan,
-            requests: &requests,
-            calibration: &calibrate(&scan, &requests),
-            profiles: &[mine, other],
-            catalog: &prices(),
-            snapshots: &[],
-            max_cost_per_use_usd: 1.0,
-        });
+        let rows = costs_of(&scan, &requests, &[mine, other], 1.0);
         let fetch = rows
             .iter()
             .find(|c| c.name == "WebFetch" && c.profiles == ["profile"])

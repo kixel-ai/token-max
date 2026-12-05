@@ -17,8 +17,7 @@ use crate::context::{json_value, setting_text, toml_value, typed_only};
 use crate::mcp::{Definition, Entry, Lock};
 use crate::model::{
     BackgroundFeature, BashCap, Billing, Bucket, CheckResult, CompactionCheck, ContextKind,
-    Control, EffortControl, Harness, Margin, Profile, Reowned, Report, RetentionControl, Setting,
-    Verdict,
+    Control, EffortControl, Harness, Margin, Profile, Report, RetentionControl, Verdict,
 };
 use crate::report::{
     AT_LEAST, Choice, Listing, Origin, Recommendation, Source, UP_TO, about, approx, capitalize,
@@ -287,6 +286,7 @@ impl Edit {
     }
 
     /// Remove `path`, given split on dots.
+    #[cfg(test)]
     fn remove(path: &[&str]) -> Self {
         Edit {
             path: path.iter().map(|p| p.to_string()).collect(),
@@ -1222,7 +1222,7 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
             )
         }
         CheckResult::Compaction(c) => match c.base.recommended {
-            Some(window) => window_change(c, c.reowned.as_ref(), window, profile),
+            Some(window) => window_change(c, window, profile),
             None => unknown(&c.base.owner),
         },
         CheckResult::TurnEnd(c) => {
@@ -1358,45 +1358,9 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
     }
 }
 
-/// How to move a compaction line's window to `window`: where its owner holds it, or through
-/// `reowned`, the plan for that window when `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers it. A plan
-/// that would move another model's trigger is left by hand.
-pub(crate) fn window_change(
-    c: &CompactionCheck,
-    reowned: Option<&Reowned>,
-    window: i64,
-    profile: &Profile,
-) -> How {
-    let Some(reowned) = reowned.filter(|_| c.base.current != Some(window)) else {
-        return window_how(c, window, profile);
-    };
-    let how = reown(reowned, profile);
-    if reowned.unkept.is_empty() {
-        return how;
-    }
-    let unkept = format!(
-        "changing this window removes {}, and {}",
-        crate::controls::PERCENT_KEY,
-        reowned.unkept.join("; ")
-    );
-    match how {
-        How::Edit(patch) => How::Manual {
-            step: steps(&patch),
-            reason: unkept,
-        },
-        // A step already by hand still warns that it moves another model's trigger.
-        How::Manual { step, reason } => How::Manual {
-            step,
-            reason: format!("{reason}; {unkept}"),
-        },
-    }
-}
-
-/// The window change as steps by hand, for a window no edit is known to hold, keeping the
-/// plan that removes the percentage override so the trigger lands on `window`.
+/// The window change as a step by hand, for a window no edit is known to hold.
 pub(crate) fn window_by_hand(
     c: &CompactionCheck,
-    reowned: Option<&Reowned>,
     window: i64,
     profile: &Profile,
     reason: &str,
@@ -1409,21 +1373,9 @@ pub(crate) fn window_by_hand(
             reason: reason.into(),
         };
     }
-    if reowned.is_none() || c.base.current == Some(window) {
-        return How::Manual {
-            step: format!("set {} to {window}", c.base.owner),
-            reason: reason.into(),
-        };
-    }
-    match window_change(c, reowned, window, profile) {
-        How::Edit(patch) => How::Manual {
-            step: steps(&patch),
-            reason: reason.into(),
-        },
-        How::Manual { step, reason: why } => How::Manual {
-            step,
-            reason: format!("{reason}; {why}"),
-        },
+    How::Manual {
+        step: format!("set {} to {window}", c.base.owner),
+        reason: reason.into(),
     }
 }
 
@@ -1449,7 +1401,7 @@ fn agy_window(profile: &Profile, window: i64) -> How {
 }
 
 /// The edit that sets a compaction window where its owner holds it.
-fn window_how(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
+pub(crate) fn window_change(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
     let file = profile.settings_file.as_str();
     let owner = &c.base.owner;
 
@@ -1498,75 +1450,6 @@ fn window_how(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
     owned(owner, profile, candidates, step)
 }
 
-/// The edits that change a window under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` so one setting owns
-/// every trigger: each change the plan checked, as an edit to the profile's settings file, or a
-/// step by hand for any other owner, which leaves the whole change by hand.
-fn reown(reowned: &Reowned, profile: &Profile) -> How {
-    let file = profile.settings_file.as_str();
-    let mut foreign: Vec<(String, String)> = vec![];
-    let mut edits = vec![];
-    for change in &reowned.changes {
-        let owner = change.owner();
-        let mine = matches!(&change.source, crate::model::Source::File(f) if f == file);
-        if !mine {
-            let step = match (&change.source, &change.setting, change.value) {
-                // T3 keeps an instance's variables as entries named in a list.
-                (crate::model::Source::Instance { file, id }, Setting::Env(key), value) => {
-                    let list = format!("{file}:providerInstances.{id}.environment");
-                    match value {
-                        Some(value) => format!("set the {key} entry in {list} to {value}"),
-                        None => format!("remove the {key} entry from {list}"),
-                    }
-                }
-                (_, _, Some(value)) => format!("set {owner} to {value}"),
-                (_, _, None) => format!("remove {owner}"),
-            };
-            foreign.push((owner, step));
-            continue;
-        }
-        let path: Vec<String> = match &change.setting {
-            Setting::Window => vec!["autoCompactWindow".into()],
-            Setting::Row(model) => vec![
-                "modelSettings".into(),
-                model.to_string(),
-                "autoCompactWindow".into(),
-            ],
-            Setting::Env(key) => vec!["env".into(), key.clone()],
-        };
-        edits.push(match (change.value, &change.setting) {
-            (None, _) => Edit::remove(&path.iter().map(String::as_str).collect::<Vec<_>>()),
-            // A Claude settings file's `env` block holds strings.
-            (Some(value), Setting::Env(_)) => Edit {
-                path,
-                value: value.to_string().into(),
-                op: Op::Set,
-            },
-            (Some(value), _) => Edit {
-                path,
-                value: value.into(),
-                op: Op::Set,
-            },
-        });
-    }
-    let patch = Patch {
-        file: file.into(),
-        harness: profile.harness,
-        edits,
-    };
-    let Some((first, _)) = foreign.first() else {
-        return How::Edit(patch);
-    };
-    let mut steps: Vec<String> = foreign.iter().map(|(_, step)| step.clone()).collect();
-    if !patch.edits.is_empty() {
-        steps.insert(0, self::steps(&patch));
-    }
-    let step = steps.join("; ");
-    match manual(first, profile, String::new()) {
-        How::Manual { reason, .. } => How::Manual { step, reason },
-        How::Edit(_) => unreachable!("manual is never an edit"),
-    }
-}
-
 /// A variable in a Claude settings file's `env` block, which holds strings.
 fn env(variable: &str, value: &str) -> Edit {
     Edit {
@@ -1592,48 +1475,7 @@ fn unknown(owner: &str) -> How {
     }
 }
 
-/// A fix as lines of text: a heading, then its edit or its step by hand.
-#[cfg(test)]
-pub struct Described {
-    pub head: String,
-    /// Each line, and whether it is a settings fragment that must not wrap.
-    pub body: Vec<(String, bool)>,
-}
-
-/// How a fix reads as text, with paths under `home` shown from `~`.
-#[cfg(test)]
-pub fn describe(fix: &Fix, home: Option<&str>) -> Described {
-    let kind = if fix.suggested {
-        "worth considering"
-    } else {
-        "recommended"
-    };
-    let head = format!("{}: {} ({kind})", fix.name, fix.value);
-    let body = match &fix.how {
-        How::Edit(patch) => {
-            let mut body = vec![(
-                format!("In {}:", crate::report::home_path(home, &patch.file)),
-                false,
-            )];
-            body.extend(
-                patch
-                    .edits
-                    .iter()
-                    .map(|e| (format!("  {}", e.text(patch.harness)), true)),
-            );
-            body
-        }
-        How::Manual { step, reason } => {
-            vec![(
-                home_in(&format!("By hand, since {reason}: {step}."), home),
-                false,
-            )]
-        }
-    };
-    Described { head, body }
-}
-
-/// The name the closing steps give removing servers that are off already by hand.
+// The name the closing steps give removing servers that are off already by hand.
 const CLEANUP: &str = "MCP servers that are off";
 
 /// The settings-file edits and steps by hand left to make, which a report or walk lists once,
@@ -2204,14 +2046,11 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match crate::safe::read_regular_capped(&resolved, Self::budget(state)) {
-            Ok(bytes) => Some(
-                String::from_utf8(bytes)
-                    .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(refused(format!("{shown} cannot be read ({e})"))),
-        };
+        let before = Self::read(&resolved, state)
+            .map_err(|e| refused(format!("{shown} cannot be read ({e})")))?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?;
         let directory = resolved.parent().filter(|d| !d.as_os_str().is_empty());
         let directory = directory.unwrap_or(Path::new("."));
         if !writable(directory) || (before.is_some() && !writable(&resolved)) {
@@ -2229,35 +2068,31 @@ impl Target {
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before =
-            match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
-                Ok(bytes) => Some(
-                    String::from_utf8(bytes)
-                        .map_err(|_| io::Error::other("it is not UTF-8 text"))?,
-                ),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
+        self.before = Self::read(&self.resolved, self.lock)?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|_| io::Error::other("it is not UTF-8 text"))?;
         Ok(())
     }
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        let now = Self::read(&self.resolved, self.lock)?;
         Ok(now.as_deref() == self.before.as_deref().map(str::as_bytes))
     }
 
-    /// The most of the file the doctor reads: a profile's Claude Code state file may grow
-    /// far past any settings file.
-    fn budget(state: bool) -> u64 {
-        if state {
+    /// The file's bytes, None when it does not exist. A profile's Claude Code state file
+    /// (`state`) may grow far past any settings file, so it may be read further.
+    fn read(path: &Path, state: bool) -> io::Result<Option<Vec<u8>>> {
+        let budget = if state {
             crate::safe::MAX_STATE_BYTES
         } else {
             crate::safe::MAX_CONFIG_BYTES
+        };
+        match crate::safe::read_regular_capped(path, budget) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -2282,11 +2117,7 @@ impl Target {
         let temp = bak.with_file_name(format!(".{name}-{}", crate::safe::unique()));
         let existing = fs::metadata(&self.resolved).ok();
         create_copy(&temp, existing.as_ref(), before.as_bytes(), Purpose::Backup)?;
-        Ok(Some(Staged {
-            temp,
-            bak,
-            keep: false,
-        }))
+        Ok(Some(Staged { temp, bak }))
     }
 
     /// Replace the file with `text` atomically, keeping its permissions and any symlink,
@@ -2327,32 +2158,24 @@ impl Target {
     }
 }
 
-/// A backup written beside its file, waiting for the file's own write to commit; dropped
-/// uncommitted, it leaves the earlier backup as it was.
+/// A backup written beside its file, waiting to replace the earlier one once the file is
+/// written; dropped uncommitted, it leaves the earlier backup as it was.
 #[derive(Debug)]
 struct Staged {
     temp: PathBuf,
     bak: PathBuf,
-    /// Set when the commit failed after its file was written, so the copy is the only
-    /// record of the file as it was.
-    keep: bool,
 }
 
 impl Staged {
     /// Replace the earlier backup with this one; the drop then finds nothing left to remove.
-    /// A failure keeps the staged copy, which the caller names.
-    fn commit(mut self) -> io::Result<()> {
-        let result = fs::rename(&self.temp, &self.bak);
-        self.keep = result.is_err();
-        result
+    fn commit(&self) -> io::Result<()> {
+        fs::rename(&self.temp, &self.bak)
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        if !self.keep {
-            let _ = fs::remove_file(&self.temp);
-        }
+        let _ = fs::remove_file(&self.temp);
     }
 }
 
@@ -3161,15 +2984,15 @@ impl Selection {
     }
 
     /// The edits and steps the walk left to make on the host whose changes are `offers`:
-    /// each offer not accepted, each accepted one in a target `landed` names neither written
-    /// nor unknown, and each step by hand.
+    /// each offer not accepted, each accepted one in a target `landed` does not name written,
+    /// and each step by hand.
     pub fn unwritten(&self, offers: &Offers, landed: &Landed, style: &Style) -> Remaining {
         let mut remaining = Remaining::of(&offers.by_hand, style);
-        // What the walk wrote to a target, or may have, if anything.
+        // What the walk wrote to a target, if anything.
         let written = |target: usize| {
             self.accepted
                 .iter()
-                .find(|(t, _, _)| *t == target && landed.touched(target))
+                .find(|(t, _, _)| *t == target && landed.written.contains(&target))
                 .map(|(_, edits, removals)| (edits, removals))
         };
         // Each edit not written, leaving out one a declined change shares with a written one.
@@ -3224,42 +3047,6 @@ impl Selection {
         }
         for (step, reason) in &offers.cleanup_by_hand {
             remaining.step(CLEANUP, step, reason, style);
-        }
-        remaining
-    }
-
-    /// The accepted edits and removals on the host whose changes are `offers` in each target
-    /// `landed` names unknown, which a failed write may or may not have made.
-    pub fn unconfirmed(&self, offers: &Offers, landed: &Landed, style: &Style) -> Remaining {
-        let mut remaining = Remaining {
-            host: style.host.clone(),
-            ..Remaining::default()
-        };
-        for (target, edits, removals) in &self.accepted {
-            if !landed.unknown.contains(target) {
-                continue;
-            }
-            // An edit lands in its offer's own target, so one of its offers names the file.
-            let patch = offers.offers.iter().find_map(|o| match &o.fix.how {
-                How::Edit(patch) if o.target == *target => Some(patch),
-                _ => None,
-            });
-            // A removal deletes the table an edit under it lands in, so only it is named.
-            let made: Vec<&Edit> = edits
-                .iter()
-                .filter(|e| !removals.iter().any(|r| e.path.starts_with(&r.path)))
-                .collect();
-            if let Some(patch) = patch.filter(|_| !made.is_empty()) {
-                let unmade = remaining.file(&style.file(&patch.file), patch.harness);
-                for edit in made {
-                    if !unmade.edits.contains(edit) {
-                        unmade.edits.push(edit.clone());
-                    }
-                }
-            }
-            for entry in removals {
-                remaining.remove(entry, style);
-            }
         }
         remaining
     }
@@ -3321,19 +3108,11 @@ impl Summary {
     }
 }
 
-/// What a host's write came to, by its targets' indices: those it wrote, and those it may
-/// have, such as a destination's whose reply was lost. Every other target is unwritten.
+/// What a host's write came to: the indices of the targets it wrote. Every other target is
+/// unwritten.
 #[derive(Debug, Default)]
 pub struct Landed {
     pub written: Vec<usize>,
-    pub unknown: Vec<usize>,
-}
-
-impl Landed {
-    /// Whether the write made `target`'s changes, or may have.
-    fn touched(&self, target: usize) -> bool {
-        self.written.contains(&target) || self.unknown.contains(&target)
-    }
 }
 
 /// The files the walk may write: each as a profile names it, and its target. Names that
@@ -4882,24 +4661,25 @@ struct Step<'a> {
 /// locked and read again first, so its removals are made to what it holds then, and stays
 /// locked until it is written. Every backup is staged beside its file before any file is
 /// written, so a failure to back one up writes nothing; each replaces its earlier backup
-/// only once its own file is written. A failure names the files written before it, which
+/// just before its own file is written. A failure names the files written before it, which
 /// stay written.
 pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
     let mut written: Vec<Written> = vec![];
     let mut targets = vec![];
     for step in prepare(plan)? {
         let index = step.pending.index;
-        let (wrote, error) = commit(step, &written);
-        if let Some(wrote) = wrote {
-            written.push(wrote);
-            targets.push(index);
-        }
-        if let Some(error) = error {
-            return Err(Failed {
-                error,
-                written,
-                targets: Some(targets),
-            });
+        match commit(step, &written) {
+            Ok(wrote) => {
+                written.push(wrote);
+                targets.push(index);
+            }
+            Err(error) => {
+                return Err(Failed {
+                    error,
+                    written,
+                    targets,
+                });
+            }
         }
     }
     Ok(written)
@@ -4911,20 +4691,8 @@ pub struct Failed {
     pub error: ScanError,
     /// Each file written before the failure, which stays written.
     pub written: Vec<Written>,
-    /// Their targets' indices among the host's, every other target left unwritten; None when
-    /// the write may have made any change it was asked to, such as one cut short.
-    pub targets: Option<Vec<usize>>,
-}
-
-impl Failed {
-    /// A write cut short, which may have made any change it was asked to.
-    pub fn unknown(error: ScanError) -> Self {
-        Failed {
-            error,
-            written: vec![],
-            targets: None,
-        }
-    }
+    /// Their targets' indices among the host's, every other target left unwritten.
+    pub targets: Vec<usize>,
 }
 
 /// A failure that wrote nothing.
@@ -4933,7 +4701,7 @@ impl From<ScanError> for Failed {
         Failed {
             error,
             written: vec![],
-            targets: Some(vec![]),
+            targets: vec![],
         }
     }
 }
@@ -5012,10 +4780,9 @@ fn prepare(plan: &Plan) -> Result<Vec<Step<'_>>, ScanError> {
     Ok(steps)
 }
 
-/// Write one prepared file, after the files `written` before it: the file, if it was
-/// written, and the failure, if any. A backup that cannot replace the earlier one fails
-/// after its file is written, which then names the copy kept instead.
-fn commit(step: Step<'_>, written: &[Written]) -> (Option<Written>, Option<ScanError>) {
+/// Write one prepared file, after the files `written` before it, then replace its earlier
+/// backup.
+fn commit(step: Step<'_>, written: &[Written]) -> Result<Written, ScanError> {
     let Step {
         target,
         text,
@@ -5032,24 +4799,23 @@ fn commit(step: Step<'_>, written: &[Written]) -> (Option<Written>, Option<ScanE
         }
     };
     let shown = target.resolved.display().to_string();
+    // The backup replaces the earlier one only once the file is written, so a failed write
+    // leaves the earlier backup able to undo the earlier run.
     if let Err(e) = target.write(&text, lock.as_ref()) {
         let error = format!("cannot write {shown} ({e}); {}", done());
-        return (None, Some(ScanError::new(error)));
+        return Err(ScanError::new(error));
     }
-    let mut backup = staged.as_ref().map(|s| s.bak.display().to_string());
-    let mut error = None;
-    if let Some(staged) = staged {
-        let temp = staged.temp.display().to_string();
-        if let Err(e) = staged.commit() {
-            let bak = backup.replace(temp.clone()).unwrap_or_default();
-            error = Some(ScanError::new(format!(
-                "wrote {shown}, but cannot replace its backup {bak} ({e}); its previous text is kept in {temp}; {}",
-                done()
-            )));
+    // Where the staged copy cannot replace the earlier backup, it stays as this write's backup.
+    let backup = staged.map(|staged| match staged.commit() {
+        Ok(()) => staged.bak.display().to_string(),
+        Err(_) => {
+            let temp = staged.temp.display().to_string();
+            std::mem::forget(staged);
+            temp
         }
-    }
-    // Held through the backup's commit too, so a run that waited for the lock never has
-    // its backup replaced by an earlier run's older copy.
+    });
+    // Held through the write and the backup's commit, so a run that waited for the lock
+    // never has its backup replaced by an earlier run's older copy.
     drop(lock);
     let wrote = Written {
         file: target.file.clone(),
@@ -5057,7 +4823,7 @@ fn commit(step: Step<'_>, written: &[Written]) -> (Option<Written>, Option<ScanE
         backup,
         edits: pending.changes(),
     };
-    (Some(wrote), error)
+    Ok(wrote)
 }
 
 /// The closing lines for one host: each file it wrote.
@@ -5563,7 +5329,6 @@ mod tests {
             remaining.steps(),
             [(
                 "Plugin".to_string(),
-                // slash ok: the step's text passes through, its home shortened
                 "uninstall the plugin in ~/.claude".to_string(),
                 "token-max does not uninstall plugins".to_string()
             )]
@@ -5583,7 +5348,6 @@ mod tests {
             ),
             "{text}"
         );
-        // slash ok: the step's text passes through, its home shortened
         let steps = "\n  STEPS BY HAND  devbox\n    Plugin: uninstall the plugin in\n      ~/.claude (since token-max does\n      not uninstall plugins)\n";
         assert!(text.ends_with(steps), "{text}");
         assert_eq!(
@@ -5754,40 +5518,6 @@ mod tests {
                 (CLEANUP.into(), "uninstall plugin off".into()),
             ]
         );
-        // A write that failed after the settings file, and lost word of the state file,
-        // leaves A's own setting written and its removal unknown, so neither reads as unwritten.
-        let targets = selection.targets();
-        let files = |remaining: Remaining| -> Vec<Vec<String>> {
-            remaining.files(false).map(|(_, lines)| lines).collect()
-        };
-        let partial = Landed {
-            written: vec![targets[0]],
-            unknown: vec![targets[1]],
-        };
-        assert_eq!(
-            files(selection.unwritten(owner.offers(), &partial, &style)),
-            left(true)
-        );
-        assert_eq!(
-            files(selection.unconfirmed(owner.offers(), &partial, &style)),
-            [vec!["remove mcpServers.A".to_string()]]
-        );
-        // The settings file alone unknown names A's own setting, not the block it declined.
-        let partial = Landed {
-            written: vec![targets[1]],
-            unknown: vec![targets[0]],
-        };
-        assert_eq!(
-            files(selection.unconfirmed(owner.offers(), &partial, &style)),
-            [vec!["permissions.deny += mcp__A".to_string()]]
-        );
-        assert_eq!(
-            files(selection.unwritten(owner.offers(), &partial, &style))[0],
-            [
-                "permissions.deny += mcp__B".to_string(),
-                r#"deniedMcpServers += {"serverName":"Gmail"}"#.into()
-            ]
-        );
     }
 
     /// What a write of every target `selection` accepted changes in came to: all written
@@ -5795,7 +5525,6 @@ mod tests {
     fn landed(selection: &Selection, wrote: bool) -> Landed {
         Landed {
             written: if wrote { selection.targets() } else { vec![] },
-            unknown: vec![],
         }
     }
 
@@ -5858,19 +5587,6 @@ mod tests {
         let plan = owner.plan(&events).unwrap();
         // The removal deletes the table the edit sets `enabled` in: one change to the file.
         assert_eq!(plan.change_count(), 1);
-        // A write whose result was lost names only the removal to check.
-        let mut selection = Selection::default();
-        for event in events {
-            selection.apply(owner.offers(), event).unwrap();
-        }
-        let unknown = Landed {
-            written: vec![],
-            unknown: selection.targets(),
-        };
-        let style = style(&w);
-        let unconfirmed = selection.unconfirmed(owner.offers(), &unknown, &style);
-        let lines: Vec<Vec<String>> = unconfirmed.files(false).map(|(_, l)| l).collect();
-        assert_eq!(lines, [vec!["remove [mcp_servers.x]".to_string()]]);
         let written = write(&plan).unwrap();
         assert_eq!(written[0].edits, 1);
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"m\"\n");
@@ -6000,7 +5716,6 @@ mod tests {
         assert_eq!(ask("/home/dev/.claude", &remote, "p\n"), None);
         questions.finish(&mut printed).unwrap();
         let printed = String::from_utf8(printed).unwrap();
-        // slash ok: the home is abbreviated in the string it was given
         assert_eq!(printed.matches("How is ~/.claude-a paid for?").count(), 4);
         assert!(
             printed.contains("How is devbox:~/.claude paid for?"),
@@ -6070,12 +5785,10 @@ mod tests {
         let text = opening(&found, &[], &style(true, Some(100)));
         assert!(text.contains("  ▀█▀ █▀█"), "{text}");
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Claude Code  ~/.claude  2 transcripts  1.5 GB\n"),
             "{text}"
         );
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Codex        ~/.codex   1 transcript      1 B\n"),
             "{text}"
         );
@@ -6092,12 +5805,10 @@ mod tests {
         let text = opening(&found, &devbox, &style(true, Some(40)));
         assert!(text.lines().all(|l| l.chars().count() <= 40), "{text}");
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Claude Code  ~/.claude\n    2 transcripts  1.5 GB\n"),
             "{text}"
         );
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Codex        ~/.codex\n    1 transcript      1 B\n"),
             "{text}"
         );
@@ -6561,7 +6272,6 @@ mod tests {
                 (&a, Some("devbox"), &there),
                 (&b, Some("devbox"), &there),
             ]),
-            // slash ok: home_path keeps the location's own separators after `~`.
             "dataviz on this host, dataviz (/srv/shared/a/SKILL.md) on devbox, dataviz (~/b/SKILL.md) on devbox."
         );
     }
@@ -6752,7 +6462,6 @@ mod tests {
             "n\n",
         );
         assert!(
-            // slash ok: the locations are formatted with / and abbreviated as given
             printed.contains("  Which  review (~/a/SKILL.md), review (~/b/SKILL.md), lint.\n"),
             "{printed}"
         );
@@ -6785,9 +6494,7 @@ mod tests {
             &w,
             "n\n",
         );
-        // slash ok: the locations are formatted with / and abbreviated as given
         let a = "~/a/SKILL.md";
-        // slash ok: as above
         let b = "~/b/SKILL.md";
         let expected = format!(
             "  Which  review ({a}, work), review ({b}, work), review ({a}, home), \
@@ -6857,7 +6564,6 @@ mod tests {
             "{printed}"
         );
         assert!(
-            // slash ok: the profile is the report's tag, passed through as given
             printed.contains("  Profile  ~/.claude/settings.json\n"),
             "{printed}"
         );
@@ -7573,63 +7279,6 @@ mod tests {
             step.contains("upgrade Claude Code with `claude update` and add"),
             "{step}"
         );
-        // The reason names the version that failed, even when another was recorded, and
-        // advises no upgrade for a version it doesn't know.
-        let Definition::Manual { step, reason } = gate(
-            blocked("p"),
-            &both,
-            &ran(&[("native", "cli", Some("2.1.331")), ("other", "cli", None)]),
-            &none,
-            "s.json",
-        ) else {
-            panic!("an unrecorded Claude Code is a step by hand")
-        };
-        assert_eq!(step, "uninstall the plugin");
-        assert!(
-            reason.ends_with("but its latest session ran an unrecorded version"),
-            "{reason}"
-        );
-        assert!(matches!(
-            gate(blocked("p"), &both, &[], &none, "s.json"),
-            Definition::Manual { .. }
-        ));
-        // An Agent SDK app pinned to an old Claude Code on the same file holds the entry back,
-        // and names no upgrade, whether it ran before or after the interactive install, and
-        // both when the install already matches it and when it is old too, since upgrading
-        // the install alone would still hold the entry back.
-        for (cli, ends) in [
-            (
-                "2.1.331",
-                "but a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.90",
-            ),
-            ("2.1.90", "but its latest session ran 2.1.90"),
-        ] {
-            let cli = ("native", "cli", Some(cli));
-            let sdk = ("native", "sdk-ts", Some("2.1.90"));
-            for order in [[cli, sdk], [sdk, cli]] {
-                let Definition::Manual { step, reason } =
-                    gate(blocked("p"), &[&native], &ran(&order), &none, "s.json")
-                else {
-                    panic!("an older SDK's Claude Code is a step by hand")
-                };
-                assert_eq!(step, "uninstall the plugin");
-                assert!(reason.ends_with(ends), "{reason}");
-            }
-        }
-        // When only the interactive install is old, upgrading it unlocks the entry.
-        let Definition::Manual { step, .. } = gate(
-            blocked("p"),
-            &[&native],
-            &ran(&[
-                ("native", "sdk-ts", Some("2.1.331")),
-                ("native", "cli", Some("2.1.90")),
-            ]),
-            &none,
-            "s.json",
-        ) else {
-            panic!("an older Claude Code is a step by hand")
-        };
-        assert!(step.contains("with `claude update` and add"), "{step}");
 
         // A tool family whose tools may belong to a longer name is not denied by its own.
         assert!(ends_at(
@@ -7746,7 +7395,7 @@ mod tests {
         let blocker = w.codex.join(".config.toml.token-max.bak-staged");
         std::fs::write(&blocker, "theirs").unwrap();
         let failed = write(&plan).unwrap_err();
-        assert!(failed.written.is_empty() && failed.targets == Some(vec![]));
+        assert!(failed.written.is_empty() && failed.targets.is_empty());
         let error = failed.error.message;
         assert!(
             error.contains("cannot back up") && error.contains("nothing was written"),
@@ -7766,33 +7415,15 @@ mod tests {
         assert_eq!(left.len(), 3, "{left:?}");
         assert!(blocker.exists());
         std::fs::remove_file(&blocker).unwrap();
-
-        // A backup that cannot replace its earlier one is reported, after its file's write.
+        // A backup that cannot replace its earlier one stays staged and is named as the backup.
         let bak = w.codex.join("config.toml.token-max.bak");
         std::fs::create_dir(&bak).unwrap();
         std::fs::write(bak.join("x"), "").unwrap();
-        let failed = write(&plan).unwrap_err();
-        // Both files are written, the second naming the copy kept in place of its backup.
-        assert_eq!(
-            failed.targets,
-            Some(plan.files.iter().map(|p| p.index).collect())
-        );
-        let backups: Vec<_> = failed.written.iter().map(|w| w.backup.clone()).collect();
-        let error = failed.error.message;
-        assert!(
-            error.contains("cannot replace its backup") && error.contains("already wrote"),
-            "{error}"
-        );
-        // The file as it was survives in the staged copy the error names.
-        let kept = w.codex.join(".config.toml.token-max.bak-staged");
-        assert!(error.contains(&kept.display().to_string()), "{error}");
-        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a = 1\n");
-        assert_eq!(backups[1], Some(kept.display().to_string()));
-        assert_eq!(
-            std::fs::read_to_string(w.claude.join("settings.json.token-max.bak")).unwrap(),
-            "{}\n"
-        );
-        assert!(std::fs::read_to_string(&config).unwrap().contains("key"));
+        let written = write(&plan).unwrap();
+        let kept = written[1].backup.as_deref().unwrap();
+        assert_ne!(kept, bak.display().to_string());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "a = 1\n");
+        assert_ne!(std::fs::read_to_string(&config).unwrap(), "a = 1\n");
     }
 
     #[test]
@@ -7814,7 +7445,7 @@ mod tests {
         std::fs::write(&blocker, "theirs").unwrap();
         let failed = write(&plan).unwrap_err();
         // Only the first file stays written, and the failure names it.
-        assert_eq!(failed.targets, Some(vec![plan.files[0].index]));
+        assert_eq!(failed.targets, vec![plan.files[0].index]);
         assert_eq!(failed.written.len(), 1);
         assert_eq!(failed.written[0].file, settings.display().to_string());
         let error = failed.error.message;
@@ -7826,8 +7457,7 @@ mod tests {
         );
         assert!(std::fs::read_to_string(&settings).unwrap().contains("key"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "a = 1\n");
-        // The second file's earlier backup stays, its staged one is cleaned up, and the
-        // blocker is not ours to remove.
+        // The second file's earlier backup stays, and the blocker is not ours to remove.
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older\n");
         let mut left: Vec<_> = std::fs::read_dir(&w.codex)
             .unwrap()
@@ -7958,7 +7588,7 @@ mod tests {
     #[test]
     fn the_confirm_masks_credential_helpers_the_account_and_url_tokens() {
         let text = "{\n  \"apiKeyHelper\": \"echo sk-1\",\n  \"awsAuthRefresh\": \"x\", \"awsCredentialExport\": \"x\", \"gcpAuthRefresh\": \"x\", \"otelHeadersHelper\": \"x\",\n  \"oauthAccount\": {\"emailAddress\": \"a@b\", \"orgs\": [\"o\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://user:pw@mcp.host/v1?api_key=k#f\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n";
-        let masked = "{\n  \"apiKeyHelper\": \"****\",\n  \"awsAuthRefresh\": \"****\", \"awsCredentialExport\": \"****\", \"gcpAuthRefresh\": \"****\", \"otelHeadersHelper\": \"****\",\n  \"oauthAccount\": {\"emailAddress\": \"****\", \"orgs\": [\"****\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://****@mcp.host/v1?api_key=****#****\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n"; // slash ok: URLs, not file paths
+        let masked = "{\n  \"apiKeyHelper\": \"****\",\n  \"awsAuthRefresh\": \"****\", \"awsCredentialExport\": \"****\", \"gcpAuthRefresh\": \"****\", \"otelHeadersHelper\": \"****\",\n  \"oauthAccount\": {\"emailAddress\": \"****\", \"orgs\": [\"****\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://****@mcp.host/v1?api_key=****#****\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n";
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &[])),
             masked

@@ -655,6 +655,9 @@ mod tests {
             needs.gate(&[own(&native, None)]).held.unwrap().why("this"),
             "this needs Claude Code 2.1.242 or later, but its latest session ran an unrecorded version"
         );
+        // The install that holds it back is named, even beside a recorded one new enough.
+        let held = needs.gate(&[own(&native, Some("2.1.300")), own(&plain, None)]);
+        assert_eq!(held.held.unwrap().ran, None);
         let codex = Needs::codex(156, 0)
             .gate(&[own(&plain, Some("0.150.0-alpha"))])
             .held

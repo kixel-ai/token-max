@@ -111,6 +111,62 @@ pub fn make_request() -> Request {
     }
 }
 
+/// One synthetic Claude event of `kind` in `session`, recorded at line 1 of a synthetic file
+/// with no metadata; override fields on the result.
+pub fn make_event(id: &str, session: &str, time: Millis, kind: EventKind) -> StructuralEvent {
+    let location = Location {
+        file: "synthetic".into(),
+        line: 1,
+    };
+    StructuralEvent {
+        id: id.into(),
+        origins: vec![Origin {
+            session: session.into(),
+            location: location.clone(),
+        }]
+        .into(),
+        time,
+        kind,
+        location,
+        request: None,
+        tool_id: None,
+        settings: Default::default(),
+        idle_attribution: IdleAttribution::Unknown,
+        shell: None,
+        file: None,
+        bytes: None,
+        meta: EventMeta {
+            harness: Harness::Claude,
+            session: session.into(),
+            profiles: vec!["profile".into()].into(),
+            model: None,
+            version: None,
+            client: None,
+            cwd: None,
+            trigger: None,
+            pre_tokens: None,
+            post_tokens: None,
+            usable_window: None,
+            tool: None,
+            t3: None,
+            thread: None,
+            pricing: None,
+        }
+        .into(),
+    }
+}
+
+/// Standard global pricing metadata for `model` at `provider`.
+pub fn standard_pricing(provider: &str, model: &str) -> std::sync::Arc<Pricing> {
+    std::sync::Arc::new(Pricing {
+        provider: Some(provider.into()),
+        model: Some(model.into()),
+        tier: Some("standard".into()),
+        speed: Some("standard".into()),
+        geo: Some("global".into()),
+    })
+}
+
 /// Deterministic synthetic public prices, which no bundled snapshot refresh changes.
 pub fn prices() -> Catalog {
     load_prices(Some(&fixture_path("prices.json"))).unwrap()

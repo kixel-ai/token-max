@@ -831,17 +831,6 @@ impl Sample {
         self.weights += weight * weight;
     }
 
-    /// Take back one item [`Sample::add`] added, as when a request read so far changes.
-    pub fn remove(&mut self, exact: Usd) {
-        let usd = exact.to_f64();
-        self.priced -= 1;
-        self.weight -= 1.0;
-        self.sum -= exact;
-        self.squares -= usd * usd;
-        self.cross -= usd;
-        self.weights -= 1.0;
-    }
-
     /// Add one item's cost when it was priced in full; a partly priced one is left for the
     /// estimate to cover like any other unpriced item.
     pub fn add_cost(&mut self, cost: &Cost) {
@@ -1818,182 +1807,74 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_advisor_call_takes_a_standard_executors_tier_and_no_other() {
+    fn a_tierless_part_is_priced_at_standard_only_when_nothing_shows_another_tier() {
+        use PartKind::{Advisor as A, Compaction as C, Message as M};
+        const S: Option<&str> = Some("standard");
+        const P: Option<&str> = Some("priority");
+        const ANT: &str = "anthropic";
+        const AWS: &str = "amazon-bedrock";
+        type Parts = &'static [(PartKind, Option<&'static str>)];
+        let (adv, unrecorded, iter) = (
+            Some(STANDARD_ADVISOR),
+            Some(STANDARD_ADVISOR_UNRECORDED),
+            Some(STANDARD_ITERATION),
+        );
         let catalog = prices();
-        let mut r = make_request();
-        let mut advisor = r.parts[0].clone();
-        advisor.kind = PartKind::Advisor;
-        advisor.tier = None;
-        advisor.speed = None;
-        r.parts.push(advisor.clone());
-        let mut recorded = advisor.clone();
-        recorded.tier = Some("standard".into());
-        let unrecorded = price_part(&catalog, &r, &advisor);
-        assert_eq!(
-            unrecorded.total_usd,
-            price_part(&catalog, &r, &recorded).total_usd
-        );
-        assert!(unrecorded.total_usd.is_some());
-        assert!(
-            unrecorded
-                .assumptions
-                .iter()
-                .any(|a| a.starts_with("an advisor call records no service tier"))
-        );
-        // A priority executor, or executors that disagree, leave the advisor's tier unknown.
-        for tiers in [&["priority"][..], &["standard", "priority"]] {
-            let mut r = make_request();
-            r.parts = tiers
-                .iter()
-                .map(|t| BillingPart {
-                    tier: Some((*t).into()),
-                    ..r.parts[0].clone()
-                })
-                .chain([advisor.clone()])
-                .collect();
-            let last = r.parts.last().unwrap();
-            assert_eq!(price_part(&catalog, &r, last).total_usd, None, "{tiers:?}");
-        }
-        // A standard message iteration decides the tier over a tierless compaction one, and a
-        // summary request's standard compaction iteration decides it when no message exists.
-        let compaction = BillingPart {
-            kind: PartKind::Compaction,
-            tier: None,
-            ..r.parts[0].clone()
-        };
-        let mut mixed = r.clone();
-        mixed.parts = vec![r.parts[0].clone(), compaction.clone(), advisor.clone()];
-        let last = mixed.parts.last().unwrap();
-        assert!(price_part(&catalog, &mixed, last).total_usd.is_some());
-        let mut summary = r.clone();
-        summary.parts = vec![
-            BillingPart {
-                tier: r.parts[0].tier.clone(),
-                ..compaction
-            },
-            advisor.clone(),
+        // Each case prices its last part: at standard under the named assumption, or unpriced.
+        let cases: &[(&str, Parts, Option<&str>)] = &[
+            (ANT, &[(M, S), (A, None)], adv),
+            (ANT, &[(M, P), (A, None)], None),
+            (ANT, &[(M, S), (M, P), (A, None)], None),
+            // A standard message decides over a tierless compaction, and a summary
+            // request's standard compaction decides when no message exists.
+            (ANT, &[(M, S), (C, None), (A, None)], adv),
+            (ANT, &[(C, S), (A, None)], adv),
+            (ANT, &[(M, None), (A, None)], unrecorded),
+            (AWS, &[(M, None), (A, None)], None),
+            // Priority on a compaction is evidence though the advisor does not inherit it.
+            (ANT, &[(M, None), (C, P), (A, None)], None),
+            (ANT, &[(A, None)], None),
+            (ANT, &[(C, None), (M, None)], iter),
+            (ANT, &[(M, None), (C, None)], iter),
+            (AWS, &[(M, None)], None),
+            (ANT, &[(C, P), (M, None)], None),
+            (ANT, &[(M, P), (C, None)], None),
+            // Once an executor records no tier, one standard message cannot outvote Priority.
+            (ANT, &[(M, S), (M, None), (C, P), (A, None)], None),
+            (ANT, &[(M, S), (M, None), (A, None)], adv),
         ];
-        let last = summary.parts.last().unwrap();
-        assert!(price_part(&catalog, &summary, last).total_usd.is_some());
-    }
-
-    #[test]
-    fn a_tierless_request_prices_its_advisor_at_standard_only_on_anthropics_api() {
-        let catalog = prices();
-        // The probe shape: the executor and the advisor both record no tier.
-        let tierless = |provider: &str, executor: Option<&str>| {
+        for (provider, parts, assumption) in cases {
             let mut r = make_request();
             let mut meta = (*r.meta).clone();
-            meta.provider = Some(provider.into());
+            meta.provider = Some((*provider).into());
             r.meta = meta.into();
-            r.parts[0].tier = executor.map(Into::into);
-            let advisor = BillingPart {
-                kind: PartKind::Advisor,
-                tier: None,
-                speed: None,
-                ..r.parts[0].clone()
-            };
-            r.parts.push(advisor.clone());
-            price_part(&catalog, &r, &advisor)
-        };
-        let standard = tierless("anthropic", Some("standard"));
-        assert!(standard.total_usd.is_some());
-        let none = tierless("anthropic", None);
-        assert_eq!(none.total_usd, standard.total_usd);
-        assert!(
-            none.assumptions
-                .iter()
-                .any(|a| a.starts_with("no executor iteration records a service tier"))
-        );
-        // Another provider with no tier evidence, and any Priority evidence, stay unpriced.
-        assert_eq!(tierless("amazon-bedrock", None).total_usd, None);
-        assert_eq!(tierless("anthropic", Some("priority")).total_usd, None);
-        // A compaction iteration that shows Priority is evidence too, though it is not the
-        // executor the advisor inherits from.
-        let mut r = make_request();
-        r.parts[0].tier = None;
-        let compaction = BillingPart {
-            kind: PartKind::Compaction,
-            tier: Some("priority".into()),
-            ..r.parts[0].clone()
-        };
-        let advisor = BillingPart {
-            kind: PartKind::Advisor,
-            tier: None,
-            speed: None,
-            ..r.parts[0].clone()
-        };
-        r.parts.extend([compaction, advisor.clone()]);
-        assert_eq!(price_part(&catalog, &r, &advisor).total_usd, None);
-        // An advisor alone has no executor iteration to show a tier.
-        r.parts = vec![advisor.clone()];
-        assert_eq!(price_part(&catalog, &r, &advisor).total_usd, None);
-    }
-
-    #[test]
-    fn a_tierless_claude_iteration_is_standard_only_when_nothing_shows_another_tier() {
-        let catalog = prices();
-        let request = |provider: &str, tiers: &[(PartKind, Option<&str>)]| {
-            let mut r = make_request();
-            let mut meta = (*r.meta).clone();
-            meta.provider = Some(provider.into());
-            r.meta = meta.into();
-            r.parts = tiers
+            r.parts = parts
                 .iter()
                 .map(|(kind, tier)| BillingPart {
                     kind: *kind,
                     tier: tier.map(Into::into),
+                    speed: (*kind != A).then(|| "standard".into()),
                     ..r.parts[0].clone()
                 })
                 .collect();
-            r
-        };
-        let (message, compaction) = (PartKind::Message, PartKind::Compaction);
-        let standard = request("anthropic", &[(message, Some("standard"))]);
-        let recorded = price_part(&catalog, &standard, &standard.parts[0]);
-        let r = request("anthropic", &[(message, None), (compaction, None)]);
-        for p in &r.parts {
-            let cost = price_part(&catalog, &r, p);
-            assert_eq!(cost.total_usd, recorded.total_usd);
-            assert!(
-                cost.assumptions
-                    .iter()
-                    .any(|a| a.starts_with("this iteration records no service tier"))
+            let last = r.parts.last().unwrap();
+            let cost = price_part(&catalog, &r, last);
+            let Some(assumption) = assumption else {
+                assert_eq!(cost.total_usd, None, "{provider} {parts:?}");
+                continue;
+            };
+            let recorded = BillingPart {
+                tier: S.map(Into::into),
+                ..last.clone()
+            };
+            assert!(cost.total_usd.is_some(), "{provider} {parts:?}");
+            assert_eq!(
+                cost.total_usd,
+                price_part(&catalog, &r, &recorded).total_usd,
+                "{provider} {parts:?}"
             );
+            assert!(cost.assumptions.iter().any(|a| a == assumption));
         }
-        // Another provider, or Priority on any part, leaves the tier unknown.
-        let unpriced = [
-            request("amazon-bedrock", &[(message, None)]),
-            request(
-                "anthropic",
-                &[(message, None), (compaction, Some("priority"))],
-            ),
-            request(
-                "anthropic",
-                &[(compaction, None), (message, Some("priority"))],
-            ),
-        ];
-        for r in &unpriced {
-            assert_eq!(price_part(&catalog, r, &r.parts[0]).total_usd, None);
-        }
-        // An advisor checks every part once an executor iteration records no tier, so one
-        // standard message cannot outvote a Priority compaction iteration.
-        let advisor = (PartKind::Advisor, None);
-        let r = request(
-            "anthropic",
-            &[
-                (message, Some("standard")),
-                (message, None),
-                (compaction, Some("priority")),
-                advisor,
-            ],
-        );
-        assert_eq!(price_part(&catalog, &r, &r.parts[3]).total_usd, None);
-        let r = request(
-            "anthropic",
-            &[(message, Some("standard")), (message, None), advisor],
-        );
-        assert!(price_part(&catalog, &r, &r.parts[2]).total_usd.is_some());
     }
 
     /// A replay that drops a Priority summary keeps its evidence on the tierless parts it keeps.

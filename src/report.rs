@@ -1397,10 +1397,7 @@ impl<'a> Out<'a> {
     }
     /// `text` with every path under the home directory shown from `~`.
     fn home_in(&self, text: &str) -> String {
-        match &self.home {
-            Some(dir) => text.replace(&format!("{dir}/"), "~/"),
-            None => text.to_string(),
-        }
+        crate::doctor::home_in(text, self.home.as_deref())
     }
     /// A profile by harness and quoted root, for evidence cards.
     fn profile_name(&self, id: &str) -> String {
@@ -3738,10 +3735,6 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 } else {
                     ""
                 };
-                // A replay of the cap's window that may not have honored the override prices
-                // nothing, whether it is listed for the card or is an ordinary candidate.
-                let stale = c.cap_stale
-                    && Some(scenario.window) == crate::vibes::window_cap(Harness::Antigravity);
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3751,14 +3744,6 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                         scenario.added.len()
                     ),
                 );
-                if stale {
-                    out.field(
-                        "Candidate prices",
-                        &format!("unknown: {}", crate::antigravity::STALE),
-                    );
-                    out.witnesses(&scenario.cache_evidence);
-                    continue;
-                }
                 out.cost("Candidate full cost", &scenario.cost);
                 out.cost(
                     "Candidate baseline comparison",
@@ -4190,9 +4175,6 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     }
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
-    }
-    if r.uncertainty.iter().any(|u| u == crate::antigravity::STALE) {
-        return capitalize(crate::antigravity::STALE) + ".";
     }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
@@ -6837,12 +6819,6 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         (_, None) => "the recorded requests".into(),
     };
     let cost = match priced {
-        // A replay over requests that may not have honored the override prices nothing.
-        _ if c.cap_stale => format!(
-            "Its replay of a {} window changes a request that ran agy before 1.5.15, when {} applied only to some models, or on a version its logs don't show, so what the cap costs is not measured.",
-            tokens(cap),
-            crate::antigravity::OVERRIDE
-        ),
         // Every recorded context stayed under the cap, so its replay is the window's own.
         Some((_, _, true)) => format!(
             "Against {against}, its replay of a {} window changes no recorded request, so it costs the same at API prices.",
@@ -6913,12 +6889,11 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
     item.quiet = false;
-    let stale = c.cap_stale.then_some(crate::antigravity::STALE);
-    item.how = Some(match c.unsettable.as_deref().or(stale) {
+    item.how = Some(match c.unsettable.as_deref() {
         // As the line would, the change goes by hand where no edit is known to hold, after
         // any upgrade the window control needs.
         Some(reason) => match (
-            crate::doctor::window_by_hand(c, c.capped.as_ref(), cap, profile, reason),
+            crate::doctor::window_by_hand(c, cap, profile, reason),
             &c.base.upgrade,
         ) {
             (How::Manual { step, reason }, Some(upgrade)) => How::Manual {
@@ -6927,7 +6902,7 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
             },
             (how, _) => how,
         },
-        None => crate::doctor::window_change(c, c.capped.as_ref(), cap, profile),
+        None => crate::doctor::window_change(c, cap, profile),
     });
     // A disabled or unresolved T3 instance has no active setting to change.
     if c.base.uncertainty.iter().any(|u| u == crate::t3::UNOWNED) {
@@ -6937,8 +6912,8 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     item
 }
 
-/// A window card once `doctor`'s walk wrote a compaction window change that can move this
-/// window in a way the scan cannot replay, such as a plan that pins other models' triggers.
+/// A window card once `doctor`'s walk wrote another line's compaction window change, which
+/// can move this window in a way the scan cannot replay.
 fn window_rescan(c: &CompactionCheck, profile: &Profile, out: &Out<'_>) -> Item {
     Item {
         value: String::new(),
@@ -8649,9 +8624,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 item
             };
             let mut item = named(window_item(c, profile, doctor, out));
-            // Another window line's change on this harness can move this window, as can this
-            // line's own change when it pins other models' triggers: the scan can't replay
-            // either, so the card asks for a fresh one.
+            // Another window line's change on this harness can move this window, which the
+            // scan can't replay, so the card asks for a fresh one.
             let others: Vec<Origin> = report
                 .checks
                 .iter()
@@ -8672,13 +8646,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 });
             }
             if let (true, Doctor::Recommends(to)) = (writable(*index), doctor) {
-                let written = match c.reowned {
-                    Some(_) => window_rescan(c, profile, out),
-                    None => window_item(c, profile, Doctor::Wrote(to), out),
-                };
                 item.after.push(crate::vibes::After {
                     origins: vec![Origin::Check(*index)],
-                    item: Box::new(named(written)),
+                    item: Box::new(named(window_item(c, profile, Doctor::Wrote(to), out))),
                 });
             }
             vibes.push(item);
@@ -9995,10 +9965,7 @@ pub(crate) mod tests {
             cap: None,
             usage_estimates: vec![],
             cache_evidence: vec![],
-            reowned: None,
-            capped: None,
             unsettable: None,
-            cap_stale: false,
         })
     }
 
@@ -10179,7 +10146,6 @@ pub(crate) mod tests {
         })
     }
 
-    /// A report exercising every check kind and context verdict, with one profile.
     /// The synthetic report's listing, as a host sends it.
     pub(crate) fn listing() -> Listing {
         let report = synthetic();
@@ -10187,6 +10153,30 @@ pub(crate) mod tests {
         format_report(&report, &fixes, ReportOptions::default())
     }
 
+    /// The synthetic report with no checks or context pieces, for a test to add its own.
+    fn bare() -> Report {
+        let mut report = synthetic();
+        report.checks.clear();
+        report.context.clear();
+        report
+    }
+
+    /// The first `vibes` card whose name starts with `name`.
+    fn named(report: &Report, name: &str) -> Option<Item> {
+        advice(report, ReportOptions::default())
+            .into_iter()
+            .find(|i| i.name.starts_with(name))
+    }
+
+    /// Every `vibes` card whose name starts with `name`.
+    fn all_named(report: &Report, name: &str) -> Vec<Item> {
+        advice(report, ReportOptions::default())
+            .into_iter()
+            .filter(|i| i.name.starts_with(name))
+            .collect()
+    }
+
+    /// A report exercising every check kind and context verdict, with one profile.
     fn synthetic() -> Report {
         let profile = make_profile("profile", ROOT);
         let requests: Vec<Request> = [(0, 12_345), (1, 150_000), (2, 180_499), (3, 499)]
@@ -10465,17 +10455,22 @@ pub(crate) mod tests {
         report
     }
 
-    /// Each change `doctor` offers, as the walk describes it: a heading, then its edits.
-    fn changes(report: &Report) -> String {
-        let mut text = String::new();
-        for fix in crate::doctor::fixes(report, false) {
-            let described = crate::doctor::describe(&fix, None);
-            let _ = writeln!(text, "  {}", described.head);
-            for (line, _) in described.body {
-                let _ = writeln!(text, "    {line}");
-            }
-        }
-        text
+    /// Each settings-file edit `doctor` offers, in its order.
+    fn offered(report: &Report) -> Vec<String> {
+        crate::doctor::fixes(report, false)
+            .into_iter()
+            .filter_map(|fix| match fix.how {
+                How::Edit(patch) => Some(patch),
+                How::Manual { .. } => None,
+            })
+            .flat_map(|patch| {
+                patch
+                    .edits
+                    .iter()
+                    .map(|e| e.text(patch.harness))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     fn text(report: &Report, width: Option<usize>, details: bool) -> String {
@@ -11399,8 +11394,8 @@ pub(crate) mod tests {
     #[test]
     fn one_instruction_file_sent_by_two_settings_owners_adds_up() {
         let mut report = synthetic();
-        // Each request belongs to one settings owner, so the file's two lines price
-        // different requests and the row adds them.
+        // Each request belongs to one settings owner, so the two lines of an instruction file
+        // or a tool's output price different requests and the row adds them.
         let mut other = make_profile("other", ROOT);
         other.settings_file = "/synthetic/other/settings.json".into();
         report.scan.profiles.push(other);
@@ -11416,18 +11411,6 @@ pub(crate) mod tests {
         copy.profiles = vec!["other".into()];
         copy.estimated_usd = Some(6.0);
         report.context.push(copy);
-        let plain = text(&report, None, false);
-        report_line(&plain, "Instruction files 2 info costs $11");
-    }
-
-    #[test]
-    fn tool_output_of_two_settings_owners_adds_up() {
-        let mut report = synthetic();
-        let mut other = make_profile("other", ROOT);
-        other.settings_file = "/synthetic/other/settings.json".into();
-        report.scan.profiles.push(other);
-        // Each request belongs to one settings owner, so their output lines price
-        // different requests.
         let output = |profile: &str, usd: f64| ContextCost {
             profiles: vec![profile.into()],
             ..context_piece(ContextKind::ToolOutput, "Read", None, Some(usd), Some(4))
@@ -11436,6 +11419,7 @@ pub(crate) mod tests {
             .context
             .extend([output("profile", 8.0), output("other", 6.0)]);
         let plain = text(&report, None, false);
+        report_line(&plain, "Instruction files 2 info costs $11");
         let line = report_line(&plain, "Other tool output");
         assert!(line.head.ends_with(" costs $14 1%"), "{plain}");
     }
@@ -11652,15 +11636,9 @@ pub(crate) mod tests {
         // Pieces no longer sent and those without a verdict get no line of their own.
         assert!(!plain.contains("Retired") && !plain.contains("Skill list framing"));
         // The walk offers the same changes in the list's order: biggest saving first.
-        let listed = changes(&report);
         assert!(!text.contains("Changes to make"));
-        let edits: Vec<&str> = listed
-            .lines()
-            .filter(|l| l.starts_with("      "))
-            .map(str::trim)
-            .collect();
         assert_eq!(
-            edits,
+            offered(&report),
             [
                 r#""autoMemoryEnabled": false"#,
                 r#""enableArtifact": false"#,
@@ -11668,8 +11646,7 @@ pub(crate) mod tests {
                 r#""promptCacheTtl": "1h""#,
                 r#""skillOverrides": {"example": "user-invocable-only"}"#,
                 r#""permissions": {"deny": ["mcp__docs"]} (added to the list)"#,
-            ],
-            "{listed}"
+            ]
         );
     }
 
@@ -11784,230 +11761,6 @@ pub(crate) mod tests {
         assert!(details.contains("\n    Plan: On a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here. https://learn.chatgpt.com/docs/pricing\n"), "{details}");
         assert!(!details.contains("subscription"));
         assert!(!summary.contains("subscription"));
-    }
-
-    #[test]
-    fn a_window_change_under_the_percent_override_makes_one_setting_own_each_trigger() {
-        use crate::doctor::{Edit, How, Op, Patch, fixes};
-        use crate::model::{Change, Reowned};
-        use serde_json::json;
-        let file = format!("{ROOT}/settings.json");
-        let key = crate::controls::PERCENT_KEY;
-        let variable = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-        let edit = |path: &[&str], value: serde_json::Value, op: Op| Edit {
-            path: path.iter().map(|p| p.to_string()).collect(),
-            value,
-            op,
-        };
-        let row = |model: &str, window: i64| {
-            edit(
-                &["modelSettings", model, "autoCompactWindow"],
-                json!(window),
-                Op::Set,
-            )
-        };
-        let remove = |variable: &str| edit(&["env", variable], json!(null), Op::Remove);
-        let change = |owner: &str, value: Option<i64>| {
-            let (source, setting) = crate::controls::locate(owner).expect("a window setting");
-            Change {
-                source,
-                setting,
-                value,
-            }
-        };
-        let plan = |changes: Vec<Change>| Reowned {
-            changes,
-            unkept: vec![],
-        };
-        let how = |owner: String, reowned: Reowned| {
-            let mut report = synthetic();
-            let mut window = check_base(Action::Change, Some(200_000), Some(300_000));
-            window.owner = owner;
-            let mut check = compaction_check(window);
-            if let CheckResult::Compaction(c) = &mut check {
-                c.reowned = Some(reowned);
-            }
-            report.checks = vec![check];
-            report.context.clear();
-            fixes(&report, false)
-                .into_iter()
-                .find(|f| f.name.starts_with("Auto-compact window"))
-                .expect("a window fix")
-                .how
-        };
-        let row_of = |model: &str| format!("{file}:modelSettings.{model}.autoCompactWindow");
-        let removed = change(&format!("{file}:env.{key}"), None);
-
-        // Alone on its line, the window stays where its owner holds it.
-        let shared = format!("{file}:autoCompactWindow");
-        assert_eq!(
-            how(
-                shared.clone(),
-                plan(vec![change(&shared, Some(300_000)), removed.clone()])
-            ),
-            How::Edit(Patch {
-                file: file.clone(),
-                harness: Harness::Claude,
-                edits: vec![
-                    edit(&["autoCompactWindow"], json!(300_000), Op::Set),
-                    remove(key),
-                ],
-            })
-        );
-
-        // Beside another model, the target and the other model each get their own row.
-        let beside = vec![
-            change(&row_of("claude-opus-5-5"), Some(300_000)),
-            change(&row_of("claude-haiku-5-5"), Some(150_000)),
-            removed.clone(),
-        ];
-        assert_eq!(
-            how(shared.clone(), plan(beside.clone())),
-            How::Edit(Patch {
-                file: file.clone(),
-                harness: Harness::Claude,
-                edits: vec![
-                    row("claude-opus-5-5", 300_000),
-                    row("claude-haiku-5-5", 150_000),
-                    remove(key),
-                ],
-            })
-        );
-
-        // A window variable in the file comes out as a removal there.
-        let lifted = format!("{file}:env.{variable}");
-        let mut with_window = beside.clone();
-        with_window.insert(1, change(&lifted, None));
-        assert_eq!(
-            how(lifted.clone(), plan(with_window.clone())),
-            How::Edit(Patch {
-                file: file.clone(),
-                harness: Harness::Claude,
-                edits: vec![
-                    row("claude-opus-5-5", 300_000),
-                    remove(variable),
-                    row("claude-haiku-5-5", 150_000),
-                    remove(key),
-                ],
-            })
-        );
-
-        // A copy the shell exports is by hand, so the whole change is.
-        let mut shell_window = with_window.clone();
-        shell_window.insert(1, change(variable, None));
-        let How::Manual { step, reason } = how(lifted.clone(), plan(shell_window)) else {
-            panic!("expected a step by hand");
-        };
-        assert!(
-            reason.contains(&format!("the {variable} environment variable sets it")),
-            "{reason}"
-        );
-        assert!(step.contains(&format!("remove env.{variable}")), "{step}");
-        assert!(step.contains(&format!("; remove {variable}")), "{step}");
-
-        // Two plans that pin each other's target leave the second by hand, so accepting both
-        // never reverts the first.
-        let mut report = synthetic();
-        let pinned = |model: &str, other: &str| {
-            let mut window = check_base(Action::Change, Some(200_000), Some(100_000));
-            window.owner = row_of(model);
-            let mut check = compaction_check(window);
-            if let CheckResult::Compaction(c) = &mut check {
-                c.model = Some(model.into());
-                c.models = vec![Some(model.into())];
-                c.reowned = Some(plan(vec![
-                    change(&row_of(model), Some(100_000)),
-                    change(&row_of(other), Some(150_000)),
-                    removed.clone(),
-                ]));
-            }
-            check
-        };
-        report.checks = vec![
-            pinned("claude-opus-5-5", "claude-haiku-5-5"),
-            pinned("claude-haiku-5-5", "claude-opus-5-5"),
-        ];
-        report.context.clear();
-        let windows: Vec<How> = fixes(&report, false)
-            .into_iter()
-            .filter(|f| f.name.starts_with("Auto-compact window"))
-            .map(|f| f.how)
-            .collect();
-        assert!(matches!(windows[0], How::Edit(_)), "{windows:?}");
-        assert!(
-            matches!(&windows[1], How::Manual { reason, .. } if reason.contains("wants a different value for the same setting")),
-            "{windows:?}"
-        );
-
-        // The shell's override is left by hand, naming every step.
-        let mut shell = beside.clone();
-        shell.insert(2, change(key, None));
-        let How::Manual { step, reason } = how(shared.clone(), plan(shell.clone())) else {
-            panic!("expected a step by hand");
-        };
-        assert!(
-            reason.contains(&format!("the {key} environment variable sets it")),
-            "{reason}"
-        );
-        assert!(step.contains("set \"modelSettings\""), "{step}");
-        assert!(step.contains(&format!("remove env.{key}")), "{step}");
-        assert!(step.ends_with(&format!("; remove {key}")), "{step}");
-
-        // A plan that can't keep another model's trigger says so, by hand as well.
-        let haiku = "claude-haiku-5-5: it would compact at 150000 instead of 75000";
-        let How::Manual {
-            step: unkept_step,
-            reason,
-        } = how(
-            shared.clone(),
-            Reowned {
-                changes: shell,
-                unkept: vec![haiku.into()],
-            },
-        )
-        else {
-            panic!("expected a step by hand");
-        };
-        assert_eq!(unkept_step, step);
-        assert!(
-            reason.starts_with(&format!("the {key} environment variable sets it")),
-            "{reason}"
-        );
-        assert!(
-            reason.ends_with(&format!(
-                "; changing this window removes {key}, and {haiku}"
-            )),
-            "{reason}"
-        );
-
-        // A model whose trigger a project file owns is pinned there by hand.
-        let project = "/synthetic/project/.claude/settings.json:modelSettings.claude-haiku-5-5.autoCompactWindow";
-        let How::Manual { step, .. } = how(
-            shared.clone(),
-            plan(vec![
-                change(&row_of("claude-opus-5-5"), Some(300_000)),
-                change(project, Some(150_000)),
-                removed,
-            ]),
-        ) else {
-            panic!("expected a step by hand");
-        };
-        assert!(
-            step.ends_with(&format!("; set {project} to 150000")),
-            "{step}"
-        );
-
-        // T3 keeps an instance's variables as named entries, so the step names the entry.
-        let instance = format!("{ROOT}/t3.json:providerInstances.claudeAgent.environment.{key}");
-        let How::Manual { step, .. } = how(shared, plan(vec![change(&instance, None)])) else {
-            panic!("expected a step by hand");
-        };
-        assert_eq!(
-            step,
-            format!(
-                "remove the {key} entry from {ROOT}/t3.json:providerInstances.claudeAgent.environment"
-            )
-        );
     }
 
     #[test]
@@ -12166,9 +11919,7 @@ pub(crate) mod tests {
             for r in &mut report.scan.requests {
                 r.version = Some(version.into());
             }
-            advice(&report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name == "Subagent default")
+            named(&report, "Subagent default")
         };
         let said = |card: &Item| format!("{} {}", card.text, card.sources.join(" "));
 
@@ -12234,9 +11985,7 @@ pub(crate) mod tests {
         assert!(c.sources.iter().any(|s| s == CLAUDE_CHANGELOG));
         // A session before `--since` still shows the install the next session runs.
         {
-            let mut report = synthetic();
-            report.checks.clear();
-            report.context.clear();
+            let mut report = bare();
             report.scan.profiles[0].agents.effort = Some(Owned {
                 value: "medium".into(),
                 owner: variable.clone(),
@@ -12246,85 +11995,22 @@ pub(crate) mod tests {
                 r.version = Some("2.1.315".into());
             }
             report.scan.cache_context.requests = std::mem::take(&mut report.scan.requests);
-            let c = advice(&report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name == "Subagent default")
-                .expect("a card");
+            let c = named(&report, "Subagent default").expect("a card");
             assert!(
                 c.text.contains("but its latest session ran 2.1.315"),
                 "{}",
                 c.text
             );
         }
-        // An unrecorded version may already read the variable, so it advises no upgrade.
-        {
-            let mut report = synthetic();
-            report.checks.clear();
-            report.context.clear();
-            report.scan.profiles[0].updater = Some("claude update");
-            report.scan.profiles[0].agents.effort = Some(Owned {
-                value: "medium".into(),
-                owner: variable.clone(),
-            });
-            for r in &mut report.scan.requests {
-                r.client = Some("cli".into());
-                r.version = None;
-            }
-            let c = advice(&report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name == "Subagent default")
-                .expect("a card");
-            assert!(
-                c.text.contains(
-                    "CLAUDE_CODE_SUBAGENT_EFFORT needs Claude Code 2.1.316 or later, but its latest session ran an unrecorded version, so its subagents may run at the main session's effort."
-                ),
-                "{}",
-                c.text
-            );
-            assert!(!c.text.contains("claude update"), "{}", c.text);
-        }
-        // An Agent SDK app pins its own Claude Code, so an old one names no upgrade, and
-        // neither does an interactive install while an SDK app on the file is also too old.
-        for sdk in ["2.1.315", "2.1.400"] {
-            let mut report = synthetic();
-            report.checks.clear();
-            report.context.clear();
-            report.scan.profiles[0].updater = Some("claude update");
-            report.scan.profiles[0].agents.effort = Some(Owned {
-                value: "medium".into(),
-                owner: variable.clone(),
-            });
-            for r in &mut report.scan.requests {
-                r.version = Some(sdk.into());
-            }
-            let mut cli = report.scan.requests[0].clone();
-            cli.id = "cli-request".into();
-            cli.client = Some("cli".into());
-            cli.version = Some("2.1.315".into());
-            cli.time = report
-                .scan
-                .requests
-                .iter()
-                .map(|r| r.time)
-                .max()
-                .expect("requests")
-                + 1;
-            report.scan.requests.push(cli);
-            let c = advice(&report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name == "Subagent default")
-                .expect("a card");
-            assert!(
-                c.text
-                    .contains("so its subagents run at the main session's effort")
-            );
-            assert_eq!(
-                c.text.contains("Upgrade Claude Code with `claude update`"),
-                sdk == "2.1.400",
-                "{sdk}: {}",
-                c.text
-            );
-        }
+        // An unreadable version may already read the variable, so it advises no upgrade.
+        let c = card(Harness::Claude, Some("medium"), &variable, "2.1.400-beta").expect("a card");
+        assert!(
+            c.text
+                .contains("cannot read, so its subagents may run at the main session's effort.")
+                && !c.text.contains("claude update"),
+            "{}",
+            c.text
+        );
         // Past high, the edit stays on offer beside the upgrade.
         let c = card(Harness::Claude, Some("max"), &variable, "2.1.300").expect("a card");
         assert!(
@@ -12351,9 +12037,7 @@ pub(crate) mod tests {
         // A T3 instance that is disabled, or whose settings token-max can't resolve, gets the
         // guidance but no edit, and says why.
         for unresolved in [true, false] {
-            let mut report = synthetic();
-            report.checks.clear();
-            report.context.clear();
+            let mut report = bare();
             let p = &mut report.scan.profiles[0];
             p.t3 = crate::test_support::make_t3_profile(&p.id, ROOT).t3;
             p.agents.effort = Some(Owned {
@@ -12366,10 +12050,7 @@ pub(crate) mod tests {
             for r in &mut report.scan.requests {
                 r.version = Some("2.1.316".into());
             }
-            let c = advice(&report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name.starts_with("Subagent default"))
-                .expect("a card");
+            let c = named(&report, "Subagent default").expect("a card");
             assert!(c.how.is_none(), "{:?}", c.how);
             assert!(!c.quiet);
             assert!(
@@ -12396,9 +12077,7 @@ pub(crate) mod tests {
 
         // Profiles sharing the setting and model get one card, naming the version of one
         // that runs a Claude Code too old to read it.
-        let mut report = synthetic();
-        report.checks.clear();
-        report.context.clear();
+        let mut report = bare();
         let mut other = crate::test_support::make_profile("other", ROOT);
         other.root = format!("{ROOT}/other");
         report.scan.profiles.push(other);
@@ -12417,10 +12096,7 @@ pub(crate) mod tests {
         old.client = Some("cli".into());
         old.version = Some("2.1.315".into());
         report.scan.requests.push(old);
-        let cards: Vec<Item> = advice(&report, ReportOptions::default())
-            .into_iter()
-            .filter(|i| i.name.starts_with("Subagent default"))
-            .collect();
+        let cards = all_named(&report, "Subagent default");
         assert_eq!(cards.len(), 1, "{cards:?}");
         assert!(
             cards[0].text.contains("but its latest session ran 2.1.315"),
@@ -12430,9 +12106,7 @@ pub(crate) mod tests {
 
         // Profiles sharing the setting but not the subagent model get a card each, named by
         // profile, so neither's model is shown for the other.
-        let mut report = synthetic();
-        report.checks.clear();
-        report.context.clear();
+        let mut report = bare();
         let mut other = crate::test_support::make_profile("other", ROOT);
         other.root = format!("{ROOT}/other");
         report.scan.profiles.push(other);
@@ -12451,10 +12125,7 @@ pub(crate) mod tests {
                 owner: "CLAUDE_CODE_SUBAGENT_MODEL".into(),
             });
         }
-        let cards: Vec<Item> = advice(&report, ReportOptions::default())
-            .into_iter()
-            .filter(|i| i.name.starts_with("Subagent default"))
-            .collect();
+        let cards = all_named(&report, "Subagent default");
         assert_eq!(cards.len(), 2, "{cards:?}");
         assert_ne!(cards[0].name, cards[1].name);
         assert!(
@@ -12464,9 +12135,7 @@ pub(crate) mod tests {
 
         // A profile whose subagent model can't be read gets its own card, keeping the note
         // and never claiming the main session's model.
-        let mut report = synthetic();
-        report.checks.clear();
-        report.context.clear();
+        let mut report = bare();
         let mut other = crate::test_support::make_profile("other", ROOT);
         other.root = format!("{ROOT}/other");
         report.scan.profiles.push(other);
@@ -12478,10 +12147,7 @@ pub(crate) mod tests {
         }
         let why = "T3 instance claudeAgent sets CLAUDE_CODE_SUBAGENT_MODEL with a value token-max cannot read";
         report.scan.profiles[1].agents.unresolved = Some(why.into());
-        let cards: Vec<Item> = advice(&report, ReportOptions::default())
-            .into_iter()
-            .filter(|i| i.name.starts_with("Subagent default"))
-            .collect();
+        let cards = all_named(&report, "Subagent default");
         assert_eq!(cards.len(), 2, "{cards:?}");
         assert_ne!(cards[0].name, cards[1].name);
         assert!(
@@ -12509,9 +12175,7 @@ pub(crate) mod tests {
         // One profile's line for a control beside the recorded pairs, its `vibes` card if any,
         // and whether `doctor` offers anything.
         let line = |harness: Harness, control: EffortControl| {
-            let mut report = synthetic();
-            report.checks.clear();
-            report.context.clear();
+            let mut report = bare();
             report.scan.profiles[0].harness = harness;
             report.scan.profiles[0].effort = Some(control);
             let checks = effort_checks(&EffortInput {
@@ -12529,9 +12193,7 @@ pub(crate) mod tests {
             );
             // The provider's guidance is `vibes`' card, and no part of the measured report.
             assert!(!text.contains("model guide") && !text.contains("reasoning guide"));
-            let card = advice(&report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name == "Main-session default");
+            let card = named(&report, "Main-session default");
             let line = report_line(&text, "Main-session effort");
             (line, card, fixes(&report, false).is_empty())
         };
@@ -12773,9 +12435,10 @@ pub(crate) mod tests {
             rendered.contains("\n  EDITS  /synthetic/.codex/config.toml\n    mcp_servers.docs.disabled_tools = [\"write\"] (added to the list)\n"),
             "{rendered}"
         );
-        let patch = changes(&report);
-        assert!(patch.contains("disabled_tools = [\"write\"]"));
-        assert!(!patch.contains("enabled = false"));
+        assert_eq!(
+            offered(&report),
+            ["mcp_servers.docs.disabled_tools = [\"write\"] (added to the list)"]
+        );
         // The server's exposure note is evidence: once in its line's evidence and once in
         // its card under details, and not at all by default.
         assert!(!text(&report, None, false).contains("Exposure:"));
@@ -12814,7 +12477,7 @@ pub(crate) mod tests {
             r.evidence
                 .contains("tier sensitivity could reverse keep or off")
         }));
-        assert!(changes(&conditional).is_empty());
+        assert!(crate::doctor::fixes(&conditional, false).is_empty());
         let detailed = text(&conditional, None, true);
         assert_eq!(
             detailed.matches("conditional tool-tier estimate").count(),
@@ -12823,9 +12486,7 @@ pub(crate) mod tests {
 
         report.context[0].verdict = Some(Verdict::Off);
         let rendered = text(&report, None, true);
-        let patch = changes(&report);
-        assert!(patch.contains("enabled = false"));
-        assert!(!patch.contains("disabled_tools"));
+        assert_eq!(offered(&report), ["mcp_servers.docs.enabled = false"]);
         // The server's off covers its tools, so they have no line of their own; details
         // still list each in the server's breakdown.
         let (lines, cards) = rendered
@@ -13141,7 +12802,6 @@ pub(crate) mod tests {
             lines: 200,
         });
         let notes = context_guidance(&c, &[], "~/CLAUDE.md");
-        // slash ok: the name given above is passed through
         assert_eq!(notes, ["~/CLAUDE.md: 200 recorded lines, 401 UTF-8 bytes."]);
         c.harness = Harness::Codex;
         c.instruction_size = Some(crate::model::InstructionSize {
@@ -13260,10 +12920,9 @@ pub(crate) mod tests {
         );
 
         // Codex switches go to config.toml as TOML.
-        let snippet = changes(&report);
         assert!(
-            snippet.contains("In /synthetic/.codex/config.toml:\n      features.apps = false\n"),
-            "{snippet}"
+            text.contains("\n  EDITS  /synthetic/.codex/config.toml\n    features.apps = false\n"),
+            "{text}"
         );
     }
 
@@ -13575,8 +13234,7 @@ pub(crate) mod tests {
         assert!(summary.contains(SUBAGENT_EVIDENCE));
         // The model guide's tip is `vibes`' cited card, apart from the measured report.
         assert!(!summary.contains("Anthropic's model guide"), "{summary}");
-        let cards = advice(&report, ReportOptions::default());
-        let card = cards.iter().find(|i| i.name == "Explore subagent").unwrap();
+        let card = named(&report, "Explore subagent").unwrap();
         assert_eq!(
             card.text,
             "Ran on claude-opus-5-5 (90%), claude-haiku-4-5 (10%) and cost ~$2.20 ± $0.30. On claude-haiku-5-5 the same recorded tokens would cost $0.50, assuming the same turns. Anthropic's model guide notes that the built-in Explore runs on the session's model, and suggests a user agent named Explore with model: haiku to keep exploration cheap."
@@ -13680,8 +13338,7 @@ pub(crate) mod tests {
             !summary.contains("half the weekly usage limit"),
             "{summary}"
         );
-        let cards = advice(&report, ReportOptions::default());
-        let card = cards.iter().find(|i| i.name == "Fable weekly use").unwrap();
+        let card = named(&report, "Fable weekly use").unwrap();
         assert_eq!(
             card.text,
             "Cost ~$516 ± $40 at API prices over 5 Fable requests from 2026-11-21 to 2026-12-01. These figures are partial: the cap counts Fable use on every Claude surface, they cover only this profile's recorded sessions, and they may include requests paid with usage credits after the cap was reached. The weekly reset time is not recorded, and the limit is not published in tokens or dollars, so no share of it is shown. 1 of them is also attributed to another Claude profile that signs in to Anthropic and reads the same transcripts, so whose they were is unknown. 2 requests recorded no model, for the request or an advisor call, and may have run on Fable. On a Claude Max or Ultra plan or a Team or seat-based Enterprise premium seat, Fable models can use up to half the weekly usage limit, and use it faster than other models; on Pro or a Team or seat-based Enterprise standard seat, they run on usage credits; on usage-based Enterprise, they bill at API rates."
@@ -13847,12 +13504,7 @@ pub(crate) mod tests {
                 margin: None,
             }),
         });
-        let card = |report: &Report| {
-            advice(report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name.starts_with("Advisor model"))
-                .unwrap()
-        };
+        let card = |report: &Report| named(report, "Advisor model").unwrap();
         // A Sonnet main gets Opus, offered as one edit to the file that would set it.
         set(&mut report, None, None, Some("claude-sonnet-5-5"));
         let sonnet = card(&report);
@@ -13931,19 +13583,9 @@ pub(crate) mod tests {
         let opus = card(&report);
         assert_eq!(opus.value, "none -> fable");
         assert!(opus.text.contains("Fable access"), "{}", opus.text);
-        // No edit is offered when none applies: a Fable main, an old one, an unknown one,
-        // or an advisor that would not load.
+        // No edit is offered when none applies: an unknown main model, or an advisor that
+        // would not load.
         for (main, blocked, says) in [
-            (
-                Some("claude-fable-5-2"),
-                None,
-                "nothing ranks above claude-fable-5-2",
-            ),
-            (
-                Some("claude-sonnet-4-5"),
-                None,
-                "attaches none to claude-sonnet-4-5",
-            ),
             (None, None, "unknown, since no setting names the model."),
             (
                 Some("claude-sonnet-5-5"),
@@ -14028,44 +13670,22 @@ pub(crate) mod tests {
         set(&mut report, Some("opus"), None, Some("claude-sonnet-5-5"));
         // A set advisor the main model can't take is advice with no edit, naming where the
         // main model comes from.
-        for (advisor, main, says) in [
-            (
-                "opus",
-                "claude-sonnet-4-5",
-                "but Claude Code attaches no advisor to claude-sonnet-4-5, the main-session default (/synthetic/home/.claude/settings.json:model).",
-            ),
-            (
-                "opus",
-                "claude-fable-5-2",
-                "pairs claude-fable-5-2, the main-session default (/synthetic/home/.claude/settings.json:model), only with a Fable advisor of its version or later.",
-            ),
-            (
-                "claude-fable-5-1",
-                "claude-fable-5-2",
-                "only with a Fable advisor of its version or later.",
-            ),
-            (
-                "claude-sonnet-5-5",
-                "claude-opus-5-5",
-                "but Claude Code's pairing table doesn't take it as an advisor for claude-opus-5-5",
-            ),
-        ] {
-            set(&mut report, Some(advisor), None, Some(main));
-            let c = card(&report);
-            assert!(c.text.contains(says), "{says} in {}", c.text);
-            assert_eq!((c.how, c.quiet), (None, false));
-        }
-        // A pairing the table lists is quiet, as is an alias, whose version moves with
-        // Claude Code, except under a Fable main, which takes the Fable alias alone.
-        for (advisor, main) in [
-            ("opus", "claude-opus-5-5"),
-            ("sonnet", "claude-opus-5-5"),
-            ("claude-opus-5", "claude-opus-5-5"),
-            ("fable", "claude-fable-5-2"),
-        ] {
-            set(&mut report, Some(advisor), None, Some(main));
-            assert!(card(&report).quiet, "{advisor} over {main}");
-        }
+        set(&mut report, Some("opus"), None, Some("claude-fable-5-2"));
+        let c = card(&report);
+        assert!(
+            c.text.contains("pairs claude-fable-5-2, the main-session default (/synthetic/home/.claude/settings.json:model), only with a Fable advisor of its version or later."),
+            "{}",
+            c.text
+        );
+        assert_eq!((c.how, c.quiet), (None, false));
+        // A pairing the table lists is quiet.
+        set(
+            &mut report,
+            Some("claude-opus-5"),
+            None,
+            Some("claude-opus-5-5"),
+        );
+        assert!(card(&report).quiet);
         set(
             &mut report,
             Some("opus"),
@@ -14168,9 +13788,7 @@ pub(crate) mod tests {
                     advisor: Option<&str>,
                     other: Option<(Option<Allowlist>, &str)>,
                     owners: Option<(&str, &str, &str, &[&str])>| {
-            let mut report = synthetic();
-            report.checks.clear();
-            report.context.clear();
+            let mut report = bare();
             let p = &mut report.scan.profiles[0];
             p.settings_file = file.clone();
             p.allowlist = allowlist;
@@ -14215,21 +13833,9 @@ pub(crate) mod tests {
                 now: NOV1 + DAY_MS,
             });
             report.checks = checks.into_iter().map(CheckResult::Effort).collect();
-            let items = advice(&report, ReportOptions::default());
-            let find = |name: &str| {
-                items
-                    .iter()
-                    .find(|i| i.name.starts_with(name))
-                    .unwrap()
-                    .clone()
-            };
             (
-                find("Main-session default"),
-                items
-                    .iter()
-                    .find(|i| i.name.starts_with("Advisor model"))
-                    .unwrap()
-                    .clone(),
+                named(&report, "Main-session default").unwrap(),
+                named(&report, "Advisor model").unwrap(),
             )
         };
         let cards = |allowlist: Option<Allowlist>| line(allowlist, None, None, None);
@@ -14244,34 +13850,6 @@ pub(crate) mod tests {
         assert!(matches!(default.how, Some(How::Edit(_))));
         assert_eq!(advisor.value, "none -> opus");
         assert!(!advisor.text.contains("availableModels"));
-        // A list of Sonnet blocks both the Opus default and an Opus advisor.
-        let (default, advisor) = cards(read(&["sonnet"]));
-        assert_eq!(
-            (&default.how, default.quiet, default.value.as_str()),
-            (&None, true, "")
-        );
-        assert!(
-            default.text.starts_with(&format!("Defaults to claude-sonnet-5-5 at medium. Kixel's pick, claude-opus-5-5 at medium, is not offered: {owner} excludes it.")),
-            "{}",
-            default.text
-        );
-        assert_eq!(
-            (&advisor.how, advisor.quiet, advisor.value.as_str()),
-            (&None, true, "")
-        );
-        assert!(
-            advisor.text.contains(&format!("No advisor is suggested: Opus ranks one above claude-sonnet-5-5, the main-session default ({file}:model), but {owner} excludes it.")),
-            "{}",
-            advisor.text
-        );
-        // An Opus version too old to advise Sonnet 5.5 leaves the alias with nothing to pair.
-        let (_, advisor) = cards(read(&["sonnet", "claude-opus-4-6"]));
-        assert_eq!((&advisor.how, advisor.quiet), (&None, true));
-        assert!(
-            advisor.text.contains("availableModels permits only claude-opus-4-6 of the Opus family, and Claude Code's pairing table takes none of those as an advisor for claude-sonnet-5-5."),
-            "{}",
-            advisor.text
-        );
         // Opus 5 and later permits the Opus default and an Opus advisor, on the version the
         // list permits. Accepting the default moves the advisor to Fable, which it blocks.
         let (default, advisor) = cards(read(&["sonnet", "claude-opus-5"]));
@@ -14539,12 +14117,7 @@ pub(crate) mod tests {
                 })
                 .unwrap()
         }
-        let card = |report: &Report| {
-            advice(report, ReportOptions::default())
-                .into_iter()
-                .find(|i| i.name == "Auto memory")
-                .unwrap()
-        };
+        let card = |report: &Report| named(report, "Auto memory").unwrap();
         let most = SessionPlaces {
             sessions: 4,
             instructed: 3,
@@ -15235,10 +14808,34 @@ pub(crate) mod tests {
 
     #[test]
     fn percents_of_partly_priced_spend_say_their_base() {
+        // Every percent printed, as a word ending in % after any closing punctuation.
+        let percents = |text: &str| -> Vec<String> {
+            text.split_whitespace()
+                .map(|w| w.trim_end_matches([',', '.', ')']).to_string())
+                .filter(|w| w.ends_with('%'))
+                .collect()
+        };
         // The details say what each percent is of.
         let mut report = synthetic_report();
         let priced = text(&report, None, true);
         assert!(priced.contains("each percent is of this host's spend over the window, $"));
+        let whole = text(&report, None, false);
+        assert!(!whole.contains(PARTIAL_SHARE), "{whole}");
+        let shown = percents(&whole);
+        assert!(!shown.is_empty(), "{whole}");
+        assert!(shown.iter().all(|p| !p.starts_with('~')), "{whole}");
+        // A profile that priced none of its requests makes every share rough, without --details.
+        let mut unpriced = report.historical[0].clone();
+        unpriced.estimate = None;
+        unpriced.cost.known_usd = Usd::from_f64(0.01);
+        report.historical.push(unpriced);
+        let partial = text(&report, None, false);
+        assert!(partial.contains(PARTIAL_SHARE), "{partial}");
+        // TILDE's own "95%" is no share.
+        let shown = percents(&partial.replace(TILDE, ""));
+        assert!(!shown.is_empty(), "{partial}");
+        assert!(shown.iter().all(|p| p.starts_with('~')), "{partial}");
+        report.historical.pop();
         for group in &mut report.historical {
             group.cost.total_usd = None;
             group.estimate = Some(Estimate {
@@ -15263,34 +14860,6 @@ pub(crate) mod tests {
             "{summary}"
         );
         assert!(summary.lines().next().unwrap().contains(", at least $"));
-    }
-
-    #[test]
-    fn every_share_of_a_partial_spend_reads_rough() {
-        // Every percent printed, as a word ending in % after any closing punctuation.
-        let percents = |text: &str| -> Vec<String> {
-            text.split_whitespace()
-                .map(|w| w.trim_end_matches([',', '.', ')']).to_string())
-                .filter(|w| w.ends_with('%'))
-                .collect()
-        };
-        let mut report = synthetic_report();
-        let whole = text(&report, None, false);
-        assert!(!whole.contains(PARTIAL_SHARE), "{whole}");
-        let shown = percents(&whole);
-        assert!(!shown.is_empty(), "{whole}");
-        assert!(shown.iter().all(|p| !p.starts_with('~')), "{whole}");
-        // A profile that priced none of its requests makes every share rough, without --details.
-        let mut unpriced = report.historical[0].clone();
-        unpriced.estimate = None;
-        unpriced.cost.known_usd = Usd::from_f64(0.01);
-        report.historical.push(unpriced);
-        let partial = text(&report, None, false);
-        assert!(partial.contains(PARTIAL_SHARE), "{partial}");
-        // TILDE's own "95%" is no share.
-        let shown = percents(&partial.replace(TILDE, ""));
-        assert!(!shown.is_empty(), "{partial}");
-        assert!(shown.iter().all(|p| p.starts_with('~')), "{partial}");
     }
 
     #[test]
@@ -15884,7 +15453,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{plain}"));
         // Path::ends_with compares components.
         let file = std::path::Path::new(file);
-        assert!(file.ends_with(".claude/settings.json"), "{plain}"); // slash ok: compares components
+        assert!(file.ends_with(".claude/settings.json"), "{plain}");
         assert!(
             edits.starts_with(&format!(
                 "    skillOverrides.{name} = \"user-invocable-only\"\n"

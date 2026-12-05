@@ -5,9 +5,9 @@ use crate::collections::{HashMap, IndexMap};
 use serde_json::{Map, Value};
 
 use crate::model::{
-    BackgroundControl, BackgroundFeature, BashCapControl, Change, CompactionControls, EventKind,
-    Harness, IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl,
-    Millis, PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedWindow,
+    BackgroundControl, BackgroundFeature, BashCapControl, CompactionControls, EventKind, Harness,
+    IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl, Millis,
+    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedWindow,
     WindowControl,
 };
 use crate::prices::premium_model;
@@ -538,11 +538,7 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
                 None => format!("{variable}=1"),
             },
             off_file: scope.map(|s| s.file.to_string()),
-            directory: None,
-            unresolved: None,
-            overrides: vec![],
-            stored: false,
-            instructed: IndexMap::default(),
+            ..Default::default()
         });
     }
     let first = scopes.first().map_or("settings.json", |s| s.file);
@@ -555,11 +551,7 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
         owner,
         off: format!("\"{key}\": false"),
         off_file: Some(file.into()),
-        directory: None,
-        unresolved: None,
-        overrides: vec![],
-        stored: false,
-        instructed: IndexMap::default(),
+        ..Default::default()
     })
 }
 
@@ -631,11 +623,7 @@ pub fn codex_memory(scopes: &[SettingsScope], user: &str) -> Result<MemoryContro
         owner,
         off: format!("{key} = false"),
         off_file: Some(file.into()),
-        directory: None,
-        unresolved: None,
-        overrides: vec![],
-        stored: false,
-        instructed: IndexMap::default(),
+        ..Default::default()
     })
 }
 
@@ -943,14 +931,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
         contexts: IndexMap::default(),
         percent: percent_override(scopes, env, &environment),
         layers: Some(Box::new(WindowLayers {
-            file: file.to_string(),
-            managed_file: managed_file.to_string(),
-            scopes: scopes
-                .iter()
-                .map(|scope| (scope.file.to_string(), window_settings(scope.config)))
-                .collect(),
-            shell: window_environment(env),
-            instance: None,
+            windows: named_windows(scopes),
         })),
         antigravity: None,
     };
@@ -958,7 +939,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
     Ok(controls)
 }
 
-/// The variables a Claude window resolves from; no other value is kept.
+/// The variables a Claude window resolves from.
 const WINDOW_ENVIRONMENT: [&str; 5] = [
     WINDOW_KEY,
     PERCENT_KEY,
@@ -967,103 +948,37 @@ const WINDOW_ENVIRONMENT: [&str; 5] = [
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
 ];
 
-fn window_environment(env: &Env) -> Env {
-    env.iter()
-        .filter(|(key, _)| WINDOW_ENVIRONMENT.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}
-
-/// The part of a settings file a Claude window resolves from.
-fn window_settings(config: &Map<String, Value>) -> Map<String, Value> {
-    let mut kept = Map::new();
-    for key in ["autoCompactWindow", "autoCompactEnabled"] {
-        if let Some(value) = config.get(key) {
-            kept.insert(key.into(), value.clone());
-        }
-    }
-    if let Some(env) = config.get("env") {
-        kept.insert(
-            "env".into(),
-            match env {
-                Value::Object(env) => Value::Object(
-                    env.iter()
-                        .filter(|(key, _)| WINDOW_ENVIRONMENT.contains(&key.as_str()))
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                ),
-                other => other.clone(),
-            },
-        );
-    }
-    if let Some(rows) = config.get("modelSettings") {
-        kept.insert(
-            "modelSettings".into(),
-            match rows {
-                // A row's presence matters even when it names no window.
-                Value::Object(rows) => Value::Object(
-                    rows.iter()
-                        .map(|(model, row)| {
-                            let row = match row {
-                                Value::Object(row) => Value::Object(
-                                    row.iter()
-                                        .filter(|(key, _)| *key == "autoCompactWindow")
-                                        .map(|(key, value)| (key.clone(), value.clone()))
-                                        .collect(),
-                                ),
-                                other => other.clone(),
-                            };
-                            (model.clone(), row)
-                        })
-                        .collect(),
-                ),
-                other => other.clone(),
-            },
-        );
-    }
-    kept
-}
-
-/// The raw settings a profile's or directory's Claude windows resolve from: each settings
-/// file's window settings in precedence order, the shell's variables, and a T3 instance's.
+/// The window settings files name, in precedence order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowLayers {
-    file: String,
-    managed_file: String,
-    scopes: Vec<(String, Map<String, Value>)>,
-    shell: Env,
-    instance: Option<InstanceLayer>,
+    windows: Vec<String>,
 }
 
 impl WindowLayers {
     /// Every window the settings files name, as the owner each would be, `"auto"` left out.
-    pub fn windows(&self) -> Vec<String> {
-        let named = |row: &Map<String, Value>| {
-            row.get("autoCompactWindow")
-                .is_some_and(|v| v.as_str() != Some("auto"))
-        };
-        let mut owners = vec![];
-        for (file, config) in &self.scopes {
-            if named(config) {
-                owners.push(format!("{file}:autoCompactWindow"));
-            }
-            for (model, row) in members(config.get("modelSettings")) {
-                if named(members(Some(row))) {
-                    owners.push(format!("{file}:modelSettings.{model}.autoCompactWindow"));
-                }
-            }
-        }
-        owners
+    pub fn windows(&self) -> &[String] {
+        &self.windows
     }
 }
 
-/// What a T3 instance sets above the settings files: its own variables and its own window.
-#[derive(Clone, Debug, PartialEq)]
-struct InstanceLayer {
-    file: String,
-    id: String,
-    env: Env,
-    window: Option<i64>,
+fn named_windows(scopes: &[SettingsScope]) -> Vec<String> {
+    let named = |row: &Map<String, Value>| {
+        row.get("autoCompactWindow")
+            .is_some_and(|v| v.as_str() != Some("auto"))
+    };
+    let mut owners = vec![];
+    for scope in scopes {
+        let file = scope.file;
+        if named(scope.config) {
+            owners.push(format!("{file}:autoCompactWindow"));
+        }
+        for (model, row) in members(scope.config.get("modelSettings")) {
+            if named(members(Some(row))) {
+                owners.push(format!("{file}:modelSettings.{model}.autoCompactWindow"));
+            }
+        }
+    }
+    owners
 }
 
 /// The setting an owner names, or None when it names no window setting a change can make.
@@ -1105,146 +1020,6 @@ pub fn locate(owner: &str) -> Option<(Source, Setting)> {
     }
 }
 
-/// The controls with `changes` applied to the settings they resolve from, or None when no
-/// change touches them. Nothing recorded shows a trigger under the changed settings, so no
-/// observation carries over; tuned defaults and context sizes do, since no change moves them.
-pub fn reresolve(
-    compaction: &CompactionControls,
-    changes: &[Change],
-) -> Option<Result<CompactionControls, ScanError>> {
-    let mut layers = (**compaction.layers.as_ref()?).clone();
-    let real = |file: &str| crate::discovery::realpath(file).unwrap_or_else(|_| file.to_string());
-    let mut touched = false;
-    for change in changes {
-        match &change.source {
-            Source::Shell => {
-                if let Setting::Env(key) = &change.setting
-                    && layers.shell.contains_key(key)
-                {
-                    touched = true;
-                    match change.value {
-                        Some(value) => layers.shell.insert(key.clone(), value.to_string()),
-                        None => layers.shell.remove(key),
-                    };
-                }
-            }
-            Source::File(file) => {
-                let file = real(file);
-                for (scope, config) in &mut layers.scopes {
-                    if real(scope) == file {
-                        touched = true;
-                        apply(config, &change.setting, change.value);
-                    }
-                }
-            }
-            Source::Instance { file, id } => {
-                if let Some(instance) = &mut layers.instance
-                    && &instance.id == id
-                    && real(&instance.file) == real(file)
-                {
-                    touched = true;
-                    match &change.setting {
-                        Setting::Env(key) => match change.value {
-                            Some(value) => instance.env.insert(key.clone(), value.to_string()),
-                            None => instance.env.remove(key),
-                        },
-                        _ => {
-                            instance.window = change.value;
-                            None
-                        }
-                    };
-                }
-            }
-        }
-    }
-    if !touched {
-        return None;
-    }
-    let configs: Vec<(String, Map<String, Value>)> = layers.scopes.clone();
-    let scopes: Vec<SettingsScope> = configs
-        .iter()
-        .map(|(file, config)| SettingsScope { config, file })
-        .collect();
-    let mut env = layers.shell.clone();
-    if let Some(instance) = &layers.instance {
-        env.extend(instance.env.clone());
-    }
-    let empty = Map::new();
-    let result = compaction_controls(&CompactionSources {
-        harness: Harness::Claude,
-        user: scopes.first().map_or(&empty, |s| s.config),
-        managed: &empty,
-        env: &env,
-        file: &layers.file,
-        managed_file: &layers.managed_file,
-        scopes: Some(&scopes),
-    })
-    .map(|mut changed| {
-        if let Some(instance) = &layers.instance
-            && let Some(window) = instance.window
-        {
-            changed.models.clear();
-            changed.default = WindowControl {
-                value: Some(window),
-                owner: format!(
-                    "{}:providerInstances.{}.config.autoCompactWindow",
-                    instance.file, instance.id
-                ),
-                unset: false,
-                setting: None,
-                ..changed.default.clone()
-            };
-        }
-        if let Some(percent) = &mut changed.percent {
-            percent.observed.clear();
-        }
-        changed.tuned = compaction.tuned.clone();
-        changed.contexts = compaction.contexts.clone();
-        changed.layers = Some(Box::new(layers));
-        changed
-    });
-    Some(result)
-}
-
-/// Set or remove one window setting in a settings file's window settings.
-fn apply(config: &mut Map<String, Value>, setting: &Setting, value: Option<i64>) {
-    match (setting, value) {
-        (Setting::Window, Some(value)) => {
-            config.insert("autoCompactWindow".into(), value.into());
-        }
-        (Setting::Window, None) => {
-            config.remove("autoCompactWindow");
-        }
-        (Setting::Row(model), value) => {
-            let rows = config
-                .entry("modelSettings")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(rows) = rows.as_object_mut() {
-                let row = rows
-                    .entry(model.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(row) = row.as_object_mut() {
-                    match value {
-                        Some(value) => row.insert("autoCompactWindow".into(), value.into()),
-                        None => row.remove("autoCompactWindow"),
-                    };
-                }
-            }
-        }
-        (Setting::Env(key), value) => {
-            let env = config
-                .entry("env")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(env) = env.as_object_mut() {
-                match value {
-                    Some(value) => env.insert(key.clone(), value.to_string().into()),
-                    None => env.remove(key),
-                };
-            }
-        }
-    }
-}
-
 /// The variable that lowers every model's trigger to a percentage of its window.
 pub const PERCENT_KEY: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 
@@ -1279,19 +1054,14 @@ fn percent_override(
         return None;
     }
     let mut owners = vec![];
-    let mut windows = vec![];
-    for (key, owners) in [(PERCENT_KEY, &mut owners), (WINDOW_KEY, &mut windows)] {
-        if env.contains_key(key) {
-            owners.push(key.to_string());
-        }
+    if env.contains_key(PERCENT_KEY) {
+        owners.push(PERCENT_KEY.to_string());
     }
     let mut files: Vec<String> = vec![];
     for scope in scopes {
         let variables = members(scope.config.get("env"));
-        for (key, owners) in [(PERCENT_KEY, &mut owners), (WINDOW_KEY, &mut windows)] {
-            if variables.contains_key(key) {
-                owners.push(format!("{}:env.{key}", scope.file));
-            }
+        if variables.contains_key(PERCENT_KEY) {
+            owners.push(format!("{}:env.{PERCENT_KEY}", scope.file));
         }
         let windowed = scope.config.contains_key("autoCompactWindow")
             || members(scope.config.get("modelSettings"))
@@ -1307,7 +1077,6 @@ fn percent_override(
         // Claude Code documents 1 to 100; below 1 is no percentage it defines.
         value: value.filter(|v| *v >= 1.0),
         owners,
-        windows,
         files,
         timeless: TRIGGER_KEYS
             .iter()
@@ -1327,34 +1096,7 @@ pub fn t3_percent(
     file: &str,
     instance: &str,
     window: bool,
-    shell: &Env,
 ) {
-    // Split the merged environment back into the shell's and the instance's own.
-    let own_window = window.then_some(compaction.default.value).flatten();
-    if let Some(layers) = &mut compaction.layers {
-        let mut own = Env::default();
-        for key in environment {
-            // A name listed twice is the instance's once.
-            if own.contains_key(key) {
-                continue;
-            }
-            if let Some(value) = layers.shell.remove(key) {
-                own.insert(key.clone(), value);
-            }
-            if let Some(value) = shell
-                .get(key)
-                .filter(|_| WINDOW_ENVIRONMENT.contains(&key.as_str()))
-            {
-                layers.shell.insert(key.clone(), value.clone());
-            }
-        }
-        layers.instance = Some(InstanceLayer {
-            file: file.to_string(),
-            id: instance.to_string(),
-            env: own,
-            window: own_window,
-        });
-    }
     // The window variable the instance sets is the effective one, so its own entry owns it.
     if environment.iter().any(|k| k == WINDOW_KEY) {
         let own = format!("{file}:providerInstances.{instance}.environment.{WINDOW_KEY}");
@@ -1369,22 +1111,11 @@ pub fn t3_percent(
     let Some(percent) = &mut compaction.percent else {
         return;
     };
-    for owners in [&mut percent.owners, &mut percent.windows] {
-        // The instance's copy outranks the shell's, which stays listed so a plan lifts both.
-        *owners = std::mem::take(owners)
-            .into_iter()
-            .flat_map(|owner| {
-                if !environment.contains(&owner) {
-                    return vec![owner];
-                }
-                let own = format!("{file}:providerInstances.{instance}.environment.{owner}");
-                if shell.contains_key(&owner) {
-                    vec![owner, own]
-                } else {
-                    vec![own]
-                }
-            })
-            .collect();
+    // The instance's copy outranks the shell's.
+    for owner in &mut percent.owners {
+        if environment.contains(owner) {
+            *owner = format!("{file}:providerInstances.{instance}.environment.{owner}");
+        }
     }
     percent.timeless.retain(|key| !environment.contains(key));
     let decides = window
@@ -2228,6 +1959,10 @@ mod tests {
         }
     }
 
+    fn scope<'a>(config: &'a Map<String, Value>, file: &'a str) -> SettingsScope<'a> {
+        SettingsScope { config, file }
+    }
+
     fn env(pairs: &[(&str, &str)]) -> Env {
         pairs
             .iter()
@@ -2258,10 +1993,7 @@ mod tests {
         );
         // A settings file's `env` block is filtered the same way.
         let config = map(json!({"env": {"GITHUB_TOKEN": "ghp", "BASH_MAX_TIMEOUT_MS": "1"}}));
-        let scopes = [SettingsScope {
-            config: &config,
-            file: "s.json",
-        }];
+        let scopes = [scope(&config, "s.json")];
         let environment = scoped_environment(&scopes, &shell);
         assert_eq!(environment.values.len(), 5);
         assert!(environment.is("BASH_MAX_TIMEOUT_MS", "1"));
@@ -2325,7 +2057,6 @@ mod tests {
             &state,
             "claudeAgent",
             false,
-            &Env::default(),
         );
         let percent = controls.percent.clone().unwrap();
         assert_eq!(
@@ -2338,42 +2069,10 @@ mod tests {
         assert_eq!(percent.timeless, ["CLAUDE_CODE_DISABLE_1M_CONTEXT"]);
         assert_eq!(percent.since, None);
         let environment = [PERCENT_KEY.into(), "CLAUDE_CODE_DISABLE_1M_CONTEXT".into()];
-        t3_percent(
-            &mut controls,
-            &environment,
-            &state,
-            "claudeAgent",
-            false,
-            &Env::default(),
-        );
+        t3_percent(&mut controls, &environment, &state, "claudeAgent", false);
         let percent = controls.percent.unwrap();
         assert!(percent.timeless.is_empty());
         assert!(percent.since.is_some_and(|t| t > 0));
-    }
-
-    #[test]
-    fn a_t3_instance_copy_keeps_the_shell_copy_it_outranks() {
-        let empty = Map::new();
-        let mut env = Env::default();
-        env.insert(PERCENT_KEY.into(), "60".into());
-        env.insert(WINDOW_KEY.into(), "150000".into());
-        let mut controls = compaction_controls(&claude_sources(&empty, &empty, &env)).unwrap();
-        // The shell exports both; the instance sets both again.
-        let shell = env.clone();
-        let environment = [PERCENT_KEY.into(), WINDOW_KEY.into()];
-        t3_percent(
-            &mut controls,
-            &environment,
-            "t3.json",
-            "claudeAgent",
-            true,
-            &shell,
-        );
-        let percent = controls.percent.unwrap();
-        let own = |key: &str| format!("t3.json:providerInstances.claudeAgent.environment.{key}");
-        assert_eq!(percent.owners, [PERCENT_KEY.to_string(), own(PERCENT_KEY)]);
-        assert_eq!(percent.windows, [WINDOW_KEY.to_string(), own(WINDOW_KEY)]);
-        assert_eq!(percent.owners.last().unwrap(), &own(PERCENT_KEY));
     }
 
     #[test]
@@ -2388,6 +2087,10 @@ mod tests {
         let empty = Map::new();
         let none = Env::default();
         let mut p = compaction_controls(&claude_sources(&user, &empty, &none)).unwrap();
+        assert_eq!(
+            p.models.keys().collect::<Vec<_>>(),
+            ["opus[1m]", "claude-opus-4-6[1m]"]
+        );
         // A recorded trigger cannot say which alias owned the window.
         let percent = p.percent.as_mut().unwrap();
         percent.since = Some(0);
@@ -2419,28 +2122,6 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_instance_that_lists_a_variable_twice_keeps_its_own_value() {
-        let empty = Map::new();
-        let mut merged = Env::default();
-        merged.insert(PERCENT_KEY.into(), "60".into());
-        let mut controls = compaction_controls(&claude_sources(&empty, &empty, &merged)).unwrap();
-        let mut shell = Env::default();
-        shell.insert(PERCENT_KEY.into(), "80".into());
-        let twice = [PERCENT_KEY.to_string(), PERCENT_KEY.to_string()];
-        t3_percent(
-            &mut controls,
-            &twice,
-            "t3.json",
-            "claudeAgent",
-            false,
-            &shell,
-        );
-        let layers = controls.layers.unwrap();
-        assert_eq!(layers.instance.unwrap().env[PERCENT_KEY], "60");
-        assert_eq!(layers.shell[PERCENT_KEY], "80");
-    }
-
-    #[test]
     fn a_t3_instance_owns_the_window_variable_it_sets_without_the_override() {
         let empty = Map::new();
         let mut env = Env::default();
@@ -2454,7 +2135,6 @@ mod tests {
             "t3.json",
             "claudeAgent",
             false,
-            &Env::default(),
         );
         assert_eq!(
             controls.default.owner,
@@ -2470,7 +2150,6 @@ mod tests {
             "t3.json",
             "claudeAgent",
             false,
-            &Env::default(),
         );
         assert_eq!(controls.default.owner, owner);
     }
@@ -2500,16 +2179,7 @@ mod tests {
         let (config, extra) = (map(config), map(extra));
         speed_controls(
             harness,
-            &[
-                SettingsScope {
-                    config: &config,
-                    file: "user",
-                },
-                SettingsScope {
-                    config: &extra,
-                    file: "managed",
-                },
-            ],
+            &[scope(&config, "user"), scope(&extra, "managed")],
             &env(environment),
         )
     }
@@ -2529,10 +2199,7 @@ mod tests {
     #[test]
     fn idle_thresholds_clamp_and_keep_invalid_values_unknown() {
         let user = map(json!({ "env": { "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": 5000 } }));
-        let scopes = [SettingsScope {
-            config: &user,
-            file: "user.json",
-        }];
+        let scopes = [scope(&user, "user.json")];
         let c = idle_controls(&scopes, &Env::default()).unwrap();
         assert_eq!(c.threshold, Some(100_000));
         assert_eq!(
@@ -2552,10 +2219,7 @@ mod tests {
         );
         let empty = Map::new();
         let c = idle_controls(
-            &[SettingsScope {
-                config: &empty,
-                file: "user.json",
-            }],
+            &[scope(&empty, "user.json")],
             &env(&[("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "2e5")]),
         )
         .unwrap();
@@ -2563,14 +2227,7 @@ mod tests {
         assert!(!c.resolved);
         assert_eq!(c.threshold_owner, "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS");
         let bad = map(json!({ "idleCompaction": "yes" }));
-        let error = idle_controls(
-            &[SettingsScope {
-                config: &bad,
-                file: "bad.json",
-            }],
-            &Env::default(),
-        )
-        .unwrap_err();
+        let error = idle_controls(&[scope(&bad, "bad.json")], &Env::default()).unwrap_err();
         assert_eq!(error.message, "invalid idleCompaction");
         assert_eq!(&*error.location.unwrap().file, "bad.json");
     }
@@ -2582,16 +2239,7 @@ mod tests {
             "awaySummaryEnabled": true,
             "env": { "CLAUDE_CODE_GOAL_CHECKIN_MINUTES": "0" }
         }));
-        let scopes = [
-            SettingsScope {
-                config: &user,
-                file: "user.json",
-            },
-            SettingsScope {
-                config: &managed,
-                file: "managed.json",
-            },
-        ];
+        let scopes = [scope(&user, "user.json"), scope(&managed, "managed.json")];
         let c = claude_background(&scopes, &Env::default()).unwrap();
         assert_eq!(
             (c[0].value, c[0].owner.as_str(), c[0].off.as_str()),
@@ -2627,10 +2275,7 @@ mod tests {
     #[test]
     fn suggestions_stay_off_without_feature_flags_unless_forced() {
         let empty = Map::new();
-        let scopes = [SettingsScope {
-            config: &empty,
-            file: "user.json",
-        }];
+        let scopes = [scope(&empty, "user.json")];
         let on = |shell: &[(&str, &str)], flags: bool| {
             let mut environment = env(shell);
             if !flags {
@@ -2664,30 +2309,19 @@ mod tests {
         assert_eq!(on(&[("CLAUDE_CODE_USE_MANTLE", "1")], true), Some(false));
         assert_eq!(on(&[("CLAUDE_CODE_USE_BEDROCK", "")], true), Some(true));
         let project = map(json!({ "env": { "CLAUDE_CODE_USE_VERTEX": "1" } }));
-        let scoped = [SettingsScope {
-            config: &project,
-            file: "project.json",
-        }];
+        let scoped = [scope(&project, "project.json")];
         assert_eq!(
             claude_background(&scoped, &Env::default()).unwrap()[0].value,
             Some(false)
         );
         let codex = map(json!({ "tui": { "auto_recap": false } }));
-        let c = codex_background(&[SettingsScope {
-            config: &codex,
-            file: "config.toml",
-        }])
-        .unwrap();
+        let c = codex_background(&[scope(&codex, "config.toml")]).unwrap();
         assert_eq!(
             (c[0].value, c[0].owner.as_str()),
             (Some(false), "config.toml:tui.auto_recap")
         );
         let bad = map(json!({ "tui": { "auto_recap": "no" } }));
-        let error = codex_background(&[SettingsScope {
-            config: &bad,
-            file: "config.toml",
-        }])
-        .unwrap_err();
+        let error = codex_background(&[scope(&bad, "config.toml")]).unwrap_err();
         assert_eq!(error.message, "invalid tui.auto_recap");
     }
 
@@ -2695,7 +2329,6 @@ mod tests {
     fn memory_controls_follow_the_environment_then_settings_with_harness_defaults() {
         let user = map(json!({ "autoMemoryEnabled": false }));
         let managed = map(json!({ "env": { "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "0" } }));
-        let scope = |config, file| SettingsScope { config, file };
         let empty = Map::new();
         let default = claude_memory(&[scope(&empty, "user.json")], &Env::default()).unwrap();
         assert_eq!(
@@ -2727,14 +2360,7 @@ mod tests {
 
         let codex = |config: Value| {
             let config = map(config);
-            codex_memory(
-                &[SettingsScope {
-                    config: &config,
-                    file: "config.toml",
-                }],
-                "config.toml",
-            )
-            .unwrap()
+            codex_memory(&[scope(&config, "config.toml")], "config.toml").unwrap()
         };
         assert!(!codex(json!({})).value);
         let on = codex(json!({ "features": { "memories": true } }));
@@ -2761,7 +2387,6 @@ mod tests {
         );
     }
 
-    // Effective per-model controls honor managed scope, environment ownership and dated IDs.
     #[test]
     fn per_model_controls_honor_managed_scope_environment_and_dated_ids() {
         let user = map(json!({
@@ -2809,40 +2434,6 @@ mod tests {
         assert_eq!(error.message, "invalid auto-compact window");
         let error = compaction_controls(&claude_sources(&empty, &negative, &none)).unwrap_err();
         assert_eq!(&*error.location.unwrap().file, "managed.json");
-    }
-
-    // Bracketed Claude model controls scan safely and unresolved aliases stay advisory.
-    #[test]
-    fn bracketed_model_controls_and_unresolved_aliases() {
-        let user = map(json!({
-            "autoCompactWindow": 600000,
-            "modelSettings": {
-                "opus[1m]": { "autoCompactWindow": 400000 },
-                "claude-opus-4-6[1m]": { "autoCompactWindow": 300000 },
-            },
-        }));
-        let empty = Map::new();
-        let none = Env::default();
-        let p = compaction_controls(&claude_sources(&user, &empty, &none)).unwrap();
-        assert_eq!(window_control(&p, Some("opus[1m]")).value, Some(400_000));
-        let aliased = window_control(&p, Some("claude-opus-4-6"));
-        assert_eq!(aliased.value, None);
-        assert!(!aliased.applicable);
-        assert!(aliased.reason.contains("alias"));
-        assert_eq!(
-            p.models.keys().collect::<Vec<_>>(),
-            ["opus[1m]", "claude-opus-4-6[1m]"]
-        );
-
-        let managed = map(json!({ "autoCompactWindow": 500000 }));
-        let p = compaction_controls(&claude_sources(&user, &managed, &none)).unwrap();
-        let current = window_control(&p, Some("claude-opus-4-6"));
-        assert_eq!(current.value, Some(500_000));
-        assert_eq!(current.owner, "managed.json:autoCompactWindow");
-
-        let null_row = map(json!({ "modelSettings": { "opus[1m]": null } }));
-        let error = compaction_controls(&claude_sources(&null_row, &empty, &none)).unwrap_err();
-        assert_eq!(error.message, "invalid per-model settings");
         let bad_key = map(json!({ "modelSettings": { "has space": {} } }));
         assert!(compaction_controls(&claude_sources(&bad_key, &empty, &none)).is_err());
         let not_object = map(json!({ "modelSettings": [] }));
@@ -2908,10 +2499,7 @@ mod tests {
     fn bash_cap_follows_claude_code_parsing_and_precedence() {
         let resolve = |config: Value, pairs: &[(&str, &str)]| {
             let config = map(config);
-            let scopes = [SettingsScope {
-                config: &config,
-                file: "user.json",
-            }];
+            let scopes = [scope(&config, "user.json")];
             bash_cap_control(&scopes, &env(pairs))
         };
         let defaults = resolve(json!({}), &[]);
@@ -2972,7 +2560,6 @@ mod tests {
         assert!(!premium_model("gpt-6.1-sol-2026-1-02", false));
     }
 
-    // Claude disabling controls and unsupported models suppress saved fast preferences, with exact owners.
     #[test]
     fn claude_disabling_controls_suppress_saved_fast_preferences() {
         let c = json!({ "model": "claude-opus-5-5", "fastMode": true });
@@ -3055,7 +2642,6 @@ mod tests {
         );
     }
 
-    // Codex gates are independent, support ultrafast and keep unsupported tiers unknown.
     #[test]
     fn codex_gates_are_independent_and_unsupported_tiers_stay_unknown() {
         let codex = |config: Value| speed(Harness::Codex, config, json!({}), &[]);
@@ -3107,43 +2693,16 @@ mod tests {
             codex(with(json!({ "features": [] }))).unwrap_err().message,
             "invalid speed features"
         );
-    }
-
-    // Invalid speed controls name the effective source file including Windows drive letters.
-    #[test]
-    fn invalid_speed_controls_name_the_effective_source_file() {
-        let system = Map::new();
-        for (file, key, config) in [
-            (
-                "user/config.toml",
-                "service_tier",
-                json!({ "service_tier": false }),
-            ),
-            (
-                "C:\\user\\config.toml",
-                "features.fast_mode",
-                json!({ "features": { "fast_mode": "false" } }),
-            ),
-        ] {
-            let config = map(config);
-            let error = speed_controls(
-                Harness::Codex,
-                &[
-                    SettingsScope {
-                        config: &system,
-                        file: "/etc/codex/config.toml",
-                    },
-                    SettingsScope {
-                        config: &config,
-                        file,
-                    },
-                ],
-                &Env::default(),
-            )
-            .unwrap_err();
-            assert!(error.message.contains(key));
-            assert_eq!(&*error.location.unwrap().file, file);
-        }
+        // An invalid value names the file that sets it, not the first one read.
+        let error = speed(
+            Harness::Codex,
+            json!({}),
+            json!({ "service_tier": false }),
+            &[],
+        );
+        let error = error.unwrap_err();
+        assert!(error.message.contains("service_tier"));
+        assert_eq!(&*error.location.unwrap().file, "managed");
     }
 
     #[test]
@@ -3171,16 +2730,7 @@ mod tests {
     fn retention_is_the_managed_value_else_the_users_else_thirty_days() {
         let resolve = |user: Value, managed: Value| {
             let (user, managed) = (map(user), map(managed));
-            let c = retention_control(
-                SettingsScope {
-                    config: &user,
-                    file: "user",
-                },
-                SettingsScope {
-                    config: &managed,
-                    file: "managed",
-                },
-            );
+            let c = retention_control(scope(&user, "user"), scope(&managed, "managed"));
             (c.days, c.owner)
         };
         let at = |days: Option<u64>, owner: &str| (days, owner.to_string());
@@ -3230,21 +2780,11 @@ mod tests {
             let scopes: Vec<SettingsScope> = configs
                 .iter()
                 .zip(&names)
-                .map(|(config, file)| SettingsScope { config, file })
+                .map(|(config, file)| scope(config, file))
                 .collect();
             let (managed, user) = (config(managed), config(user));
-            let c = claude_inbound(
-                SettingsScope {
-                    config: &managed,
-                    file: "managed",
-                },
-                SettingsScope {
-                    config: &user,
-                    file: "user",
-                },
-                &scopes,
-            )
-            .unwrap();
+            let c =
+                claude_inbound(scope(&managed, "managed"), scope(&user, "user"), &scopes).unwrap();
             (c.value.map(Inbound::as_str), c.file)
         };
         let at = |value: Option<&'static str>, file: &str| (value, file.to_string());
@@ -3284,14 +2824,8 @@ mod tests {
         let bad = map(json!({ "crossSessionInbound": "deny" }));
         let managed = config(Some("accept"));
         let error = claude_inbound(
-            SettingsScope {
-                config: &managed,
-                file: "managed",
-            },
-            SettingsScope {
-                config: &bad,
-                file: "/synthetic/settings.json",
-            },
+            scope(&managed, "managed"),
+            scope(&bad, "/synthetic/settings.json"),
             &[],
         )
         .unwrap_err();

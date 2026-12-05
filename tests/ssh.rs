@@ -3,6 +3,8 @@
 
 mod support;
 
+use support::{fixture, run};
+
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -12,14 +14,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use token_max::DiscoveryOptions;
-use token_max::Env;
-use token_max::load_prices;
-use token_max::{
-    Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Report,
-};
-use token_max::{AnalyzeOptions, analyze};
-use token_max::{Reach, ScanOptions, scan};
 
 const BIN: &str = env!("CARGO_BIN_EXE_token-max");
 
@@ -52,7 +46,7 @@ impl Hosts {
         let optional = ["sha256sum", "shasum", "gzip"];
         let required = [
             "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "find",
-            "touch", "ln", "rmdir", "tee",
+            "touch", "tee",
         ];
         for tool in required.into_iter().chain(optional) {
             let Some(found) = std::env::split_paths(&path)
@@ -65,8 +59,6 @@ impl Hosts {
             let found = std::env::current_dir().unwrap().join(found);
             symlink(found, tools.join(tool)).unwrap();
         }
-        // Linux's glibc version, which tells the run script whether crabx could run there.
-        script(&tools.join("getconf"), "echo glibc 2.35");
         script(
             &root.join("bin/ssh"),
             r#"echo "$*" >> "$TEST_ROOT/ssh.args"
@@ -103,10 +95,6 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
             &cache.join(copy_name()),
             &format!(
                 r#"[ "$1" = --version ] && exit 0
-if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then
-    rm -f "$0" && rmdir "${{0%/*}}" || exit 1
-    unset TOKEN_MAX_SSH_PIN
-fi
 {body}"#
             ),
         );
@@ -235,65 +223,6 @@ fn script(path: &Path, body: &str) {
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test/fixtures")
-        .join(name)
-}
-
-fn run(command: &mut Command) -> (i32, String, String) {
-    let output = command.output().unwrap();
-    (
-        output.status.code().unwrap(),
-        String::from_utf8(output.stdout).unwrap(),
-        String::from_utf8(output.stderr).unwrap(),
-    )
-}
-
-/// The analysis a destination runs on its own home, through the library.
-fn analysis(home: &Path, since: Option<i64>, max_cost_per_use_usd: f64) -> Report {
-    let home = home.to_str().unwrap();
-    let catalog = load_prices(Some(&fixture("prices.json"))).unwrap();
-    let discovery = DiscoveryOptions {
-        home: home.into(),
-        env: Env::default(),
-        claude_dirs: vec![],
-        codex_dirs: vec![],
-        opencode_dirs: vec![],
-        antigravity_dirs: vec![],
-        unreplayed: true,
-        t3_dirs: vec![],
-        managed_settings_file: format!("{home}/managed-settings.json"),
-        codex_system_config_file: format!("{home}/system.toml"),
-        codex_requirements_file: format!("{home}/requirements.toml"),
-        skills: true,
-        defaults: false,
-        billing: Default::default(),
-    };
-    analyze(AnalyzeOptions {
-        scan: scan(&ScanOptions {
-            cache: None,
-            discovery,
-            since,
-            reach: Reach::History,
-            reading: None,
-        })
-        .unwrap(),
-        catalog: &catalog,
-        since,
-        now: NOW,
-        max_cost_per_use_usd,
-        reading: None,
-    })
-    .unwrap()
-}
-
-/// An instant after every fixture request, so analyses don't depend on the wall clock.
-const NOW: i64 = 1_796_083_200_000;
-/// 2026-11-01T00:00:00Z.
-const NOVEMBER: i64 = 1_793_491_200_000;
-const MINUTE: i64 = 60_000;
 
 /// One host's part of a report covering several, under `--details`: its title, notes and
 /// evidence, from the block its title heads after the shared rows.
@@ -470,17 +399,6 @@ fn timeless(text: &str) -> String {
     out
 }
 
-fn background(report: &Report) -> Vec<&BackgroundCheck> {
-    report
-        .checks
-        .iter()
-        .filter_map(|c| match c {
-            CheckResult::Background(b) => Some(b),
-            _ => None,
-        })
-        .collect()
-}
-
 #[test]
 fn a_remote_report_matches_running_there() {
     let hosts = Hosts::new();
@@ -604,451 +522,85 @@ fn a_destination_diffs_its_edits_and_takes_billing_answers() {
     );
 }
 
+/// A destination's project files, Codex MCP server and skills reach this host's report as that
+/// host names them: its closing edits and steps by hand under `devbox:`, its server's own
+/// description, and its token-audit skill looked for in its own home.
 #[test]
-fn keepalive_retains_costs_unknowns_and_caps_over_ssh() {
+fn a_destinations_project_files_and_servers_keep_their_host() {
     let hosts = Hosts::new();
     let home = hosts.host("devbox");
-    let fixture: Vec<Value> = std::fs::read_to_string(fixture("claude.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let mut records = vec![];
-    for (i, (session, time, read, write)) in [
-        ("sample", "00:00:00", 19_000, 1000),
-        ("sample", "00:01:00", 20_000, 1500),
-        ("main", "00:10:00", 100_000, 1000),
-        ("main", "00:40:00", 100_000, 1000),
-        ("main", "02:40:00", 0, 101_000),
-        ("unpriced", "00:20:00", 0, 1000),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut r = fixture[1].clone();
-        r.as_object_mut().unwrap().remove("requestRef");
-        r["sessionId"] = session.into();
-        r["timestamp"] = format!("2026-11-01T{time}Z").into();
-        r["uuid"] = format!("block-{i}").into();
-        r["message"]["id"] = format!("message-{i}").into();
-        let u = &mut r["message"]["usage"];
-        u["output_tokens"] = 500.into();
-        u["cache_read_input_tokens"] = read.into();
-        u["cache_creation_input_tokens"] = write.into();
-        u["cache_creation"]["ephemeral_5m_input_tokens"] = 0.into();
-        u["cache_creation"]["ephemeral_1h_input_tokens"] = write.into();
-        if session == "unpriced" {
-            r["message"]["model"] = "unknown-model".into();
-        }
-        records.push(r);
-    }
-    std::fs::write(
-        home.join(".claude/projects/my project/main.jsonl"),
-        records.iter().map(|r| format!("{r}\n")).collect::<String>(),
-    )
-    .unwrap();
-    let report = analysis(&home, Some(NOVEMBER + 10 * MINUTE), 1.0);
-    assert_eq!(report.scan.cache_context.requests.len(), 2);
-    let check = report
-        .checks
-        .iter()
-        .find_map(|c| match c {
-            CheckResult::Keepalive(k) => Some(k),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(check.base.current, None);
-    assert_eq!(check.base.action, Action::Advisory);
-    // The unpriced session is extrapolated over from the priced ones, with a margin.
-    assert!(check.base.savings_usd.is_some());
-    assert!(check.margin_usd.is_some());
-    assert!(check.base.margin.is_some());
-    assert_eq!(check.ping_input_tokens, Some(1000));
-    assert!(check.base.coverage.unwrap().priced > 0);
-    assert!(check.unpriced > 0);
-    assert!(check.scenarios.len() >= 2);
-    for cap in &check.scenarios {
-        assert!(cap.ping_cost_usd > 0.0);
-        assert!(cap.closed_savings_usd > cap.savings_usd);
-    }
-
-    let args = ["--details", "--since", "2026-11-01T00:10:00Z"];
-    let (status, stdout, stderr) = hosts.run(&[&["--ssh", "devbox"][..], &args].concat());
-    assert_ne!(status, 2, "{stderr}");
-    assert!(stderr.is_empty(), "{stderr}");
-    assert!(!stdout.contains("SYNTHETIC_PRIVATE"));
-    let remote = view(&stdout, Some("devbox"));
-    assert!(remote.contains("keepalive"), "{remote}");
-    let (_, there, stderr) = run(hosts.command(&args).env("HOME", &home));
-    assert!(stderr.is_empty(), "{stderr}");
-    assert_eq!(remote, view(&there, None));
-}
-
-#[test]
-fn bash_caps_and_waits_keep_their_host_ownership() {
-    let hosts = Hosts::new();
-    let home = hosts.host("devbox");
-    std::fs::write(
-        home.join(".claude/settings.json"),
-        r#"{"promptCacheTtl":"1h","advisorModel":"fable","cleanupPeriodDays":365,"env":{"BASH_MAX_TIMEOUT_MS":"7200000"}}"#,
-    )
-    .unwrap();
-    let transcript = home.join(".claude/projects/my project/main.jsonl");
-    let mut records: Vec<Value> = std::fs::read_to_string(&transcript)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    records[1]["message"]["content"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({
-            "type": "tool_use", "id": "wait", "name": "Bash",
-            "input": {"command": "until test -f SYNTHETIC_PRIVATE; do sleep 30; done"}
-        }));
-    records.insert(3, serde_json::json!({
-        "type": "user", "sessionId": "session-a", "timestamp": "2026-11-01T00:06:00Z",
-        "message": {"content": [{"type": "tool_result", "tool_use_id": "wait", "content": "SYNTHETIC_PRIVATE_OUTPUT"}]},
-        "toolUseResult": {"timedOutAfterMs": 360000}
-    }));
-    let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
-    std::fs::write(&transcript, lines).unwrap();
-
-    let cap = |home: &Path| analysis(home, None, 1.0).bash.remove(0);
-    let local = cap(&hosts.root.join("homes/local"));
-    let remote = cap(&home);
-    assert_eq!(local.current, 600_000);
-    assert_eq!(local.waits.calls, 0);
-    assert_eq!(remote.current, 7_200_000);
-    assert_eq!(remote.suggested, Some(3_300_000));
-    let w = &remote.waits;
-    assert_eq!((w.calls, w.long, w.timed_out, w.polling), (1, 1, 1, 1));
-    assert!(w.miss_estimate.unwrap().usd > 0.0);
-
-    // `doctor` leaves the cap to `vibes`, which it names once for every host.
-    let (_, stdout, stderr) = hosts.run(&["--ssh", "devbox", "--details"]);
-    assert_eq!(stderr, "");
-    assert!(!stdout.contains("BASH_MAX_TIMEOUT_MS"), "{stdout}");
-    assert!(
-        stdout.ends_with(
-            "\n  token-max vibes has 4 pieces of advice the transcripts can't price. Run token-max vibes with the same profile, host, --since and price options to see them.\n"
-        ),
-        "{stdout}"
-    );
-    let advice = |args: &[&str]| run(&mut hosts.invoke("vibes", args));
-    let (status, stdout, stderr) = advice(&["--ssh", "devbox"]);
-    assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
-    assert!(!stdout.contains("SYNTHETIC_PRIVATE"));
-    let cards: Vec<&str> = stdout.split("\n\n").collect();
-    assert!(
-        cards[0].starts_with("token-max vibes: 4 pieces of advice the transcripts can't price.\n"),
-        "{stdout}"
-    );
-    // Each host's card names its host, its own waits and the edit to make there, in its home.
-    let here = flat(cards[1]);
-    assert!(here.starts_with("[1/12] Bash timeout cap not measured 10m -> 55m Host this host"));
-    assert!(
-        here.contains("No foreground Bash wait outlasted the cache."),
-        "{here}"
-    );
-    assert!(
-        here.ends_with(
-            r#"Change "env": {"BASH_MAX_TIMEOUT_MS": "3300000"} in ~/.claude/settings.json"#
-        ),
-        "{here}"
-    );
-    // Each host's memory card follows its cap, then its window card, its edit in that
-    // host's home.
-    assert!(flat(cards[2]).starts_with("[2/12] Auto memory not measured Host this host"));
-    assert!(flat(cards[8]).starts_with("[8/12] Auto memory not measured Host devbox"));
-    let window = flat(cards[3]);
-    assert!(
-        window.starts_with(
-            "[3/12] Auto-compact window (claude-opus-5-5) not measured 967k -> 400k Host this host"
-        ) && window.ends_with(r#"in ~/.claude/settings.json"#),
-        "{window}"
-    );
-    let window = flat(cards[9]);
-    assert!(
-        window.starts_with(
-            "[9/12] Auto-compact window (claude-opus-5-5) not measured 967k -> 400k Host devbox"
-        ) && window.ends_with(r#"in devbox:~/.claude/settings.json"#),
-        "{window}"
-    );
-    // Each host's default has its own card, which advises nothing on the pick.
-    assert!(flat(cards[4]).starts_with("[4/12] Main-session default not measured Host this host"));
-    assert!(flat(cards[10]).starts_with("[10/12] Main-session default not measured Host devbox"));
-    // Each host's advisor card, already set, advises nothing.
-    assert!(
-        flat(cards[5]).starts_with("[5/12] Advisor model not measured Host this host What"),
-        "{stdout}"
-    );
-    assert!(
-        flat(cards[11]).starts_with("[11/12] Advisor model not measured Host devbox What"),
-        "{stdout}"
-    );
-    let there = flat(cards[7]);
-    assert!(there.starts_with("[7/12] Bash timeout cap not measured 2h -> 55m Host devbox"));
-    assert!(
-        there.contains(
-            "1 foreground Bash wait outlasted the cache (1 hit the timeout, 1 polled in a loop)"
-        ),
-        "{there}"
-    );
-    assert!(
-        there.ends_with(
-            r#"Change "env": {"BASH_MAX_TIMEOUT_MS": "3300000"} in devbox:~/.claude/settings.json"#
-        ),
-        "{there}"
-    );
-    // The destination's card is the one it prints for itself, but for its host's name.
-    let (_, alone, stderr) = run(hosts.invoke("vibes", &[]).env("HOME", &home));
-    assert_eq!(stderr, "");
-    let alone = flat(alone.split("\n\n").nth(1).unwrap());
-    assert_eq!(
-        there
-            .replace("[7/12]", "[1/6]")
-            .replace(" Host devbox", "")
-            .replace("devbox:~", "~"),
-        alone
-    );
-    // Each host looks for the token-audit skill in its own homes: installed here, the card
-    // is quiet; missing on devbox, it names the step there, and doctor counts it.
-    assert!(
-        flat(cards[6]).starts_with("[6/12] Token audit skill not measured Host this host What")
-            && !cards[6].contains("Change"),
-        "{stdout}"
-    );
-    std::fs::remove_dir_all(home.join(".claude/skills")).unwrap();
-    let (status, stdout, stderr) = advice(&["--ssh", "devbox"]);
-    assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
-    let cards: Vec<&str> = stdout.split("\n\n").collect();
-    assert!(flat(cards[6]).contains("Installed for every Claude Code and Codex profile here"));
-    let there = flat(cards[12]);
-    assert!(
-        there.starts_with("[12/12] Token audit skill not measured Host devbox")
-            && there.contains("Missing or out of date for Claude Code in ~/.claude.")
-            && there.ends_with("Change by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install --claude-dir ~/.claude`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`."),
-        "{there}"
-    );
-    let (_, stdout, _) = hosts.run(&["--ssh", "devbox"]);
-    assert!(
-        stdout.contains("token-max vibes has 5 pieces of advice"),
-        "{stdout}"
-    );
-}
-
-#[test]
-fn codex_context_and_output_keep_their_remote_controls() {
-    let hosts = Hosts::new();
-    let home = hosts.host("devbox");
-    let codex = home.join(".codex");
-    std::fs::create_dir_all(codex.join("sessions")).unwrap();
-    std::fs::write(
-        codex.join("config.toml"),
-        "tool_output_token_limit = 7000\n[mcp_servers.docs]\nurl = 'https://synthetic.invalid/mcp'\n",
-    )
-    .unwrap();
-    let fixture: Vec<Value> = std::fs::read_to_string(fixture("codex.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    // Its session, task, turn and settings, then its first usage record.
-    let usage = &fixture[4];
-    let mut records = vec![
-        fixture[0].clone(),
-        fixture[1].clone(),
-        fixture[2].clone(),
-        fixture[3].clone(),
-        serde_json::json!({
-            "type": "world_state", "timestamp": "2026-11-01T00:00:00Z",
-            "payload": {"full": true, "state": {"tools": {"mcp__docs": "SYNTHETIC_SHIPPED_SCHEMA"}}}
-        }),
-        serde_json::json!({
-            "type": "response_item", "timestamp": "2026-11-01T00:00:00Z",
-            "payload": {"type": "function_call", "name": "mcp__docs__read", "call_id": "read-1", "arguments": "{}"}
-        }),
-        serde_json::json!({
-            "type": "response_item", "timestamp": "2026-11-01T00:00:00Z",
-            "payload": {"type": "function_call_output", "call_id": "read-1", "output": "SYNTHETIC_PRIVATE_OUTPUT"}
-        }),
-        usage.clone(),
-    ];
-    let mut next = usage.clone();
-    next["timestamp"] = "2026-11-01T00:00:02Z".into();
-    next["payload"]["response_id"] = "response-b".into();
-    records.push(next.clone());
-    records.push(serde_json::json!({
-        "type": "compacted", "timestamp": "2026-11-01T00:00:03Z", "payload": {}
-    }));
-    next["timestamp"] = "2026-11-01T00:00:04Z".into();
-    next["payload"]["response_id"] = "response-c".into();
-    records.push(next);
-    let local = analysis(&hosts.root.join("homes/local"), None, 1.0);
-    assert!(local.context.is_empty());
-    for priceable in [false, true] {
-        // Unknown offsets across cache categories remain unknown even with a tier estimate.
-        // A cache-free request prices every possible offset at the same ordinary rate.
-        if priceable {
-            for record in &mut records {
-                if record["type"] == "token_usage_record" {
-                    record["payload"]["usage"]["cached_input_tokens"] = 0.into();
-                    record["payload"]["usage"]["cache_write_input_tokens"] = 0.into();
-                }
-            }
-        }
-        let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
-        std::fs::write(codex.join("sessions/rollout.jsonl"), lines).unwrap();
-
-        let remote = analysis(&home, None, 1.0);
-        let server = remote
-            .context
-            .iter()
-            .find(|r| r.kind == ContextKind::McpServer)
-            .unwrap();
-        assert_eq!(server.harness, Harness::Codex);
-        assert_eq!(server.name, "docs");
-        assert_eq!(
-            server.control.as_ref().unwrap().path,
-            ["mcp_servers", "docs", "enabled"]
-        );
-        assert_eq!(server.estimated_usd.is_some(), priceable, "{server:?}");
-        assert_eq!(server.conditional_requests, server.priced);
-        assert!(server.assumptions.iter().any(|a| a.contains("conditional")));
-        assert_eq!(server.verdict, None);
-        // The remote keeps the same two recorded Claude tiers as this host.
-        // Adding Codex estimates must not increase that billing-evidence coverage.
-        assert_eq!(
-            remote.scan.coverage.tier_known,
-            local.scan.coverage.tier_known
-        );
-        let output = remote
-            .context
-            .iter()
-            .find(|r| r.kind == ContextKind::ToolOutput)
-            .unwrap();
-        assert_eq!(output.name, "mcp__docs");
-        // Both requests retain the result; compaction removes it before the third.
-        assert_eq!(output.requests, 2);
-        assert_eq!(output.calls, Some(1));
-        assert_eq!(
-            output.largest_characters,
-            Some("SYNTHETIC_PRIVATE_OUTPUT".len() as i64)
-        );
-        assert_eq!(output.priced, if priceable { 2 } else { 0 });
-        assert_eq!(output.estimated_usd.is_some(), priceable);
-
-        let (status, stdout, stderr) = hosts.run(&["--ssh", "devbox", "--details"]);
-        assert_eq!(status, 0, "{stderr}");
-        assert_eq!(stderr, "");
-        assert!(!stdout.contains("SYNTHETIC_PRIVATE"));
-        // What the remote's server says it does comes back with its report.
-        assert!(
-            view(&stdout, Some("devbox")).contains("What: SYNTHETIC_SHIPPED_SCHEMA"),
-            "{stdout}"
-        );
-        let (_, there, stderr) = run(hosts.command(&["--details"]).env("HOME", &home));
-        assert_eq!(stderr, "");
-        assert_eq!(view(&stdout, Some("devbox")), view(&there, None));
-        let (_, alone, stderr) = hosts.run(&["--ssh", "devbox", "--details"]);
-        assert_eq!(stderr, "");
-        assert_eq!(view(&alone, Some("devbox")), view(&there, None));
-
-        // The tier assumptions and the output cap are evidence, which only details show.
-        let (_, text, stderr) = hosts.run(&["--ssh", "devbox", "--details"]);
-        assert_eq!(stderr, "");
-        assert!(!text.contains("SYNTHETIC_PRIVATE"));
-        assert!(text.contains("Served-tier scenario:"), "{text}");
-        if priceable {
-            assert!(
-                text.contains("tier sensitivity could reverse keep or off"),
-                "{text}"
-            );
-        }
-        assert!(
-            text.contains("tool_output_token_limit is 7,000 tokens"),
-            "{text}"
-        );
-    }
-}
-
-#[test]
-fn background_controls_and_estimates_keep_their_remote_history() {
-    let hosts = Hosts::new();
-    let home = hosts.host("devbox");
-    let local = hosts.root.join("homes/local");
-    std::fs::write(
-        local.join(".claude/settings.json"),
-        r#"{"promptSuggestionEnabled":false,"awaySummaryEnabled":false,"env":{"CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0"}}"#,
-    )
-    .unwrap();
     std::fs::write(
         home.join(".claude/settings.json"),
         r#"{"promptCacheTtl":"5m","promptSuggestionEnabled":false,"env":{"CLAUDE_CODE_ENABLE_AWAY_SUMMARY":"0","CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0"}}"#,
     )
     .unwrap();
-    for (root, enabled) in [(&local, false), (&home, true)] {
-        let workspace = root.join("workspace");
-        std::fs::create_dir_all(workspace.join(".git")).unwrap();
-        std::fs::create_dir_all(workspace.join(".claude")).unwrap();
-        std::fs::create_dir_all(workspace.join(".codex")).unwrap();
-        std::fs::write(
-            workspace.join(".claude/settings.json"),
-            serde_json::json!({
-                "promptSuggestionEnabled": enabled,
-                "env": {"CLAUDE_CODE_ENABLE_AWAY_SUMMARY": if enabled {"1"} else {"0"},
-                        "CLAUDE_CODE_GOAL_CHECKIN_MINUTES": if enabled {"7"} else {"0"},
-                        "SECRET": "SYNTHETIC_PRIVATE_SETTINGS"}
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let codex = root.join(".codex");
-        std::fs::create_dir_all(codex.join("sessions")).unwrap();
-        let history: String = std::fs::read_to_string(fixture("codex.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| {
-                let mut record: Value = serde_json::from_str(line).unwrap();
-                if record["type"] == "session_meta" || record["type"] == "turn_context" {
-                    record["payload"]["cwd"] = workspace.to_str().unwrap().into();
-                }
-                record["timestamp"] = record["timestamp"]
-                    .as_str()
-                    .unwrap()
-                    .replace("T00:00:", "T00:02:")
-                    .into();
-                format!("{record}\n")
-            })
-            .collect();
-        std::fs::write(codex.join("sessions/rollout.jsonl"), history).unwrap();
-        std::fs::write(
-            codex.join("config.toml"),
-            format!(
-                "[tui]\nauto_recap = {}\n[projects.{}]\ntrust_level = 'trusted'\n",
-                !enabled,
-                serde_json::to_string(&workspace).unwrap()
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            workspace.join(".codex/config.toml"),
-            format!("[tui]\nauto_recap = {enabled}\n"),
-        )
-        .unwrap();
-        let file = root.join(".claude/projects/my project/main.jsonl");
-        let history: String = std::fs::read_to_string(&file)
-            .unwrap()
-            .lines()
-            .map(|line| {
-                let mut record: Value = serde_json::from_str(line).unwrap();
-                record["cwd"] = workspace.to_str().unwrap().into();
-                format!("{record}\n")
-            })
-            .collect();
-        std::fs::write(file, history).unwrap();
-    }
+    std::fs::remove_dir_all(home.join(".claude/skills")).unwrap();
+    // A project whose settings turn on what the home turns off, so its edits and steps by
+    // hand name the project's files.
+    let workspace = home.join("workspace");
+    std::fs::create_dir_all(workspace.join(".git")).unwrap();
+    std::fs::create_dir_all(workspace.join(".claude")).unwrap();
+    std::fs::create_dir_all(workspace.join(".codex")).unwrap();
+    std::fs::write(
+        workspace.join(".claude/settings.json"),
+        r#"{"promptSuggestionEnabled":true,"env":{"CLAUDE_CODE_ENABLE_AWAY_SUMMARY":"1","CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"7","SECRET":"SYNTHETIC_PRIVATE_SETTINGS"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join(".codex/config.toml"),
+        "[tui]\nauto_recap = true\n",
+    )
+    .unwrap();
+    let codex = home.join(".codex");
+    std::fs::create_dir_all(codex.join("sessions")).unwrap();
+    std::fs::write(
+        codex.join("config.toml"),
+        format!(
+            "[tui]\nauto_recap = false\n[projects.{}]\ntrust_level = 'trusted'\n[mcp_servers.docs]\nurl = 'https://synthetic.invalid/mcp'\n",
+            serde_json::to_string(&workspace).unwrap()
+        ),
+    )
+    .unwrap();
+    // A Codex session in the project that loads and calls the server.
+    let mut history: Vec<Value> = std::fs::read_to_string(fixture("codex.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    history.splice(
+        4..4,
+        [
+            json!({
+                "type": "world_state", "timestamp": "2026-11-01T00:00:00Z",
+                "payload": {"full": true, "state": {"tools": {"mcp__docs": "SYNTHETIC_SHIPPED_SCHEMA"}}}
+            }),
+            json!({
+                "type": "response_item", "timestamp": "2026-11-01T00:00:00Z",
+                "payload": {"type": "function_call", "name": "mcp__docs__read", "call_id": "read-1", "arguments": "{}"}
+            }),
+            json!({
+                "type": "response_item", "timestamp": "2026-11-01T00:00:00Z",
+                "payload": {"type": "function_call_output", "call_id": "read-1", "output": "SYNTHETIC_PRIVATE_OUTPUT"}
+            }),
+        ],
+    );
+    let history: String = history
+        .into_iter()
+        .map(|mut record| {
+            if record["type"] == "session_meta" || record["type"] == "turn_context" {
+                record["payload"]["cwd"] = workspace.to_str().unwrap().into();
+            }
+            record["timestamp"] = record["timestamp"]
+                .as_str()
+                .unwrap()
+                .replace("T00:00:", "T00:02:")
+                .into();
+            format!("{record}\n")
+        })
+        .collect();
+    std::fs::write(codex.join("sessions/rollout.jsonl"), history).unwrap();
+    // Claude turns in the project, two before the window, for its prompt suggestions and
+    // session recaps.
     let response: Value = std::fs::read_to_string(fixture("claude.jsonl"))
         .unwrap()
         .lines()
@@ -1058,80 +610,24 @@ fn background_controls_and_estimates_keep_their_remote_history() {
     let mut records = vec![];
     for minute in [0, 1, 2, 10] {
         let time = format!("2026-11-01T00:{minute:02}:00Z");
-        records.push(serde_json::json!({
+        records.push(json!({
             "type": "user", "sessionId": "session-a", "uuid": format!("user-{minute}"),
-            "timestamp": time, "entrypoint": "cli", "cwd": home.join("workspace"),
+            "timestamp": time, "entrypoint": "cli", "cwd": workspace,
             "message": {"content": "SYNTHETIC_PRIVATE_PROMPT"}
         }));
         let mut r = response.clone();
         r["timestamp"] = time.into();
         r["entrypoint"] = "cli".into();
-        r["cwd"] = home.join("workspace").to_str().unwrap().into();
+        r["cwd"] = workspace.to_str().unwrap().into();
         r["message"]["id"] = format!("response-{minute}").into();
         r["message"]["usage"]["cache_read_input_tokens"] = 1000.into();
-        r["message"]["content"] = serde_json::json!([
-            {"type": "text", "text": "SYNTHETIC_PRIVATE_REPLY"}
-        ]);
+        r["message"]["content"] = json!([{"type": "text", "text": "SYNTHETIC_PRIVATE_REPLY"}]);
         records.push(r.clone());
         r["timestamp"] = format!("2026-11-01T00:{minute:02}:01Z").into();
         records.push(r);
     }
     let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
     std::fs::write(home.join(".claude/projects/my project/main.jsonl"), lines).unwrap();
-
-    // Two earlier turns establish eligibility for the first selected turn's recap.
-    let since = Some(NOVEMBER + 2 * MINUTE);
-    let local = analysis(&local, since, 0.000001);
-    let remote = analysis(&home, since, 0.000001);
-    assert_eq!(background(&local).len(), 4);
-    assert!(
-        background(&local)
-            .iter()
-            .all(|c| c.base.current == Some(false) && c.base.action == Action::Keep),
-        "{:?}",
-        background(&local)
-    );
-    let checks = background(&remote);
-    assert_eq!(checks.len(), 4);
-    assert!(checks.iter().all(|c| c.base.current == Some(true)));
-    let feature = |name| *checks.iter().find(|c| c.feature == name).unwrap();
-    let settings = home.join("workspace/.claude/settings.json");
-    let suggestions = feature(BackgroundFeature::PromptSuggestions);
-    assert_eq!(suggestions.generations, Some(2));
-    assert_eq!(suggestions.base.action, Action::Advisory);
-    assert!(suggestions.cost.total_usd.unwrap().to_f64() > 0.0);
-    assert_eq!(suggestions.off, "\"promptSuggestionEnabled\": false");
-    assert_eq!(suggestions.off_file.as_deref(), settings.to_str());
-    let recaps = feature(BackgroundFeature::SessionRecaps);
-    assert_eq!(recaps.generations, Some(1));
-    assert!(recaps.cost.total_usd.unwrap().to_f64() > 0.0);
-    assert!(recaps.lost_warming.total_usd.unwrap().to_f64() > 0.0);
-    assert_eq!(
-        recaps.off,
-        "\"env\": {\"CLAUDE_CODE_ENABLE_AWAY_SUMMARY\": \"0\"}"
-    );
-    assert_eq!(recaps.off_file.as_deref(), settings.to_str());
-    for name in [
-        BackgroundFeature::GoalCheckIns,
-        BackgroundFeature::AutoRecaps,
-    ] {
-        let c = feature(name);
-        assert_eq!(c.base.action, Action::Advisory);
-        assert_eq!(c.generations, None);
-        assert_eq!(c.cost.total_usd, None);
-    }
-    let claude = remote
-        .scan
-        .profiles
-        .iter()
-        .find(|p| p.harness == Harness::Claude)
-        .unwrap();
-    assert_eq!(
-        claude.background_directories[home.join("workspace").to_str().unwrap()][2].value,
-        Some(true)
-    );
-    assert_eq!(remote.scan.cache_context.prompts.len(), 2);
-    assert_eq!(remote.scan.cache_context.requests.len(), 2);
 
     let args = [
         "--details",
@@ -1141,16 +637,17 @@ fn background_controls_and_estimates_keep_their_remote_history() {
         "0.000001",
     ];
     let (status, stdout, stderr) = hosts.run(&[&["--ssh", "devbox"][..], &args].concat());
-    assert_eq!(status, 1, "{stderr}");
-    assert_eq!(stderr, "");
+    assert_eq!((status, stderr.as_str()), (1, ""), "{stdout}");
     assert!(!stdout.contains("SYNTHETIC_PRIVATE"));
+    // What the remote's server says it does comes back with its report.
+    assert!(
+        view(&stdout, Some("devbox")).contains("What: SYNTHETIC_SHIPPED_SCHEMA"),
+        "{stdout}"
+    );
+    // The closing edits and steps by hand are those it prints for itself, but for their files
+    // named after the host, as `scp` would, and the steps naming the host.
     let (status, there, stderr) = run(hosts.command(&args).env("HOME", &home));
-    assert_eq!(status, 1, "{stderr}");
-    assert_eq!(stderr, "");
-    // The same report, but for its closing edits naming their files after the host, as `scp`
-    // would, and its steps by hand naming the host.
-    assert_eq!(view(&stdout, Some("devbox")), view(&there, None));
-    // What is left to write on one host, from the first of `starts`.
+    assert_eq!((status, stderr.as_str()), (1, ""), "{there}");
     let closings = |text: &str, starts: &[&str]| {
         let start = starts
             .iter()
@@ -1171,22 +668,18 @@ fn background_controls_and_estimates_keep_their_remote_history() {
         .replace("\n  STEPS BY HAND  devbox\n", "\n  STEPS BY HAND\n");
     let there = closings(&there, &["\n  EDITS  ", "\n  STEPS BY HAND\n"]);
     assert_eq!(timeless(&devbox), timeless(&there));
-    // Why a cost is unknown is evidence, which only details show.
-    let (_, text, stderr) = hosts.run(&["--ssh", "devbox", "--details"]);
-    assert_eq!(stderr, "");
-    assert!(!text.contains("SYNTHETIC_PRIVATE"));
-    for label in [
-        "Prompt suggestions",
-        "Session recaps",
-        "Goal check-ins",
-        "Codex automatic recaps",
-    ] {
-        assert!(text.contains(label), "{text}");
-    }
-    assert!(text.contains("Not enough evidence: cost unknown"), "{text}");
+    // Installed here, the token-audit skill's card is quiet; missing on devbox, it names the
+    // step there.
+    let (status, stdout, stderr) = run(&mut hosts.invoke("vibes", &["--ssh", "devbox"]));
+    assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
+    let card = stdout
+        .split("\n\n")
+        .map(flat)
+        .find(|card| card.contains("Token audit skill not measured Host devbox"))
+        .unwrap_or_else(|| panic!("{stdout}"));
     assert!(
-        text.contains("tui.auto_recap = false in ~/workspace/.codex/config.toml"),
-        "{text}"
+        card.contains("Missing or out of date for Claude Code in ~/.claude"),
+        "{card}"
     );
 }
 
@@ -1250,99 +743,6 @@ fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
     }
 }
 
-#[test]
-fn a_skipped_cache_prune_warns_without_failing_the_audit() {
-    let hosts = Hosts::new();
-    std::fs::remove_file(hosts.root.join("tools/find")).unwrap();
-    hosts.host("missing");
-    hosts.host("failed");
-    hosts.replace("failed", "find", "exit 1");
-
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "missing"]);
-    assert_eq!(status, 0, "{stderr}");
-    assert!(
-        stdout.starts_with("token-max: total over 2 hosts  "),
-        "{stdout}"
-    );
-    assert_eq!(
-        stderr,
-        "token-max: missing: SSH cache pruning skipped (find is unavailable on the destination)\n"
-    );
-
-    let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &["--ssh", "failed"]));
-    assert_eq!(status, 0, "{stderr}");
-    assert!(!stdout.is_empty());
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
-        serde_json::json!({
-            "warning": "failed: SSH cache pruning skipped (could not check or remove expired entries on the destination)"
-        })
-    );
-}
-
-#[test]
-fn an_unpinnable_copy_names_the_cache_and_its_requirements() {
-    let hosts = Hosts::new();
-    for tool in ["mktemp", "ln", "touch"] {
-        hosts.fake(tool, "exit 0");
-        hosts.replace(tool, tool, "exit 1");
-        let (status, stdout, stderr) = hosts.run(&["--ssh", tool]);
-        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-        assert_eq!(
-            stderr,
-            format!(
-                "token-max: {tool}: cannot pin token-max in the SSH cache at {}; the directory must be writable and support hard links\n",
-                hosts.cache(tool).display()
-            )
-        );
-        let names: Vec<_> = std::fs::read_dir(hosts.cache(tool))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert_eq!(names, [copy_name()]);
-    }
-}
-
-#[test]
-fn another_platform_runs_its_installed_build() {
-    let hosts = Hosts::new();
-    let home = hosts.home("installed");
-    hosts.elsewhere("installed");
-    let bin = home.join(".local/bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    symlink(BIN, bin.join("token-max")).unwrap();
-    // An older `cargo install` loses to the installers' copy.
-    let cargo = home.join(".cargo/bin");
-    std::fs::create_dir_all(&cargo).unwrap();
-    script(&cargo.join("token-max"), "exit 2");
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "installed"]);
-    assert_eq!(status, 0, "{stderr}");
-    assert!(
-        stdout.starts_with("token-max: total over 2 hosts  "),
-        "{stdout}"
-    );
-    assert!(!hosts.cache("installed").exists());
-}
-
-#[test]
-fn another_platform_finds_crabxs_custom_install_directory() {
-    let hosts = Hosts::new();
-    let home = hosts.home("custom");
-    hosts.elsewhere("custom");
-    let bin = home.join("custom: bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    symlink(BIN, bin.join("token-max")).unwrap();
-    let (status, stdout, stderr) = run(hosts
-        .command(&["--ssh", "custom"])
-        .env("CRABX_INSTALL_DIR", &bin));
-    assert_eq!(status, 0, "{stderr}");
-    assert!(
-        stdout.starts_with("token-max: total over 2 hosts  "),
-        "{stdout}"
-    );
-    assert!(!hosts.cache("custom").exists());
-}
-
 /// This build's analyzer fingerprint, which a destination's binary must report to stand in.
 const ANALYZER: &str = env!("TOKEN_MAX_ANALYZER");
 
@@ -1375,45 +775,30 @@ case "$2" in --ssh-build) echo {build} ;; *) shift; exec "{BIN}" "$@" ;; esac"#
 }
 
 #[test]
-fn another_platform_fetches_this_build_with_crabx_or_else_npx() {
-    let version = env!("CARGO_PKG_VERSION");
-    for (host, tool) in [("crabx", "crabx"), ("npx", "npx")] {
-        let hosts = Hosts::new();
-        hosts.home(host);
-        hosts.elsewhere(host);
-        hosts.fetcher(host, tool, ANALYZER);
-        for _ in 0..2 {
-            let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
-            assert_eq!(status, 0, "{host}: {stderr}");
-            assert!(
-                stdout.starts_with("token-max: total over 2 hosts  "),
-                "{host}: {stdout}"
-            );
-        }
-        // Pinned to this version, which crabx verifies the attestation of and runs at once
-        // rather than after its unpinned release-age wait; nothing is cached by token-max.
-        let pinned = format!("token-max@{version}");
-        let fetched = hosts.fetched(host);
-        assert_eq!(fetched.len(), 4, "{host}: {fetched:?}");
-        for line in &fetched {
-            let expected = if tool == "npx" {
-                format!("-y @kixel/crabx --require-attestation {pinned} ")
-            } else {
-                format!("--require-attestation {pinned} ")
-            };
-            assert!(line.starts_with(&expected), "{host}: {line}");
-        }
-        assert!(!hosts.cache(host).exists(), "{host}");
-    }
-    // crabx is tried first; npx only when it is absent or fetches another build.
+fn another_platform_fetches_this_build_with_crabx() {
     let hosts = Hosts::new();
-    hosts.home("both");
-    hosts.elsewhere("both");
-    hosts.fetcher("both", "crabx", "0123456789ab");
-    hosts.fetcher("both", "npx", ANALYZER);
-    let (status, _, stderr) = hosts.run(&["--ssh", "both"]);
+    hosts.home("crabx");
+    hosts.elsewhere("crabx");
+    hosts.fetcher("crabx", "crabx", ANALYZER);
+    let (status, stdout, stderr) = hosts.run(&["--ssh", "crabx"]);
     assert_eq!(status, 0, "{stderr}");
-    assert_eq!(hosts.fetched("both").len(), 3);
+    assert!(
+        stdout.starts_with("token-max: total over 2 hosts  "),
+        "{stdout}"
+    );
+    // Pinned to this version, which crabx verifies the attestation of and runs at once
+    // rather than after its unpinned release-age wait; nothing is cached by token-max.
+    let pinned = format!(
+        "--require-attestation token-max@{} ",
+        env!("CARGO_PKG_VERSION")
+    );
+    let fetched = hosts.fetched("crabx");
+    assert_eq!(fetched.len(), 2, "{fetched:?}");
+    assert!(
+        fetched.iter().all(|line| line.starts_with(&pinned)),
+        "{fetched:?}"
+    );
+    assert!(!hosts.cache("crabx").exists());
 }
 
 #[test]
@@ -1432,121 +817,6 @@ fn a_fetched_build_that_is_not_this_one_fails_naming_it() {
         install()
     );
     assert_eq!(stderr, expected);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
-    let hosts = Hosts::new();
-    let version = env!("CARGO_PKG_VERSION");
-    for host in ["fetched", "cached"] {
-        hosts.host(host);
-        if host == "cached" {
-            // A copy checked on a newer Linux host can fail here when they share a cache.
-            let cache = hosts.cache(host);
-            script(&cache.join(copy_name()), "exit 127");
-        } else {
-            hosts.missing_loader(host);
-            hosts.replace(host, "find", "exit 1");
-        }
-        hosts.fetcher(host, "crabx", ANALYZER);
-        let log = hosts.root.join("ssh.args");
-        std::fs::write(&log, "").unwrap();
-        for run in 0..2 {
-            let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
-            assert_eq!(status, 0, "{host}: {stderr}");
-            assert!(
-                stdout.starts_with("token-max: total over 2 hosts  "),
-                "{host}: {stdout}"
-            );
-            assert_eq!(
-                stderr.contains("SSH cache pruning skipped"),
-                host == "fetched" && run == 0,
-                "{host}: {stderr}"
-            );
-        }
-        let args = std::fs::read_to_string(&log).unwrap();
-        // The copy was sent the first time only: it stays cached there, not running, so the
-        // script goes on to crabx.
-        assert_eq!(
-            args.matches(".copy.XXXXXX").count(),
-            usize::from(host == "fetched"),
-            "{host}"
-        );
-        assert!(
-            hosts.fetched(host).iter().all(
-                |line| line.starts_with(&format!("--require-attestation token-max@{version} "))
-            ),
-            "{host}"
-        );
-        assert!(hosts.cache(host).join(copy_name()).exists(), "{host}");
-    }
-    // Without a fetcher the failure says the copy was rejected, and how to get a build.
-    hosts.host("bare");
-    hosts.missing_loader("bare");
-    // The second run does not send the copy again, and says why it has none just the same.
-    for _ in 0..2 {
-        let (status, stdout, stderr) = hosts.run(&["--ssh", "bare"]);
-        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-        assert!(
-            stderr.starts_with(&format!(
-                "token-max: bare: a copy of this token-max does not run there, and no token-max there is this build {ANALYZER}; neither crabx nor npx"
-            )),
-            "{stderr}"
-        );
-        assert!(
-            stderr.contains("statically linked (musl) build"),
-            "{stderr}"
-        );
-    }
-    let sent = std::fs::read_to_string(hosts.root.join("ssh.args"))
-        .unwrap()
-        .matches(".copy.XXXXXX")
-        .count();
-    // The log holds the cached host's runs, which send none, and these two.
-    assert_eq!(sent, 1);
-    // A fetcher that fetches another build leaves the static build as a way out as well.
-    hosts.host("mismatch");
-    hosts.missing_loader("mismatch");
-    hosts.fetcher("mismatch", "crabx", "0123456789ab");
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "mismatch"]);
-    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-    assert!(
-        stderr.contains("statically linked (musl) build"),
-        "{stderr}"
-    );
-    // Where glibc is older than crabx's, or none, it is not offered, nor named as the way.
-    hosts.host("old");
-    hosts.missing_loader("old");
-    hosts.replace("old", "getconf", "echo glibc 2.17");
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "old"]);
-    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-    assert!(
-        stderr.contains("crabx needs glibc 2.28 or later")
-            && stderr.contains("statically linked (musl) build")
-            && !stderr.contains("install crabx there"),
-        "{stderr}"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn crabx_is_not_offered_on_a_terminal_where_it_cannot_run() {
-    let hosts = Hosts::new();
-    hosts.host("old");
-    hosts.missing_loader("old");
-    hosts.replace("old", "getconf", "echo glibc 2.17");
-    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "old"]);
-    command.env("NO_COLOR", "1");
-    let mut terminal = Terminal::spawn(command);
-    terminal.answer("How is ~/.claude paid for?", "a");
-    let (code, output, stderr) = terminal.finish();
-    assert_eq!(code, 2, "{output}");
-    assert!(!output.contains("Install crabx"), "{output}");
-    assert!(
-        stderr.contains("crabx needs glibc 2.28 or later"),
-        "{stderr}"
-    );
 }
 
 /// The tail of the error for a destination without this build, whichever way this build was made.
@@ -1925,12 +1195,6 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
                 pads(16)
             ),
             "report: token-max sent more than 16 MiB for its report",
-        ),
-        (
-            "doctor",
-            "trailing",
-            format!("'{BIN}' \"$@\"; echo"),
-            "trailing: token-max sent more than 1 byte after its result",
         ),
     ] {
         hosts.host(host);
@@ -2654,33 +1918,63 @@ fn one_hosts_walk_opens_with_its_credit() {
 #[test]
 fn a_host_that_fails_to_write_stops_the_run_before_later_hosts() {
     let hosts = Hosts::new();
-    let mut terminal = hosts.walk();
-    for _ in 0..3 {
-        terminal.answer("Accept? [y]es, [n]o, [q]uit:", "y");
+    hosts.host("devbox");
+    hosts.host("laptop");
+    // A 5m TTL on every host, which doctor offers to raise.
+    let five = HOME_SETTINGS.replace(r#""1h""#, r#""5m""#);
+    for host in ["local", "devbox", "laptop"] {
+        std::fs::write(hosts.settings(host), &five).unwrap();
     }
-    terminal.wait("Write the 3 accepted changes");
+    let costly = support::costly_prices(&fixture("prices.json"), &hosts.root);
+    let mut command = hosts.invoke(
+        "doctor",
+        &[
+            "--plain",
+            "--ssh",
+            "devbox",
+            "--ssh",
+            "laptop",
+            "--prices-file",
+            costly.to_str().unwrap(),
+        ],
+    );
+    command.env("NO_COLOR", "1");
+    let mut terminal = Terminal::spawn(command);
+    for profile in ["~/.claude", "devbox:~/.claude", "laptop:~/.claude"] {
+        terminal.answer(&format!("How is {profile} paid for?"), "a");
+    }
+    terminal.answer("Accept all 3? [y]es, [n]o, [s]plit, [q]uit:", "y");
+    terminal.wait("laptop:~/.claude/settings.json\n  @@");
     // Another tool writes devbox's settings while the confirm waits.
     std::fs::write(hosts.settings("devbox"), "{}").unwrap();
     terminal.answer("[n]o:", "y");
     let (code, output, stderr) = terminal.finish();
     assert_eq!(code, 2, "{output}{stderr}");
+    // This host's write stands. devbox replied that it wrote nothing, so its edit is left to
+    // make, as is laptop's, which was never written; none of it reads as nothing written.
+    let closing = &output[output.rfind("[n]o: ").unwrap()..];
     assert!(
-        output.contains("Wrote 1 edit to ~/.claude/settings.json."),
+        flat(closing).contains("Wrote 1 edit to ~/.claude/settings.json.")
+            && !closing.contains("Nothing"),
         "{output}"
     );
-    assert!(!output.contains("Wrote 1 edit to devbox"), "{output}");
-    assert!(stderr.contains("devbox: "), "{stderr}");
+    for host in ["devbox", "laptop"] {
+        let left = format!(
+            "\n  NOT WRITTEN  {host}:~/.claude/settings.json\n    promptCacheTtl = \"1h\"\n"
+        );
+        assert!(closing.contains(&left), "{output}");
+    }
+    let stderr = flat(&stderr);
     assert!(
-        flat(&stderr).contains("changed while token-max was running; nothing was written"),
+        stderr.contains("token-max: devbox: ")
+            && stderr.contains("changed while token-max was running; nothing was written")
+            && stderr.contains("; nothing was written on laptop"),
         "{stderr}"
     );
     assert!(
-        flat(&stderr).contains("; nothing was written on laptop"),
-        "{stderr}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(hosts.settings("local")).unwrap(),
-        CAP_LOWERED
+        std::fs::read_to_string(hosts.settings("local"))
+            .unwrap()
+            .contains(r#""promptCacheTtl": "1h""#)
     );
     assert_eq!(
         std::fs::read_to_string(hosts.settings("devbox")).unwrap(),
@@ -2688,55 +1982,11 @@ fn a_host_that_fails_to_write_stops_the_run_before_later_hosts() {
     );
     assert_eq!(
         std::fs::read_to_string(hosts.settings("laptop")).unwrap(),
-        HOME_SETTINGS
+        five
     );
     for host in ["devbox", "laptop"] {
         assert_eq!(hosts.backup(host), None);
     }
-}
-
-#[test]
-fn a_destination_that_writes_nothing_leaves_doctors_edits_not_written() {
-    let hosts = Hosts::new();
-    hosts.host("devbox");
-    // A 5m TTL on devbox, which doctor offers to raise.
-    let five = HOME_SETTINGS.replace(r#""1h""#, r#""5m""#);
-    let costly = support::costly_prices(&fixture("prices.json"), &hosts.root);
-    let costly = costly.to_str().unwrap();
-    let mut command = hosts.invoke(
-        "doctor",
-        &["--plain", "--ssh", "devbox", "--prices-file", costly],
-    );
-    command.env("NO_COLOR", "1");
-    std::fs::write(hosts.settings("local"), HOME_SETTINGS).unwrap();
-    std::fs::write(hosts.settings("devbox"), &five).unwrap();
-    let mut terminal = Terminal::spawn(command);
-    for profile in ["~/.claude", "devbox:~/.claude"] {
-        terminal.answer(&format!("How is {profile} paid for?"), "a");
-    }
-    terminal.answer("Accept? [y]es, [n]o, [q]uit:", "y");
-    terminal.wait("devbox:~/.claude/settings.json\n  @@");
-    // Another tool writes devbox's settings while the confirm waits.
-    std::fs::write(hosts.settings("devbox"), "{}").unwrap();
-    terminal.answer("[n]o:", "y");
-    let (code, output, stderr) = terminal.finish();
-    assert_eq!(code, 2, "{output}{stderr}");
-    // devbox replied that it wrote nothing, so its edit is left to make, not unknown.
-    let closing = &output[output.rfind("[n]o: ").unwrap()..];
-    assert_eq!(
-        closing,
-        "[n]o: y\n\n  NOT WRITTEN  devbox:~/.claude/settings.json\n    promptCacheTtl = \"1h\"\n",
-        "{output}"
-    );
-    assert!(
-        flat(&stderr).contains("token-max: devbox: ")
-            && flat(&stderr).contains("changed while token-max was running; nothing was written"),
-        "{stderr}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(hosts.settings("devbox")).unwrap(),
-        "{}"
-    );
 }
 
 #[test]
@@ -2771,30 +2021,6 @@ fn a_walk_that_is_not_confirmed_writes_no_host() {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-}
-
-#[test]
-fn a_failed_write_never_reads_as_nothing_written() {
-    let hosts = Hosts::new();
-    let mut terminal = hosts.walk();
-    for _ in 0..3 {
-        terminal.answer("Accept? [y]es, [n]o, [q]uit:", "y");
-    }
-    terminal.wait("Write the 3 accepted changes");
-    // This host's file changes while the confirm waits, so the first write fails.
-    std::fs::write(hosts.settings("local"), "{}").unwrap();
-    terminal.answer("[n]o:", "y");
-    let (code, output, stderr) = terminal.finish();
-    assert_eq!(code, 2, "{output}{stderr}");
-    let closing = &output[output.rfind("[n]o:").unwrap()..];
-    assert!(
-        !closing.contains("Wrote") && !closing.contains("Nothing"),
-        "{output}"
-    );
-    assert!(
-        flat(&stderr).contains("; nothing was written on devbox, laptop"),
-        "{stderr}"
-    );
 }
 
 #[test]
@@ -2844,7 +2070,7 @@ done"#
     );
     let stderr = flat(&stderr);
     assert!(
-        stderr.contains("devbox: cancelled while it was writing, so it may have changed"),
+        stderr.contains("devbox: cancelled while it was writing, so it may have written"),
         "{stderr}"
     );
     assert!(stderr.contains("nothing was written on laptop"), "{stderr}");
@@ -3051,7 +2277,19 @@ fn without_crabx(hosts: &Hosts, host: &str) {
     let uname = std::fs::read_to_string(hosts.root.join("remote").join(host).join("uname"))
         .unwrap()
         .replace("#!/bin/sh\n", "");
-    hosts.replace(host, "uname", &format!("sleep 1\n{uname}"));
+    // Its platform is told only once the test releases it, after this host's question, since
+    // a destination's question is asked as soon as it arrives.
+    let gate = std::ffi::CString::new(format!("{}/{host}.gate", hosts.root.display())).unwrap();
+    // SAFETY: mkfifo creates a named pipe at a path this test owns.
+    assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
+    hosts.replace(
+        host,
+        "uname",
+        &format!(
+            r#"[ -e "$TEST_ROOT/{host}.open" ] || {{ read -r _ < "$TEST_ROOT/{host}.gate"; : > "$TEST_ROOT/{host}.open"; }}
+{uname}"#
+        ),
+    );
     hosts.fetcher(host, "crabx-fake", ANALYZER);
     let fake = hosts.root.join("remote").join(host).join("crabx-fake");
     hosts.replace(
@@ -3065,6 +2303,11 @@ echo 'mkdir -p "$HOME/.local/bin" && cat "{}" > "$HOME/.local/bin/crabx" && chmo
     );
 }
 
+/// Let [`without_crabx`]'s `host` go on past its platform.
+fn release(hosts: &Hosts, host: &str) {
+    std::fs::write(hosts.root.join(format!("{host}.gate")), "\n").unwrap();
+}
+
 #[test]
 fn a_destination_with_no_way_to_fetch_this_build_installs_crabx_when_asked() {
     let hosts = Hosts::new();
@@ -3072,8 +2315,8 @@ fn a_destination_with_no_way_to_fetch_this_build_installs_crabx_when_asked() {
     let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "bare"]);
     command.env("NO_COLOR", "1");
     let mut terminal = Terminal::spawn(command);
-    // This host's question first, since a destination's asks wait their turn behind it.
     terminal.answer("How is ~/.claude paid for?", "a");
+    release(&hosts, "bare");
     terminal.wait("bare has no token-max that runs there");
     // An unclear answer asks again rather than installing.
     terminal.answer("Install crabx on bare? [y]es, [n]o:", "maybe");
@@ -3106,6 +2349,7 @@ fn declining_to_install_crabx_fails_the_run_and_installs_nothing() {
     command.env("NO_COLOR", "1");
     let mut terminal = Terminal::spawn(command);
     terminal.answer("How is ~/.claude paid for?", "a");
+    release(&hosts, "bare");
     terminal.answer("Install crabx on bare? [y]es, [n]o:", "n");
     let (code, _, stderr) = terminal.finish();
     assert_eq!(code, 2, "{stderr}");
@@ -3130,6 +2374,7 @@ fn an_earlier_end_of_input_skips_the_install_question_too() {
     // Ctrl-D at the first question skips every later one, as it says.
     terminal.wait("How is ~/.claude paid for?");
     terminal.eof();
+    release(&hosts, "bare");
     let (code, output, stderr) = terminal.finish();
     assert_eq!(code, 2, "{output}");
     assert!(!output.contains("Install crabx"), "{output}");

@@ -805,26 +805,16 @@ mod tests {
         );
         assert_eq!(items[1].after.len(), 1);
         // Both changes are offered: the rebuilt one is not a clash with the one it replaces.
-        for (answers, shown, written) in [
-            (
-                "y\ny\n",
-                "fable",
-                json!({"model": "claude-opus-5-5", "advisorModel": "fable"}),
-            ),
-            ("n\ny\n", "opus", json!({"advisorModel": "opus"})),
-        ] {
-            std::fs::write(w.claude.join("settings.json"), "{}\n").unwrap();
-            let (text, events, owner) = walk(&w, &items, answers);
-            assert_eq!(text.matches("Accept?").count(), 2, "{text}");
-            assert!(text.contains(&format!("none -> {shown}\n")), "{text}");
-            assert!(!text.contains("by hand"), "{text}");
-            crate::doctor::write(&owner.plan(&events).unwrap()).unwrap();
-            let settings: serde_json::Value = serde_json::from_str(
-                &std::fs::read_to_string(w.claude.join("settings.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(settings, written, "{answers:?}");
-        }
+        // tests/cli.rs covers accepting both end to end.
+        let (walked, events, owner) = walk(&w, &items, "n\ny\n");
+        assert_eq!(walked.matches("Accept?").count(), 2, "{walked}");
+        assert!(walked.contains("none -> opus\n"), "{walked}");
+        assert!(!walked.contains("by hand"), "{walked}");
+        crate::doctor::write(&owner.plan(&events).unwrap()).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(w.claude.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(settings, json!({"advisorModel": "opus"}));
         // Off a terminal, nothing is accepted, so the card stays as built.
         let style = style(&w);
         let hosts = [Host {

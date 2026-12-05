@@ -172,7 +172,6 @@ pub fn fable_use(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CacheContext, ExposureScan, ScanCoverage};
     use crate::prices::price_request;
     use crate::test_support::{make_profile, make_request, prices};
 
@@ -182,22 +181,19 @@ mod tests {
         let mut cloud = make_profile("cloud", "/synthetic/cloud");
         cloud.provider = Some("amazon-bedrock".into());
         Scan {
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
             since,
-            roots: vec![],
             profiles: vec![make_profile("profile", "/synthetic/claude"), cloud],
-            snapshots: vec![],
             requests,
-            events: vec![],
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
-            coverage: ScanCoverage::default(),
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         }
+    }
+
+    /// Each of `u`'s weeks' bounds and request count.
+    fn weeks(u: &crate::model::FableUse) -> Vec<(Millis, Millis, u64)> {
+        u.weeks
+            .iter()
+            .map(|w| (w.start, w.end, w.requests))
+            .collect()
     }
 
     fn request(time: Millis, model: Option<&str>, profile: &str) -> crate::model::Request {
@@ -232,11 +228,7 @@ mod tests {
             (u.profiles[0].as_str(), u.requests, u.unrecorded),
             ("profile", 3, 1)
         );
-        let spans: Vec<(Millis, Millis, u64)> = u
-            .weeks
-            .iter()
-            .map(|w| (w.start, w.end, w.requests))
-            .collect();
+        let spans = weeks(u);
         assert_eq!(
             spans,
             [
@@ -256,11 +248,7 @@ mod tests {
             Some(12 * DAY),
             now,
         );
-        let spans: Vec<(Millis, Millis, u64)> = later[0]
-            .weeks
-            .iter()
-            .map(|w| (w.start, w.end, w.requests))
-            .collect();
+        let spans = weeks(&later[0]);
         // The oldest span, with no Fable request, is left out.
         assert_eq!(spans, [(13 * DAY, 20 * DAY, 1)]);
         assert_eq!((later[0].requests, later[0].unrecorded), (1, 0));
@@ -279,11 +267,7 @@ mod tests {
             request(now + DAY, None, "profile"),
         ];
         let uses = fable_use(&scan(requests, None), &prices(), None, now);
-        let spans: Vec<(Millis, Millis, u64)> = uses[0]
-            .weeks
-            .iter()
-            .map(|w| (w.start, w.end, w.requests))
-            .collect();
+        let spans = weeks(&uses[0]);
         assert_eq!(
             spans,
             [(now - 7 * DAY, now, 0), (now - 14 * DAY, now - 7 * DAY, 1)]
@@ -316,11 +300,7 @@ mod tests {
         let only = vec![request(now, Some("claude-fable-5-2"), "profile")];
         for since in [None, Some(now)] {
             let uses = fable_use(&scan(only.clone(), since), &prices(), since, now);
-            let spans: Vec<(Millis, Millis, u64)> = uses[0]
-                .weeks
-                .iter()
-                .map(|w| (w.start, w.end, w.requests))
-                .collect();
+            let spans = weeks(&uses[0]);
             assert_eq!(spans, [(now, now, 1)], "{since:?}");
         }
     }

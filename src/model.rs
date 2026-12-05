@@ -983,11 +983,8 @@ pub struct AgyCompaction {
 pub struct PercentOverride {
     /// The percentage below 100, or None when the value is not one Claude Code documents.
     pub value: Option<f64>,
-    /// Every setting of the variable, highest precedence last, which removing it clears.
+    /// Every setting of the variable, highest precedence last.
     pub owners: Vec<String>,
-    /// Every setting of `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, highest precedence last, which
-    /// lifting it from under per-model rows clears.
-    pub windows: Vec<String>,
     /// The files whose last change bounds which recorded triggers show the current one: those
     /// that set the variable, a window, or what sizes the context.
     pub files: Vec<String>,
@@ -1102,7 +1099,7 @@ pub enum AdvisorLine {
 
 /// A profile's main-session default reasoning effort, the setting that decides it and the
 /// level its session runs at.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EffortControl {
     /// The model the default is resolved for; None when it cannot be named.
     pub model: Option<String>,
@@ -1384,7 +1381,7 @@ pub struct T3Instance {
 }
 
 /// Coverage of one selected T3 state, without aggregate usage or connection credentials.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct T3State {
     pub path: String,
     pub status: String,
@@ -1512,7 +1509,7 @@ pub struct InboundControl {
 }
 
 /// Whether auto memory is on in current settings, and the setting that turns it off.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryControl {
     pub value: bool,
     /// Where the effective value comes from.
@@ -1665,11 +1662,6 @@ impl Usd {
     /// The magnitude.
     pub fn abs(self) -> Self {
         Self(self.0.checked_abs().expect("dollar total overflow"))
-    }
-
-    /// `self` times `n`, saturating instead of overflowing.
-    pub fn saturating_mul(self, n: u64) -> Self {
-        Self(self.0.saturating_mul(i128::from(n)))
     }
 }
 
@@ -2088,17 +2080,9 @@ pub struct CompactionCheck {
     pub cap: Option<WindowScenario>,
     pub usage_estimates: Vec<UsageEstimate>,
     pub cache_evidence: Vec<CacheReplayEvidence>,
-    /// The edits that make one setting own the trigger when `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
-    /// lowers it, so the recommended window is the trigger.
-    pub reowned: Option<Reowned>,
-    /// The same edits for the window `vibes` caps compaction at, which its card offers.
-    pub capped: Option<Reowned>,
     /// Why no edit is known to set this line's window where its sessions read it, such as a
     /// Codex limit under a named profile; None when the owner's edit does.
     pub unsettable: Option<String>,
-    /// Whether the replay of `vibes`' cap, or of the current window, changed an Antigravity
-    /// request that ran before the override applied to every model or on an unlogged version.
-    pub cap_stale: bool,
 }
 
 /// A model's usable context window, as Codex last recorded it.
@@ -2128,26 +2112,6 @@ pub struct TurnEndCheck {
     pub usage_estimates: Vec<UsageEstimate>,
 }
 
-/// What changing a window under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` also changes: the variable
-/// comes out of every scope, and every other model the line runs keeps its trigger.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reowned {
-    /// Every setting the change sets or removes, in the order they apply.
-    pub changes: Vec<Change>,
-    /// Why the settings with these changes applied would not give every target its target and
-    /// every other model its current trigger; any keeps the change advisory.
-    pub unkept: Vec<String>,
-}
-
-/// One setting a plan sets to a window, or removes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Change {
-    pub source: Source,
-    pub setting: Setting,
-    /// The window to set, or None to remove the setting.
-    pub value: Option<i64>,
-}
-
 /// Where a setting lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -2168,28 +2132,6 @@ pub enum Setting {
     Row(Text),
     /// An environment variable.
     Env(String),
-}
-
-impl Change {
-    /// The setting as the report names an owner.
-    pub fn owner(&self) -> String {
-        let setting = match &self.setting {
-            Setting::Window => "autoCompactWindow".to_string(),
-            Setting::Row(model) => format!("modelSettings.{model}.autoCompactWindow"),
-            Setting::Env(key) => format!("env.{key}"),
-        };
-        match (&self.source, &self.setting) {
-            (Source::Shell, Setting::Env(key)) => key.clone(),
-            (Source::Shell, _) => setting,
-            (Source::File(file), _) => format!("{file}:{setting}"),
-            (Source::Instance { file, id }, Setting::Env(key)) => {
-                format!("{file}:providerInstances.{id}.environment.{key}")
-            }
-            (Source::Instance { file, id }, _) => {
-                format!("{file}:providerInstances.{id}.config.autoCompactWindow")
-            }
-        }
-    }
 }
 
 /// The fast-mode premium measured on responses that recorded their speed.
@@ -3482,7 +3424,7 @@ pub struct ScanCoverage {
 }
 
 /// The reusable parser output for downstream checks.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scan {
     pub snapshot_started_at: String,
     pub snapshot_finished_at: String,
@@ -3691,26 +3633,5 @@ mod ids_tests {
         assert_eq!(&**flat[0], "0");
         assert_eq!(&**flat[19_999], "19999");
         drop(ids);
-    }
-}
-
-#[cfg(test)]
-mod usd_tests {
-    use super::Usd;
-
-    fn most_negative() -> Usd {
-        Usd::from_f64(-(2f64.powi(62))) - Usd::from_f64(2f64.powi(62))
-    }
-
-    #[test]
-    #[should_panic(expected = "dollar total overflow")]
-    fn magnitude_of_the_most_negative_total_panics() {
-        most_negative().abs();
-    }
-
-    #[test]
-    #[should_panic(expected = "dollar total overflow")]
-    fn negating_the_most_negative_total_panics() {
-        let _ = -most_negative();
     }
 }

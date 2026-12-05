@@ -122,9 +122,6 @@ fn transcripts(root: &str) -> Result<Vec<String>, ScanError> {
 /// The line a run's log opens with, naming its agy version.
 const VERSION_LINE: &[u8] = b"Language server version: ";
 
-/// The line a run's log writes when it opens or resumes a conversation, before its ID.
-const OPENED_LINE: &[u8] = b"Starting conversation update stream for ";
-
 /// One run's log in `log/`, such as `cli-20261123_155835.log` or
 /// `acp-server-20261122_074523-3091207.log`, by the local time its name says it started.
 struct RunLog {
@@ -210,72 +207,6 @@ fn newest_run(root: &str) -> Result<Option<Text>, ScanError> {
     Ok(version)
 }
 
-/// When a log line was written, from its glog prefix (`I1123 15:58:37.651683`) in local time
-/// and the year its run started in, rolling over to the next year when the month falls back.
-fn logged_time(line: &[u8], started: &str) -> Option<Millis> {
-    // ASCII, so every slice below falls on a character boundary.
-    let prefix = std::str::from_utf8(line.get(..21)?)
-        .ok()
-        .filter(|p| p.is_ascii())?;
-    let (month, day, time) = (&prefix[1..3], &prefix[3..5], &prefix[6..21]);
-    let shaped = matches!(line[0], b'I' | b'W' | b'E' | b'F')
-        && line[5] == b' '
-        && month.bytes().chain(day.bytes()).all(|b| b.is_ascii_digit());
-    if !shaped {
-        return None;
-    }
-    let year: i32 = started.get(..4)?.parse().ok()?;
-    let year = if month < started.get(4..6)? {
-        year + 1
-    } else {
-        year
-    };
-    parse_instant(&format!("{year:04}-{month}-{day}T{time}"))
-}
-
-/// When a logged run opened or resumed a conversation, and the version it logged.
-type Run = (Millis, Option<Text>);
-
-/// A conversation's [`Run`]s, in time order.
-type Runs = Vec<Run>;
-
-/// When each conversation was opened or resumed by a logged run, and that run's version, in
-/// time order, from the root's run logs. Only those two lines are read from a log.
-fn opens(root: &str) -> Result<HashMap<String, Runs>, ScanError> {
-    let mut found: HashMap<String, Runs> = HashMap::default();
-    for log in run_logs(root)? {
-        let mut version: Option<Text> = None;
-        each_line(&log.file, |line| {
-            if version.is_none()
-                && let Some(at) = memchr::memmem::find(line, VERSION_LINE)
-            {
-                version = logged_version(&line[at + VERSION_LINE.len()..]);
-            } else if let Some(at) = memchr::memmem::find(line, OPENED_LINE) {
-                let rest = &line[at + OPENED_LINE.len()..];
-                let end = rest
-                    .iter()
-                    .position(|b| !(b.is_ascii_alphanumeric() || *b == b'-'))
-                    .unwrap_or(rest.len());
-                if let (Ok(id), Some(time)) = (
-                    std::str::from_utf8(&rest[..end]),
-                    logged_time(line, &log.started),
-                ) && !id.is_empty()
-                {
-                    found
-                        .entry(id.into())
-                        .or_default()
-                        .push((time, version.clone()));
-                }
-            }
-            true
-        })?;
-    }
-    for list in found.values_mut() {
-        list.sort_by_key(|(time, _)| *time);
-    }
-    Ok(found)
-}
-
 /// The variable that sets Antigravity's compaction threshold, which no settings file holds.
 pub(crate) const OVERRIDE: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
 
@@ -288,9 +219,6 @@ pub(crate) const OVERRIDE_SINCE: Needs = Needs::antigravity(5, 15);
 /// sends, carries a `compaction_threshold`.
 pub(crate) const SERVER_DEFAULT: &str =
     "so agy compacts at a default its server sends, which no record shows";
-
-/// Why a window waits when a request its replay changes may not have honored [`OVERRIDE`].
-pub(crate) const STALE: &str = "a request whose replay this window or the current one changes ran agy before 1.5.15, when AGY_CLI_AUTO_COMPACT_OVERRIDE applied only to some models, or on a version its logs don't show";
 
 /// Where an Antigravity profile's [`OVERRIDE`] is set, and its value there: None when it is
 /// unset, `Some(None)` when it is a secret or a value token-max doesn't read.
@@ -924,8 +852,8 @@ fn conversation(file: &str) -> Option<&str> {
 }
 
 /// Every request, conversation and subagent `root`'s transcripts record. `profiles` are the
-/// profiles that read the root; with `versions`, each request's agy version and the newest
-/// run's come from the run logs.
+/// profiles that read the root; with `versions`, the newest run's agy version comes from the
+/// run logs.
 pub(crate) fn read(
     root: &str,
     files: &[String],
@@ -934,11 +862,7 @@ pub(crate) fn read(
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
     // Only a report weighs versions, so a session export reads no run log.
-    let (opens, newest) = if versions {
-        (opens(root)?, newest_run(root)?)
-    } else {
-        Default::default()
-    };
+    let newest = if versions { newest_run(root)? } else { None };
     let profiles: crate::model::Profiles = profiles.into();
     let mut history = History {
         newest,
@@ -978,20 +902,7 @@ pub(crate) fn read(
             requested_speed: None,
             issues: vec![STANDARD_TIER.into()],
         };
-        // A subagent runs in its parent's process, whose log may name only the parent.
-        let mut runs = &[][..];
-        let mut at = Some(id);
-        for _ in 0..=summaries.len() {
-            let Some(conversation) = at else { break };
-            if let Some(found) = opens.get(conversation) {
-                runs = found.as_slice();
-                break;
-            }
-            at = summaries
-                .get(conversation)
-                .and_then(|s| s.parent.as_deref());
-        }
-        let (created, snapshot) = read_transcript(file, &shared, runs, &mut history)?;
+        let (created, snapshot) = read_transcript(file, &shared, &mut history)?;
         history.snapshots.push(snapshot);
         if let Some(parent) = &parent {
             history.subagents.push(Subagent {
@@ -1019,23 +930,12 @@ pub(crate) fn read(
     Ok(history)
 }
 
-/// The version of the run whose logged open or resume of a conversation most recently
-/// precedes `time`, from `runs`, in time order; None when no logged one does. Transcripts
-/// record whole seconds, so an open counts from the start of its second.
-fn version_at(runs: &[Run], time: Millis) -> Option<Text> {
-    let after = runs.partition_point(|(open, _)| open - open.rem_euclid(1000) <= time);
-    runs[..after]
-        .last()
-        .and_then(|(_, version)| version.clone())
-}
-
 /// Add one transcript's requests to `history`, each sharing `shared` but for its model,
-/// effort, source and version, which `runs` ties it to, with a compaction event for each
-/// checkpoint and its tool calls, and return when the conversation began and what was read.
+/// effort and source, with a compaction event for each checkpoint and its tool calls, and
+/// return when the conversation began and what was read.
 fn read_transcript(
     file: &str,
     shared: &RequestMeta,
-    runs: &[Run],
     history: &mut History,
 ) -> Result<(Option<Millis>, Snapshot), ScanError> {
     let requests = &mut history.requests;
@@ -1177,7 +1077,6 @@ fn read_transcript(
         }
         let step_index = step.step_index.unwrap_or(line_number - 1);
         let time = time.or(created).unwrap_or(0);
-        meta.version = version_at(runs, time);
         let id = request_id(&shared.session, step_index);
         let location = Location {
             file: location_file.clone(),
@@ -2718,95 +2617,6 @@ mod tests {
             let c = controls(value);
             assert_eq!((c.default.value, c.default.applicable), (None, false));
         }
-    }
-
-    #[test]
-    fn requests_take_the_version_of_the_run_that_last_opened_their_conversation() {
-        use serde_json::json;
-        let w = crate::test_support::Workspace::new();
-        let root = w.home.join(".gemini").join(CLI);
-        let db = root.join(SUMMARIES);
-        std::fs::create_dir_all(&root).unwrap();
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT,
-                   agent_name TEXT, parent_conversation_id TEXT);
-                 INSERT INTO conversation_summaries VALUES ('child', '[]', 'research', 'c1');",
-            )
-            .unwrap();
-        let transcript = |id: &str, times: &[&str]| {
-            let dir = root.join("brain").join(id).join(".system_generated/logs");
-            std::fs::create_dir_all(&dir).unwrap();
-            let lines: Vec<String> = times
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    json!({"step_index": i, "type": "PLANNER_RESPONSE", "created_at": t,
-                           "model": "gemini-4-neon", "input_tokens": 10,
-                           "cache_read_tokens": 0, "output_tokens": 1})
-                    .to_string()
-                        + "\n"
-                })
-                .collect();
-            std::fs::write(dir.join("transcript.jsonl"), lines.concat()).unwrap();
-        };
-        // Days apart, so a local log time falls between them in every time zone.
-        transcript("c1", &["2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z"]);
-        transcript("c2", &["2026-01-02T12:00:00Z"]);
-        transcript("child", &["2026-01-04T00:00:00Z"]);
-        transcript("lost", &["2026-01-04T00:00:00Z"]);
-        let log = root.join("log");
-        std::fs::create_dir_all(&log).unwrap();
-        // The first run started on December 31, so its January line is in the next year.
-        std::fs::write(
-            log.join("cli-20251231_000000.log"),
-            "I1231 00:00:00.000000       1 server.go:2840] Language server version: 1.5.14\n\
-             noise without a prefix\n\
-             I€ä 00:00:01.000000 not a glog prefix; Starting conversation update stream for lost\n\
-             I1231 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c1\n\
-             I0101 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c2\n",
-        )
-        .unwrap();
-        std::fs::write(
-            log.join("cli-20260102_000000.log"),
-            "I0102 00:00:00.000000       1 server.go:2840] Language server version: 1.5.17\n\
-             I0102 00:00:01.000000       1 server.go:1287] Starting conversation update stream for c1\n",
-        )
-        .unwrap();
-        // A newer ACP run that opened nothing is still the newest run.
-        std::fs::write(
-            log.join("acp-server-20260110_000000-42.log"),
-            "I0110 00:00:00.000000       1 server.go:2711] Language server version: 1.5.20\n",
-        )
-        .unwrap();
-        let root = root.to_string_lossy().into_owned();
-        let unset = Override {
-            owner: OVERRIDE.into(),
-            value: None,
-        };
-        let profile = profile(root.clone(), root.clone(), "key", unset).unwrap();
-        let ids = std::slice::from_ref(&profile.id);
-        // A session export reads no run log.
-        let export = read(&root, &profile.histories, ids, false).unwrap();
-        assert_eq!(export.newest, None);
-        assert!(export.requests.iter().all(|r| r.version.is_none()));
-        let history = read(&root, &profile.histories, ids, true).unwrap();
-        assert_eq!(history.newest.as_deref(), Some("1.5.20"));
-        let versions = |id: &str| -> Vec<Option<&str>> {
-            let key = identity(id);
-            history
-                .requests
-                .iter()
-                .filter(|r| *r.session == *key)
-                .map(|r| r.version.as_deref())
-                .collect()
-        };
-        assert_eq!(versions("c1"), [Some("1.5.14"), Some("1.5.17")]);
-        assert_eq!(versions("c2"), [Some("1.5.14")]);
-        // A subagent runs in its parent's process.
-        assert_eq!(versions("child"), [Some("1.5.17")]);
-        assert_eq!(versions("lost"), [None]);
     }
 
     #[test]

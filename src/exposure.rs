@@ -4025,11 +4025,11 @@ mod tests {
         }
     }
 
-    fn at(second: u32) -> String {
+    pub(super) fn at(second: u32) -> String {
         format!("2026-11-01T00:00:{second:02}.000Z")
     }
 
-    fn millis(second: u32) -> Millis {
+    pub(super) fn millis(second: u32) -> Millis {
         safe::parse_instant(&at(second)).unwrap()
     }
 
@@ -4382,8 +4382,9 @@ mod tests {
     }
 
     #[test]
-    fn world_state_tracks_opaque_identities_and_compaction() {
+    fn world_state_tracks_opaque_identities_null_maps_and_compaction() {
         let token = |second: u32| json!({ "type": "token_usage_record", "timestamp": at(second) });
+        let delta = |second: u32, state: Value| json!({ "type": "world_state", "timestamp": at(second), "payload": { "full": false, "state": state } });
         let mut c = Collector::new(None);
         let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
         feed.all(
@@ -4391,74 +4392,30 @@ mod tests {
             vec![
                 json!({ "type": "session_meta", "timestamp": at(0),
                         "payload": { "id": "s", "cli_version": "0.1", "originator": "cli" } }),
-                json!({ "type": "world_state", "timestamp": at(0), "payload": { "full": true,
-                    "state": {
-                        "host_skills": { "body": "- one: x" },
-                        "tools": { "mcp__a": "description" },
-                        "top_level_tools": { "functions": "0123456789" },
-                    } } }),
-                token(1),
-                json!({ "type": "world_state", "timestamp": at(2), "payload": {
-                    "state": { "tools": { "mcp__a": null } } } }),
-                token(3),
-                json!({ "type": "compacted", "timestamp": at(4), "payload": {} }),
-                token(5),
-            ],
-        );
-        let requests = [3, 5, 7].map(|line| feed.request(&format!("r{line}"), line, None));
-        let scan = c.finish(&requests, &[], None);
-        assert_eq!(scan.requests[0].view.candidates.len(), 3);
-        assert_eq!(scan.requests[1].view.removed.len(), 1);
-        assert_eq!(scan.requests[1].view.candidates.len(), 2);
-        assert_eq!(scan.requests[2].view.coverage, TextCoverage::Unknown);
-        let opaque = scan
-            .components
-            .iter()
-            .find(|c| &*c.provenance == "opaque-schema-identity")
-            .unwrap();
-        assert_eq!(opaque.size.characters, None);
-        // The identity is of the serialized string, quotes included.
-        assert_eq!(
-            opaque.size.fingerprint.to_string(),
-            identity("\"0123456789\"")
-        );
-
-        let mut c = Collector::new(None);
-        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
-        let invalid = json!({ "type": "world_state", "payload": { "state": { "tools": [] } } });
-        let error = feed.push(&mut c, invalid).unwrap_err();
-        assert_eq!(error.message, "invalid context object");
-    }
-
-    #[test]
-    fn world_state_null_tool_maps_clear_only_their_category() {
-        let mut c = Collector::new(None);
-        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
-        feed.all(
-            &mut c,
-            vec![
-                json!({ "type": "session_meta", "timestamp": at(0), "payload": { "id": "s" } }),
-                json!({ "type": "response_item", "timestamp": at(1), "payload": {
+                json!({ "type": "response_item", "timestamp": at(0), "payload": {
                     "type": "additional_tools", "tools": [
                         { "name": "mcp__replaced", "description": "provided first" },
                         { "name": "mcp__kept", "description": "provided independently" },
                     ] } }),
-                json!({ "type": "world_state", "timestamp": at(1), "payload": { "full": true,
+                json!({ "type": "world_state", "timestamp": at(0), "payload": { "full": true,
                     "state": {
                         "agents_md": { "text": "instructions" },
                         "tools": { "mcp__a": "description a", "mcp__b": "description b" },
-                        "top_level_tools": { "mcp__replaced": "0123456789", "functions": "abcdef" },
+                        "top_level_tools": { "mcp__replaced": "abcdef", "functions": "0123456789" },
                     } } }),
-                json!({ "type": "token_usage_record", "timestamp": at(2) }),
-                json!({ "type": "world_state", "timestamp": at(2), "payload": { "full": false,
-                    "state": { "tools": null } } }),
-                json!({ "type": "token_usage_record", "timestamp": at(3) }),
-                json!({ "type": "world_state", "timestamp": at(4), "payload": { "full": false,
-                    "state": { "top_level_tools": null } } }),
-                json!({ "type": "token_usage_record", "timestamp": at(5) }),
+                token(1),
+                delta(2, json!({ "tools": { "mcp__a": null } })),
+                token(3),
+                // A null map clears only its own category.
+                delta(4, json!({ "tools": null })),
+                token(5),
+                delta(6, json!({ "top_level_tools": null })),
+                token(7),
+                json!({ "type": "compacted", "timestamp": at(8), "payload": {} }),
+                token(9),
             ],
         );
-        let requests = [4, 6, 8].map(|line| feed.request(&format!("r{line}"), line, None));
+        let requests = [4, 6, 8, 10, 12].map(|line| feed.request(&format!("r{line}"), line, None));
         let scan = c.finish(&requests, &[], None);
         let names = |ids: &Ids| {
             ids.iter()
@@ -4472,15 +4429,36 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let first = &scan.requests[1].view;
-        assert_eq!(names(&first.removed), ["mcp__a", "mcp__b"]);
+        let view = |i: usize| &scan.requests[i].view;
+        assert_eq!(view(0).candidates.len(), 6);
+        assert_eq!(names(&view(1).removed), ["mcp__a"]);
+        assert_eq!(names(&view(2).removed), ["mcp__b"]);
         assert_eq!(
-            names(&first.candidates),
+            names(&view(2).candidates),
             ["mcp__replaced", "mcp__kept", "agents_md", "functions"]
         );
-        let second = &scan.requests[2].view;
-        assert_eq!(names(&second.removed), ["mcp__replaced", "functions"]);
-        assert_eq!(names(&second.candidates), ["mcp__kept", "agents_md"]);
+        assert_eq!(names(&view(3).removed), ["mcp__replaced", "functions"]);
+        assert_eq!(names(&view(3).candidates), ["mcp__kept", "agents_md"]);
+        // Compaction drops the world state's context, not independently provided tools.
+        assert_eq!(names(&view(4).candidates), ["mcp__kept"]);
+        let opaque = scan
+            .components
+            .iter()
+            .find(|c| c.name == "functions")
+            .unwrap();
+        assert_eq!(&*opaque.provenance, "opaque-schema-identity");
+        assert_eq!(opaque.size.characters, None);
+        // The identity is of the serialized string, quotes included.
+        assert_eq!(
+            opaque.size.fingerprint.to_string(),
+            identity("\"0123456789\"")
+        );
+
+        let mut c = Collector::new(None);
+        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
+        let invalid = json!({ "type": "world_state", "payload": { "state": { "tools": [] } } });
+        let error = feed.push(&mut c, invalid).unwrap_err();
+        assert_eq!(error.message, "invalid context object");
     }
 
     #[test]
@@ -4656,6 +4634,10 @@ mod tests {
             &mut c,
             vec![
                 json!({ "type": "session_meta", "timestamp": at(0), "payload": { "id": "s" } }),
+                // Malformed optional turn ids discard no record.
+                json!({ "type": "turn_context", "timestamp": at(0), "payload": { "turn_id": 42 } }),
+                json!({ "type": "event_msg", "timestamp": at(0),
+                        "payload": { "type": "task_started", "turn_id": "" } }),
                 item(0, json!({ "type": "additional_tools",
                                 "tools": [{ "name": "functions", "description": "run" }] })),
                 // A full world state replaces its own context, not the provided tools.
@@ -4672,7 +4654,7 @@ mod tests {
                 json!({ "type": "token_usage_record", "timestamp": at(3) }),
             ],
         );
-        let requests = [feed.request("r", 8, None)];
+        let requests = [feed.request("r", 10, None)];
         let scan = c.finish(&requests, &[], None);
         let view = &scan.requests[0].view;
         let names: Vec<(&str, Category)> = view
@@ -5217,24 +5199,5 @@ mod tests {
         assert!(!is_subagent("/p/subagents.jsonl"));
         assert!(resource_tool("functions.list_mcp_resources"));
         assert!(!resource_tool("mcp.mcp.get_prompt"));
-    }
-
-    #[test]
-    fn malformed_optional_codex_turn_ids_do_not_discard_exposure_records() {
-        for turn_id in [json!(""), json!(42)] {
-            let mut c = Collector::new(None);
-            let mut feed = Feed::new("/p/rollout.jsonl", Harness::Codex, &["codex"]);
-            feed.all(&mut c, vec![
-                json!({"type":"session_meta", "timestamp":at(0), "payload":{"id":"s"}}),
-                json!({"type":"turn_context", "timestamp":at(0), "payload":{"turn_id":turn_id}}),
-                json!({"type":"event_msg", "timestamp":at(0), "payload":{"type":"task_started", "turn_id":turn_id}}),
-                json!({"type":"world_state", "timestamp":at(0), "payload":{"full":true,
-                    "state":{"host_skills":{"body":"- foo: x (file: /skills/foo/SKILL.md)"}}}}),
-                json!({"type":"event_msg", "timestamp":at(1), "payload":{"type":"user_message", "message":"$foo"}}),
-            ]);
-            let scan = c.finish(&[feed.request("r", 2, None)], &[], None);
-            assert_eq!(scan.invocations.len(), 1);
-            assert_eq!(scan.invocations[0].kind, InvocationKind::SkillRequest);
-        }
     }
 }

@@ -2204,14 +2204,11 @@ impl Target {
             reason,
             file: shown.clone(),
         };
-        let before = match crate::safe::read_regular_capped(&resolved, Self::budget(state)) {
-            Ok(bytes) => Some(
-                String::from_utf8(bytes)
-                    .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?,
-            ),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(refused(format!("{shown} cannot be read ({e})"))),
-        };
+        let before = Self::read(&resolved, state)
+            .map_err(|e| refused(format!("{shown} cannot be read ({e})")))?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|_| refused(format!("{shown} is not UTF-8 text")))?;
         let directory = resolved.parent().filter(|d| !d.as_os_str().is_empty());
         let directory = directory.unwrap_or(Path::new("."));
         if !writable(directory) || (before.is_some() && !writable(&resolved)) {
@@ -2229,35 +2226,31 @@ impl Target {
 
     /// Read the file again, as it is now.
     fn reread(&mut self) -> io::Result<()> {
-        self.before =
-            match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
-                Ok(bytes) => Some(
-                    String::from_utf8(bytes)
-                        .map_err(|_| io::Error::other("it is not UTF-8 text"))?,
-                ),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
+        self.before = Self::read(&self.resolved, self.lock)?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|_| io::Error::other("it is not UTF-8 text"))?;
         Ok(())
     }
 
     /// Whether the file is still as the walk found it.
     fn unchanged(&self) -> io::Result<bool> {
-        let now = match crate::safe::read_regular_capped(&self.resolved, Self::budget(self.lock)) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        let now = Self::read(&self.resolved, self.lock)?;
         Ok(now.as_deref() == self.before.as_deref().map(str::as_bytes))
     }
 
-    /// The most of the file the doctor reads: a profile's Claude Code state file may grow
-    /// far past any settings file.
-    fn budget(state: bool) -> u64 {
-        if state {
+    /// The file's bytes, None when it does not exist. A profile's Claude Code state file
+    /// (`state`) may grow far past any settings file, so it may be read further.
+    fn read(path: &Path, state: bool) -> io::Result<Option<Vec<u8>>> {
+        let budget = if state {
             crate::safe::MAX_STATE_BYTES
         } else {
             crate::safe::MAX_CONFIG_BYTES
+        };
+        match crate::safe::read_regular_capped(path, budget) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

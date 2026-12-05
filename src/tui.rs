@@ -282,7 +282,7 @@ enum Focus {
     Vibe(usize),
 }
 
-/// Complete interactive TUI state, cleanly testable without a terminal.
+/// Interactive TUI state, testable without a terminal.
 pub(crate) struct App {
     pub tab: Tab,
     start_vibes_only: bool,
@@ -363,8 +363,7 @@ impl App {
                         .collect(),
                     extras: false,
                 };
-                // Costly tradeoffs (e.g. a single $87/mo skill like `dataviz`) stay ungrouped
-                // as their own top-level rows with their own bar graph so huge outliers stand out.
+                // A costly tradeoff keeps its own row, so an outlier stands out.
                 let keep_individual = matches!(fix.section.kind, Kind::Feature(_, Reason::Costly));
                 if !keep_individual
                     && let Some(existing) = groups.iter_mut().find(|g| g.members[0].fix.joins(fix))
@@ -419,7 +418,7 @@ impl App {
             let usd = group_usd(g, BillingMode::Auto);
             let is_minor = usd.is_some_and(|u| u < ASKED_USD);
             g.minor = is_minor;
-            // Smart default pre-selection: safe measured wins (`!suggested`, >= $1/mo) pre-checked.
+            // Pre-check the safe measured wins: `!suggested`, and at least $1/mo.
             let precheck = !is_minor && usd.is_some() && g.members.iter().any(|m| !m.fix.suggested);
             for m in &mut g.members {
                 m.checked = precheck && !m.fix.suggested;
@@ -892,7 +891,6 @@ impl App {
         fit_plain(text, max_cells, self.unicode)
     }
 
-    /// Render the Hero Savings Card with generous padding and clean wrapping (never cuts off mid-sentence).
     /// The summary box; `compact` keeps only its headline, unboxed, for a short terminal.
     fn render_hero(&self, w: usize, compact: bool) -> Vec<String> {
         let box_w = w.saturating_sub(2);
@@ -1944,7 +1942,7 @@ impl App {
         self.style(BRAND, if self.unicode { "│" } else { "|" })
     }
 
-    /// Render the expandable inline proof drawer for a group (lists every member cleanly with bars, no cutoffs, no file paths).
+    /// The proof drawer of a group, naming each member and never a file path.
     fn render_group_proof(&self, g: &Group, w: usize) -> Vec<String> {
         if g.members.len() == 1 {
             return self.render_fix_proof(&g.members[0].fix, w);
@@ -1953,38 +1951,24 @@ impl App {
         let wrap_w = proof_wrap(w);
         let mut out = vec![];
 
-        // If members are CacheTtl with Proof::CacheTtl, show aggregated real 5m vs 1h cost chart!
-        let mut five = 0.0;
-        let mut one = 0.0;
-        let mut reqs = 0u64;
-        let mut ttl_count = 0usize;
+        let (mut five, mut one, mut reqs) = (0.0, 0.0, 0u64);
+        let mut winners = vec![];
         for m in &g.members {
             if let Some(Proof::CacheTtl {
                 five_m_usd,
                 one_h_usd,
                 requests,
-            }) = &m.fix.proof
+            }) = m.fix.proof
             {
                 five += five_m_usd;
                 one += one_h_usd;
                 reqs += requests;
-                ttl_count += 1;
+                winners.push(one_h_usd <= five_m_usd);
             }
         }
+        let ttl_count = winners.len();
         // One chart speaks for the group only when every member was replayed and all favor
         // the same TTL; otherwise each member shows its own comparison.
-        let winners: Vec<bool> = g
-            .members
-            .iter()
-            .filter_map(|m| match m.fix.proof {
-                Some(Proof::CacheTtl {
-                    five_m_usd,
-                    one_h_usd,
-                    ..
-                }) => Some(one_h_usd <= five_m_usd),
-                _ => None,
-            })
-            .collect();
         let agree = winners.windows(2).all(|w| w[0] == w[1]);
         if ttl_count == g.members.len() && agree && (five > 0.0 || one > 0.0) {
             out.push(trim_ansi(&format!("      {pipe}"), w));
@@ -2015,7 +1999,6 @@ impl App {
                 }
             }
         } else {
-            // Render EVERY member on its own clean row with a proportional bar + exact saving — never cut off names!
             out.push(trim_ansi(&format!("      {pipe}"), w));
             let top_member_usd = g
                 .members
@@ -2303,7 +2286,7 @@ pub(crate) fn run(
         app.set_vibes(bridge.load_vibes()?);
     }
 
-    // All-clear fast path: print crisp Hero Card + already-good green checks + manual steps.
+    // With nothing to ask, print the summary, the kept rows and the steps by hand.
     if app.is_all_clear() {
         let width = style.width.unwrap_or(80).clamp(48, 104);
         let mut stdout = io::stdout().lock();
@@ -2340,7 +2323,8 @@ pub(crate) fn run(
     let mut stdout = io::stdout();
     let mut viewport = InlineViewport::default();
 
-    loop {
+    // Each way out that writes nothing says so, with the steps by hand when they still apply.
+    let (verb, by_hand) = loop {
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 28));
         let frame = app.render(cols as usize, (rows as usize).saturating_sub(1));
         viewport
@@ -2402,15 +2386,7 @@ pub(crate) fn run(
                         .set(app.block_scroll.get().saturating_sub(1));
                 }
                 KeyCode::Char('q') => {
-                    viewport.clear(&mut stdout).ok();
-                    drop(_raw);
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        app.style(DIM, &format!("  Nothing written; {}.", app.unchanged()))
-                    );
-                    let _ = stdout.flush();
-                    return Ok(ExitKind::Done);
+                    break ("Nothing written", false);
                 }
                 KeyCode::Esc => {
                     if app.expanded.is_some() {
@@ -2418,15 +2394,7 @@ pub(crate) fn run(
                     } else if app.show_caveats {
                         app.show_caveats = false;
                     } else {
-                        viewport.clear(&mut stdout).ok();
-                        drop(_raw);
-                        let _ = writeln!(
-                            stdout,
-                            "{}",
-                            app.style(DIM, &format!("  Nothing written; {}.", app.unchanged()))
-                        );
-                        let _ = stdout.flush();
-                        return Ok(ExitKind::Done);
+                        break ("Nothing written", false);
                     }
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -2503,16 +2471,7 @@ pub(crate) fn run(
                 }
                 KeyCode::Enter => {
                     if app.checked_count() == 0 {
-                        viewport.clear(&mut stdout).ok();
-                        drop(_raw);
-                        let _ = writeln!(
-                            stdout,
-                            "{}",
-                            app.style(DIM, &format!("  Nothing selected; {}.", app.unchanged()))
-                        );
-                        let _ = write_by_hand(&mut stdout, &app.steps_by_hand(false), app.color);
-                        let _ = stdout.flush();
-                        return Ok(ExitKind::Done);
+                        break ("Nothing selected", true);
                     }
                     let result = match app.tab {
                         Tab::Measured => {
@@ -2542,15 +2501,7 @@ pub(crate) fn run(
                     app.diff = None;
                 }
                 KeyCode::Char('q') => {
-                    viewport.clear(&mut stdout).ok();
-                    drop(_raw);
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        app.style(DIM, &format!("  Cancelled; {}.", app.unchanged()))
-                    );
-                    let _ = stdout.flush();
-                    return Ok(ExitKind::Done);
+                    break ("Cancelled", false);
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     app.diff_scroll.set(app.diff_scroll.get().saturating_sub(1));
@@ -2581,7 +2532,6 @@ pub(crate) fn run(
                         let _ = stdout.flush();
                         return Err(failed);
                     }
-                    // Snappy coin-drop celebration before printing the permanent receipt!
                     play_coin_drop(&mut stdout, &mut viewport, app.color, app.unicode);
                     viewport.clear(&mut stdout).ok();
                     drop(_raw);
@@ -2611,7 +2561,19 @@ pub(crate) fn run(
                 _ => {}
             },
         }
+    };
+    viewport.clear(&mut stdout).ok();
+    drop(_raw);
+    let _ = writeln!(
+        stdout,
+        "{}",
+        app.style(DIM, &format!("  {verb}; {}.", app.unchanged()))
+    );
+    if by_hand {
+        let _ = write_by_hand(&mut stdout, &app.steps_by_hand(false), app.color);
     }
+    let _ = stdout.flush();
+    Ok(ExitKind::Done)
 }
 
 /// Ask whether to show `vibes`' `count` pieces of advice once `doctor`'s checklist closes,

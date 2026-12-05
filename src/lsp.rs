@@ -1111,7 +1111,7 @@ mod tests {
             native_path("/synthetic/home/cache")
         );
         // Another user's home is not this one's.
-        assert_eq!(expand(&home, "~alex/cache"), "~alex/cache"); // slash ok: passed through unchanged
+        assert_eq!(expand(&home, "~alex/cache"), "~alex/cache");
         assert_eq!(expand(&home, "/abs/cache"), "/abs/cache");
     }
 

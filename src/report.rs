@@ -12887,7 +12887,6 @@ pub(crate) mod tests {
             lines: 200,
         });
         let notes = context_guidance(&c, &[], "~/CLAUDE.md");
-        // slash ok: the name given above is passed through
         assert_eq!(notes, ["~/CLAUDE.md: 200 recorded lines, 401 UTF-8 bytes."]);
         c.harness = Harness::Codex;
         c.instruction_size = Some(crate::model::InstructionSize {
@@ -15630,7 +15629,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{plain}"));
         // Path::ends_with compares components.
         let file = std::path::Path::new(file);
-        assert!(file.ends_with(".claude/settings.json"), "{plain}"); // slash ok: compares components
+        assert!(file.ends_with(".claude/settings.json"), "{plain}");
         assert!(
             edits.starts_with(&format!(
                 "    skillOverrides.{name} = \"user-invocable-only\"\n"

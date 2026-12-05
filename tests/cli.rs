@@ -1250,7 +1250,6 @@ fn doctor_selects_lines_shows_masked_diffs_and_takes_billing_answers() {
     assert_eq!((status, stdout.as_str()), (2, ""));
     assert_eq!(
         stderr,
-        // slash ok: the profile as given
         "token-max: --billing names \"~/.claude-work\", which is not a Claude profile on the Anthropic API with transcripts on any host read; no report produced\n"
     );
 }

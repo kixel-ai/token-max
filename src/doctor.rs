@@ -5439,7 +5439,6 @@ mod tests {
             remaining.steps(),
             [(
                 "Plugin".to_string(),
-                // slash ok: the step's text passes through, its home shortened
                 "uninstall the plugin in ~/.claude".to_string(),
                 "token-max does not uninstall plugins".to_string()
             )]
@@ -5459,7 +5458,6 @@ mod tests {
             ),
             "{text}"
         );
-        // slash ok: the step's text passes through, its home shortened
         let steps = "\n  STEPS BY HAND  devbox\n    Plugin: uninstall the plugin in\n      ~/.claude (since token-max does\n      not uninstall plugins)\n";
         assert!(text.ends_with(steps), "{text}");
         assert_eq!(
@@ -5876,7 +5874,6 @@ mod tests {
         assert_eq!(ask("/home/dev/.claude", &remote, "p\n"), None);
         questions.finish(&mut printed).unwrap();
         let printed = String::from_utf8(printed).unwrap();
-        // slash ok: the home is abbreviated in the string it was given
         assert_eq!(printed.matches("How is ~/.claude-a paid for?").count(), 4);
         assert!(
             printed.contains("How is devbox:~/.claude paid for?"),
@@ -5946,12 +5943,10 @@ mod tests {
         let text = opening(&found, &[], &style(true, Some(100)));
         assert!(text.contains("  ▀█▀ █▀█"), "{text}");
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Claude Code  ~/.claude  2 transcripts  1.5 GB\n"),
             "{text}"
         );
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Codex        ~/.codex   1 transcript      1 B\n"),
             "{text}"
         );
@@ -5968,12 +5963,10 @@ mod tests {
         let text = opening(&found, &devbox, &style(true, Some(40)));
         assert!(text.lines().all(|l| l.chars().count() <= 40), "{text}");
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Claude Code  ~/.claude\n    2 transcripts  1.5 GB\n"),
             "{text}"
         );
         assert!(
-            // slash ok: the fake /home/u root is abbreviated as given
             text.contains("\n  ✓ Codex        ~/.codex\n    1 transcript      1 B\n"),
             "{text}"
         );
@@ -6437,7 +6430,6 @@ mod tests {
                 (&a, Some("devbox"), &there),
                 (&b, Some("devbox"), &there),
             ]),
-            // slash ok: home_path keeps the location's own separators after `~`.
             "dataviz on this host, dataviz (/srv/shared/a/SKILL.md) on devbox, dataviz (~/b/SKILL.md) on devbox."
         );
     }
@@ -6628,7 +6620,6 @@ mod tests {
             "n\n",
         );
         assert!(
-            // slash ok: the locations are formatted with / and abbreviated as given
             printed.contains("  Which  review (~/a/SKILL.md), review (~/b/SKILL.md), lint.\n"),
             "{printed}"
         );
@@ -6661,9 +6652,7 @@ mod tests {
             &w,
             "n\n",
         );
-        // slash ok: the locations are formatted with / and abbreviated as given
         let a = "~/a/SKILL.md";
-        // slash ok: as above
         let b = "~/b/SKILL.md";
         let expected = format!(
             "  Which  review ({a}, work), review ({b}, work), review ({a}, home), \
@@ -6733,7 +6722,6 @@ mod tests {
             "{printed}"
         );
         assert!(
-            // slash ok: the profile is the report's tag, passed through as given
             printed.contains("  Profile  ~/.claude/settings.json\n"),
             "{printed}"
         );
@@ -7777,7 +7765,7 @@ mod tests {
     #[test]
     fn the_confirm_masks_credential_helpers_the_account_and_url_tokens() {
         let text = "{\n  \"apiKeyHelper\": \"echo sk-1\",\n  \"awsAuthRefresh\": \"x\", \"awsCredentialExport\": \"x\", \"gcpAuthRefresh\": \"x\", \"otelHeadersHelper\": \"x\",\n  \"oauthAccount\": {\"emailAddress\": \"a@b\", \"orgs\": [\"o\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://user:pw@mcp.host/v1?api_key=k#f\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n";
-        let masked = "{\n  \"apiKeyHelper\": \"****\",\n  \"awsAuthRefresh\": \"****\", \"awsCredentialExport\": \"****\", \"gcpAuthRefresh\": \"****\", \"otelHeadersHelper\": \"****\",\n  \"oauthAccount\": {\"emailAddress\": \"****\", \"orgs\": [\"****\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://****@mcp.host/v1?api_key=****#****\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n"; // slash ok: URLs, not file paths
+        let masked = "{\n  \"apiKeyHelper\": \"****\",\n  \"awsAuthRefresh\": \"****\", \"awsCredentialExport\": \"****\", \"gcpAuthRefresh\": \"****\", \"otelHeadersHelper\": \"****\",\n  \"oauthAccount\": {\"emailAddress\": \"****\", \"orgs\": [\"****\"]},\n  \"mcpServers\": {\"web\": {\"type\": \"http\", \"url\": \"https://****@mcp.host/v1?api_key=****#****\"}},\n  \"model\": \"https://not-a-secret/plain\"\n}\n";
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &[])),
             masked

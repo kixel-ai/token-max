@@ -729,7 +729,7 @@ mod tests {
         )
         .unwrap();
         assert!(!partial.quiet);
-        let codex_only = "Missing or out of date for Codex in ~/.codex. "; // slash ok: roots pass through unchanged
+        let codex_only = "Missing or out of date for Codex in ~/.codex. ";
         assert!(partial.text.starts_with(codex_only));
         assert!(step(partial).starts_with("run `token-max skill install`, or `npx "));
         // Only Claude Code missing it, even in the shell's home: --claude-dir, since a bare
@@ -749,7 +749,7 @@ mod tests {
         )
         .unwrap();
         let named =
-            "run `token-max skill install --claude-dir ~/.claude`, then start a new session. "; // slash ok: roots pass through unchanged
+            "run `token-max skill install --claude-dir ~/.claude`, then start a new session. ";
         assert!(step(claude_only).starts_with(named));
         // A Claude home the shell doesn't select gets --claude-dir, beside the bare install.
         let work = profile("c", Harness::Claude, "/home/me/.claude-work", false, false);
@@ -766,9 +766,9 @@ mod tests {
         )
         .unwrap();
         let text =
-            "Missing or out of date for Claude Code in ~/.claude-work and Codex in ~/.codex. "; // slash ok: roots pass through unchanged
+            "Missing or out of date for Claude Code in ~/.claude-work and Codex in ~/.codex. ";
         assert!(both.text.starts_with(text), "{}", both.text);
-        let named = "run `token-max skill install --claude-dir ~/.claude-work` and `token-max skill install`, then start a new session. "; // slash ok: roots pass through unchanged
+        let named = "run `token-max skill install --claude-dir ~/.claude-work` and `token-max skill install`, then start a new session. ";
         assert!(step(both).starts_with(named));
         // A disabled T3 instance starts no session, so it is not counted; aliases share a card.
         let mut t3 = make_t3_profile("t", "/state/claude");
@@ -789,7 +789,7 @@ mod tests {
         });
         let spaced = profile("d", Harness::Claude, "/home/me/my claude", false, false);
         let card = item(&[claude.clone(), t3, spaced], home).unwrap();
-        let named = "run `token-max skill install --claude-dir /state/claude --claude-dir ~/'my claude'`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`."; // slash ok: roots pass through unchanged
+        let named = "run `token-max skill install --claude-dir /state/claude --claude-dir ~/'my claude'`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.";
         assert_eq!(step(card), named);
         // A Codex home whose bare install has no ~/.agents or ~/.codex to write creates it,
         // named from a home with this platform's separators, as discovery reads one.
@@ -957,7 +957,7 @@ mod tests {
             false,
         );
         let card = item(&[claude.clone(), opencode.clone(), agy.clone()], home).unwrap();
-        let missing = "Missing or out of date for Antigravity in ~/.gemini/antigravity-cli. "; // slash ok: roots pass through unchanged
+        let missing = "Missing or out of date for Antigravity in ~/.gemini/antigravity-cli. ";
         assert!(card.text.starts_with(missing), "{}", card.text);
         match card.how {
             Some(How::Manual { step, .. }) => assert!(
@@ -972,7 +972,7 @@ mod tests {
         let skill = stale.skill.as_mut().unwrap();
         skill.stale = vec!["/home/me/.gemini/config".into()];
         skill.shared = false;
-        let replaced = "run `token-max skill install --claude-dir ~/.gemini/config`, then"; // slash ok: roots pass through unchanged
+        let replaced = "run `token-max skill install --claude-dir ~/.gemini/config`, then";
         match item(&[claude.clone(), opencode.clone(), stale.clone()], home)
             .unwrap()
             .how
@@ -982,7 +982,7 @@ mod tests {
         }
         stale.skill.as_mut().unwrap().links =
             vec!["/home/me/.gemini/config/skills/token-audit/SKILL.md".into()];
-        let unlinked = "remove ~/.gemini/config/skills/token-audit/SKILL.md, a link to an earlier release's copy, then run `token-max skill install --claude-dir ~/.gemini/config`"; // slash ok: roots pass through unchanged
+        let unlinked = "remove ~/.gemini/config/skills/token-audit/SKILL.md, a link to an earlier release's copy, then run `token-max skill install --claude-dir ~/.gemini/config`";
         match item(&[claude.clone(), opencode.clone(), stale.clone()], home)
             .unwrap()
             .how
@@ -997,7 +997,7 @@ mod tests {
         skill.shared = true;
         skill.default = true;
         skill.update = vec!["/home/me/team/token-audit.md".into()];
-        let both = "replace ~/team/token-audit.md with https://github.com/kixel-ai/token-max/blob/main/skills/token-audit/SKILL.md or change the manifest that names it, then run `token-max skill install --claude-dir ~/.gemini/config` and `token-max skill install`, then"; // slash ok: roots pass through unchanged
+        let both = "replace ~/team/token-audit.md with https://github.com/kixel-ai/token-max/blob/main/skills/token-audit/SKILL.md or change the manifest that names it, then run `token-max skill install --claude-dir ~/.gemini/config` and `token-max skill install`, then";
         match item(&[claude, opencode.clone(), stale], home).unwrap().how {
             Some(How::Manual { step, .. }) => assert!(step.starts_with(both), "{step}"),
             other => panic!("{other:?}"),
@@ -1025,7 +1025,7 @@ mod tests {
         let spaced = Some("/home/my me");
         let under = "/home/my me/.claude";
         let printed = crate::report::home_path(spaced, under);
-        assert_eq!(arg(under, printed, spaced), "~/.claude"); // slash ok: roots pass through unchanged
+        assert_eq!(arg(under, printed, spaced), "~/.claude");
         let home = Some(r"C:\Users\me");
         let windows = r"C:\Users\me\my $claude";
         assert_eq!(arg(windows, String::new(), home), r#""$HOME\my `$claude""#);

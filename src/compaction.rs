@@ -5206,7 +5206,7 @@ mod tests {
                 panic!("an old Claude Code's cap goes by hand")
             };
             assert_eq!(
-                step, // slash ok: the owner is the file name the test passed in, unchanged
+                step,
                 "upgrade Claude Code, then set synthetic/settings.json:modelSettings.claude-opus-5-5.autoCompactWindow to 400000"
             );
             assert_eq!(

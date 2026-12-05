@@ -3792,16 +3792,16 @@ mod tests {
         let row = app.render_kept_row(0, true, true, 40.0, 48).join("\n");
         // The title leads with the profile, cut only where the path itself is too long, and
         // the proof names it whole.
-        assert!(row.contains("+ [~/.claude-api"), "{row}"); // slash ok: the profile label passes through unchanged
+        assert!(row.contains("+ [~/.claude-api"), "{row}");
         assert!(row.contains("up to"), "{row}");
-        assert!(row.contains("On ~/.claude-api-credits:"), "{row}"); // slash ok: the profile label passes through unchanged
-        app.hero.kept[0].profile = Some("~/.claude-\u{1b}]0;x\u{7}".into()); // slash ok: a profile label
+        assert!(row.contains("On ~/.claude-api-credits:"), "{row}");
+        app.hero.kept[0].profile = Some("~/.claude-\u{1b}]0;x\u{7}".into());
         let row = app.render_kept_row(0, true, true, 40.0, 200).join("\n");
         assert!(
             !row.contains('\u{7}') && !row.contains("\u{1b}]"),
             "{row:?}"
         );
-        assert!(row.contains("On ~/.claude-\\u001b]0;x\\u0007:"), "{row:?}"); // slash ok: a profile label
+        assert!(row.contains("On ~/.claude-\\u001b]0;x\\u0007:"), "{row:?}");
     }
 
     #[test]

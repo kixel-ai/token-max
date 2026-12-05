@@ -132,7 +132,6 @@ pub struct ScanError {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FailureKind {
-    CacheLink,
     Discovery,
     Scan,
     InvalidBilling,
@@ -157,7 +156,6 @@ impl FailureKind {
     /// The coordinator's wording for this category, when it can give more detail.
     pub fn description(self) -> Option<&'static str> {
         Some(match self {
-            Self::CacheLink => "could not remove the SSH cache launch link",
             Self::Discovery => "could not discover profiles",
             Self::Scan => "could not scan the profiles",
             Self::InvalidBilling => {

@@ -52,7 +52,7 @@ impl Hosts {
         let optional = ["sha256sum", "shasum", "gzip"];
         let required = [
             "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "find",
-            "touch", "ln", "rmdir", "tee",
+            "touch", "tee",
         ];
         for tool in required.into_iter().chain(optional) {
             let Some(found) = std::env::split_paths(&path)
@@ -65,8 +65,6 @@ impl Hosts {
             let found = std::env::current_dir().unwrap().join(found);
             symlink(found, tools.join(tool)).unwrap();
         }
-        // Linux's glibc version, which tells the run script whether crabx could run there.
-        script(&tools.join("getconf"), "echo glibc 2.35");
         script(
             &root.join("bin/ssh"),
             r#"echo "$*" >> "$TEST_ROOT/ssh.args"
@@ -103,10 +101,6 @@ HOME="$TEST_ROOT/homes/$host" PATH="$TEST_ROOT/remote/$host:$TEST_PATH" exec sh 
             &cache.join(copy_name()),
             &format!(
                 r#"[ "$1" = --version ] && exit 0
-if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then
-    rm -f "$0" && rmdir "${{0%/*}}" || exit 1
-    unset TOKEN_MAX_SSH_PIN
-fi
 {body}"#
             ),
         );
@@ -1251,59 +1245,6 @@ fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
 }
 
 #[test]
-fn a_skipped_cache_prune_warns_without_failing_the_audit() {
-    let hosts = Hosts::new();
-    std::fs::remove_file(hosts.root.join("tools/find")).unwrap();
-    hosts.host("missing");
-    hosts.host("failed");
-    hosts.replace("failed", "find", "exit 1");
-
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "missing"]);
-    assert_eq!(status, 0, "{stderr}");
-    assert!(
-        stdout.starts_with("token-max: total over 2 hosts  "),
-        "{stdout}"
-    );
-    assert_eq!(
-        stderr,
-        "token-max: missing: SSH cache pruning skipped (find is unavailable on the destination)\n"
-    );
-
-    let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &["--ssh", "failed"]));
-    assert_eq!(status, 0, "{stderr}");
-    assert!(!stdout.is_empty());
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&stderr).unwrap(),
-        serde_json::json!({
-            "warning": "failed: SSH cache pruning skipped (could not check or remove expired entries on the destination)"
-        })
-    );
-}
-
-#[test]
-fn an_unpinnable_copy_names_the_cache_and_its_requirements() {
-    let hosts = Hosts::new();
-    for tool in ["mktemp", "ln", "touch"] {
-        hosts.fake(tool, "exit 0");
-        hosts.replace(tool, tool, "exit 1");
-        let (status, stdout, stderr) = hosts.run(&["--ssh", tool]);
-        assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-        assert_eq!(
-            stderr,
-            format!(
-                "token-max: {tool}: cannot pin token-max in the SSH cache at {}; the directory must be writable and support hard links\n",
-                hosts.cache(tool).display()
-            )
-        );
-        let names: Vec<_> = std::fs::read_dir(hosts.cache(tool))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert_eq!(names, [copy_name()]);
-    }
-}
-
-#[test]
 fn another_platform_runs_its_installed_build() {
     let hosts = Hosts::new();
     let home = hosts.home("installed");
@@ -1447,22 +1388,16 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
             script(&cache.join(copy_name()), "exit 127");
         } else {
             hosts.missing_loader(host);
-            hosts.replace(host, "find", "exit 1");
         }
         hosts.fetcher(host, "crabx", ANALYZER);
         let log = hosts.root.join("ssh.args");
         std::fs::write(&log, "").unwrap();
-        for run in 0..2 {
+        for _ in 0..2 {
             let (status, stdout, stderr) = hosts.run(&["--ssh", host]);
             assert_eq!(status, 0, "{host}: {stderr}");
             assert!(
                 stdout.starts_with("token-max: total over 2 hosts  "),
                 "{host}: {stdout}"
-            );
-            assert_eq!(
-                stderr.contains("SSH cache pruning skipped"),
-                host == "fetched" && run == 0,
-                "{host}: {stderr}"
             );
         }
         let args = std::fs::read_to_string(&log).unwrap();
@@ -1513,38 +1448,6 @@ fn a_linux_copy_that_cannot_run_is_fetched_once_and_not_sent_again() {
     assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
     assert!(
         stderr.contains("statically linked (musl) build"),
-        "{stderr}"
-    );
-    // Where glibc is older than crabx's, or none, it is not offered, nor named as the way.
-    hosts.host("old");
-    hosts.missing_loader("old");
-    hosts.replace("old", "getconf", "echo glibc 2.17");
-    let (status, stdout, stderr) = hosts.run(&["--ssh", "old"]);
-    assert_eq!((status, stdout.as_str()), (2, ""), "{stderr}");
-    assert!(
-        stderr.contains("crabx needs glibc 2.28 or later")
-            && stderr.contains("statically linked (musl) build")
-            && !stderr.contains("install crabx there"),
-        "{stderr}"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn crabx_is_not_offered_on_a_terminal_where_it_cannot_run() {
-    let hosts = Hosts::new();
-    hosts.host("old");
-    hosts.missing_loader("old");
-    hosts.replace("old", "getconf", "echo glibc 2.17");
-    let mut command = hosts.invoke("doctor", &["--plain", "--defaults", "--ssh", "old"]);
-    command.env("NO_COLOR", "1");
-    let mut terminal = Terminal::spawn(command);
-    terminal.answer("How is ~/.claude paid for?", "a");
-    let (code, output, stderr) = terminal.finish();
-    assert_eq!(code, 2, "{output}");
-    assert!(!output.contains("Install crabx"), "{output}");
-    assert!(
-        stderr.contains("crabx needs glibc 2.28 or later"),
         "{stderr}"
     );
 }

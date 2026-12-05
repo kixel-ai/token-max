@@ -1,58 +1,13 @@
-//! Fingerprints the source files that define what an `--ssh` stream carries, and every input
-//! of the analyzer, and embeds the git commit when the tree is exactly it, so the binary holds
-//! digests instead of their text.
+//! Fingerprints every input of the analyzer, and embeds the git commit when the tree is exactly
+//! it, so the binary holds digests instead of their text.
 
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-use sha2::{Digest, Sha256};
 
 #[path = "src/fingerprint.rs"]
 mod fingerprint;
 
-/// Each file whose types or values cross an `--ssh` stream, in hashing order.
-const SOURCES: &[&str] = &[
-    "wire.rs",
-    "prices.rs",
-    "model.rs",
-    "sessions.rs",
-    "audit.rs",
-    "repository.rs",
-    "totals.rs",
-    // Its `Credit` is a field of the totals a report carries.
-    "defaults.rs",
-    // Its `Total` is a field of the totals a report carries, and its offers and answers cross
-    // for a walk, with `mcp.rs`'s entries and `report.rs`'s choices.
-    "doctor.rs",
-    "mcp.rs",
-    "report.rs",
-    // Its `FailureKind` is the stream's error category.
-    "safe.rs",
-    // Its items are what `vibes` carries.
-    "vibes.rs",
-    // Its `shared` serde encodes fields of the model's types, such as a `ScanError`'s location.
-    "evidence.rs",
-    // Its request and lines are what a slice carries.
-    "slice.rs",
-];
-
 fn main() {
-    let mut hash = Sha256::new();
-    for name in SOURCES {
-        let path = format!("src/{name}");
-        println!("cargo:rerun-if-changed={path}");
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
-        // A Windows checkout may convert line endings, which must not change the fingerprint a
-        // coordinator compares with another platform's build of the same commit.
-        hash.update(text.replace("\r\n", "\n"));
-    }
-    let mut schema = String::new();
-    for byte in &hash.finalize()[..6] {
-        write!(schema, "{byte:02x}").expect("writing to a String");
-    }
-    println!("cargo:rustc-env=TOKEN_MAX_WIRE_SCHEMA={schema}");
-
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
     // A new source file changes the directory, which cargo rescans.
     println!("cargo:rerun-if-changed=src");

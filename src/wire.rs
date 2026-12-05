@@ -37,17 +37,12 @@ use crate::sessions::Session;
 use crate::totals::Totals;
 use crate::vibes::Item;
 
-/// This build's identity: the package version and a fingerprint of the types a stream carries,
-/// the price catalog, report and session lines included, which `build.rs` hashes from their
-/// source files.
+/// This build's identity: the package version and its analyzer fingerprint (see
+/// [`crate::build_info::ANALYZER`]), which covers every type a stream carries.
 ///
 /// Unpublished builds share a version, so the fingerprint keeps two different builds of the
 /// same version from misreading each other's streams.
-pub const IDENTITY: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+",
-    env!("TOKEN_MAX_WIRE_SCHEMA")
-);
+pub const IDENTITY: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("TOKEN_MAX_ANALYZER"));
 
 /// The first value of every stream, written before the scan starts.
 #[derive(Debug, Serialize, Deserialize)]

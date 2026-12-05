@@ -2133,10 +2133,7 @@ connection that then runs the audit:
   2.28 or later and does not retry with a build that fails to start, so for an
   older or musl Linux destination, run a statically linked
   (musl) build of token-max here, which copies there and runs, or install this
-  build there with `cargo install`. When a Linux copy did not run and the
-  destination reports no glibc, or one older than 2.28, through a `getconf` on
-  an absolute `PATH` entry, crabx is not offered and the run fails naming these
-  two.
+  build there with `cargo install`.
 - **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
   ask whether to install crabx on that destination, naming the command,
   `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
@@ -2158,15 +2155,11 @@ seconds, or that stops answering keepalives for a minute.
 Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
 when that is an absolute path; a relative one is ignored, as the XDG
 specification says), named by their digest and readable by their user only.
-Later runs refresh their last-used time. Each new upload attempts to prune
-digest-named copies, partial uploads, and abandoned launch links older than
-30 whole days. Older coordinators do not refresh timestamps, so they may
-need to upload their copies again after pruning. If `find` is unavailable or
-pruning fails, the audit continues with a warning on stderr. The `sessions`
-and `audit` commands write each warning as a JSON line with a `warning` string.
-The cache directory must be writable and support hard links. A temporary
-hard link keeps a copy available through launch, and an audit already
-underway can finish even if its cache entry is pruned.
+Later runs refresh their last-used time. Each new upload removes
+digest-named copies and partial uploads older than 30 whole days, so it needs
+`find` there, and a prune that fails fails the run. Older coordinators do not
+refresh timestamps, so they may need to upload their copies again after
+pruning. An audit already underway finishes even if its cache entry is pruned.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 

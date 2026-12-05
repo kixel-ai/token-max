@@ -3738,10 +3738,6 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 } else {
                     ""
                 };
-                // A replay of the cap's window that may not have honored the override prices
-                // nothing, whether it is listed for the card or is an ordinary candidate.
-                let stale = c.cap_stale
-                    && Some(scenario.window) == crate::vibes::window_cap(Harness::Antigravity);
                 out.field(
                     "Candidate window",
                     &format!(
@@ -3751,14 +3747,6 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                         scenario.added.len()
                     ),
                 );
-                if stale {
-                    out.field(
-                        "Candidate prices",
-                        &format!("unknown: {}", crate::antigravity::STALE),
-                    );
-                    out.witnesses(&scenario.cache_evidence);
-                    continue;
-                }
                 out.cost("Candidate full cost", &scenario.cost);
                 out.cost(
                     "Candidate baseline comparison",
@@ -4190,9 +4178,6 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     }
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
-    }
-    if r.uncertainty.iter().any(|u| u == crate::antigravity::STALE) {
-        return capitalize(crate::antigravity::STALE) + ".";
     }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
@@ -6837,12 +6822,6 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         (_, None) => "the recorded requests".into(),
     };
     let cost = match priced {
-        // A replay over requests that may not have honored the override prices nothing.
-        _ if c.cap_stale => format!(
-            "Its replay of a {} window changes a request that ran agy before 1.5.15, when {} applied only to some models, or on a version its logs don't show, so what the cap costs is not measured.",
-            tokens(cap),
-            crate::antigravity::OVERRIDE
-        ),
         // Every recorded context stayed under the cap, so its replay is the window's own.
         Some((_, _, true)) => format!(
             "Against {against}, its replay of a {} window changes no recorded request, so it costs the same at API prices.",
@@ -6913,8 +6892,7 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
     item.quiet = false;
-    let stale = c.cap_stale.then_some(crate::antigravity::STALE);
-    item.how = Some(match c.unsettable.as_deref().or(stale) {
+    item.how = Some(match c.unsettable.as_deref() {
         // As the line would, the change goes by hand where no edit is known to hold, after
         // any upgrade the window control needs.
         Some(reason) => match (
@@ -9998,7 +9976,6 @@ pub(crate) mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
-            cap_stale: false,
         })
     }
 

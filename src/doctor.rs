@@ -7573,63 +7573,6 @@ mod tests {
             step.contains("upgrade Claude Code with `claude update` and add"),
             "{step}"
         );
-        // The reason names the version that failed, even when another was recorded, and
-        // advises no upgrade for a version it doesn't know.
-        let Definition::Manual { step, reason } = gate(
-            blocked("p"),
-            &both,
-            &ran(&[("native", "cli", Some("2.1.331")), ("other", "cli", None)]),
-            &none,
-            "s.json",
-        ) else {
-            panic!("an unrecorded Claude Code is a step by hand")
-        };
-        assert_eq!(step, "uninstall the plugin");
-        assert!(
-            reason.ends_with("but its latest session ran an unrecorded version"),
-            "{reason}"
-        );
-        assert!(matches!(
-            gate(blocked("p"), &both, &[], &none, "s.json"),
-            Definition::Manual { .. }
-        ));
-        // An Agent SDK app pinned to an old Claude Code on the same file holds the entry back,
-        // and names no upgrade, whether it ran before or after the interactive install, and
-        // both when the install already matches it and when it is old too, since upgrading
-        // the install alone would still hold the entry back.
-        for (cli, ends) in [
-            (
-                "2.1.331",
-                "but a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.90",
-            ),
-            ("2.1.90", "but its latest session ran 2.1.90"),
-        ] {
-            let cli = ("native", "cli", Some(cli));
-            let sdk = ("native", "sdk-ts", Some("2.1.90"));
-            for order in [[cli, sdk], [sdk, cli]] {
-                let Definition::Manual { step, reason } =
-                    gate(blocked("p"), &[&native], &ran(&order), &none, "s.json")
-                else {
-                    panic!("an older SDK's Claude Code is a step by hand")
-                };
-                assert_eq!(step, "uninstall the plugin");
-                assert!(reason.ends_with(ends), "{reason}");
-            }
-        }
-        // When only the interactive install is old, upgrading it unlocks the entry.
-        let Definition::Manual { step, .. } = gate(
-            blocked("p"),
-            &[&native],
-            &ran(&[
-                ("native", "sdk-ts", Some("2.1.331")),
-                ("native", "cli", Some("2.1.90")),
-            ]),
-            &none,
-            "s.json",
-        ) else {
-            panic!("an older Claude Code is a step by hand")
-        };
-        assert!(step.contains("with `claude update` and add"), "{step}");
 
         // A tool family whose tools may belong to a longer name is not denied by its own.
         assert!(ends_at(

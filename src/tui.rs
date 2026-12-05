@@ -3061,6 +3061,52 @@ mod tests {
     use crate::doctor::{Edit, Op, Owner, Patch, Section};
     use crate::model::{ContextKind, Harness};
     use crate::report::Origin;
+    use crate::test_support::Workspace;
+
+    fn section(kind: Kind, label: &str, member: &str) -> Section {
+        Section {
+            kind,
+            label: label.into(),
+            member: member.into(),
+            location: None,
+        }
+    }
+
+    fn style(width: usize, fancy: bool) -> Style {
+        Style {
+            width: Some(width),
+            color: fancy,
+            unicode: fancy,
+            home: None,
+            host: None,
+        }
+    }
+
+    fn member(offer_index: usize, fix: Fix, checked: bool) -> MemberItem {
+        MemberItem {
+            host: 0,
+            host_label: None,
+            offer_index,
+            fix,
+            entries_count: 0,
+            denials_count: 0,
+            checked,
+            answered: false,
+            manual: vec![],
+            extras: false,
+        }
+    }
+
+    /// An empty settings file in `w`, as a path.
+    fn settings(w: &Workspace) -> String {
+        let settings = w.claude.join("settings.json");
+        std::fs::write(
+            &settings, "{}
+",
+        )
+        .unwrap();
+        settings.to_string_lossy().into_owned()
+    }
 
     fn sample_fix(
         name: &str,
@@ -3099,11 +3145,8 @@ mod tests {
 
     #[test]
     fn safe_wins_prechecked_costly_ungrouped_minor_folded_no_file_paths() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
+        let w = Workspace::new();
+        let file = settings(&w);
 
         let fixes = vec![
             Fix {
@@ -3118,12 +3161,7 @@ mod tests {
                     "unset -> 1h",
                     413.0,
                     false,
-                    Section {
-                        kind: Kind::CacheTtl,
-                        label: "Prompt cache TTL".into(),
-                        member: "main".into(),
-                        location: None,
-                    },
+                    section(Kind::CacheTtl, "Prompt cache TTL", "main"),
                     &file,
                 )
             },
@@ -3139,12 +3177,11 @@ mod tests {
                     "on -> typed only",
                     87.0,
                     true,
-                    Section {
-                        kind: Kind::Feature(ContextKind::Skill, Reason::Costly),
-                        label: "Skills over $1 per use".into(),
-                        member: "dataviz".into(),
-                        location: None,
-                    },
+                    section(
+                        Kind::Feature(ContextKind::Skill, Reason::Costly),
+                        "Skills over $1 per use",
+                        "dataviz",
+                    ),
                     &file,
                 )
             },
@@ -3160,12 +3197,11 @@ mod tests {
                     "on -> typed only",
                     16.0,
                     true,
-                    Section {
-                        kind: Kind::Feature(ContextKind::Skill, Reason::Costly),
-                        label: "Skills over $1 per use".into(),
-                        member: "clean".into(),
-                        location: None,
-                    },
+                    section(
+                        Kind::Feature(ContextKind::Skill, Reason::Costly),
+                        "Skills over $1 per use",
+                        "clean",
+                    ),
                     &file,
                 )
             },
@@ -3174,24 +3210,17 @@ mod tests {
                 "on -> off",
                 0.05,
                 false,
-                Section {
-                    kind: Kind::Feature(ContextKind::Tool, Reason::Unused),
-                    label: "Never-used tools".into(),
-                    member: "CronList".into(),
-                    location: None,
-                },
+                section(
+                    Kind::Feature(ContextKind::Tool, Reason::Unused),
+                    "Never-used tools",
+                    "CronList",
+                ),
                 &file,
             ),
         ];
 
         let owner = Owner::new(fixes, vec![], None, 1000.0.into());
-        let style = Style {
-            width: Some(80),
-            color: true,
-            unicode: true,
-            home: None,
-            host: None,
-        };
+        let style = style(80, true);
         let hosts = [Walking {
             label: None,
             offers: owner.offers(),
@@ -3286,8 +3315,6 @@ mod tests {
                 }
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn item(name: &str) -> VibeItem {
@@ -3391,30 +3418,23 @@ mod tests {
             "on -> off",
             5.0,
             false,
-            Section {
-                kind: Kind::Feature(ContextKind::McpServer, Reason::Unused),
-                label: "Never-used MCP servers".into(),
-                member: "gmail".into(),
-                location: None,
-            },
+            section(
+                Kind::Feature(ContextKind::McpServer, Reason::Unused),
+                "Never-used MCP servers",
+                "gmail",
+            ),
             "/synthetic/settings.json",
         );
         app.groups.push(Group {
             host_label: None,
             members: vec![MemberItem {
-                host: 0,
-                host_label: None,
-                offer_index: 0,
-                fix,
                 entries_count: 2,
                 denials_count: 1,
-                checked: true,
-                answered: false,
                 manual: vec![(
                     "remove it from /etc/managed.json".into(),
                     "it is managed".into(),
                 )],
-                extras: false,
+                ..member(0, fix, true)
             }],
             split: false,
             minor: false,
@@ -3472,29 +3492,19 @@ mod tests {
         let evil = "gmail\u{1b}]0;owned\u{7}\u{1b}[2J";
         let mut app = App::new(&[], Hero::default(), Tab::Measured, false, true);
         app.host_count = 1;
-        let section = |member: &str| Section {
-            kind: Kind::Feature(ContextKind::McpServer, Reason::Unused),
-            label: "Never-used MCP servers".into(),
-            member: member.into(),
-            location: None,
+        let section = |member| {
+            section(
+                Kind::Feature(ContextKind::McpServer, Reason::Unused),
+                "Never-used MCP servers",
+                member,
+            )
         };
         let members = [evil, "drive"]
             .into_iter()
             .enumerate()
-            .map(|(offer_index, name)| MemberItem {
-                host: 0,
-                host_label: None,
-                offer_index,
-                fix: clean_fix(
-                    &sample_fix(name, "on -> off", 5.0, false, section(name), "/s"),
-                    None,
-                ),
-                entries_count: 0,
-                denials_count: 0,
-                checked: false,
-                answered: false,
-                manual: vec![],
-                extras: false,
+            .map(|(offer_index, name)| {
+                let fix = sample_fix(name, "on -> off", 5.0, false, section(name), "/s");
+                member(offer_index, clean_fix(&fix, None), false)
             })
             .collect();
         app.groups.push(Group {
@@ -3545,23 +3555,15 @@ mod tests {
 
     #[test]
     fn a_section_spans_hosts_as_the_walk_asks_it() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-hosts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
+        let w = Workspace::new();
+        let file = settings(&w);
         let fix = || {
             sample_fix(
                 "Auto memory",
                 "on -> off",
                 0.6,
                 false,
-                Section {
-                    kind: Kind::Setting,
-                    label: "Auto memory".into(),
-                    member: "Auto memory".into(),
-                    location: None,
-                },
+                section(Kind::Setting, "Auto memory", "Auto memory"),
                 &file,
             )
         };
@@ -3569,13 +3571,7 @@ mod tests {
             Owner::new(vec![fix()], vec![], None, 100.0.into()),
             Owner::new(vec![fix()], vec![], None, 100.0.into()),
         ];
-        let style = Style {
-            width: Some(80),
-            color: false,
-            unicode: false,
-            home: None,
-            host: None,
-        };
+        let style = style(80, false);
         let hosts: Vec<Walking> = owners
             .iter()
             .zip([None, Some("devbox")])
@@ -3591,32 +3587,17 @@ mod tests {
         assert_eq!(app.groups[0].members.len(), 2);
         assert!(!app.groups[0].minor);
         assert_eq!(app.groups[0].host_label, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_ttl_section_spanning_hosts_names_each_host_and_continues_under_its_row() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-ttl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
+        let w = Workspace::new();
+        let file = settings(&w);
         let ttl = |value: &str| {
-            let section = Section {
-                kind: Kind::CacheTtl,
-                label: "Prompt cache TTL".into(),
-                member: "main".into(),
-                location: None,
-            };
+            let section = section(Kind::CacheTtl, "Prompt cache TTL", "main");
             sample_fix("Main TTL", value, 5.0, false, section, &file)
         };
-        let style = Style {
-            width: Some(80),
-            color: false,
-            unicode: false,
-            home: None,
-            host: None,
-        };
+        let style = style(80, false);
         // The row of a TTL section changing `here` on this host and `there` on devbox.
         let rows = |here: &str, there: &str, width: usize| {
             let owners =
@@ -3637,7 +3618,6 @@ mod tests {
         // The first change too long for the row starts the values under it.
         let long = rows("5m (default) -> 1h", "unset -> 1h", 80);
         let wide = rows("1h -> 5m", "5m -> 1h", 160);
-        let _ = std::fs::remove_dir_all(&dir);
         // Each host's change shows whole, the second under the first's.
         assert!(
             short[0].contains("  main (this host) 1h -> 5m "),
@@ -3689,17 +3669,9 @@ mod tests {
 
     #[test]
     fn both_savings_keep_their_margins_in_a_narrow_headline() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-narrow-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
-        let section = |kind, member: &str| Section {
-            kind,
-            label: member.into(),
-            member: member.into(),
-            location: None,
-        };
+        let w = Workspace::new();
+        let file = settings(&w);
+        let section = |kind, member| section(kind, member, member);
         let fixes = vec![
             Fix {
                 margin: Some(crate::model::Margin::Usd(123.0)),
@@ -3726,13 +3698,7 @@ mod tests {
             },
         ];
         let owner = Owner::new(fixes, vec![], None, 3000.0.into());
-        let style = Style {
-            width: Some(48),
-            color: false,
-            unicode: false,
-            home: None,
-            host: None,
-        };
+        let style = style(48, false);
         let hosts = [Walking {
             label: None,
             offers: owner.offers(),
@@ -3810,38 +3776,22 @@ mod tests {
         let billing = app.billing;
         app.cycle_billing();
         assert_eq!(app.billing, billing);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_group_writing_different_ttls_proves_each_member() {
         let app = App::new(&[], Hero::default(), Tab::Measured, false, false);
         let member = |name: &str, value: &str, five: f64, one: f64| {
-            let section = Section {
-                kind: Kind::CacheTtl,
-                label: "Prompt cache TTL".into(),
-                member: name.into(),
-                location: None,
+            let section = section(Kind::CacheTtl, "Prompt cache TTL", name);
+            let fix = Fix {
+                proof: Some(Proof::CacheTtl {
+                    five_m_usd: five,
+                    one_h_usd: one,
+                    requests: 100,
+                }),
+                ..sample_fix(name, value, (five - one).abs(), false, section, "/s")
             };
-            MemberItem {
-                host: 0,
-                host_label: None,
-                offer_index: 0,
-                fix: Fix {
-                    proof: Some(Proof::CacheTtl {
-                        five_m_usd: five,
-                        one_h_usd: one,
-                        requests: 100,
-                    }),
-                    ..sample_fix(name, value, (five - one).abs(), false, section, "/s")
-                },
-                entries_count: 0,
-                denials_count: 0,
-                checked: true,
-                answered: false,
-                manual: vec![],
-                extras: false,
-            }
+            member(0, fix, true)
         };
         let mut group = Group {
             host_label: None,

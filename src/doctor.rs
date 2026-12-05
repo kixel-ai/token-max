@@ -4805,19 +4805,15 @@ fn commit(step: Step<'_>, written: &[Written]) -> Result<Written, ScanError> {
         let error = format!("cannot write {shown} ({e}); {}", done());
         return Err(ScanError::new(error));
     }
-    let backup = staged.as_ref().map(|s| s.bak.display().to_string());
-    if let Some(staged) = staged
-        && let Err(e) = staged.commit()
-    {
-        let (bak, temp) = (staged.bak.display(), staged.temp.display());
-        let error = format!(
-            "wrote {shown}, but cannot replace the backup {bak} ({e}); the file as it was is in {temp}, and {}",
-            done()
-        );
-        // The staged copy is now the only record of the file as it was.
-        std::mem::forget(staged);
-        return Err(ScanError::new(error));
-    }
+    // Where the staged copy cannot replace the earlier backup, it stays as this write's backup.
+    let backup = staged.map(|staged| match staged.commit() {
+        Ok(()) => staged.bak.display().to_string(),
+        Err(_) => {
+            let temp = staged.temp.display().to_string();
+            std::mem::forget(staged);
+            temp
+        }
+    });
     // Held through the write and the backup's commit, so a run that waited for the lock
     // never has its backup replaced by an earlier run's older copy.
     drop(lock);
@@ -7419,15 +7415,15 @@ mod tests {
         assert_eq!(left.len(), 3, "{left:?}");
         assert!(blocker.exists());
         std::fs::remove_file(&blocker).unwrap();
-        // A backup that cannot replace its earlier one leaves its file unwritten.
+        // A backup that cannot replace its earlier one stays staged and is named as the backup.
         let bak = w.codex.join("config.toml.token-max.bak");
         std::fs::create_dir(&bak).unwrap();
         std::fs::write(bak.join("x"), "").unwrap();
-        let failed = write(&plan).unwrap_err();
-        let error = failed.error.message;
-        assert!(error.contains("cannot replace the backup"), "{error}");
-        assert_eq!(failed.targets, vec![plan.files[0].index]);
-        assert_eq!(std::fs::read_to_string(&config).unwrap(), "a = 1\n");
+        let written = write(&plan).unwrap();
+        let kept = written[1].backup.as_deref().unwrap();
+        assert_ne!(kept, bak.display().to_string());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "a = 1\n");
+        assert_ne!(std::fs::read_to_string(&config).unwrap(), "a = 1\n");
     }
 
     #[test]

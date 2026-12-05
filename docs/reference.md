@@ -1354,7 +1354,7 @@ sessions, tokens and API-price spend read so far: requests once across
 profiles that share a history and across a response's streamed chunks, only
 those in the window, and each subagent in the session that spawned it. The
 spend appears once public prices load and sums the requests priced so far,
-as `at least` while any request has no known price. Some figures only settle after reading, such as a
+adding `plus requests with no known price` while any has none. Some figures only settle after reading, such as a
 request record no response answers or a request T3 moves to another profile,
 so the scan counts again once those are known, and once the analysis has
 priced the scan the counts become the header's own. Each SSH host's totals

@@ -154,7 +154,8 @@ impl Checkout {
 /// The Git checkout containing `cwd`.
 ///
 /// None when `cwd` no longer exists or cannot be read, is in no checkout, or has an
-/// unreadable config. Fails only on Git metadata Git itself would reject.
+/// unreadable config. Fails on Git metadata Git itself would reject, and on a `.git`
+/// pointer or `commondir` this host cannot read.
 fn locate(cwd: &str) -> Result<Option<Checkout>, ScanError> {
     // The repository is evidence beside the session's cost, so a directory this host cannot
     // read, such as another user's or a dropped network mount, leaves it unknown rather than

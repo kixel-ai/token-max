@@ -2158,8 +2158,8 @@ impl Target {
     }
 }
 
-/// A backup written beside its file, waiting to replace the earlier one just before the file
-/// is written; dropped uncommitted, it leaves the earlier backup as it was.
+/// A backup written beside its file, waiting to replace the earlier one once the file is
+/// written; dropped uncommitted, it leaves the earlier backup as it was.
 #[derive(Debug)]
 struct Staged {
     temp: PathBuf,
@@ -4780,8 +4780,8 @@ fn prepare(plan: &Plan) -> Result<Vec<Step<'_>>, ScanError> {
     Ok(steps)
 }
 
-/// Write one prepared file, after the files `written` before it, replacing its earlier backup
-/// first.
+/// Write one prepared file, after the files `written` before it, then replace its earlier
+/// backup.
 fn commit(step: Step<'_>, written: &[Written]) -> Result<Written, ScanError> {
     let Step {
         target,
@@ -4799,27 +4799,32 @@ fn commit(step: Step<'_>, written: &[Written]) -> Result<Written, ScanError> {
         }
     };
     let shown = target.resolved.display().to_string();
-    if let Some(staged) = &staged
-        && let Err(e) = staged.commit()
-    {
-        let bak = staged.bak.display();
-        let error = format!(
-            "cannot replace the backup {bak} ({e}); {shown} was not written, and {}",
-            done()
-        );
-        return Err(ScanError::new(error));
-    }
+    // The backup replaces the earlier one only once the file is written, so a failed write
+    // leaves the earlier backup able to undo the earlier run.
     if let Err(e) = target.write(&text, lock.as_ref()) {
         let error = format!("cannot write {shown} ({e}); {}", done());
         return Err(ScanError::new(error));
     }
-    // Held through the backup's commit and the write, so a run that waited for the lock
+    let backup = staged.as_ref().map(|s| s.bak.display().to_string());
+    if let Some(staged) = staged
+        && let Err(e) = staged.commit()
+    {
+        let (bak, temp) = (staged.bak.display(), staged.temp.display());
+        let error = format!(
+            "wrote {shown}, but cannot replace the backup {bak} ({e}); the file as it was is in {temp}, and {}",
+            done()
+        );
+        // The staged copy is now the only record of the file as it was.
+        std::mem::forget(staged);
+        return Err(ScanError::new(error));
+    }
+    // Held through the write and the backup's commit, so a run that waited for the lock
     // never has its backup replaced by an earlier run's older copy.
     drop(lock);
     let wrote = Written {
         file: target.file.clone(),
         resolved: (shown != target.file).then_some(shown),
-        backup: staged.map(|s| s.bak.display().to_string()),
+        backup,
         edits: pending.changes(),
     };
     Ok(wrote)
@@ -7456,9 +7461,8 @@ mod tests {
         );
         assert!(std::fs::read_to_string(&settings).unwrap().contains("key"));
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "a = 1\n");
-        // The second file's backup, replaced just before its write, holds its unchanged text,
-        // and the blocker is not ours to remove.
-        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "a = 1\n");
+        // The second file's earlier backup stays, and the blocker is not ours to remove.
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "older\n");
         let mut left: Vec<_> = std::fs::read_dir(&w.codex)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

@@ -1475,48 +1475,7 @@ fn unknown(owner: &str) -> How {
     }
 }
 
-/// A fix as lines of text: a heading, then its edit or its step by hand.
-#[cfg(test)]
-pub struct Described {
-    pub head: String,
-    /// Each line, and whether it is a settings fragment that must not wrap.
-    pub body: Vec<(String, bool)>,
-}
-
-/// How a fix reads as text, with paths under `home` shown from `~`.
-#[cfg(test)]
-pub fn describe(fix: &Fix, home: Option<&str>) -> Described {
-    let kind = if fix.suggested {
-        "worth considering"
-    } else {
-        "recommended"
-    };
-    let head = format!("{}: {} ({kind})", fix.name, fix.value);
-    let body = match &fix.how {
-        How::Edit(patch) => {
-            let mut body = vec![(
-                format!("In {}:", crate::report::home_path(home, &patch.file)),
-                false,
-            )];
-            body.extend(
-                patch
-                    .edits
-                    .iter()
-                    .map(|e| (format!("  {}", e.text(patch.harness)), true)),
-            );
-            body
-        }
-        How::Manual { step, reason } => {
-            vec![(
-                home_in(&format!("By hand, since {reason}: {step}."), home),
-                false,
-            )]
-        }
-    };
-    Described { head, body }
-}
-
-/// The name the closing steps give removing servers that are off already by hand.
+// The name the closing steps give removing servers that are off already by hand.
 const CLEANUP: &str = "MCP servers that are off";
 
 /// The settings-file edits and steps by hand left to make, which a report or walk lists once,

@@ -983,11 +983,8 @@ pub struct AgyCompaction {
 pub struct PercentOverride {
     /// The percentage below 100, or None when the value is not one Claude Code documents.
     pub value: Option<f64>,
-    /// Every setting of the variable, highest precedence last, which removing it clears.
+    /// Every setting of the variable, highest precedence last.
     pub owners: Vec<String>,
-    /// Every setting of `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, highest precedence last, which
-    /// lifting it from under per-model rows clears.
-    pub windows: Vec<String>,
     /// The files whose last change bounds which recorded triggers show the current one: those
     /// that set the variable, a window, or what sizes the context.
     pub files: Vec<String>,
@@ -2083,11 +2080,6 @@ pub struct CompactionCheck {
     pub cap: Option<WindowScenario>,
     pub usage_estimates: Vec<UsageEstimate>,
     pub cache_evidence: Vec<CacheReplayEvidence>,
-    /// The edits that make one setting own the trigger when `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
-    /// lowers it, so the recommended window is the trigger.
-    pub reowned: Option<Reowned>,
-    /// The same edits for the window `vibes` caps compaction at, which its card offers.
-    pub capped: Option<Reowned>,
     /// Why no edit is known to set this line's window where its sessions read it, such as a
     /// Codex limit under a named profile; None when the owner's edit does.
     pub unsettable: Option<String>,
@@ -2123,26 +2115,6 @@ pub struct TurnEndCheck {
     pub usage_estimates: Vec<UsageEstimate>,
 }
 
-/// What changing a window under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` also changes: the variable
-/// comes out of every scope, and every other model the line runs keeps its trigger.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reowned {
-    /// Every setting the change sets or removes, in the order they apply.
-    pub changes: Vec<Change>,
-    /// Why the settings with these changes applied would not give every target its target and
-    /// every other model its current trigger; any keeps the change advisory.
-    pub unkept: Vec<String>,
-}
-
-/// One setting a plan sets to a window, or removes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Change {
-    pub source: Source,
-    pub setting: Setting,
-    /// The window to set, or None to remove the setting.
-    pub value: Option<i64>,
-}
-
 /// Where a setting lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -2163,28 +2135,6 @@ pub enum Setting {
     Row(Text),
     /// An environment variable.
     Env(String),
-}
-
-impl Change {
-    /// The setting as the report names an owner.
-    pub fn owner(&self) -> String {
-        let setting = match &self.setting {
-            Setting::Window => "autoCompactWindow".to_string(),
-            Setting::Row(model) => format!("modelSettings.{model}.autoCompactWindow"),
-            Setting::Env(key) => format!("env.{key}"),
-        };
-        match (&self.source, &self.setting) {
-            (Source::Shell, Setting::Env(key)) => key.clone(),
-            (Source::Shell, _) => setting,
-            (Source::File(file), _) => format!("{file}:{setting}"),
-            (Source::Instance { file, id }, Setting::Env(key)) => {
-                format!("{file}:providerInstances.{id}.environment.{key}")
-            }
-            (Source::Instance { file, id }, _) => {
-                format!("{file}:providerInstances.{id}.config.autoCompactWindow")
-            }
-        }
-    }
 }
 
 /// The fast-mode premium measured on responses that recorded their speed.

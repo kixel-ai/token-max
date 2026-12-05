@@ -1942,14 +1942,7 @@ pub fn discover_claude_controls(
                 managed_file,
                 scopes: Some(&scopes),
             })?;
-            crate::controls::t3_percent(
-                &mut compaction,
-                &environment,
-                &t3_file,
-                &instance,
-                false,
-                &options.env,
-            );
+            crate::controls::t3_percent(&mut compaction, &environment, &t3_file, &instance, false);
             directories_controls.insert(
                 cwd.to_string(),
                 IdleControl {

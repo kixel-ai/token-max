@@ -1824,26 +1824,9 @@ such time, or no such compaction leaves the model's line advisory. A value of
 100 or more never lowers a trigger; one that is not a number, or is below the
 documented minimum of 1, leaves every line that reads it advisory.
 
-A recommended window under the override makes one setting own the trigger: the
-change removes the override from every scope that sets it, recorded projects
-included. Alone on its line, the target's window changes where its owner holds
-it. When the line runs other models, the target goes in its own `modelSettings`
-row, every other model the line's history shows, even one that last ran before
-the window, is pinned at its current trigger in its own row (an exact dated row
-when one exists), and every setting of `CLAUDE_CODE_AUTO_COMPACT_WINDOW` comes
-out, since it outranks every row. The walk shows each of these edits before
-applying them. An owner the walk cannot edit, such as the shell, a project file
-or a T3 instance, leaves the whole change as a step by hand naming it.
-
-The change is checked, not argued. Every scope that reads a changed setting is
-resolved again with the changes applied: the home, each recorded project, and
-any other line, such as a T3 instance's, that reads the same file or
-environment. Each target must land on its target and every other model on its
-current trigger. Any model that would not, or whose current trigger is
-unresolved, keeps the line advisory, and the line names the model and where its
-trigger would move. Requests with no recorded model keep it advisory too, since
-no row holds their trigger. No recorded compaction shows a trigger under the
-changed settings, so an unset window there rests on the tuned default.
+A window change under the override is advisory, never offered: a window setting
+is not the trigger there, so the line says to remove
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` first and run `doctor` again.
 
 Candidates come from current controls, price-tier boundaries, provider limits,
 and measured resumed-prefix geometry. For a setting that covers only models with
@@ -2468,12 +2451,11 @@ what the cap costs is not measured, and why: the replay could not price it,
 or priced it at an assumed service tier.
 
 The cap goes through the same edit the line's own change makes: where the
-owner holds it, as a model's `modelSettings` row, or, under
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, by removing the override and pinning every
-other model's trigger. A change the line would leave by hand is left by hand
-here too, and so is one that would move another model's trigger. So is a
-window the line can't rely on its owner to set, such as a Codex limit under
-named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
+owner holds it, as a model's `modelSettings` row. A change the line would leave
+by hand is left by hand here too, and so is a window the line can't rely on its
+owner to set, such as a Codex limit under named profiles, a `body_after_prefix`
+scope, or any window under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, whose step waits
+on removing the override. Antigravity's cap is always a
 step by hand, exporting the variable or setting a T3 instance's entry, after
 any agy upgrade the line names. When the cap's replay changes a request that
 ran agy before 1.5.15 or on a version its logs don't show, the card says what
@@ -2482,11 +2464,9 @@ row in `--details` shows the reason in place of its prices.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one
-above it is the window the card caps. A written change that moved other
-settings too, such as one that removed `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, or
-a written change on another window line of the same harness, leaves edits the
-scan can't check, so the card advises nothing and asks for a fresh
-`token-max vibes`. A change declined, or never confirmed, leaves the card as
+above it is the window the card caps. A written change on another window line
+of the same harness leaves edits the scan can't check, so the card advises
+nothing and asks for a fresh `token-max vibes`. A change declined, or never confirmed, leaves the card as
 the scan read it.
 
 ### Antigravity rule file size

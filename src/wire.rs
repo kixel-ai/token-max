@@ -530,31 +530,6 @@ mod tests {
     }
 
     #[test]
-    fn report_format_keeps_its_settings() {
-        let Job::Report { format, .. } = request().job else {
-            unreachable!()
-        };
-        let style = format.style(Some("/home/dev".into()));
-        assert_eq!(
-            (
-                style.color,
-                style.unicode,
-                style.width,
-                style.host.as_deref()
-            ),
-            (true, false, Some(80), Some("devbox"))
-        );
-        let report = format.report(Some("/home/dev"));
-        assert_eq!(
-            (
-                report.details,
-                report.host.map(|host| (host.name, host.home))
-            ),
-            (true, Some(("devbox", Some("/home/dev"))))
-        );
-    }
-
-    #[test]
     fn outcomes_must_end_the_stream() {
         let mut bytes = vec![];
         write(

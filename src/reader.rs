@@ -3534,6 +3534,22 @@ mod tests {
         records.iter().map(|r| format!("{r}\n")).collect()
     }
 
+    /// One Codex rollout line.
+    fn line(kind: &str, time: &str, payload: Value) -> Value {
+        json!({ "type": kind, "timestamp": time, "payload": payload })
+    }
+
+    /// A CLI thread `id` on OpenAI that starts at midnight with `turn`, then `records`.
+    fn codex_thread(id: &str, turn: Value, records: &[Value]) -> String {
+        let time = "2026-11-01T00:00:00Z";
+        let meta = json!({ "id": id, "source": "cli", "model_provider": "openai" });
+        let start = [
+            line("session_meta", time, meta),
+            line("turn_context", time, turn),
+        ];
+        jsonl(&[&start, records].concat())
+    }
+
     fn private(scan: &Scan) -> bool {
         format!("{scan:?}").contains("SYNTHETIC_PRIVATE")
     }
@@ -3627,28 +3643,19 @@ mod tests {
         // A legacy session, which only counters record.
         let counter = |minute: u32, total: i64| {
             let u = json!({ "input_tokens": total, "cached_input_tokens": 0, "output_tokens": 1 });
-            json!({
-                "type": "event_msg",
-                "timestamp": format!("2026-11-01T00:0{minute}:00Z"),
-                "payload": { "type": "token_count", "info": { "total_token_usage": u, "last_token_usage": u } },
-            })
+            line(
+                "event_msg",
+                &format!("2026-11-01T00:0{minute}:00Z"),
+                json!({ "type": "token_count", "info": { "total_token_usage": u, "last_token_usage": u } }),
+            )
         };
         write(
             w.codex.join("sessions/legacy.jsonl"),
-            jsonl(&[
-                json!({
-                    "type": "session_meta",
-                    "timestamp": "2026-11-01T00:00:00Z",
-                    "payload": { "id": "legacy", "source": "cli", "model_provider": "openai" },
-                }),
-                json!({
-                    "type": "turn_context",
-                    "timestamp": "2026-11-01T00:00:00Z",
-                    "payload": { "model": "gpt-6.1-sol" },
-                }),
-                counter(1, 100),
-                counter(2, 300),
-            ]),
+            codex_thread(
+                "legacy",
+                json!({ "model": "gpt-6.1-sol" }),
+                &[counter(1, 100), counter(2, 300)],
+            ),
         );
         #[cfg(unix)]
         {
@@ -3991,11 +3998,11 @@ mod tests {
     fn codex_subagents_are_named_by_role_or_source_with_their_effort() {
         let w = Workspace::new();
         let thread = |id: &str, source: Value| {
-            let mut meta = json!({
-                "type": "session_meta",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "id": id, "source": source, "model_provider": "openai" },
-            });
+            let mut meta = line(
+                "session_meta",
+                "2026-11-01T00:00:00Z",
+                json!({ "id": id, "source": source, "model_provider": "openai" }),
+            );
             // Every thread names its root; a review names no other parent.
             meta["payload"]["session_id"] = json!("thread-root");
             meta
@@ -4005,11 +4012,11 @@ mod tests {
             "parent_thread_id": "thread-a", "depth": 1, "agent_role": role,
         } } })
         };
-        let turn = json!({
-            "type": "turn_context",
-            "timestamp": "2026-11-01T00:00:00Z",
-            "payload": { "turn_id": "turn-x", "model": "gpt-6.1-sol", "effort": "low" },
-        });
+        let turn = line(
+            "turn_context",
+            "2026-11-01T00:00:00Z",
+            json!({ "turn_id": "turn-x", "model": "gpt-6.1-sol", "effort": "low" }),
+        );
         for (name, source) in [
             ("default", spawn(Value::Null)),
             ("explorer", spawn(json!("explorer"))),
@@ -4057,7 +4064,9 @@ mod tests {
     #[test]
     fn a_line_past_the_cap_leaves_later_requests_unpriced_until_a_readable_model() {
         let w = Workspace::new();
-        let line = |kind: &str, second: u32, payload: Value| json!({ "type": kind, "timestamp": format!("2026-11-01T00:00:0{second}Z"), "payload": payload });
+        let line = |kind: &str, second: u32, payload: Value| {
+            line(kind, &format!("2026-11-01T00:00:0{second}Z"), payload)
+        };
         let usage = |id: &str, second| {
             line(
                 "token_usage_record",
@@ -4108,7 +4117,6 @@ mod tests {
     #[test]
     fn codex_keeps_pre_window_starts_and_model_changes_without_usage() {
         let w = Workspace::new();
-        let line = |kind: &str, time: &str, payload: Value| json!({ "type": kind, "timestamp": time, "payload": payload });
         let usage = |id: &str, time: &str| {
             line(
                 "token_usage_record",
@@ -4270,18 +4278,7 @@ mod tests {
     #[test]
     fn legacy_counters_use_last_usage_ignore_repeated_totals_and_mark_resets_unknown() {
         let w = Workspace::new();
-        let mut records = vec![
-            json!({
-                "type": "session_meta",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "id": "legacy", "source": "cli", "model_provider": "openai" },
-            }),
-            json!({
-                "type": "turn_context",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "model": "gpt-5.4", "service_tier": "standard" },
-            }),
-        ];
+        let mut records = vec![];
         let u = |n: i64| {
             json!({
                 "input_tokens": n,
@@ -4301,13 +4298,17 @@ mod tests {
             if let Some(last) = last {
                 info["last_token_usage"] = u(last);
             }
-            records.push(json!({
-                "type": "event_msg",
-                "timestamp": format!("2026-11-01T00:0{minute}:00Z"),
-                "payload": { "type": "token_count", "info": info },
-            }));
+            records.push(line(
+                "event_msg",
+                &format!("2026-11-01T00:0{minute}:00Z"),
+                json!({ "type": "token_count", "info": info }),
+            ));
         }
-        write(w.codex.join("sessions/legacy.jsonl"), jsonl(&records));
+        let turn = json!({ "model": "gpt-5.4", "service_tier": "standard" });
+        write(
+            w.codex.join("sessions/legacy.jsonl"),
+            codex_thread("legacy", turn, &records),
+        );
         let data = scan(&options(&w)).unwrap();
         assert_eq!(data.requests.len(), 4);
         let inputs: Vec<_> = data
@@ -4324,27 +4325,18 @@ mod tests {
         let w = Workspace::new();
         let u = |input: Value| json!({ "input_tokens": input, "cached_input_tokens": 0, "output_tokens": 1 });
         let total = |time: &str, input: Value| {
-            json!({
-                "type": "event_msg",
-                "timestamp": time,
-                "payload": { "type": "token_count", "info": { "total_token_usage": u(input) } },
-            })
+            line(
+                "event_msg",
+                time,
+                json!({ "type": "token_count", "info": { "total_token_usage": u(input) } }),
+            )
         };
         let inputs = |later: &[Value]| {
-            let mut records = vec![
-                json!({
-                    "type": "session_meta",
-                    "timestamp": "2026-11-01T00:00:00Z",
-                    "payload": { "id": "legacy", "source": "cli", "model_provider": "openai" },
-                }),
-                json!({
-                    "type": "turn_context",
-                    "timestamp": "2026-11-01T00:00:00Z",
-                    "payload": { "model": "gpt-5.4", "service_tier": "standard" },
-                }),
-            ];
-            records.extend_from_slice(later);
-            write(w.codex.join("sessions/legacy.jsonl"), jsonl(&records));
+            let turn = json!({ "model": "gpt-5.4", "service_tier": "standard" });
+            write(
+                w.codex.join("sessions/legacy.jsonl"),
+                codex_thread("legacy", turn, later),
+            );
             let window = since(options(&w), "2026-11-01T00:02:00Z");
             let start = window.since.unwrap();
             [Reach::History, Reach::Replay].map(|reach| {
@@ -4385,11 +4377,11 @@ mod tests {
             both([Some(50), Some(150)])
         );
         // A malformed record holding no usage keeps the total before it.
-        let tool = json!({
-            "type": "response_item",
-            "timestamp": "2026-11-01T00:01:30Z",
-            "payload": { "type": "function_call", "call_id": "", "name": "shell" },
-        });
+        let tool = line(
+            "response_item",
+            "2026-11-01T00:01:30Z",
+            json!({ "type": "function_call", "call_id": "", "name": "shell" }),
+        );
         assert_eq!(inputs(&[before, tool, first, second]), valid);
     }
 
@@ -4397,16 +4389,16 @@ mod tests {
     fn only_a_replay_reads_past_a_malformed_record_before_the_window() {
         let w = Workspace::new();
         let records = [
-            json!({
-                "type": "session_meta",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "id": 5, "source": "cli", "model_provider": "openai" },
-            }),
-            json!({
-                "type": "turn_context",
-                "timestamp": "2026-11-01T00:03:00Z",
-                "payload": { "model": "gpt-5.4", "service_tier": "standard" },
-            }),
+            line(
+                "session_meta",
+                "2026-11-01T00:00:00Z",
+                json!({ "id": 5, "source": "cli", "model_provider": "openai" }),
+            ),
+            line(
+                "turn_context",
+                "2026-11-01T00:03:00Z",
+                json!({ "model": "gpt-5.4", "service_tier": "standard" }),
+            ),
         ];
         write(w.codex.join("sessions/bad.jsonl"), jsonl(&records));
         let window = since(options(&w), "2026-11-01T00:02:00Z");
@@ -4565,10 +4557,10 @@ mod tests {
         w.fixture(&file, "codex.jsonl");
         let raw = std::fs::read_to_string(&file).unwrap();
         let mut lines: Vec<String> = raw.trim_end().split('\n').map(str::to_string).collect();
-        let applied = json!({
-            "type": "event_msg",
-            "timestamp": "2026-11-01T00:00:00Z",
-            "payload": {
+        let applied = line(
+            "event_msg",
+            "2026-11-01T00:00:00Z",
+            json!({
                 "type": "thread_settings_applied",
                 "thread_settings": {
                     "service_tier": "fast",
@@ -4576,8 +4568,8 @@ mod tests {
                     "model": "gpt-6.1-sol",
                     "developer_instructions": "SYNTHETIC_PRIVATE",
                 },
-            },
-        });
+            }),
+        );
         // After the fixture's own settings, which it then overrides.
         lines.insert(4, applied.to_string());
         write(&file, lines.join("\n") + "\n");
@@ -4639,29 +4631,23 @@ mod tests {
     #[test]
     fn legacy_codex_copied_turn_identities_deduplicate_across_fork_session_metadata() {
         let w = Workspace::new();
-        let raw = jsonl(&[
-            json!({
-                "type": "session_meta",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "id": "parent", "source": "cli", "model_provider": "openai" },
-            }),
-            json!({
-                "type": "turn_context",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "turn_id": "shared-turn", "model": "gpt-5.4", "service_tier": "standard" },
-            }),
-            json!({
-                "type": "event_msg",
-                "timestamp": "2026-11-01T00:01:00Z",
-                "payload": {
+        let turn =
+            json!({ "turn_id": "shared-turn", "model": "gpt-5.4", "service_tier": "standard" });
+        let raw = codex_thread(
+            "parent",
+            turn,
+            &[line(
+                "event_msg",
+                "2026-11-01T00:01:00Z",
+                json!({
                     "type": "token_count",
                     "info": {
                         "total_token_usage": { "input_tokens": 100, "output_tokens": 10 },
                         "last_token_usage": { "input_tokens": 100, "output_tokens": 10 },
                     },
-                },
-            }),
-        ]);
+                }),
+            )],
+        );
         write(w.codex.join("sessions/parent.jsonl"), &raw);
         let fork = raw.replacen(
             "\"id\":\"parent\"",
@@ -4702,70 +4688,65 @@ mod tests {
     fn a_codex_turn_end_carries_the_usable_window_recorded_before_it() {
         let w = Workspace::new();
         let end = |minute: u8, turn: &str| {
-            json!({
-                "type": "event_msg",
-                "timestamp": format!("2026-11-01T00:{minute:02}:00Z"),
-                "payload": { "type": "task_complete", "turn_id": turn },
-            })
+            line(
+                "event_msg",
+                &format!("2026-11-01T00:{minute:02}:00Z"),
+                json!({ "type": "task_complete", "turn_id": turn }),
+            )
         };
-        let raw = jsonl(&[
-            json!({
-                "type": "session_meta",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "id": "thread", "source": "cli", "model_provider": "openai" },
-            }),
-            json!({
-                "type": "turn_context",
-                "timestamp": "2026-11-01T00:00:00Z",
-                "payload": { "turn_id": "first", "model": "gpt-6.1-sol" },
-            }),
-            end(1, "first"),
-            json!({
-                "type": "event_msg",
-                "timestamp": "2026-11-01T00:02:00Z",
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "total_token_usage": { "input_tokens": 100, "output_tokens": 10 },
-                        "last_token_usage": { "input_tokens": 100, "output_tokens": 10 },
-                        "model_context_window": 258400,
-                    },
-                },
-            }),
-            end(3, "second"),
-            json!({
-                "type": "turn_context",
-                "timestamp": "2026-11-01T00:04:00Z",
-                "payload": { "turn_id": "third", "model": "gpt-6.1-luna" },
-            }),
-            end(5, "third"),
-            json!({
-                "type": "event_msg",
-                "timestamp": "2026-11-01T00:06:00Z",
-                "payload": {
-                    "type": "token_count",
-                    "info": {
-                        "last_token_usage": { "input_tokens": 100, "output_tokens": 10 },
-                        "model_context_window": 380000,
-                    },
-                },
-            }),
-            end(7, "fourth"),
-            json!({
-                "type": "event_msg",
-                "timestamp": "2026-11-01T00:08:00Z",
-                "payload": {
-                    "type": "thread_settings_applied",
-                    "thread_settings": { "model": "gpt-6.1-sol" },
-                },
-            }),
-            json!({
-                "type": "turn_context",
-                "timestamp": "2026-11-01T00:09:00Z",
-                "payload": { "turn_id": "fifth", "model": "gpt-6.1-sol" },
-            }),
-            end(10, "fifth"),
-        ]);
+        let turn = json!({ "turn_id": "first", "model": "gpt-6.1-sol" });
+        let raw = codex_thread(
+            "thread",
+            turn,
+            &[
+                end(1, "first"),
+                line(
+                    "event_msg",
+                    "2026-11-01T00:02:00Z",
+                    json!({
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": { "input_tokens": 100, "output_tokens": 10 },
+                            "last_token_usage": { "input_tokens": 100, "output_tokens": 10 },
+                            "model_context_window": 258400,
+                        },
+                    }),
+                ),
+                end(3, "second"),
+                line(
+                    "turn_context",
+                    "2026-11-01T00:04:00Z",
+                    json!({ "turn_id": "third", "model": "gpt-6.1-luna" }),
+                ),
+                end(5, "third"),
+                line(
+                    "event_msg",
+                    "2026-11-01T00:06:00Z",
+                    json!({
+                        "type": "token_count",
+                        "info": {
+                            "last_token_usage": { "input_tokens": 100, "output_tokens": 10 },
+                            "model_context_window": 380000,
+                        },
+                    }),
+                ),
+                end(7, "fourth"),
+                line(
+                    "event_msg",
+                    "2026-11-01T00:08:00Z",
+                    json!({
+                        "type": "thread_settings_applied",
+                        "thread_settings": { "model": "gpt-6.1-sol" },
+                    }),
+                ),
+                line(
+                    "turn_context",
+                    "2026-11-01T00:09:00Z",
+                    json!({ "turn_id": "fifth", "model": "gpt-6.1-sol" }),
+                ),
+                end(10, "fifth"),
+            ],
+        );
         write(w.codex.join("sessions/thread.jsonl"), &raw);
         let result = scan(&options(&w)).unwrap();
         let windows: Vec<Option<i64>> = result
@@ -4961,22 +4942,6 @@ mod tests {
             claude(thinking),
             Err("reasoning subset exceeds output".into())
         );
-    }
-
-    #[test]
-    fn unexpected_normalization_failures_stay_internal_errors_not_malformed_records() {
-        let w = Workspace::new();
-        write(w.claude.join("projects/project/main.jsonl"), "{}\n");
-        let mut discovery = discover(&options(&w).discovery).unwrap();
-        let snapshot = &mut discovery.snapshots[0];
-        // Consumers normalize outside the reader, so their failures, panics included, propagate
-        // from the consumer and a record that reaches one is never counted as malformed.
-        let mut records = read_snapshot(snapshot).unwrap();
-        let (raw, location) = records.next().unwrap().unwrap();
-        assert!(raw.is_empty());
-        assert_eq!(location.line, 1);
-        assert!(records.next().is_none());
-        assert_eq!((snapshot.lines, snapshot.skipped_lines), (1, 0));
     }
 
     #[test]

@@ -919,18 +919,12 @@ mod tests {
             let boundaries = CacheBoundaries::new([&boundary]);
             let mut chain = CacheChain::new([&boundaries]);
             for r in [&first, &missing] {
-                let r = {
-                    let mut built = Request { ..r.clone() };
-                    built.session = session.into();
-                    built
-                };
+                let mut r = r.clone();
+                r.session = session.into();
                 feed(&mut chain, &r, Ttl::FiveMinutes, false, false);
             }
-            let r = {
-                let mut built = Request { ..last.clone() };
-                built.session = session.into();
-                built
-            };
+            let mut r = last.clone();
+            r.session = session.into();
             let result = feed(&mut chain, &r, Ttl::FiveMinutes, true, false).unwrap();
             assert!(!result.unknown);
             assert_eq!(result.p.usage.read, Some(1000));

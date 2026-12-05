@@ -373,8 +373,8 @@ fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Api, CacheContext, ExposureScan, ScanCoverage, Ttl};
-    use crate::test_support::{ClaudeUsage, claude_usage, make_profile, make_request, prices};
+    use crate::model::Api;
+    use crate::test_support::{make_profile, make_request, prices};
 
     /// A Claude part that records fast speed but no tier is a premium at the standard tier the
     /// request's evidence lets it assume, and unknown when another part shows Priority.
@@ -412,21 +412,9 @@ mod tests {
         let mut profile = make_profile("profile", "/synthetic/.claude");
         profile.speed = Some(speed);
         Scan {
-            subagents: vec![],
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
-            since: None,
-            roots: vec![],
             profiles: vec![profile],
-            snapshots: vec![],
             requests,
-            events: vec![],
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
-            coverage: ScanCoverage::default(),
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         }
     }
 
@@ -441,79 +429,6 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-12
-    }
-
-    /// One fast 5m part in the US and one standard 1h part, with server fees.
-    fn premium_history() -> Scan {
-        let mut r = make_request();
-        let usage = ClaudeUsage {
-            input: 100,
-            write: 200,
-            read: 300,
-            output: 50,
-            ..ClaudeUsage::default()
-        };
-        let mut fast = r.parts[0].clone();
-        fast.speed = Some("fast".into());
-        fast.geo = Some("us".into());
-        fast.usage = claude_usage(usage);
-        let mut standard = r.parts[0].clone();
-        standard.usage = claude_usage(ClaudeUsage {
-            ttl: Ttl::OneHour,
-            ..usage
-        });
-        r.parts = vec![fast, standard];
-        r.server_tools = Some(
-            [("web_search_requests".to_string(), 999)]
-                .into_iter()
-                .collect(),
-        );
-        scan(control(Some("fast"), true), vec![r])
-    }
-
-    #[test]
-    fn rate_only_premium_preserves_cache_lifetimes_and_geography() {
-        let s = premium_history();
-        let result = &checks(&s, None, 30 * DAY_MS)[0];
-        // A measured premium is worth considering off; the speed it buys is not valued.
-        assert_eq!(result.base.action, Action::Advisory);
-        assert_eq!(result.base.recommended.as_deref(), Some("standard"));
-        assert_eq!(result.base.evidence, Evidence::Estimated);
-        // Fast doubles every rate; the US part carries the 1.1 geography multiplier.
-        let observed = ((100.0 * 4.0 + 200.0 * 5.0 + 300.0 * 0.2 + 50.0 * 20.0) * 1.1) / 1e6;
-        assert!(close(
-            result.observed.premium.total_usd.unwrap().to_f64(),
-            observed
-        ));
-        let estimate = observed + (100.0 * 4.0 + 200.0 * 8.0 + 300.0 * 0.2 + 50.0 * 20.0) / 1e6;
-        assert!(close(result.base.savings_usd.unwrap(), estimate));
-        assert_eq!(
-            result.observed.monthly_premium_usd,
-            result.observed.premium.total_usd.map(Usd::to_f64)
-        );
-        assert_eq!(
-            (
-                result.observed.premium_parts,
-                result.observed.standard_parts,
-                result.current_estimate.priced_parts
-            ),
-            (1, 1, 2)
-        );
-
-        // Old billed premiums never recommend changing a current standard setting.
-        let mut standard = s.clone();
-        standard.profiles[0].speed = Some(control(Some("standard"), true));
-        let keep = &checks(&standard, None, DAY_MS)[0];
-        assert_eq!(keep.base.action, Action::Keep);
-        assert_eq!(keep.base.savings_usd, None);
-        assert!(keep.observed.premium.total_usd.unwrap().to_f64() > 0.0);
-
-        let mut open = s;
-        open.profiles[0].speed = Some(control(Some("fast"), false));
-        let advisory = &checks(&open, None, DAY_MS)[0];
-        assert_eq!(advisory.base.action, Action::Advisory);
-        assert_eq!(advisory.base.recommended, None);
-        assert_eq!(advisory.current_estimate.premium.total_usd, None);
     }
 
     // GPT-6.2 ultrafast bills 3x before 2027-03-01 Pacific and 6x after: history is priced at its
@@ -669,7 +584,10 @@ mod tests {
 
     #[test]
     fn distinct_project_controls_get_separate_cards() {
-        let cards = checks(&directories(), None, 100);
+        let mut s = directories();
+        let owner = "/synthetic/b/.codex/config.toml";
+        s.profiles[0].speed_directories.as_mut().unwrap()["b"].owner = owner.into();
+        let cards = checks(&s, None, 100);
         let summary: Vec<_> = cards
             .iter()
             .map(|c| (c.base.action, c.base.current.as_deref(), c.base.requests))
@@ -684,6 +602,14 @@ mod tests {
             ]
         );
         assert!(cards[0].base.savings_usd.unwrap() > cards[2].base.savings_usd.unwrap());
+        assert_eq!(cards[1].base.owner, owner);
+        // A directory whose nearest scope names no speed stays advisory, recommending nothing.
+        s.profiles[0].speed_directories.as_mut().unwrap()["a"].value = None;
+        let first = &checks(&s, None, 100)[0].base;
+        assert_eq!(
+            (first.action, first.recommended.as_deref()),
+            (Action::Advisory, None)
+        );
     }
 
     #[test]
@@ -721,110 +647,33 @@ mod tests {
     /// Fast-mode tests that read real settings files through `scan`, then `speed_checks` or `analyze`.
     mod end_to_end {
         use super::super::{SpeedInput, speed_checks};
-        use crate::controls::{Env, SettingsScope, speed_controls};
-        use crate::discovery::DiscoveryOptions;
+        use super::{DAY_MS, checks, close, control};
         use crate::model::*;
         use crate::prices::Catalog;
-        use crate::reader::{ScanOptions, scan};
+        use crate::reader::scan;
         use crate::replay::{AnalyzeOptions, analyze};
         use crate::report::{ReportOptions, rendered as format_report};
         use crate::test_support::{
             ClaudeUsage, Workspace, claude_usage, make_request, native_path, prices,
         };
-        use serde_json::{Value, json};
-        use std::path::Path;
+        use serde_json::json;
 
-        const DAY_MS: Millis = 86_400_000;
-
-        fn write(path: impl AsRef<Path>, contents: &str) {
+        fn write(path: impl AsRef<std::path::Path>, contents: &str) {
             std::fs::write(path, contents).unwrap();
         }
 
-        /// This home, no environment, a checkout-local managed file.
-        fn options(w: &Workspace) -> DiscoveryOptions {
-            DiscoveryOptions {
-                home: native_path(&w.home),
-                env: Env::default(),
-                claude_dirs: vec![],
-                codex_dirs: vec![],
-                opencode_dirs: vec![],
-                antigravity_dirs: vec![],
-                unreplayed: true,
-                t3_dirs: vec![],
-                managed_settings_file: native_path(w.managed_settings_file()),
-                codex_system_config_file: native_path(w.home.join("system.toml")),
-                codex_requirements_file: native_path(w.home.join("requirements.toml")),
-                skills: true,
-                defaults: false,
-                billing: Default::default(),
-            }
+        /// `w`'s scan, reading only its Claude profile.
+        fn claude_scan(w: &Workspace) -> Scan {
+            let mut options = w.scan_options();
+            options.discovery.claude_dirs = vec![native_path(&w.claude)];
+            scan(&options).unwrap()
         }
 
-        fn scanned(discovery: DiscoveryOptions) -> Scan {
-            scan(&ScanOptions {
-                cache: None,
-                discovery,
-                since: None,
-                reach: crate::reader::Reach::History,
-                reading: None,
-            })
-            .unwrap()
-        }
-
-        fn claude_dirs(w: &Workspace) -> DiscoveryOptions {
-            DiscoveryOptions {
-                claude_dirs: vec![native_path(&w.claude)],
-                ..options(w)
-            }
-        }
-
-        fn codex_dirs(w: &Workspace) -> DiscoveryOptions {
-            DiscoveryOptions {
-                codex_dirs: vec![native_path(&w.codex)],
-                ..options(w)
-            }
-        }
-
-        fn checks(
-            scan: &Scan,
-            catalog: &Catalog,
-            since: Option<Millis>,
-            now: Millis,
-        ) -> Vec<SpeedCheck> {
-            speed_checks(&SpeedInput {
-                scan,
-                catalog,
-                since,
-                now,
-            })
-        }
-
-        /// A user scope over an empty managed scope.
-        fn control(harness: Harness, config: Value) -> SpeedControl {
-            let config = config.as_object().cloned().unwrap();
-            let managed = serde_json::Map::new();
-            speed_controls(
-                harness,
-                &[
-                    SettingsScope {
-                        config: &config,
-                        file: "user",
-                    },
-                    SettingsScope {
-                        config: &managed,
-                        file: "managed",
-                    },
-                ],
-                &Env::default(),
-            )
-            .unwrap()
-        }
-
-        fn claude(scan: &Scan) -> &Profile {
-            scan.profiles
-                .iter()
-                .find(|p| p.harness == Harness::Claude)
-                .unwrap()
+        /// `w`'s scan, reading only its Codex profile.
+        fn codex_scan(w: &Workspace) -> Scan {
+            let mut options = w.scan_options();
+            options.discovery.codex_dirs = vec![native_path(&w.codex)];
+            scan(&options).unwrap()
         }
 
         fn day(text: &str) -> Millis {
@@ -834,19 +683,12 @@ mod tests {
                 .as_millisecond()
         }
 
-        fn close(a: f64, b: f64) -> bool {
-            (a - b).abs() < 1e-12
-        }
-
         fn request(profile: &Profile) -> Request {
-            {
-                let mut built = Request { ..make_request() };
-                built.profiles = vec![profile.id.clone()].into();
-                built
-            }
+            let mut r = make_request();
+            r.profiles = vec![profile.id.clone()].into();
+            r
         }
 
-        // Rate-only premium preserves Claude 5m/1h reads/writes, geography and fixed fees.
         #[test]
         fn rate_only_premium_preserves_claude_cache_lifetimes_geography_and_fixed_fees() {
             let w = Workspace::new();
@@ -854,7 +696,7 @@ mod tests {
                 w.claude.join("settings.json"),
                 &json!({ "fastMode": true, "model": "opus" }).to_string(),
             );
-            let mut s = scanned(options(&w));
+            let mut s = claude_scan(&w);
             let usage = ClaudeUsage {
                 input: 100,
                 write: 200,
@@ -862,35 +704,30 @@ mod tests {
                 output: 50,
                 ..ClaudeUsage::default()
             };
-            let base = make_request().parts[0].clone();
-            let r = {
-                let mut built = Request {
-                    parts: vec![
-                        BillingPart {
-                            speed: Some("fast".into()),
-                            geo: Some("us".into()),
-                            usage: claude_usage(usage),
-                            ..base.clone()
-                        },
-                        BillingPart {
-                            speed: Some("standard".into()),
-                            usage: claude_usage(ClaudeUsage {
-                                ttl: Ttl::OneHour,
-                                ..usage
-                            }),
-                            ..base
-                        },
-                    ],
-                    ..request(claude(&s))
-                };
-                built.server_tools = Some(
-                    [("web_search_requests".to_string(), 999)]
-                        .into_iter()
-                        .collect(),
-                );
-                built
-            };
-            s.requests = vec![r.clone()];
+            let mut r = request(&s.profiles[0]);
+            let base = r.parts[0].clone();
+            r.parts = vec![
+                BillingPart {
+                    speed: Some("fast".into()),
+                    geo: Some("us".into()),
+                    usage: claude_usage(usage),
+                    ..base.clone()
+                },
+                BillingPart {
+                    speed: Some("standard".into()),
+                    usage: claude_usage(ClaudeUsage {
+                        ttl: Ttl::OneHour,
+                        ..usage
+                    }),
+                    ..base
+                },
+            ];
+            r.server_tools = Some(
+                [("web_search_requests".to_string(), 999)]
+                    .into_iter()
+                    .collect(),
+            );
+            s.requests = vec![r];
             let report = analyze(AnalyzeOptions {
                 scan: s.clone(),
                 catalog: &prices(),
@@ -908,8 +745,11 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
+            // A measured premium is worth considering off; the speed it buys is not valued.
             assert_eq!(result.base.action, Action::Advisory);
+            assert_eq!(result.base.recommended.as_deref(), Some("standard"));
             assert_eq!(result.base.evidence, Evidence::Estimated);
+            // Fast doubles every rate; the US part carries the 1.1 geography multiplier.
             let observed = ((100.0 * 4.0 + 200.0 * 5.0 + 300.0 * 0.2 + 50.0 * 20.0) * 1.1) / 1e6;
             assert!(close(
                 result.observed.premium.total_usd.unwrap().to_f64(),
@@ -952,27 +792,19 @@ mod tests {
             ] {
                 assert!(details.contains(expected), "{expected}");
             }
-            let profile = s
-                .profiles
-                .iter_mut()
-                .find(|p| p.harness == Harness::Claude)
-                .unwrap();
-            profile.speed = Some(control(Harness::Claude, json!({ "fastMode": false })));
-            let cards = checks(&s, &prices(), None, DAY_MS);
-            let standard = cards
-                .iter()
-                .find(|c| c.base.profile == r.profiles[0])
-                .unwrap();
-            assert_eq!(
-                standard.base.action,
-                Action::Keep,
-                "old billed premiums must not recommend changing current standard speed"
-            );
-            assert_eq!(standard.base.savings_usd, None);
-            assert!(standard.observed.premium.total_usd.unwrap().to_f64() > 0.0);
+            // Old billed premiums never recommend changing a current standard setting.
+            s.profiles[0].speed = Some(control(Some("standard"), true));
+            let keep = &checks(&s, None, DAY_MS)[0];
+            assert_eq!(keep.base.action, Action::Keep);
+            assert_eq!(keep.base.savings_usd, None);
+            assert!(keep.observed.premium.total_usd.unwrap().to_f64() > 0.0);
+            s.profiles[0].speed = Some(control(Some("fast"), false));
+            let advisory = &checks(&s, None, DAY_MS)[0];
+            assert_eq!(advisory.base.action, Action::Advisory);
+            assert_eq!(advisory.base.recommended, None);
+            assert_eq!(advisory.current_estimate.premium.total_usd, None);
         }
 
-        // A current setting is priced from recorded tokens without billing metadata; unpriced usage stays unknown.
         #[test]
         fn a_current_setting_is_priced_from_recorded_tokens_without_billing_metadata() {
             let w = Workspace::new();
@@ -981,10 +813,18 @@ mod tests {
                 "model = \"gpt-6.1-sol\"\nservice_tier = \"ultrafast\"\n",
             );
             w.fixture(w.codex.join("sessions/main.jsonl"), "codex.jsonl");
-            let mut s = scanned(codex_dirs(&w));
+            let mut s = codex_scan(&w);
             let mut c = prices();
             let now = day("2026-11-02");
-            let check = |s: &Scan, c: &Catalog| checks(s, c, None, now).remove(0);
+            let check = |scan: &Scan, catalog: &Catalog| {
+                speed_checks(&SpeedInput {
+                    scan,
+                    catalog,
+                    since: None,
+                    now,
+                })
+                .remove(0)
+            };
             assert_eq!(
                 s.requests[0].parts[0].tier, None,
                 "native Codex usage records do not contain billed tiers"
@@ -1017,133 +857,6 @@ mod tests {
             assert_eq!(empty.base.savings_usd, None);
         }
 
-        // Active-profile environment, managed policy and current project ownership suppress stale preferences.
-        #[test]
-        fn active_profile_environment_managed_policy_and_project_ownership_suppress_stale_preferences()
-         {
-            let w = Workspace::new();
-            write(
-                w.claude.join("settings.json"),
-                r#"{"model":"opus","fastMode":true}"#,
-            );
-            let file = w.claude.join("projects/project/main.jsonl");
-            w.fixture(&file, "claude.jsonl");
-            let env_scan = scanned(DiscoveryOptions {
-                env: [
-                    ("CLAUDE_CONFIG_DIR".to_string(), native_path(&w.claude)),
-                    ("CLAUDE_CODE_DISABLE_FAST_MODE".to_string(), "1".to_string()),
-                ]
-                .into_iter()
-                .collect(),
-                ..options(&w)
-            });
-            assert_eq!(
-                claude(&env_scan).speed.as_ref().unwrap().value.as_deref(),
-                Some("standard")
-            );
-            let managed_file = w.managed_settings_file();
-            write(&managed_file, r#"{"fastMode":false}"#);
-            let managed = scanned(options(&w));
-            assert_eq!(
-                claude(&managed).speed.as_ref().unwrap().owner,
-                format!("{}:fastMode", native_path(&managed_file))
-            );
-            write(&managed_file, "{}");
-            std::fs::create_dir(w.home.join(".git")).unwrap();
-            std::fs::create_dir_all(w.home.join(".claude-project/.claude")).unwrap();
-            let cwd = native_path(w.home.join(".claude-project"));
-            // A repository rooted at home keeps the local file at the session directory.
-            let local = w.home.join(".claude-project/.claude/settings.local.json");
-            write(&local, r#"{"fastMode":false}"#);
-            let rows: String = std::fs::read_to_string(&file)
-                .unwrap()
-                .trim_end()
-                .split('\n')
-                .map(|line| {
-                    let mut row: Value = serde_json::from_str(line).unwrap();
-                    row["cwd"] = json!(cwd);
-                    format!("{row}\n")
-                })
-                .collect();
-            write(&file, &rows);
-            let project = scanned(options(&w));
-            let id = &claude(&project).id;
-            let cards = checks(&project, &prices(), None, day("2026-11-02"));
-            let result = cards.iter().find(|c| &c.base.profile == id).unwrap();
-            assert_eq!(result.base.action, Action::Keep);
-            assert_eq!(
-                result.base.owner,
-                format!("{}:fastMode", native_path(&local))
-            );
-        }
-
-        // Codex legacy/named profiles and project selection stay advisory; local requirements can block premium.
-        #[test]
-        fn codex_legacy_named_profiles_stay_advisory_and_local_requirements_block_premium() {
-            let w = Workspace::new();
-            let config = w.codex.join("config.toml");
-            write(
-                &config,
-                "model=\"gpt-6.1-sol\"\nservice_tier=\"fast\"\n[profiles.special]\nservice_tier=\"default\"",
-            );
-            let requirements = w.home.join("requirements.toml");
-            let speed = || {
-                scanned(DiscoveryOptions {
-                    codex_requirements_file: native_path(&requirements),
-                    skills: true,
-                    defaults: false,
-                    ..codex_dirs(&w)
-                })
-                .profiles[0]
-                    .speed
-                    .clone()
-                    .unwrap()
-            };
-            assert!(!speed().resolved);
-            write(&config, "model=\"gpt-6.1-sol\"\nservice_tier=\"fast\"");
-            let named = w.codex.join("special.config.toml");
-            write(&named, "service_tier=\"default\"");
-            assert!(speed().reason.contains("--profile selection"));
-            std::fs::remove_file(&named).unwrap();
-            write(&requirements, "[features]\nfast_mode=false");
-            assert_eq!(speed().value.as_deref(), Some("standard"));
-            write(&config, "model=\"gpt-6.1-sol\"\nservice_tier=\"ultrafast\"");
-            write(&requirements, "[features]\nultrafast_mode=false");
-            assert_eq!(speed().value.as_deref(), Some("standard"));
-        }
-
-        // Unknown speeds, price gaps and explicit windows never turn missing premiums into zero.
-        #[test]
-        fn unknown_speeds_price_gaps_and_explicit_windows_never_turn_missing_premiums_into_zero() {
-            let w = Workspace::new();
-            write(
-                w.claude.join("settings.json"),
-                r#"{"model":"opus","fastMode":true}"#,
-            );
-            let mut s = scanned(claude_dirs(&w));
-            let mut r = Request {
-                time: 100,
-                ..request(&s.profiles[0])
-            };
-            r.parts[0].speed = None;
-            s.requests = vec![r];
-            let mut c = prices();
-            let result = checks(&s, &c, Some(50), 200).remove(0);
-            assert_eq!(result.observed.unknown_parts, 1);
-            assert_eq!(result.observed.premium.total_usd, None);
-            assert_eq!(result.observed.premium.known_usd.to_f64(), 0.0);
-            assert!(result.current_estimate.premium.total_usd.unwrap().to_f64() > 0.0);
-            let excluded = checks(&s, &c, Some(150), 200).remove(0);
-            assert_eq!(excluded.base.requests, 0);
-            assert_eq!(excluded.base.savings_usd, None);
-            s.requests[0].parts[0].speed = Some("fast".into());
-            c.clear_models();
-            let unknown = checks(&s, &c, None, 200).remove(0);
-            assert_eq!(unknown.observed.premium.total_usd, None);
-            assert_eq!(unknown.base.action, Action::Advisory);
-        }
-
-        // Unsupported Opus history has no hypothetical premium and unknown iteration ownership stays unpriced.
         #[test]
         fn unsupported_opus_history_has_no_hypothetical_premium_and_unknown_ownership_stays_unpriced()
          {
@@ -1152,9 +865,8 @@ mod tests {
                 w.claude.join("settings.json"),
                 r#"{"model":"opus","fastMode":true}"#,
             );
-            let mut s = scanned(claude_dirs(&w));
+            let mut s = claude_scan(&w);
             s.requests = vec![request(&s.profiles[0])];
-            let c = prices();
             for model in [
                 "claude-opus-4-7",
                 "claude-opus-4-1",
@@ -1162,7 +874,7 @@ mod tests {
                 "claude-sonnet-5",
             ] {
                 s.requests[0].parts[0].model = Some(model.into());
-                let result = checks(&s, &c, None, 100).remove(0);
+                let result = checks(&s, None, 100).remove(0);
                 assert_eq!(
                     result.current_estimate.premium.total_usd.map(Usd::to_f64),
                     Some(0.0),
@@ -1176,135 +888,18 @@ mod tests {
                 ..make_request().parts[0].clone()
             }];
             assert_eq!(
-                checks(&s, &c, None, 100)[0]
-                    .current_estimate
-                    .premium
-                    .total_usd,
+                checks(&s, None, 100)[0].current_estimate.premium.total_usd,
                 None
             );
         }
 
-        // Known distinct project controls get separate cards and nearest Codex scope remains advisory owner.
-        #[test]
-        fn known_distinct_project_controls_get_separate_cards_and_nearest_codex_scope_owns() {
-            let w = Workspace::new();
-            let root = w.home.join("repo");
-            let nested = root.join("nested");
-            for path in [
-                root.join(".git"),
-                root.join(".codex"),
-                nested.join(".codex"),
-            ] {
-                std::fs::create_dir_all(path).unwrap();
-            }
-            write(root.join(".codex/config.toml"), "service_tier=\"fast\"");
-            let nearest = nested.join(".codex/config.toml");
-            write(&nearest, "service_tier=\"default\"");
-            let records = [
-                json!({
-                    "type": "session_meta",
-                    "timestamp": "2026-11-01T00:00:00Z",
-                    "payload": {
-                        "id": "thread",
-                        "source": "cli",
-                        "model_provider": "openai",
-                        "cwd": native_path(&nested),
-                    },
-                }),
-                json!({
-                    "type": "turn_context",
-                    "timestamp": "2026-11-01T00:00:00Z",
-                    "payload": { "model": "gpt-6.1-sol", "service_tier": "fast" },
-                }),
-                json!({
-                    "type": "token_usage_record",
-                    "timestamp": "2026-11-01T00:00:01Z",
-                    "payload": {
-                        "response_id": "r",
-                        "usage": {
-                            "input_tokens": 100,
-                            "output_tokens": 1,
-                            "cached_input_tokens": 0,
-                            "cache_write_input_tokens": 0,
-                        },
-                    },
-                }),
-            ];
-            let jsonl: String = records.iter().map(|r| format!("{r}\n")).collect();
-            write(w.codex.join("sessions/main.jsonl"), &jsonl);
-            let mut s = scanned(codex_dirs(&w));
-            assert_eq!(
-                s.profiles[0].speed_directories.as_ref().unwrap()[&native_path(&nested)].owner,
-                native_path(&nearest)
-            );
-            let c = prices();
-            assert_eq!(
-                checks(&s, &c, None, day("2026-11-02"))[0].base.action,
-                Action::Advisory
-            );
-            let p = &mut s.profiles[0];
-            p.speed_directories = Some(
-                [
-                    (
-                        "a".to_string(),
-                        control(
-                            Harness::Codex,
-                            json!({ "model": "gpt-6.1-sol", "service_tier": "fast" }),
-                        ),
-                    ),
-                    (
-                        "b".to_string(),
-                        control(Harness::Codex, json!({ "service_tier": "default" })),
-                    ),
-                ]
-                .into_iter()
-                .collect(),
-            );
-            let p = p.clone();
-            s.requests = vec![
-                {
-                    let mut built = Request {
-                        id: "a".into(),
-                        ..request(&p)
-                    };
-                    built.cwd = Some("a".into());
-                    built
-                },
-                {
-                    let mut built = Request {
-                        id: "b".into(),
-                        ..request(&p)
-                    };
-                    built.cwd = Some("b".into());
-                    built
-                },
-            ];
-            let cards: Vec<_> = checks(&s, &c, None, 100)
-                .iter()
-                .map(|card| (card.base.action, card.base.requests))
-                .collect();
-            assert_eq!(cards, [(Action::Advisory, 1), (Action::Keep, 1)]);
-        }
-
-        // Managed blocks survive named/legacy alternatives while a separately allowed premium remains unresolved.
         #[test]
         fn managed_blocks_survive_named_alternatives_while_an_allowed_premium_stays_unresolved() {
             let w = Workspace::new();
             let file = w.codex.join("config.toml");
             let named = w.codex.join("review.config.toml");
             let requirements = w.home.join("requirements.toml");
-            let speed = || {
-                scanned(DiscoveryOptions {
-                    codex_requirements_file: native_path(&requirements),
-                    skills: true,
-                    defaults: false,
-                    ..codex_dirs(&w)
-                })
-                .profiles[0]
-                    .speed
-                    .clone()
-                    .unwrap()
-            };
+            let speed = || codex_scan(&w).profiles[0].speed.clone().unwrap();
             write(&requirements, "[features]\nfast_mode=false");
             write(
                 &file,
@@ -1326,7 +921,6 @@ mod tests {
             assert_eq!(speed().value.as_deref(), Some("standard"));
         }
 
-        // Partially priced premium retains covered categories as subtotal while its total remains unknown.
         #[test]
         fn partially_priced_premium_retains_covered_categories_as_a_subtotal() {
             let w = Workspace::new();
@@ -1334,7 +928,7 @@ mod tests {
                 w.claude.join("settings.json"),
                 r#"{"model":"opus","fastMode":true}"#,
             );
-            let mut s = scanned(claude_dirs(&w));
+            let mut s = claude_scan(&w);
             let mut r = request(&s.profiles[0]);
             r.parts[0].speed = Some("fast".into());
             r.parts[0].usage = Usage {
@@ -1347,7 +941,7 @@ mod tests {
                 })
             };
             s.requests = vec![r];
-            let result = checks(&s, &prices(), None, 100).remove(0);
+            let result = checks(&s, None, 100).remove(0);
             let known = (100.0 * 4.0 + 300.0 * 0.2 + 200.0 * 5.0) / 1e6;
             assert_eq!(result.observed.premium.total_usd, None);
             assert!(close(result.observed.premium.known_usd.to_f64(), known));

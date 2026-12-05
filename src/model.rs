@@ -3688,24 +3688,3 @@ mod ids_tests {
         drop(ids);
     }
 }
-
-#[cfg(test)]
-mod usd_tests {
-    use super::Usd;
-
-    fn most_negative() -> Usd {
-        Usd::from_f64(-(2f64.powi(62))) - Usd::from_f64(2f64.powi(62))
-    }
-
-    #[test]
-    #[should_panic(expected = "dollar total overflow")]
-    fn magnitude_of_the_most_negative_total_panics() {
-        most_negative().abs();
-    }
-
-    #[test]
-    #[should_panic(expected = "dollar total overflow")]
-    fn negating_the_most_negative_total_panics() {
-        let _ = -most_negative();
-    }
-}

@@ -3154,6 +3154,13 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    /// The T3 instance `id`'s profile.
+    fn t3_profile<'a>(profiles: &'a [Profile], id: &str) -> &'a Profile {
+        profiles
+            .iter()
+            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == id))
+            .unwrap()
+    }
     fn state(w: &Workspace, settings: Value) -> PathBuf {
         let root = w.home.join(".t3/userdata");
         write(root.join("settings.json"), settings.to_string());
@@ -3618,11 +3625,7 @@ mod tests {
             credited.sort();
             assert_eq!(credited, owners);
             let t3 = &scan.t3[0];
-            let current = scan
-                .profiles
-                .iter()
-                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "codex"))
-                .unwrap();
+            let current = t3_profile(&scan.profiles, "codex");
             // Settings resolution also reflects platform policy (always unresolved on
             // Windows), so check the native speed T3 overrides, which shared-history
             // ambiguity leaves unresolved. So does the TTL: T3 names `elsewhere`, which
@@ -3841,11 +3844,7 @@ mod tests {
             ]}}}),
         );
         let scan = scan(&w.scan_options()).unwrap();
-        let p = scan
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "claudeAgent"))
-            .expect("the instance's profile");
+        let p = t3_profile(&scan.profiles, "claudeAgent");
         assert_eq!(
             p.t3.as_ref().unwrap().settings_unresolved,
             managed_policy_unresolved()
@@ -3892,11 +3891,7 @@ mod tests {
             ]}}}),
         );
         let secret = crate::reader::scan(&w.scan_options()).unwrap();
-        let p = secret
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "claudeAgent"))
-            .expect("the instance's profile");
+        let p = t3_profile(&secret.profiles, "claudeAgent");
         assert!(p.agents.effort.is_none());
         assert_eq!(p.agents.unresolved, None);
         assert_eq!(
@@ -4015,11 +4010,7 @@ mod tests {
             json!({"compactIdleThreads":true,"providerInstances":{"claudeAgent":{"driver":"claudeAgent","config":{"autoCompactWindow":"300000","idleCompaction":"default"}},"off":{"driver":"claudeAgent","enabled":false,"config":{"idleCompaction":"off"}}}}),
         );
         let data = crate::discovery::discover(&w.scan_options().discovery).unwrap();
-        let t3 = data
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "claudeAgent"))
-            .unwrap();
+        let t3 = t3_profile(&data.profiles, "claudeAgent");
         assert_eq!(t3.compaction.default.value, Some(300000));
         assert!(t3.compaction.models.is_empty());
         assert!(
@@ -4035,11 +4026,7 @@ mod tests {
             t3.t3.as_ref().unwrap().idle_mode,
             T3IdleMode::BeforeCacheExpires
         );
-        let off = data
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "off"))
-            .unwrap();
+        let off = t3_profile(&data.profiles, "off");
         assert!(!off.t3.as_ref().unwrap().enabled);
         assert!(!off.histories.is_empty());
         write(
@@ -5338,11 +5325,7 @@ mod tests {
         )
         .unwrap();
         let scan = scan(&w.scan_options()).unwrap();
-        let instance = scan
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-            .unwrap();
+        let instance = t3_profile(&scan.profiles, "opencode");
         let native = scan
             .profiles
             .iter()
@@ -5497,46 +5480,6 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_opencode_instance_reads_its_own_database() {
-        use crate::test_support::opencode_database;
-        let w = Workspace::new();
-        let native = opencode_database(&w.home);
-        let moved = w.home.join("moved.db");
-        std::fs::copy(&native, &moved).unwrap();
-        std::fs::remove_file(&native).unwrap();
-        state(
-            &w,
-            json!({"providerInstances": {"opencode": {"driver": "opencode", "enabled": true,
-                "environment": [{"name": "OPENCODE_DB", "value": moved.to_str().unwrap()}]}}}),
-        );
-        // `--defaults` keeps where the instance's history is.
-        for defaults in [false, true] {
-            let mut options = w.scan_options();
-            options.discovery.defaults = defaults;
-            let scan = scan(&options).unwrap();
-            assert!(
-                !scan.t3[0]
-                    .exclusions
-                    .iter()
-                    .any(|e| e.starts_with("T3 instance opencode")),
-                "{:?}",
-                scan.t3[0].exclusions
-            );
-            let instance = scan
-                .profiles
-                .iter()
-                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-                .unwrap();
-            assert!(
-                scan.requests
-                    .iter()
-                    .any(|r| r.profiles.contains(&instance.id)),
-                "defaults: {defaults}"
-            );
-        }
-    }
-
-    #[test]
     fn a_t3_opencode_instance_reads_inline_config_from_its_own_environment() {
         let w = Workspace::new();
         // Its own database, so no native session shares its history.
@@ -5558,13 +5501,7 @@ mod tests {
                 r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "5m"}}}}}"#.into(),
             );
             let scan = scan(&options).unwrap();
-            scan.profiles
-                .iter()
-                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-                .unwrap()
-                .ttl
-                .main
-                .clone()
+            t3_profile(&scan.profiles, "opencode").ttl.main.clone()
         };
         // This shell's inline config never reaches the server T3 spawns.
         let host = ttl(json!([]));
@@ -5637,17 +5574,22 @@ mod tests {
                 "environment": [{"name": "OPENCODE_DB", "value": moved.to_str().unwrap()},
                     {"name": "XDG_CONFIG_HOME", "value": config.to_str().unwrap()}]}}}),
         );
-        let scan = scan(&w.scan_options()).unwrap();
-        let instance = scan
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-            .unwrap();
-        assert!(
-            scan.requests
-                .iter()
-                .any(|r| r.profiles.contains(&instance.id))
-        );
-        assert!(instance.settings.contains_key(crate::opencode::WARMING));
+        // `--defaults` keeps where the instance's history is.
+        for defaults in [false, true] {
+            let mut options = w.scan_options();
+            options.discovery.defaults = defaults;
+            let scan = scan(&options).unwrap();
+            let instance = t3_profile(&scan.profiles, "opencode");
+            assert!(
+                scan.requests
+                    .iter()
+                    .any(|r| r.profiles.contains(&instance.id)),
+                "defaults: {defaults}"
+            );
+            assert_eq!(
+                instance.settings.contains_key(crate::opencode::WARMING),
+                !defaults
+            );
+        }
     }
 }

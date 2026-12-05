@@ -3184,12 +3184,14 @@ mod tests {
     use crate::controls::{CompactionSources, Env, compaction_controls};
     use crate::estimates::estimate_usage;
     use crate::model::{
-        Api, Attempt, CacheContext, CompactionControls, ExposureScan, IdleAttribution, Location,
-        PerTtl, Pricing, Profile, RequestMeta, ScanCoverage, Snapshot, TtlControl,
+        Api, Attempt, CompactionControls, IdleAttribution, PerTtl, Pricing, Profile, RequestMeta,
+        ScanCoverage, Snapshot, TtlControl,
     };
     use crate::prices::price_request;
     use crate::safe::identity;
-    use crate::test_support::{ClaudeUsage, claude_usage, make_request, prices};
+    use crate::test_support::{
+        ClaudeUsage, claude_usage, make_event, make_request, prices, standard_pricing,
+    };
     use serde_json::{Map, Value, json};
 
     const NOW: Millis = 18_000_000;
@@ -3284,52 +3286,16 @@ mod tests {
     }
 
     fn boundary() -> StructuralEvent {
-        let location = Location {
-            file: "synthetic".into(),
-            line: 1,
-        };
-        StructuralEvent {
-            id: "sample-boundary".into(),
-            origins: vec![Origin {
-                session: "sample".into(),
-                location: location.clone(),
-            }]
-            .into(),
-            time: 0,
-            kind: EventKind::Compaction,
-            location,
-            request: Some("sample-resume".into()),
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: "sample".into(),
-                profiles: vec!["profile".into()].into(),
-                model: Some("claude-opus-5-5".into()),
-                version: Some("2.1.314".into()),
-                client: Some("sdk-ts".into()),
-                cwd: None,
-                trigger: Some("auto".into()),
-                pre_tokens: Some(300000),
-                post_tokens: Some(2000),
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: Some(std::sync::Arc::new(Pricing {
-                    provider: Some("anthropic".into()),
-                    model: Some("claude-opus-5-5".into()),
-                    tier: Some("standard".into()),
-                    speed: Some("standard".into()),
-                    geo: Some("global".into()),
-                })),
-            }
-            .into(),
-        }
+        let mut e = make_event("sample-boundary", "sample", 0, EventKind::Compaction);
+        e.request = Some("sample-resume".into());
+        e.model = Some("claude-opus-5-5".into());
+        e.version = Some("2.1.314".into());
+        e.client = Some("sdk-ts".into());
+        e.trigger = Some("auto".into());
+        e.pre_tokens = Some(300000);
+        e.post_tokens = Some(2000);
+        e.pricing = Some(standard_pricing("anthropic", "claude-opus-5-5"));
+        e
     }
 
     /// One measured compaction calibrates `count` hourly 150k-token requests under a 400k window.
@@ -3404,26 +3370,18 @@ mod tests {
         // Coverage and snapshot times are fixed because the text report prints them.
         let n = requests.len() as u64;
         Scan {
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
             snapshot_started_at: crate::safe::iso(0),
             snapshot_finished_at: crate::safe::iso(0),
-            since: None,
-            roots: vec![],
             profiles: vec![profile],
-            snapshots: vec![],
             requests,
             events: vec![boundary()],
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
             coverage: ScanCoverage {
                 requests: n,
                 source_known: n,
                 tier_known: n,
                 ..ScanCoverage::default()
             },
+            ..Default::default()
         }
     }
 

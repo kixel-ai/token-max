@@ -396,8 +396,6 @@ mod tests {
 
     #[test]
     fn a_ttl_doctor_recommends_changing_does_not_move_the_cap() {
-        let w = Workspace::new();
-        std::fs::write(w.claude.join("settings.json"), r#"{"promptCacheTtl":"5m"}"#).unwrap();
         let records = [
             assistant(
                 0.0,
@@ -409,17 +407,7 @@ mod tests {
             result(6.0, "poll", true),
             assistant(6.1, "next", 0, 100_500, None),
         ];
-        let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
-        std::fs::write(w.claude.join("projects/project/main.jsonl"), lines).unwrap();
-        let report = analyze(AnalyzeOptions {
-            scan: scan(&w.scan_options()).unwrap(),
-            catalog: &prices(),
-            since: None,
-            now: START + 60 * MIN,
-            max_cost_per_use_usd: 1.0,
-            reading: None,
-        })
-        .unwrap();
+        let report = report_of(r#"{"promptCacheTtl":"5m"}"#, &records);
         let verdict = report
             .checks
             .iter()
@@ -522,8 +510,6 @@ mod tests {
 
     #[test]
     fn parallel_waits_count_the_shared_rewrite_once() {
-        let w = Workspace::new();
-        std::fs::write(w.claude.join("settings.json"), r#"{"promptCacheTtl":"5m"}"#).unwrap();
         let mut first = assistant(0.0, "a", 0, 100_000, Some(json!({"command": "sleep 360"})));
         first["message"]["content"]
             .as_array_mut()
@@ -535,17 +521,11 @@ mod tests {
             result(6.0, "b", true),
             assistant(6.1, "next", 0, 100_500, None),
         ];
-        let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
-        std::fs::write(w.claude.join("projects/project/main.jsonl"), lines).unwrap();
-        let data = scan(&w.scan_options()).unwrap();
-        let checks = bash_caps(&BashInput {
-            scan: &data,
-            catalog: &prices(),
-            since: None,
-        });
-        let waits = &checks[0].waits;
+        let report = report_of(r#"{"promptCacheTtl":"5m"}"#, &records);
+        let waits = &bash(&report).waits;
         assert_eq!((waits.long, waits.timed_out), (2, 2));
-        let next = data.requests.iter().find(|r| r.time > START).unwrap();
+        let next = report.scan.requests.iter().find(|r| r.time > START);
+        let next = next.unwrap();
         let rates = unit_rates(&prices(), next, &next.parts[0]).unwrap();
         let expected = 100_000.0 * (rates.write5m - rates.read);
         assert!((waits.miss_estimate.unwrap().usd - expected).abs() < 1e-9);

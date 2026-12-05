@@ -1120,9 +1120,9 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CacheContext, ExposureScan, ScanCoverage};
+    use crate::model::CacheContext;
     use crate::test_support::{
-        ClaudeUsage, claude_usage, make_profile, make_request, make_ttl_check, prices,
+        ClaudeUsage, claude_usage, make_event, make_profile, make_request, make_ttl_check, prices,
     };
 
     const HOUR: Millis = 60 * MINUTE;
@@ -1160,21 +1160,11 @@ mod tests {
             })
             .unwrap_or_default();
         Scan {
-            subagents: vec![],
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
             since: Some(0),
-            roots: vec![],
             profiles: vec![profile],
-            snapshots: vec![],
             requests,
-            events: vec![],
-            exposure: ExposureScan::default(),
             cache_context,
-            coverage: ScanCoverage::default(),
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         }
     }
 
@@ -1208,11 +1198,17 @@ mod tests {
     }
 
     fn run(scan: &Scan, now: Millis) -> KeepaliveCheck {
+        run_with(scan, &[], now)
+    }
+
+    /// The only check, with `idle` as the idle-compaction alternative.
+    fn run_with(scan: &Scan, idle: &[IdleCheck], now: Millis) -> KeepaliveCheck {
+        let idle: Vec<_> = idle.iter().collect();
         let mut checks = keepalive_checks(&KeepaliveOptions {
             scan,
             catalog: &prices(),
             ttls: &[],
-            idle: &[],
+            idle: &idle,
             windows: &[],
             summaries: &[],
             estimates: &IndexMap::default(),
@@ -1221,6 +1217,20 @@ mod tests {
         });
         assert_eq!(checks.len(), 1);
         checks.remove(0)
+    }
+
+    /// `scan`'s idle-compaction checks until `now`, with no other recommendation applied.
+    fn idle_for(scan: &Scan, now: Millis) -> Vec<IdleCheck> {
+        crate::idle::idle_checks(&crate::idle::IdleOptions {
+            scan,
+            catalog: &prices(),
+            summaries: &[],
+            estimates: &IndexMap::default(),
+            ttls: &[],
+            windows: &[],
+            since: scan.since,
+            now,
+        })
     }
 
     #[test]
@@ -1470,58 +1480,12 @@ mod tests {
     }
 
     #[test]
-    fn no_ping_rescues_a_return_after_a_model_switch_or_compaction() {
+    fn no_ping_rescues_a_return_after_a_model_switch() {
         let mut switched = turn("a", 2 * HOUR);
         switched.parts[0].model = Some("claude-haiku-5-5".into());
         let check = run(&scan(one_hour(), vec![turn("a", 0), switched]), 3 * HOUR);
         assert_eq!((check.returns, check.unpriced), (1, 0));
         assert!(check.scenarios.iter().all(|s| s.rescued == 0));
-
-        let mut compacted = scan(one_hour(), vec![turn("b", 0), turn("b", 2 * HOUR)]);
-        compacted.events.push(crate::model::StructuralEvent {
-            id: "boundary".into(),
-            // Recorded under another alias of the same copied history.
-            origins: vec![crate::model::Origin {
-                session: "b".into(),
-                location: crate::model::Location {
-                    file: "synthetic".into(),
-                    line: 1,
-                },
-            }]
-            .into(),
-            time: HOUR,
-            kind: EventKind::Compaction,
-            location: crate::model::Location {
-                file: "synthetic".into(),
-                line: 1,
-            },
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: crate::model::IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: "copy".into(),
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: None,
-                client: None,
-                cwd: None,
-                trigger: None,
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        });
-        assert!(run(&compacted, 3 * HOUR).scenarios.is_empty());
     }
 
     #[test]
@@ -1555,48 +1519,11 @@ mod tests {
     }
 
     fn boundary(session: &str, time: Millis, post: Option<i64>) -> StructuralEvent {
-        StructuralEvent {
-            id: format!("boundary:{session}:{time}").into(),
-            origins: vec![crate::model::Origin {
-                session: session.into(),
-                location: crate::model::Location {
-                    file: "synthetic".into(),
-                    line: 1,
-                },
-            }]
-            .into(),
-            time,
-            kind: EventKind::Compaction,
-            location: crate::model::Location {
-                file: "synthetic".into(),
-                line: 1,
-            },
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                session: "other-alias".into(),
-                harness: Harness::Claude,
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: None,
-                client: None,
-                cwd: None,
-                trigger: None,
-                pre_tokens: None,
-                post_tokens: post,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        }
+        let id = format!("boundary:{session}:{time}");
+        let mut e = make_event(&id, session, time, EventKind::Compaction);
+        e.session = "other-alias".into();
+        e.post_tokens = post;
+        e
     }
 
     /// Run a complete session with an explicit window and cap, using public fixture prices.
@@ -1792,7 +1719,9 @@ mod tests {
         );
         let mut compacted = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
         compacted.events = vec![boundary("a", HOUR, None)];
-        assert_eq!(run(&compacted, 3 * HOUR).unpriced, 2);
+        let check = run(&compacted, 3 * HOUR);
+        assert_eq!(check.unpriced, 2);
+        assert!(check.scenarios.is_empty());
     }
 
     #[test]
@@ -2019,18 +1948,7 @@ mod tests {
     #[test]
     fn an_idle_saving_priced_at_an_assumed_standard_tier_says_so() {
         let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        let catalog = prices();
-        let estimates = IndexMap::default();
-        let mut idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
-            scan: &scan,
-            catalog: &catalog,
-            summaries: &[],
-            estimates: &estimates,
-            ttls: &[],
-            windows: &[],
-            since: Some(0),
-            now: 3 * HOUR,
-        });
+        let mut idle = idle_for(&scan, 3 * HOUR);
         let scenario = &mut idle[0].after_recommendations;
         scenario.applicable = true;
         scenario.coverage.left_out = 0;
@@ -2039,23 +1957,11 @@ mod tests {
             margin: None,
         });
         let assumed = |idle: &[IdleCheck]| {
-            let refs: Vec<_> = idle.iter().collect();
-            keepalive_checks(&KeepaliveOptions {
-                scan: &scan,
-                catalog: &catalog,
-                ttls: &[],
-                windows: &[],
-                summaries: &[],
-                estimates: &estimates,
-                idle: &refs,
-                since: Some(0),
-                now: 3 * HOUR,
-            })
-            .remove(0)
-            .base
-            .uncertainty
-            .iter()
-            .any(|s| s == crate::prices::STANDARD_ASSUMED)
+            run_with(&scan, idle, 3 * HOUR)
+                .base
+                .uncertainty
+                .iter()
+                .any(|s| s == crate::prices::STANDARD_ASSUMED)
         };
         assert!(!assumed(&idle));
         idle[0]
@@ -2076,41 +1982,15 @@ mod tests {
     #[test]
     fn an_idle_alternative_with_left_out_sessions_leaves_the_winner_open() {
         let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        let catalog = prices();
-        let estimates = IndexMap::default();
-        let mut idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
-            scan: &scan,
-            catalog: &catalog,
-            summaries: &[],
-            estimates: &estimates,
-            ttls: &[],
-            windows: &[],
-            since: Some(0),
-            now: 3 * HOUR,
-        });
+        let mut idle = idle_for(&scan, 3 * HOUR);
         idle[0].after_recommendations.coverage.left_out = 1;
-        let keepalive = |idle: &[IdleCheck]| {
-            let refs: Vec<_> = idle.iter().collect();
-            keepalive_checks(&KeepaliveOptions {
-                scan: &scan,
-                catalog: &catalog,
-                ttls: &[],
-                windows: &[],
-                summaries: &[],
-                estimates: &estimates,
-                idle: &refs,
-                since: Some(0),
-                now: 3 * HOUR,
-            })
-            .remove(0)
-        };
-        let check = keepalive(&idle);
+        let check = run_with(&scan, &idle, 3 * HOUR);
         assert_eq!(check.idle_compaction_savings, None);
         assert_eq!(check.base.recommended, None);
         assert!(check.base.uncertainty.iter().any(|s| s == KEEPALIVE_SPLIT));
         // An idle policy that does not apply offers no alternative to split.
         idle[0].after_recommendations.applicable = false;
-        let check = keepalive(&idle);
+        let check = run_with(&scan, &idle, 3 * HOUR);
         assert!(check.base.uncertainty.iter().all(|s| s != KEEPALIVE_SPLIT));
         assert_eq!(check.idle_compaction_savings.map(|e| e.usd), Some(0.0));
     }
@@ -2126,33 +2006,10 @@ mod tests {
             r.parts[0].usage.write = Some(1000);
             r.parts[0].usage.write1h = Some(1000);
         }
-        let catalog = prices();
-        let estimates = IndexMap::default();
-        let idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
-            scan: &scan,
-            catalog: &catalog,
-            summaries: &[],
-            estimates: &estimates,
-            ttls: &[],
-            windows: &[],
-            since: Some(0),
-            now: 3 * HOUR,
-        });
+        let idle = idle_for(&scan, 3 * HOUR);
         assert!(idle[0].after_recommendations.applicable);
         assert_eq!(idle[0].after_recommendations.delta, None);
-        let refs: Vec<_> = idle.iter().collect();
-        let check = keepalive_checks(&KeepaliveOptions {
-            scan: &scan,
-            catalog: &catalog,
-            ttls: &[],
-            windows: &[],
-            summaries: &[],
-            estimates: &estimates,
-            idle: &refs,
-            since: Some(0),
-            now: 3 * HOUR,
-        })
-        .remove(0);
+        let check = run_with(&scan, &idle, 3 * HOUR);
         assert_eq!(check.unpriced, 0);
         assert!(!check.scenarios.is_empty());
         assert_eq!(check.idle_compaction_savings, None);

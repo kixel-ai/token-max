@@ -538,11 +538,7 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
                 None => format!("{variable}=1"),
             },
             off_file: scope.map(|s| s.file.to_string()),
-            directory: None,
-            unresolved: None,
-            overrides: vec![],
-            stored: false,
-            instructed: IndexMap::default(),
+            ..Default::default()
         });
     }
     let first = scopes.first().map_or("settings.json", |s| s.file);
@@ -555,11 +551,7 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
         owner,
         off: format!("\"{key}\": false"),
         off_file: Some(file.into()),
-        directory: None,
-        unresolved: None,
-        overrides: vec![],
-        stored: false,
-        instructed: IndexMap::default(),
+        ..Default::default()
     })
 }
 
@@ -631,11 +623,7 @@ pub fn codex_memory(scopes: &[SettingsScope], user: &str) -> Result<MemoryContro
         owner,
         off: format!("{key} = false"),
         off_file: Some(file.into()),
-        directory: None,
-        unresolved: None,
-        overrides: vec![],
-        stored: false,
-        instructed: IndexMap::default(),
+        ..Default::default()
     })
 }
 

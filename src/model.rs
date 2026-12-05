@@ -2091,9 +2091,6 @@ pub struct CompactionCheck {
     /// Why no edit is known to set this line's window where its sessions read it, such as a
     /// Codex limit under a named profile; None when the owner's edit does.
     pub unsettable: Option<String>,
-    /// Whether the replay of `vibes`' cap, or of the current window, changed an Antigravity
-    /// request that ran before the override applied to every model or on an unlogged version.
-    pub cap_stale: bool,
 }
 
 /// A model's usable context window, as Codex last recorded it.

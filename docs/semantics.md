@@ -1449,17 +1449,10 @@ already counts cache reads, so the prefix is the resumed request's input, as
 for Codex. A Gemini request records no cache writes, so a shorter prefix writes
 nothing; a Claude request records
 none either, so its unknown writes leave its session unpriced under the
-candidate. Before 1.5.15 the variable applied to only some models, so each
-request needs its agy version. Transcripts record none, but each run's log in
+candidate. Before 1.5.15 the variable applied to only some models.
+Transcripts record no agy version, but each run's log in
 the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
-`acp-server-<start>-<pid>.log`, records the language server's version and
-each conversation the run opens, with a time of day; the start in its name
-supplies the date, rolling to the next year past December. A request takes the
-version of the run that most recently opened its conversation at or before it,
-an open's time floored to the second, since transcripts record whole seconds. A
-subagent with no logged open of its own takes its nearest ancestor's runs,
-since it runs in its parent's process, whose log may name only the parent.
-A request no logged open precedes has no version. The newest run, the one whose
+`acp-server-<start>-<pid>.log`, records the language server's version. The newest run, the one whose
 log's start is latest, is the agy that will read the variable. Only a report
 reads the logs; the `sessions` export reads none. A percentage
 resolves against the catalog's context window for the model across every

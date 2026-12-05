@@ -1529,11 +1529,7 @@ without scheme, user, port, `.git` or trailing slash, so
 `git@host:o/r.git` matches `https://host/o/r`. An absolute scp-style path
 keeps its leading slash in the key, so `git@host:/o/r.git` uses `host//o/r`.
 
-On the coordinator, filesystem paths and local `file://` URLs compare as paths.
-Relative paths are based at the checkout root. Symlinks are resolved when
-possible, while Windows UNC remotes are compared without opening the share.
-Other remotes, including helper arguments and `git+ssh://` and `ssh+git://`
-addresses, compare as sanitized text. The matcher uses the checkout's own
+The matcher uses the checkout's own
 Git config, without following includes or applying `insteadOf` rewrites.
 SSH destinations receive only the canonical plain remote keys. A repository
 selection combined with `--ssh` requires at least one such remote.
@@ -1871,10 +1867,7 @@ advisory. Unset, agy compacts at a default its server sends, which no record
 shows, so the line stays advisory and names no default; so does a secret T3
 entry or a value agy doesn't document. Before 1.5.15 the variable applied only
 to some models, so the line also stays advisory when the newest log runs an
-older agy, with an upgrade line, or when a request the change affects ran one,
-or ran a version its logs don't show. Each request takes the version of the agy
-run that last opened its conversation, from the profile's `log/`;
-a subagent with none of its own takes its parent's. The change is a step by hand: export the value in
+older agy, with an upgrade line. The change is a step by hand: export the value in
 the shell that starts agy, or set the T3 instance's entry, since token-max edits
 neither a shell profile nor T3's settings. Gemini's implicit cache has no
 documented lifetime, so each candidate is priced twice, once with the current
@@ -2475,10 +2468,7 @@ here too, and so is one that would move another model's trigger. So is a
 window the line can't rely on its owner to set, such as a Codex limit under
 named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
 step by hand, exporting the variable or setting a T3 instance's entry, after
-any agy upgrade the line names. When the cap's replay changes a request that
-ran agy before 1.5.15 or on a version its logs don't show, the card says what
-the cap costs is not measured and its step gives that reason, and the cap's
-row in `--details` shows the reason in place of its prices.
+any agy upgrade the line names.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one

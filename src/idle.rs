@@ -4228,7 +4228,6 @@ mod tests {
             reowned: None,
             capped: None,
             unsettable: None,
-            cap_stale: false,
         };
         for policies in [
             Policies {

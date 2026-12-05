@@ -1397,10 +1397,7 @@ impl<'a> Out<'a> {
     }
     /// `text` with every path under the home directory shown from `~`.
     fn home_in(&self, text: &str) -> String {
-        match &self.home {
-            Some(dir) => text.replace(&format!("{dir}/"), "~/"),
-            None => text.to_string(),
-        }
+        crate::doctor::home_in(text, self.home.as_deref())
     }
     /// A profile by harness and quoted root, for evidence cards.
     fn profile_name(&self, id: &str) -> String {

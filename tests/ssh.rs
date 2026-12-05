@@ -2747,7 +2747,7 @@ done"#
     );
     let stderr = flat(&stderr);
     assert!(
-        stderr.contains("devbox: cancelled while it was writing, so it may have changed"),
+        stderr.contains("devbox: cancelled while it was writing, so it may have written"),
         "{stderr}"
     );
     assert!(stderr.contains("nothing was written on laptop"), "{stderr}");

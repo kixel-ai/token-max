@@ -218,7 +218,7 @@ pub struct Failure {
     #[serde(default)]
     pub kind: FailureKind,
     pub written: Vec<Written>,
-    pub targets: Option<Vec<usize>>,
+    pub targets: Vec<usize>,
 }
 
 impl From<Failed> for Failure {
@@ -504,7 +504,7 @@ mod tests {
                 backup: None,
                 edits: 2,
             }],
-            targets: Some(vec![1]),
+            targets: vec![1],
         };
         write(&mut bytes, &Outcome::Error(failed.into())).unwrap();
         let json = std::str::from_utf8(&bytes).unwrap();
@@ -517,7 +517,7 @@ mod tests {
             panic!("{outcome:?}")
         };
         assert_eq!(sent.kind, FailureKind::Write);
-        assert_eq!(sent.targets, Some(vec![1]));
+        assert_eq!(sent.targets, vec![1]);
         assert_eq!(
             (sent.written[0].file.as_str(), sent.written[0].edits),
             ("settings.json", 2)

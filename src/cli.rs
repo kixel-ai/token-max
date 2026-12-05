@@ -17,8 +17,8 @@ use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Event, Fix, Found, Landed, Offers, Owner, Selection, Style, Total,
-    Walking, ask, confirm, finish, opening, preview, write, wrote,
+    BillingQuestions, Confirm, Event, Failed, Fix, Found, Landed, Offers, Owner, Selection, Style,
+    Total, Walking, ask, confirm, finish, opening, preview, write, wrote,
 };
 use crate::model::{Billing, Harness, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, load_prices};
@@ -3612,7 +3612,9 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     (Side::Here { written, .. }, Some(plan)) => write(&plan).inspect(|_| {
                         written.extend(plan.accepted());
                     }),
-                    (Side::There { remote, .. }, None) => remote.write(),
+                    (Side::There { remote, .. }, None) => {
+                        remote.write().unwrap_or_else(|lost| Err(lost.into()))
+                    }
                     _ => unreachable!("a plan for each local host"),
                 };
                 // A failed write's files written before it stand, so they print too.
@@ -3966,7 +3968,15 @@ fn settle(
             (Side::Here { written, .. }, Some(plan)) => write(&plan).inspect(|_| {
                 written.extend(plan.accepted());
             }),
-            (Side::There { remote, .. }, None) => remote.write(),
+            // A reply that was lost may follow any change it was asked to make, so none of
+            // them reads as unwritten.
+            (Side::There { remote, .. }, None) => remote.write().unwrap_or_else(|lost| {
+                Err(Failed {
+                    error: lost,
+                    written: vec![],
+                    targets: selection.targets(),
+                })
+            }),
             _ => unreachable!("a plan for each host here"),
         };
         match result {
@@ -3975,22 +3985,12 @@ fn settle(
                 written.push(files);
                 landed.push(Landed {
                     written: selection.targets(),
-                    unknown: vec![],
                 });
             }
             Err(failed) => {
                 written.push(failed.written);
-                // A write cut short, such as a destination's whose reply was lost, may have
-                // made any change it was asked to.
-                landed.push(match failed.targets {
-                    Some(targets) => Landed {
-                        written: targets,
-                        unknown: vec![],
-                    },
-                    None => Landed {
-                        written: vec![],
-                        unknown: selection.targets(),
-                    },
+                landed.push(Landed {
+                    written: failed.targets,
                 });
                 error = Some(failed.error);
             }
@@ -4015,12 +4015,9 @@ fn settle(
         finish(&done, style)
     };
     // Every edit not written, declined at its card or at the confirm or left by a failed
-    // write, so it can still be made by hand, and every one a failed write may have made,
-    // listed first so a host's steps by hand close its sections.
+    // write, so it can still be made by hand.
     if let Some(options) = settling.left {
         for ((host, selection), landed) in hosts.iter().zip(selections).zip(&landed) {
-            let unknown = selection.unconfirmed(host.offers(), landed, &host.style);
-            closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
             let left = selection.unwritten(host.offers(), landed, &host.style);
             closing += &crate::report::closing(&left, "NOT WRITTEN", options);
         }

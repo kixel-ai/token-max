@@ -1328,21 +1328,21 @@ impl Remote {
         }
     }
 
-    /// Write the reviewed changes there, returning each file it reported written. A failure
-    /// the destination reports names what it wrote first; one whose reply was lost or wrong
-    /// may have made any change. The audit stays open for [`Remote::vibes`] or [`Remote::end`].
-    pub fn write(&mut self) -> Result<Vec<Written>, Failed> {
+    /// Write the reviewed changes there, returning each file it reported written, or the
+    /// failure it reported, which names what it wrote first. The outer error is a reply lost
+    /// or wrong, after which it may have made any change. The audit stays open for
+    /// [`Remote::vibes`] or [`Remote::end`].
+    pub fn write(&mut self) -> Result<Result<Vec<Written>, Failed>, ScanError> {
         self.wrote = true;
-        match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
-            Ok(Outcome::Wrote { written }) => Ok(written),
-            Ok(Outcome::Error(failed)) => Err(Failed {
+        Ok(match self.reply(&Answer::Write, Limit::WROTE, WRITING)? {
+            Outcome::Wrote { written } => Ok(written),
+            Outcome::Error(failed) => Err(Failed {
                 error: self.session.remote_error(self.scope, failed.kind, None),
                 written: failed.written,
                 targets: failed.targets,
             }),
-            Ok(_) => Err(Failed::unknown(self.session.wrong_result(Some(WRITING)))),
-            Err(error) => Err(Failed::unknown(error)),
-        }
+            _ => return Err(self.session.wrong_result(Some(WRITING))),
+        })
     }
 
     /// What `vibes` has there after `doctor`'s walk, from the same scan: its advice, and the
@@ -1403,7 +1403,8 @@ impl Remote {
 }
 
 /// What a broken stream cut short once a destination was asked to write.
-const WRITING: &str = "while it was writing, so it may have changed its settings files; check them and their .token-max.bak backups";
+const WRITING: &str =
+    "while it was writing, so it may have written its settings files; run doctor again";
 
 /// A destination's stream that is not what this build writes, and the step it cut short.
 fn invalid_stream(error: &wire::Error, status: Option<i32>, doing: Option<&str>) -> String {
@@ -1731,7 +1732,7 @@ fn walk_here(
             Answer::Vibes => FailureKind::Advice,
         };
         let write = kind == FailureKind::Write;
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| match answer {
+        let outcome = match panic::catch_unwind(AssertUnwindSafe(|| match answer {
             Answer::Done => Ok(None),
             Answer::Review { events } => {
                 // Checked against the files as they were read, which the coordinator's report
@@ -1768,15 +1769,13 @@ fn walk_here(
                 plan = None;
                 Ok(Some(walked.advise()))
             }
-        }))
-        .unwrap_or_else(|_| {
-            // A write that panicked may have written any of its files.
-            Err(if write {
-                Failed::unknown(ssh_error(kind))
-            } else {
-                ssh_error(kind).into()
-            })
-        });
+        })) {
+            Ok(outcome) => outcome,
+            // A write that panicked may have written any of its files, so it sends no reply,
+            // which the coordinator reports as a write cut short.
+            Err(_) if write => return 2,
+            Err(_) => Err(ssh_error(kind).into()),
+        };
         let outcome = match outcome {
             Ok(None) => return 0,
             Ok(Some(outcome)) => outcome,

@@ -17,8 +17,7 @@ use crate::context::{json_value, setting_text, toml_value, typed_only};
 use crate::mcp::{Definition, Entry, Lock};
 use crate::model::{
     BackgroundFeature, BashCap, Billing, Bucket, CheckResult, CompactionCheck, ContextKind,
-    Control, EffortControl, Harness, Margin, Profile, Reowned, Report, RetentionControl, Setting,
-    Verdict,
+    Control, EffortControl, Harness, Margin, Profile, Report, RetentionControl, Verdict,
 };
 use crate::report::{
     AT_LEAST, Choice, Listing, Origin, Recommendation, Source, UP_TO, about, approx, capitalize,
@@ -287,6 +286,7 @@ impl Edit {
     }
 
     /// Remove `path`, given split on dots.
+    #[cfg(test)]
     fn remove(path: &[&str]) -> Self {
         Edit {
             path: path.iter().map(|p| p.to_string()).collect(),
@@ -1222,7 +1222,7 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
             )
         }
         CheckResult::Compaction(c) => match c.base.recommended {
-            Some(window) => window_change(c, c.reowned.as_ref(), window, profile),
+            Some(window) => window_change(c, window, profile),
             None => unknown(&c.base.owner),
         },
         CheckResult::TurnEnd(c) => {
@@ -1358,45 +1358,9 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
     }
 }
 
-/// How to move a compaction line's window to `window`: where its owner holds it, or through
-/// `reowned`, the plan for that window when `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` lowers it. A plan
-/// that would move another model's trigger is left by hand.
-pub(crate) fn window_change(
-    c: &CompactionCheck,
-    reowned: Option<&Reowned>,
-    window: i64,
-    profile: &Profile,
-) -> How {
-    let Some(reowned) = reowned.filter(|_| c.base.current != Some(window)) else {
-        return window_how(c, window, profile);
-    };
-    let how = reown(reowned, profile);
-    if reowned.unkept.is_empty() {
-        return how;
-    }
-    let unkept = format!(
-        "changing this window removes {}, and {}",
-        crate::controls::PERCENT_KEY,
-        reowned.unkept.join("; ")
-    );
-    match how {
-        How::Edit(patch) => How::Manual {
-            step: steps(&patch),
-            reason: unkept,
-        },
-        // A step already by hand still warns that it moves another model's trigger.
-        How::Manual { step, reason } => How::Manual {
-            step,
-            reason: format!("{reason}; {unkept}"),
-        },
-    }
-}
-
-/// The window change as steps by hand, for a window no edit is known to hold, keeping the
-/// plan that removes the percentage override so the trigger lands on `window`.
+/// The window change as a step by hand, for a window no edit is known to hold.
 pub(crate) fn window_by_hand(
     c: &CompactionCheck,
-    reowned: Option<&Reowned>,
     window: i64,
     profile: &Profile,
     reason: &str,
@@ -1409,21 +1373,9 @@ pub(crate) fn window_by_hand(
             reason: reason.into(),
         };
     }
-    if reowned.is_none() || c.base.current == Some(window) {
-        return How::Manual {
-            step: format!("set {} to {window}", c.base.owner),
-            reason: reason.into(),
-        };
-    }
-    match window_change(c, reowned, window, profile) {
-        How::Edit(patch) => How::Manual {
-            step: steps(&patch),
-            reason: reason.into(),
-        },
-        How::Manual { step, reason: why } => How::Manual {
-            step,
-            reason: format!("{reason}; {why}"),
-        },
+    How::Manual {
+        step: format!("set {} to {window}", c.base.owner),
+        reason: reason.into(),
     }
 }
 
@@ -1449,7 +1401,7 @@ fn agy_window(profile: &Profile, window: i64) -> How {
 }
 
 /// The edit that sets a compaction window where its owner holds it.
-fn window_how(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
+pub(crate) fn window_change(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
     let file = profile.settings_file.as_str();
     let owner = &c.base.owner;
 
@@ -1496,75 +1448,6 @@ fn window_how(c: &CompactionCheck, window: i64, profile: &Profile) -> How {
         ));
     }
     owned(owner, profile, candidates, step)
-}
-
-/// The edits that change a window under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` so one setting owns
-/// every trigger: each change the plan checked, as an edit to the profile's settings file, or a
-/// step by hand for any other owner, which leaves the whole change by hand.
-fn reown(reowned: &Reowned, profile: &Profile) -> How {
-    let file = profile.settings_file.as_str();
-    let mut foreign: Vec<(String, String)> = vec![];
-    let mut edits = vec![];
-    for change in &reowned.changes {
-        let owner = change.owner();
-        let mine = matches!(&change.source, crate::model::Source::File(f) if f == file);
-        if !mine {
-            let step = match (&change.source, &change.setting, change.value) {
-                // T3 keeps an instance's variables as entries named in a list.
-                (crate::model::Source::Instance { file, id }, Setting::Env(key), value) => {
-                    let list = format!("{file}:providerInstances.{id}.environment");
-                    match value {
-                        Some(value) => format!("set the {key} entry in {list} to {value}"),
-                        None => format!("remove the {key} entry from {list}"),
-                    }
-                }
-                (_, _, Some(value)) => format!("set {owner} to {value}"),
-                (_, _, None) => format!("remove {owner}"),
-            };
-            foreign.push((owner, step));
-            continue;
-        }
-        let path: Vec<String> = match &change.setting {
-            Setting::Window => vec!["autoCompactWindow".into()],
-            Setting::Row(model) => vec![
-                "modelSettings".into(),
-                model.to_string(),
-                "autoCompactWindow".into(),
-            ],
-            Setting::Env(key) => vec!["env".into(), key.clone()],
-        };
-        edits.push(match (change.value, &change.setting) {
-            (None, _) => Edit::remove(&path.iter().map(String::as_str).collect::<Vec<_>>()),
-            // A Claude settings file's `env` block holds strings.
-            (Some(value), Setting::Env(_)) => Edit {
-                path,
-                value: value.to_string().into(),
-                op: Op::Set,
-            },
-            (Some(value), _) => Edit {
-                path,
-                value: value.into(),
-                op: Op::Set,
-            },
-        });
-    }
-    let patch = Patch {
-        file: file.into(),
-        harness: profile.harness,
-        edits,
-    };
-    let Some((first, _)) = foreign.first() else {
-        return How::Edit(patch);
-    };
-    let mut steps: Vec<String> = foreign.iter().map(|(_, step)| step.clone()).collect();
-    if !patch.edits.is_empty() {
-        steps.insert(0, self::steps(&patch));
-    }
-    let step = steps.join("; ");
-    match manual(first, profile, String::new()) {
-        How::Manual { reason, .. } => How::Manual { step, reason },
-        How::Edit(_) => unreachable!("manual is never an edit"),
-    }
 }
 
 /// A variable in a Claude settings file's `env` block, which holds strings.

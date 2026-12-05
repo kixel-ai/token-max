@@ -5,9 +5,9 @@ use crate::collections::{HashMap, IndexMap};
 use serde_json::{Map, Value};
 
 use crate::model::{
-    BackgroundControl, BackgroundFeature, BashCapControl, Change, CompactionControls, EventKind,
-    Harness, IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl,
-    Millis, PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedWindow,
+    BackgroundControl, BackgroundFeature, BashCapControl, CompactionControls, EventKind, Harness,
+    IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl, Millis,
+    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedWindow,
     WindowControl,
 };
 use crate::prices::premium_model;
@@ -931,14 +931,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
         contexts: IndexMap::default(),
         percent: percent_override(scopes, env, &environment),
         layers: Some(Box::new(WindowLayers {
-            file: file.to_string(),
-            managed_file: managed_file.to_string(),
-            scopes: scopes
-                .iter()
-                .map(|scope| (scope.file.to_string(), window_settings(scope.config)))
-                .collect(),
-            shell: window_environment(env),
-            instance: None,
+            windows: named_windows(scopes),
         })),
         antigravity: None,
     };
@@ -946,7 +939,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
     Ok(controls)
 }
 
-/// The variables a Claude window resolves from; no other value is kept.
+/// The variables a Claude window resolves from.
 const WINDOW_ENVIRONMENT: [&str; 5] = [
     WINDOW_KEY,
     PERCENT_KEY,
@@ -955,103 +948,37 @@ const WINDOW_ENVIRONMENT: [&str; 5] = [
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
 ];
 
-fn window_environment(env: &Env) -> Env {
-    env.iter()
-        .filter(|(key, _)| WINDOW_ENVIRONMENT.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
-}
-
-/// The part of a settings file a Claude window resolves from.
-fn window_settings(config: &Map<String, Value>) -> Map<String, Value> {
-    let mut kept = Map::new();
-    for key in ["autoCompactWindow", "autoCompactEnabled"] {
-        if let Some(value) = config.get(key) {
-            kept.insert(key.into(), value.clone());
-        }
-    }
-    if let Some(env) = config.get("env") {
-        kept.insert(
-            "env".into(),
-            match env {
-                Value::Object(env) => Value::Object(
-                    env.iter()
-                        .filter(|(key, _)| WINDOW_ENVIRONMENT.contains(&key.as_str()))
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect(),
-                ),
-                other => other.clone(),
-            },
-        );
-    }
-    if let Some(rows) = config.get("modelSettings") {
-        kept.insert(
-            "modelSettings".into(),
-            match rows {
-                // A row's presence matters even when it names no window.
-                Value::Object(rows) => Value::Object(
-                    rows.iter()
-                        .map(|(model, row)| {
-                            let row = match row {
-                                Value::Object(row) => Value::Object(
-                                    row.iter()
-                                        .filter(|(key, _)| *key == "autoCompactWindow")
-                                        .map(|(key, value)| (key.clone(), value.clone()))
-                                        .collect(),
-                                ),
-                                other => other.clone(),
-                            };
-                            (model.clone(), row)
-                        })
-                        .collect(),
-                ),
-                other => other.clone(),
-            },
-        );
-    }
-    kept
-}
-
-/// The raw settings a profile's or directory's Claude windows resolve from: each settings
-/// file's window settings in precedence order, the shell's variables, and a T3 instance's.
+/// The window settings files name, in precedence order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowLayers {
-    file: String,
-    managed_file: String,
-    scopes: Vec<(String, Map<String, Value>)>,
-    shell: Env,
-    instance: Option<InstanceLayer>,
+    windows: Vec<String>,
 }
 
 impl WindowLayers {
     /// Every window the settings files name, as the owner each would be, `"auto"` left out.
-    pub fn windows(&self) -> Vec<String> {
-        let named = |row: &Map<String, Value>| {
-            row.get("autoCompactWindow")
-                .is_some_and(|v| v.as_str() != Some("auto"))
-        };
-        let mut owners = vec![];
-        for (file, config) in &self.scopes {
-            if named(config) {
-                owners.push(format!("{file}:autoCompactWindow"));
-            }
-            for (model, row) in members(config.get("modelSettings")) {
-                if named(members(Some(row))) {
-                    owners.push(format!("{file}:modelSettings.{model}.autoCompactWindow"));
-                }
-            }
-        }
-        owners
+    pub fn windows(&self) -> &[String] {
+        &self.windows
     }
 }
 
-/// What a T3 instance sets above the settings files: its own variables and its own window.
-#[derive(Clone, Debug, PartialEq)]
-struct InstanceLayer {
-    file: String,
-    id: String,
-    env: Env,
-    window: Option<i64>,
+fn named_windows(scopes: &[SettingsScope]) -> Vec<String> {
+    let named = |row: &Map<String, Value>| {
+        row.get("autoCompactWindow")
+            .is_some_and(|v| v.as_str() != Some("auto"))
+    };
+    let mut owners = vec![];
+    for scope in scopes {
+        let file = scope.file;
+        if named(scope.config) {
+            owners.push(format!("{file}:autoCompactWindow"));
+        }
+        for (model, row) in members(scope.config.get("modelSettings")) {
+            if named(members(Some(row))) {
+                owners.push(format!("{file}:modelSettings.{model}.autoCompactWindow"));
+            }
+        }
+    }
+    owners
 }
 
 /// The setting an owner names, or None when it names no window setting a change can make.
@@ -1093,146 +1020,6 @@ pub fn locate(owner: &str) -> Option<(Source, Setting)> {
     }
 }
 
-/// The controls with `changes` applied to the settings they resolve from, or None when no
-/// change touches them. Nothing recorded shows a trigger under the changed settings, so no
-/// observation carries over; tuned defaults and context sizes do, since no change moves them.
-pub fn reresolve(
-    compaction: &CompactionControls,
-    changes: &[Change],
-) -> Option<Result<CompactionControls, ScanError>> {
-    let mut layers = (**compaction.layers.as_ref()?).clone();
-    let real = |file: &str| crate::discovery::realpath(file).unwrap_or_else(|_| file.to_string());
-    let mut touched = false;
-    for change in changes {
-        match &change.source {
-            Source::Shell => {
-                if let Setting::Env(key) = &change.setting
-                    && layers.shell.contains_key(key)
-                {
-                    touched = true;
-                    match change.value {
-                        Some(value) => layers.shell.insert(key.clone(), value.to_string()),
-                        None => layers.shell.remove(key),
-                    };
-                }
-            }
-            Source::File(file) => {
-                let file = real(file);
-                for (scope, config) in &mut layers.scopes {
-                    if real(scope) == file {
-                        touched = true;
-                        apply(config, &change.setting, change.value);
-                    }
-                }
-            }
-            Source::Instance { file, id } => {
-                if let Some(instance) = &mut layers.instance
-                    && &instance.id == id
-                    && real(&instance.file) == real(file)
-                {
-                    touched = true;
-                    match &change.setting {
-                        Setting::Env(key) => match change.value {
-                            Some(value) => instance.env.insert(key.clone(), value.to_string()),
-                            None => instance.env.remove(key),
-                        },
-                        _ => {
-                            instance.window = change.value;
-                            None
-                        }
-                    };
-                }
-            }
-        }
-    }
-    if !touched {
-        return None;
-    }
-    let configs: Vec<(String, Map<String, Value>)> = layers.scopes.clone();
-    let scopes: Vec<SettingsScope> = configs
-        .iter()
-        .map(|(file, config)| SettingsScope { config, file })
-        .collect();
-    let mut env = layers.shell.clone();
-    if let Some(instance) = &layers.instance {
-        env.extend(instance.env.clone());
-    }
-    let empty = Map::new();
-    let result = compaction_controls(&CompactionSources {
-        harness: Harness::Claude,
-        user: scopes.first().map_or(&empty, |s| s.config),
-        managed: &empty,
-        env: &env,
-        file: &layers.file,
-        managed_file: &layers.managed_file,
-        scopes: Some(&scopes),
-    })
-    .map(|mut changed| {
-        if let Some(instance) = &layers.instance
-            && let Some(window) = instance.window
-        {
-            changed.models.clear();
-            changed.default = WindowControl {
-                value: Some(window),
-                owner: format!(
-                    "{}:providerInstances.{}.config.autoCompactWindow",
-                    instance.file, instance.id
-                ),
-                unset: false,
-                setting: None,
-                ..changed.default.clone()
-            };
-        }
-        if let Some(percent) = &mut changed.percent {
-            percent.observed.clear();
-        }
-        changed.tuned = compaction.tuned.clone();
-        changed.contexts = compaction.contexts.clone();
-        changed.layers = Some(Box::new(layers));
-        changed
-    });
-    Some(result)
-}
-
-/// Set or remove one window setting in a settings file's window settings.
-fn apply(config: &mut Map<String, Value>, setting: &Setting, value: Option<i64>) {
-    match (setting, value) {
-        (Setting::Window, Some(value)) => {
-            config.insert("autoCompactWindow".into(), value.into());
-        }
-        (Setting::Window, None) => {
-            config.remove("autoCompactWindow");
-        }
-        (Setting::Row(model), value) => {
-            let rows = config
-                .entry("modelSettings")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(rows) = rows.as_object_mut() {
-                let row = rows
-                    .entry(model.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Some(row) = row.as_object_mut() {
-                    match value {
-                        Some(value) => row.insert("autoCompactWindow".into(), value.into()),
-                        None => row.remove("autoCompactWindow"),
-                    };
-                }
-            }
-        }
-        (Setting::Env(key), value) => {
-            let env = config
-                .entry("env")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Some(env) = env.as_object_mut() {
-                match value {
-                    Some(value) => env.insert(key.clone(), value.to_string().into()),
-                    None => env.remove(key),
-                };
-            }
-        }
-    }
-}
-
 /// The variable that lowers every model's trigger to a percentage of its window.
 pub const PERCENT_KEY: &str = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE";
 
@@ -1267,19 +1054,14 @@ fn percent_override(
         return None;
     }
     let mut owners = vec![];
-    let mut windows = vec![];
-    for (key, owners) in [(PERCENT_KEY, &mut owners), (WINDOW_KEY, &mut windows)] {
-        if env.contains_key(key) {
-            owners.push(key.to_string());
-        }
+    if env.contains_key(PERCENT_KEY) {
+        owners.push(PERCENT_KEY.to_string());
     }
     let mut files: Vec<String> = vec![];
     for scope in scopes {
         let variables = members(scope.config.get("env"));
-        for (key, owners) in [(PERCENT_KEY, &mut owners), (WINDOW_KEY, &mut windows)] {
-            if variables.contains_key(key) {
-                owners.push(format!("{}:env.{key}", scope.file));
-            }
+        if variables.contains_key(PERCENT_KEY) {
+            owners.push(format!("{}:env.{PERCENT_KEY}", scope.file));
         }
         let windowed = scope.config.contains_key("autoCompactWindow")
             || members(scope.config.get("modelSettings"))
@@ -1295,7 +1077,6 @@ fn percent_override(
         // Claude Code documents 1 to 100; below 1 is no percentage it defines.
         value: value.filter(|v| *v >= 1.0),
         owners,
-        windows,
         files,
         timeless: TRIGGER_KEYS
             .iter()
@@ -1315,34 +1096,7 @@ pub fn t3_percent(
     file: &str,
     instance: &str,
     window: bool,
-    shell: &Env,
 ) {
-    // Split the merged environment back into the shell's and the instance's own.
-    let own_window = window.then_some(compaction.default.value).flatten();
-    if let Some(layers) = &mut compaction.layers {
-        let mut own = Env::default();
-        for key in environment {
-            // A name listed twice is the instance's once.
-            if own.contains_key(key) {
-                continue;
-            }
-            if let Some(value) = layers.shell.remove(key) {
-                own.insert(key.clone(), value);
-            }
-            if let Some(value) = shell
-                .get(key)
-                .filter(|_| WINDOW_ENVIRONMENT.contains(&key.as_str()))
-            {
-                layers.shell.insert(key.clone(), value.clone());
-            }
-        }
-        layers.instance = Some(InstanceLayer {
-            file: file.to_string(),
-            id: instance.to_string(),
-            env: own,
-            window: own_window,
-        });
-    }
     // The window variable the instance sets is the effective one, so its own entry owns it.
     if environment.iter().any(|k| k == WINDOW_KEY) {
         let own = format!("{file}:providerInstances.{instance}.environment.{WINDOW_KEY}");
@@ -1357,22 +1111,11 @@ pub fn t3_percent(
     let Some(percent) = &mut compaction.percent else {
         return;
     };
-    for owners in [&mut percent.owners, &mut percent.windows] {
-        // The instance's copy outranks the shell's, which stays listed so a plan lifts both.
-        *owners = std::mem::take(owners)
-            .into_iter()
-            .flat_map(|owner| {
-                if !environment.contains(&owner) {
-                    return vec![owner];
-                }
-                let own = format!("{file}:providerInstances.{instance}.environment.{owner}");
-                if shell.contains_key(&owner) {
-                    vec![owner, own]
-                } else {
-                    vec![own]
-                }
-            })
-            .collect();
+    // The instance's copy outranks the shell's.
+    for owner in &mut percent.owners {
+        if environment.contains(owner) {
+            *owner = format!("{file}:providerInstances.{instance}.environment.{owner}");
+        }
     }
     percent.timeless.retain(|key| !environment.contains(key));
     let decides = window
@@ -2314,7 +2057,6 @@ mod tests {
             &state,
             "claudeAgent",
             false,
-            &Env::default(),
         );
         let percent = controls.percent.clone().unwrap();
         assert_eq!(
@@ -2327,42 +2069,10 @@ mod tests {
         assert_eq!(percent.timeless, ["CLAUDE_CODE_DISABLE_1M_CONTEXT"]);
         assert_eq!(percent.since, None);
         let environment = [PERCENT_KEY.into(), "CLAUDE_CODE_DISABLE_1M_CONTEXT".into()];
-        t3_percent(
-            &mut controls,
-            &environment,
-            &state,
-            "claudeAgent",
-            false,
-            &Env::default(),
-        );
+        t3_percent(&mut controls, &environment, &state, "claudeAgent", false);
         let percent = controls.percent.unwrap();
         assert!(percent.timeless.is_empty());
         assert!(percent.since.is_some_and(|t| t > 0));
-    }
-
-    #[test]
-    fn a_t3_instance_copy_keeps_the_shell_copy_it_outranks() {
-        let empty = Map::new();
-        let mut env = Env::default();
-        env.insert(PERCENT_KEY.into(), "60".into());
-        env.insert(WINDOW_KEY.into(), "150000".into());
-        let mut controls = compaction_controls(&claude_sources(&empty, &empty, &env)).unwrap();
-        // The shell exports both; the instance sets both again.
-        let shell = env.clone();
-        let environment = [PERCENT_KEY.into(), WINDOW_KEY.into()];
-        t3_percent(
-            &mut controls,
-            &environment,
-            "t3.json",
-            "claudeAgent",
-            true,
-            &shell,
-        );
-        let percent = controls.percent.unwrap();
-        let own = |key: &str| format!("t3.json:providerInstances.claudeAgent.environment.{key}");
-        assert_eq!(percent.owners, [PERCENT_KEY.to_string(), own(PERCENT_KEY)]);
-        assert_eq!(percent.windows, [WINDOW_KEY.to_string(), own(WINDOW_KEY)]);
-        assert_eq!(percent.owners.last().unwrap(), &own(PERCENT_KEY));
     }
 
     #[test]
@@ -2412,28 +2122,6 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_instance_that_lists_a_variable_twice_keeps_its_own_value() {
-        let empty = Map::new();
-        let mut merged = Env::default();
-        merged.insert(PERCENT_KEY.into(), "60".into());
-        let mut controls = compaction_controls(&claude_sources(&empty, &empty, &merged)).unwrap();
-        let mut shell = Env::default();
-        shell.insert(PERCENT_KEY.into(), "80".into());
-        let twice = [PERCENT_KEY.to_string(), PERCENT_KEY.to_string()];
-        t3_percent(
-            &mut controls,
-            &twice,
-            "t3.json",
-            "claudeAgent",
-            false,
-            &shell,
-        );
-        let layers = controls.layers.unwrap();
-        assert_eq!(layers.instance.unwrap().env[PERCENT_KEY], "60");
-        assert_eq!(layers.shell[PERCENT_KEY], "80");
-    }
-
-    #[test]
     fn a_t3_instance_owns_the_window_variable_it_sets_without_the_override() {
         let empty = Map::new();
         let mut env = Env::default();
@@ -2447,7 +2135,6 @@ mod tests {
             "t3.json",
             "claudeAgent",
             false,
-            &Env::default(),
         );
         assert_eq!(
             controls.default.owner,
@@ -2463,7 +2150,6 @@ mod tests {
             "t3.json",
             "claudeAgent",
             false,
-            &Env::default(),
         );
         assert_eq!(controls.default.owner, owner);
     }

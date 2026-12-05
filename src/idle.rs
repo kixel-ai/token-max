@@ -4225,8 +4225,6 @@ mod tests {
             cap: None,
             usage_estimates: vec![],
             cache_evidence: vec![],
-            reowned: None,
-            capped: None,
             unsettable: None,
         };
         for policies in [

@@ -6,17 +6,15 @@ use std::collections::BTreeSet;
 
 use crate::cache::{CODEX_CACHE_MILLISECONDS, CacheBoundaries, ttl_milliseconds};
 use crate::controls::{
-    CLAUDE_WINDOW_MAXIMUM, CLAUDE_WINDOW_MINIMUM, PERCENT_KEY, locate, owner_setting, strip_dated,
-    window_control,
+    CLAUDE_WINDOW_MAXIMUM, CLAUDE_WINDOW_MINIMUM, PERCENT_KEY, locate, window_control,
 };
 use crate::discovery::locale_compare;
 use crate::model::{
-    Action, AddedCompaction, Agent, BillingPart, CacheReplayEvidence, Change, CheckBase,
-    CompactionBasis, CompactionCharge, CompactionCheck, CompactionControls, Cost, Coverage,
-    EventKind, Evidence, Harness, Id, Margin, Millis, Origin, PartKind, PerBucket, PercentOverride,
-    Profile, Reowned, Request, RequestEvidence, Scalar, Scan, Setting, Source, StructuralEvent,
-    Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd, WindowBasisKind, WindowControl, WindowScenario,
-    WindowSensitivity,
+    Action, AddedCompaction, Agent, BillingPart, CacheReplayEvidence, CheckBase, CompactionBasis,
+    CompactionCharge, CompactionCheck, Cost, Coverage, EventKind, Evidence, Harness, Id, Margin,
+    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, Scalar, Scan, Setting,
+    Source, StructuralEvent, Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd, WindowBasisKind,
+    WindowControl, WindowScenario, WindowSensitivity,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, Pairs, STANDARD_ASSUMED, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS,
@@ -2161,19 +2159,6 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         scan, catalog, now, ..
     } = *options;
     let selected_ids: HashSet<&str> = scan.requests.iter().map(|r| &*r.id).collect();
-    // Every model ID each profile's history ran, as recorded, which a window plan must keep.
-    let mut ran: HashMap<&str, IndexSet<Option<Text>>> = HashMap::default();
-    for request in scan.cache_context.requests.iter().chain(&scan.requests) {
-        for profile in request.profiles.iter() {
-            ran.entry(profile.as_str()).or_default().extend(
-                request
-                    .parts
-                    .iter()
-                    .filter(|p| is_conversation(p))
-                    .map(|p| p.model.clone()),
-            );
-        }
-    }
     let mut checks = Vec::new();
     let replayed = scan
         .profiles
@@ -2275,13 +2260,6 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             }
             position += 1;
         });
-        // Every model the line's history ran, before the window too: removing an override
-        // moves each one's trigger, whether or not its requests are priced here.
-        let inventory: IndexSet<Option<Text>> = requests
-            .iter()
-            .flat_map(|r| r.parts.iter().filter(|p| is_conversation(p)))
-            .map(|p| p.model.clone())
-            .collect();
         let inputs = history.lockstep_inputs(&selected, since, options.summaries);
         // Totals of totals: Usd sums are exact and first-seen reasons keep their order.
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
@@ -2614,36 +2592,24 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     && (e.model.is_none()
                         || models.iter().any(|m| m.as_deref() == e.model.as_deref()))
             });
-            // What moving the window to `target` must also change, when the percentage
-            // override lowers it: for the recommendation, and for `vibes`' cap.
-            let plan = |target: Option<i64>| {
-                let percent = profile.compaction.percent.as_ref().filter(|_| claude)?;
-                let target = target.filter(|t| Some(*t) != control.value)?;
-                let outside: Vec<&Profile> = scan
-                    .profiles
-                    .iter()
-                    .filter(|p| !group.ids.contains(&p.id))
-                    .collect();
-                Some(reowned(
-                    &group.members,
-                    &outside,
-                    &ran,
-                    percent,
-                    target,
-                    models,
-                    inventory.iter(),
-                ))
-            };
-            let reowned = plan(recommended);
-            let capped = plan(cap.filter(|&cap| control.value.is_none_or(|v| v > cap)));
-            let unpinned = reowned.as_ref().filter(|r| !r.unkept.is_empty()).map(|r| {
-                format!(
-                    "changing this window removes {PERCENT_KEY}, and {}",
-                    r.unkept.join("; ")
-                )
-            });
+            // Under the percentage override a window setting is not the trigger, so a change,
+            // the line's or `vibes`' cap, waits on the override's removal.
+            let overridden = profile
+                .compaction
+                .percent
+                .as_ref()
+                .filter(|_| claude)
+                .map(|p| {
+                    format!(
+                        "{} sets {PERCENT_KEY}, so setting this window would not put the trigger at it; remove {PERCENT_KEY} first, then run token-max doctor again",
+                        p.owner()
+                    )
+                });
+            let blocked = overridden
+                .as_ref()
+                .filter(|_| recommended.is_some_and(|r| Some(r) != control.value));
             let unlocked =
-                control.applicable && (!claude || !models.contains(&None)) && unpinned.is_none();
+                control.applicable && (!claude || !models.contains(&None)) && blocked.is_none();
             let applicable = unlocked && supported;
             let unsettable = if !control.applicable {
                 Some(control.reason.clone())
@@ -2652,7 +2618,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             } else if claude && models.contains(&None) {
                 Some("requests with no recorded model ran on this line, and no setting is known to hold their window".into())
             } else {
-                None
+                overridden.clone()
             };
             // Advice names only the install an upgrade reaches, and none while an SDK app on the
             // same file is also too old.
@@ -2685,7 +2651,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             if !control.applicable {
                 uncertainty.insert(control.reason.clone());
             }
-            uncertainty.extend(unpinned);
+            uncertainty.extend(blocked.cloned());
             if let Some(held) = &gate.held {
                 uncertainty.insert(unsupported(held));
             }
@@ -2798,8 +2764,6 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     .filter_map(|r| options.estimates.get(&r.id).cloned())
                     .collect(),
                 cache_evidence: baseline_evidence.clone(),
-                reowned,
-                capped,
                 unsettable,
             });
         }
@@ -2838,6 +2802,7 @@ fn unmeasured(
         .iter()
         .flat_map(|l| l.windows())
         .filter(|owner| !lines.contains_key(owner.as_str()))
+        .cloned()
         .collect();
     let percent = compaction.percent.as_ref().map(|p| {
         let owner = p.owner();
@@ -2915,221 +2880,10 @@ fn unmeasured(
                 cap: None,
                 usage_estimates: vec![],
                 cache_evidence: vec![],
-                reowned: None,
-                capped: None,
                 unsettable,
             }
         })
         .collect()
-}
-
-/// What a window change under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` must also change so one
-/// setting owns each trigger: every setting of the variable comes out, in the home and in each
-/// recorded project of every profile on the line. When other models run, the target goes in its
-/// own row, every setting of `CLAUDE_CODE_AUTO_COMPACT_WINDOW` comes out, since it outranks every
-/// row, and every other model the line ran keeps its current trigger in its own row.
-///
-/// The change is then checked, not argued: every scope that reads a changed setting, on this
-/// line or another, resolves again with the changes applied, and each model must land on its
-/// target or keep its trigger. Each that does not is `unkept`.
-fn reowned<'m>(
-    members: &[&Profile],
-    outside: &[&Profile],
-    ran: &HashMap<&str, IndexSet<Option<Text>>>,
-    percent: &PercentOverride,
-    target: i64,
-    group: &[Option<Text>],
-    line: impl Iterator<Item = &'m Option<Text>>,
-) -> Reowned {
-    let home = &members[0];
-    let compaction = &home.compaction;
-    fn scopes(member: &Profile) -> impl Iterator<Item = (Option<&str>, &CompactionControls)> {
-        let directories = member.idle_directories.iter().flatten();
-        std::iter::once((None, &member.compaction)).chain(
-            directories
-                .filter_map(|(cwd, idle)| Some((Some(cwd.as_str()), idle.compaction.as_ref()?))),
-        )
-    }
-    // Every scope a lifted variable is set in, home and recorded projects alike, since a copy
-    // left in any of them takes over.
-    let every = |of: fn(&PercentOverride) -> &Vec<String>| {
-        let mut all: Vec<String> = of(percent).clone();
-        for member in members {
-            for owner in scopes(member).flat_map(|(_, c)| c.percent.iter().flat_map(of)) {
-                if !all.contains(owner) {
-                    all.push(owner.clone());
-                }
-            }
-        }
-        all
-    };
-    let mut unkept = vec![];
-    let line: Vec<&Option<Text>> = line.collect();
-    if line.iter().any(|m| m.is_none()) {
-        unkept.push(
-            "requests with no recorded model ran on this line, and their trigger cannot be pinned"
-                .to_string(),
-        );
-    }
-    let targets: Vec<&str> = group.iter().flatten().map(|m| &**m).collect();
-    let others: Vec<&str> = line
-        .iter()
-        .copied()
-        .flatten()
-        .map(|m| &**m)
-        .filter(|m| !targets.contains(m))
-        .collect();
-    let mut changes: Vec<Change> = vec![];
-    let mut push =
-        |unkept: &mut Vec<String>, owner: &str, value: Option<i64>| match crate::controls::locate(
-            owner,
-        ) {
-            Some((source, setting)) => {
-                let change = Change {
-                    source,
-                    setting,
-                    value,
-                };
-                if !changes.contains(&change) {
-                    changes.push(change);
-                }
-            }
-            None => unkept.push(format!("no change can be made to {}", owner_setting(owner))),
-        };
-    let file = &home.settings_file;
-    // The row a model reads: its own when one exists, such as an exact dated row, else the one
-    // its window's owner names, else its undated ID's.
-    let row = |model: &str| {
-        let key = if compaction.models.contains_key(model) {
-            Text::from(model)
-        } else {
-            row_key(&window_control(compaction, Some(model)).owner, model)
-        };
-        format!("{file}:modelSettings.{key}.autoCompactWindow")
-    };
-    if others.is_empty() {
-        // Alone on its line, the target's window goes where its owner holds it.
-        for model in &targets {
-            let owner = window_control(compaction, Some(model)).owner;
-            push(&mut unkept, &owner, Some(target));
-        }
-    } else {
-        for model in &targets {
-            push(&mut unkept, &row(model), Some(target));
-        }
-        for owner in every(|p| &p.windows) {
-            push(&mut unkept, &owner, None);
-        }
-        for model in &others {
-            // A trigger no window setting can name cannot be kept without the override, which
-            // the check below reports.
-            if let Some(trigger) = window_control(compaction, Some(model))
-                .value
-                .filter(|t| (CLAUDE_WINDOW_MINIMUM..=CLAUDE_WINDOW_MAXIMUM).contains(t))
-            {
-                push(&mut unkept, &row(model), Some(trigger));
-            }
-        }
-    }
-    for owner in every(|p| &p.owners) {
-        push(&mut unkept, &owner, None);
-    }
-    // Resolve every scope that reads a changed setting again, and compare each model there.
-    let mut missed: IndexMap<String, Vec<String>> = IndexMap::default();
-    let checked = members
-        .iter()
-        .map(|m| (true, *m))
-        .chain(outside.iter().map(|o| (false, *o)));
-    for (member, profile) in checked {
-        for (cwd, before) in scopes(profile) {
-            let Some(after) = crate::controls::reresolve(before, &changes) else {
-                continue;
-            };
-            let place = match (member, cwd) {
-                (true, None) => String::new(),
-                (true, Some(cwd)) => format!(" in {cwd}"),
-                (false, None) => format!(" on {}", profile.id),
-                (false, Some(cwd)) => format!(" on {} in {cwd}", profile.id),
-            };
-            let Ok(after) = after else {
-                unkept.push(format!("the changed settings{place} do not resolve"));
-                continue;
-            };
-            // Each model as recorded; a line keeps the models its own history ran.
-            let models: IndexSet<&str> = if member {
-                line.iter().copied().flatten().map(|m| &**m).collect()
-            } else {
-                let recorded = ran.get(profile.id.as_str());
-                if recorded.is_some_and(|r| r.contains(&None)) {
-                    unkept.push(format!(
-                        "requests with no recorded model ran{place}, and their trigger cannot be checked"
-                    ));
-                }
-                recorded
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|m| &**m)
-                    .collect()
-            };
-            for model in models {
-                let current = window_control(before, Some(model));
-                // A scope whose trigger is unresolved, such as a T3 instance whose environment
-                // is, cannot show it kept; projects that differ only in TTL still know it.
-                if let Some(reason) = current
-                    .comparison_unknown
-                    .as_ref()
-                    .filter(|r| *r != crate::discovery::TTL_PROJECTS_DIFFER)
-                {
-                    missed
-                        .entry(model.to_string())
-                        .or_default()
-                        .push(format!("its trigger{place} is unknown: {reason}"));
-                    continue;
-                }
-                let now = current.value;
-                let then = window_control(&after, Some(model)).value;
-                let wanted = if member && targets.contains(&model) {
-                    Some(target)
-                } else {
-                    now
-                };
-                let trigger =
-                    |t: Option<i64>| t.map_or("an unresolved trigger".into(), |t| t.to_string());
-                if wanted.is_none() {
-                    missed
-                        .entry(model.to_string())
-                        .or_default()
-                        .push(format!("its trigger{place} is unresolved now"));
-                } else if then != wanted {
-                    missed.entry(model.to_string()).or_default().push(format!(
-                        "it would compact at {}{place} instead of {}",
-                        trigger(then),
-                        trigger(wanted)
-                    ));
-                }
-            }
-        }
-    }
-    for (model, why) in missed {
-        unkept.push(format!(
-            "the change does not keep {model}: {}",
-            why.join(", ")
-        ));
-    }
-    Reowned { changes, unkept }
-}
-
-/// The `modelSettings` key that holds a model's window: the row its owner names, such as an
-/// exact dated ID, else the undated ID, which every dated release of a Claude model reads.
-fn row_key(owner: &str, model: &str) -> Text {
-    owner_setting(owner)
-        .split_once(":modelSettings.")
-        .and_then(|(_, rest)| rest.strip_suffix(".autoCompactWindow"))
-        .map_or_else(
-            || Text::from(strip_dated(model, 8).unwrap_or(model)),
-            Text::from,
-        )
 }
 
 /// Unreadable lines in the transcripts of these profiles; each could have been a request.
@@ -4133,7 +3887,7 @@ mod tests {
         assert_eq!(percent.timeless, ["CLAUDE_CODE_DISABLE_1M_CONTEXT"]);
         assert_eq!(window(&capped, "claude-opus-5-5").value, Some(300_000));
 
-        // The shell's value is outranked by a file's, and both come out.
+        // The shell's value is outranked by a file's, and both are listed.
         let mut shell = Env::default();
         shell.insert(key.into(), "70".into());
         let both = tuned(rows.clone(), &shell, None);
@@ -4160,638 +3914,37 @@ mod tests {
         assert!(opus.reason.contains("not a percentage"));
     }
 
-    /// A plan's changes as each owner and the value it sets, None for a removal.
-    fn planned(reowned: &Reowned) -> Vec<(String, Option<i64>)> {
-        reowned
-            .changes
-            .iter()
-            .map(|c| (c.owner(), c.value))
-            .collect()
-    }
-
     #[test]
-    fn the_vibes_cap_under_the_percent_override_gets_its_own_plan() {
+    fn a_window_change_under_the_percent_override_waits_on_its_removal() {
         let key = crate::controls::PERCENT_KEY;
         let mut scan = data(4);
         scan.profiles[0].settings_file = "settings.json".into();
-        let mut haiku = at("haiku", "haiku", HOUR);
-        haiku.model = Some("claude-haiku-5-5".into());
-        haiku.parts[0].model = Some("claude-haiku-5-5".into());
-        scan.requests.push(haiku);
-        let percent = |opus: i64| {
-            json!({
-                "env": {key: "50"},
-                "modelSettings": {
-                    "claude-opus-5-5": {"autoCompactWindow": opus},
-                    "claude-haiku-5-5": {"autoCompactWindow": 300000},
-                },
-            })
-        };
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            percent(900_000),
-            &Env::default(),
-            "settings.json",
-        );
+        let rows = json!({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}}});
+        let mut percent = rows.clone();
+        percent["env"] = json!({key: "50"});
+        scan.profiles[0].compaction =
+            controls(Harness::Claude, percent, &Env::default(), "settings.json");
         crate::controls::tune_windows(&mut scan);
-        let opus = |scan: &Scan| {
-            checks(scan)
-                .into_iter()
-                .find(|c| c.model.as_deref() == Some("claude-opus-5-5"))
-                .unwrap()
-        };
-        let check = opus(&scan);
-        assert_eq!(check.base.current, Some(450_000));
-        // The cap moves the override out as the recommendation would, keeping Haiku's trigger.
-        let capped = check.capped.as_ref().unwrap();
+        let opus = &checks(&scan)[0];
         assert_eq!(
-            planned(capped),
-            [
-                (
-                    "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow".into(),
-                    Some(400_000)
-                ),
-                (
-                    "settings.json:modelSettings.claude-haiku-5-5.autoCompactWindow".into(),
-                    Some(150_000)
-                ),
-                (format!("settings.json:env.{key}"), None),
-            ]
+            (opus.base.current, opus.base.recommended, opus.base.action),
+            (Some(200_000), Some(100_000), Action::Advisory)
         );
-        assert!(capped.unkept.is_empty(), "{:?}", capped.unkept);
-        // By hand, the step still takes the whole plan, or the override would halve the cap.
-        let how = crate::doctor::window_by_hand(
-            &check,
-            Some(capped),
-            400_000,
-            &scan.profiles[0],
-            "no edit is known to hold it",
+        let advice = format!(
+            "settings.json:env.{key} sets {key}, so setting this window would not put the trigger at it; remove {key} first, then run token-max doctor again"
         );
-        assert_eq!(
-            how,
-            crate::doctor::How::Manual {
-                step: format!(
-                    r#"in settings.json, set "modelSettings": {{"claude-opus-5-5": {{"autoCompactWindow": 400000}}}} and "modelSettings": {{"claude-haiku-5-5": {{"autoCompactWindow": 150000}}}}, and remove env.{key}"#
-                ),
-                reason: "no edit is known to hold it".into(),
-            }
-        );
-        // A plan that can't pin a trigger, such as an unrecorded model's, says so beside it.
-        let mut unpinned = capped.clone();
-        let unrecorded =
-            "requests with no recorded model ran on this line, and their trigger cannot be pinned";
-        unpinned.unkept.push(unrecorded.into());
-        let crate::doctor::How::Manual { reason, .. } = crate::doctor::window_by_hand(
-            &check,
-            Some(&unpinned),
-            400_000,
-            &scan.profiles[0],
-            "no edit is known to hold it",
-        ) else {
-            panic!("an edit for a window no edit holds")
-        };
-        assert_eq!(
-            reason,
-            format!(
-                "no edit is known to hold it; changing this window removes {key}, and {unrecorded}"
-            )
-        );
-        // A trigger already at or under the cap needs no plan for it.
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            percent(800_000),
-            &Env::default(),
-            "settings.json",
-        );
-        crate::controls::tune_windows(&mut scan);
-        assert_eq!(opus(&scan).capped, None);
-    }
-
-    #[test]
-    fn a_window_change_under_the_percent_override_pins_every_other_model() {
-        let key = crate::controls::PERCENT_KEY;
-        let mut scan = data(4);
-        scan.profiles[0].settings_file = "settings.json".into();
-        let mut haiku = at("haiku", "haiku", HOUR);
-        haiku.model = Some("claude-haiku-5-5".into());
-        haiku.parts[0].model = Some("claude-haiku-5-5".into());
-        scan.requests.push(haiku);
-        let rows = |haiku: Option<i64>| {
-            let mut rows = json!({
-                "env": {key: "50"},
-                "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}},
-            });
-            if let Some(window) = haiku {
-                rows["modelSettings"]["claude-haiku-5-5"] = json!({"autoCompactWindow": window});
-            }
-            rows
-        };
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            rows(Some(300000)),
-            &Env::default(),
-            "settings.json",
-        );
-        crate::controls::tune_windows(&mut scan);
-        let opus_check = |scan: &Scan, since: Option<Millis>| {
-            checks_since(scan, since)
-                .into_iter()
-                .find(|c| c.model.as_deref() == Some("claude-opus-5-5"))
-                .unwrap()
-        };
-        let opus = opus_check(&scan, None);
-        assert_eq!(opus.base.current, Some(200_000));
-        assert_eq!(opus.base.recommended, Some(100_000));
-        let reowned = opus.reowned.as_ref().unwrap();
-        assert_eq!(
-            planned(reowned),
-            [
-                (
-                    "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow".into(),
-                    Some(100_000)
-                ),
-                (
-                    "settings.json:modelSettings.claude-haiku-5-5.autoCompactWindow".into(),
-                    Some(150_000)
-                ),
-                (format!("settings.json:env.{key}"), None),
-            ]
-        );
-        assert!(reowned.unkept.is_empty(), "{:?}", reowned.unkept);
-        assert_eq!(opus.base.action, Action::Change);
-        // A model that ran only before the window started still moves with the override.
-        let opus = opus_check(&scan, Some(2 * HOUR + 1));
         assert!(
-            planned(opus.reowned.as_ref().unwrap())
-                .iter()
-                .any(|(owner, value)| {
-                    owner.contains("claude-haiku-5-5") && *value == Some(150_000)
-                })
-        );
-
-        // A model whose trigger is unresolved keeps a change advisory, since removing the
-        // override would move it.
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            rows(None),
-            &Env::default(),
-            "settings.json",
-        );
-        crate::controls::tune_windows(&mut scan);
-        let opus = opus_check(&scan, None);
-        assert_eq!(opus.base.recommended, Some(100_000));
-        assert_eq!(opus.base.action, Action::Advisory);
-        assert!(
-            opus.base
-                .uncertainty
-                .iter()
-                .any(|u| u.contains("does not keep claude-haiku-5-5")),
+            opus.base.uncertainty.contains(&advice),
             "{:?}",
             opus.base.uncertainty
         );
-        // Even when that model last ran before the window: the override still lowers its
-        // trigger, and removing it would move that trigger unseen.
-        assert_eq!(
-            opus_check(&scan, Some(2 * HOUR + 1)).base.action,
-            Action::Advisory
-        );
-
-        // A trigger below the smallest window a setting may name cannot be pinned either.
-        let low = |scan: &mut Scan| {
-            scan.profiles[0].compaction = controls(
-                Harness::Claude,
-                rows(Some(150000)),
-                &Env::default(),
-                "settings.json",
-            );
-            crate::controls::tune_windows(scan);
-        };
-        low(&mut scan);
-        let opus = opus_check(&scan, None);
-        let unkept = &opus.reowned.as_ref().unwrap().unkept;
-        assert!(
-            unkept[0].contains("claude-haiku-5-5: it would compact at 150000 instead of 75000"),
-            "{unkept:?}"
-        );
-        assert_eq!(opus.base.action, Action::Advisory);
-
-        // Lifting the window variable collects every copy, the shell's included.
-        let window = crate::controls::WINDOW_KEY;
-        let mut shell = Env::default();
-        shell.insert(window.into(), "400000".into());
-        let mut lift = scan.clone();
-        lift.profiles[0].compaction = controls(
-            Harness::Claude,
-            json!({"env": {key: "50", window: "300000"}}),
-            &shell,
-            "settings.json",
-        );
-        crate::controls::tune_windows(&mut lift);
-        let profile = &lift.profiles[0];
-        let percent = profile.compaction.percent.as_ref().unwrap();
-        let (opus, haiku) = (
-            Some(Text::from("claude-opus-5-5")),
-            Some(Text::from("claude-haiku-5-5")),
-        );
-        let reowned = super::reowned(
-            &[profile],
-            &[],
-            &HashMap::default(),
-            percent,
-            100_000,
-            std::slice::from_ref(&opus),
-            [&opus, &haiku].into_iter(),
-        );
-        let changes = planned(&reowned);
-        for lifted in [window.to_string(), format!("settings.json:env.{window}")] {
-            assert!(changes.contains(&(lifted, None)), "{changes:?}");
-        }
-        assert!(changes.contains(&(
-            "settings.json:modelSettings.claude-haiku-5-5.autoCompactWindow".into(),
-            Some(150_000)
-        )));
-        assert!(reowned.unkept.is_empty(), "{:?}", reowned.unkept);
-
-        // A recorded project's override comes out too.
-        let mut project = controls(
-            Harness::Claude,
-            json!({"env": {key: "50"}}),
-            &Env::default(),
-            "project.json",
-        );
-        project.percent.as_mut().unwrap().owners = vec![format!("project.json:env.{key}")];
-        let mut idle = crate::controls::idle_controls(&[], &Env::default()).unwrap();
-        idle.compaction = Some(project);
-        scan.profiles[0].idle_directories = Some(IndexMap::from_iter([("/project".into(), idle)]));
-        low(&mut scan);
-        let opus = opus_check(&scan, None);
-        let changes = planned(opus.reowned.as_ref().unwrap());
-        for owner in [
-            format!("settings.json:env.{key}"),
-            format!("project.json:env.{key}"),
-        ] {
-            assert!(changes.contains(&(owner, None)), "{changes:?}");
-        }
-    }
-
-    #[test]
-    fn a_window_row_keeps_the_key_its_owner_names() {
-        let dated = "claude-opus-5-5-20261101";
-        assert_eq!(
-            &*row_key(
-                &format!(
-                    "settings.json:modelSettings.{dated}.autoCompactWindow (capped at 200000)"
-                ),
-                dated
-            ),
-            dated
-        );
-        assert_eq!(
-            &*row_key(
-                "settings.json:modelSettings.claude-opus-4.5.autoCompactWindow",
-                "claude-opus-4.5"
-            ),
-            "claude-opus-4.5"
-        );
-        for owner in [
-            "settings.json:autoCompactWindow",
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW (recorded on x)",
-        ] {
-            assert_eq!(&*row_key(owner, dated), "claude-opus-5-5");
-        }
-        // A settings path may itself hold " (" or a key's name.
-        let owner = format!(
-            "/home/a/Claude (work)/settings.json:modelSettings.{dated}.autoCompactWindow (capped at 200000)"
-        );
-        assert_eq!(&*row_key(&owner, dated), dated);
-        let owner = format!(
-            "/home/a.autoCompactWindow/settings.json:modelSettings.{dated}.autoCompactWindow (capped at 200000)"
-        );
-        assert_eq!(
-            crate::controls::owner_setting(&owner),
-            format!(
-                "/home/a.autoCompactWindow/settings.json:modelSettings.{dated}.autoCompactWindow"
-            )
-        );
-        assert_eq!(&*row_key(&owner, dated), dated);
-        // So may a model's own row key.
-        let gateway = "gateway.autoCompactWindow.backup";
-        let owner =
-            format!("settings.json:modelSettings.{gateway}.autoCompactWindow (capped at 200000)");
-        assert_eq!(&*row_key(&owner, gateway), gateway);
-    }
-
-    #[test]
-    fn a_plan_names_another_line_that_reads_a_window_variable_it_lifts() {
-        let (key, window) = (crate::controls::PERCENT_KEY, crate::controls::WINDOW_KEY);
-        let mut scan = data(4);
-        scan.profiles[0].settings_file = "settings.json".into();
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            json!({"env": {key: "50", window: "400000"}}),
-            &Env::default(),
-            "settings.json",
-        );
-        let line = [
-            Some(Text::from("claude-opus-5-5")),
-            Some(Text::from("claude-haiku-5-5")),
-        ];
-        let ran = HashMap::from_iter([(
-            "t3-instance",
-            IndexSet::from_iter([Some(Text::from("claude-opus-5-5"))]),
-        )]);
-        let plan = |other: &Profile| {
-            let profile = &scan.profiles[0];
-            super::reowned(
-                &[profile],
-                &[other],
-                &ran,
-                profile.compaction.percent.as_ref().unwrap(),
-                100_000,
-                &line[..1],
-                line.iter(),
-            )
-        };
-        // Another line without the override reads the same file's window variable.
-        let mut other = scan.profiles[0].clone();
-        other.id = "t3-instance".into();
-        let read = |file: &str| {
-            controls(
-                Harness::Claude,
-                json!({"env": {window: "400000"}}),
-                &Env::default(),
-                file,
-            )
-        };
-        other.compaction = read("settings.json");
-        assert!(other.compaction.percent.is_none());
-        let reowned = plan(&other);
-        assert!(planned(&reowned).contains(&(format!("settings.json:env.{window}"), None)));
-        assert!(
-            reowned.unkept.iter().any(|u| u.contains(
-                "does not keep claude-opus-5-5: it would compact at 100000 on t3-instance instead of 400000"
-            )),
-            "{:?}",
-            reowned.unkept
-        );
-        // One whose window comes from its own file is left alone.
-        other.compaction = read("other.json");
-        assert!(plan(&other).unkept.is_empty());
-        // One that reads the file but recorded requests with no model cannot be checked.
-        other.compaction = read("settings.json");
-        let unrecorded = HashMap::from_iter([("t3-instance", IndexSet::from_iter([None]))]);
-        let profile = &scan.profiles[0];
-        let unkept = super::reowned(
-            &[profile],
-            &[&other],
-            &unrecorded,
-            profile.compaction.percent.as_ref().unwrap(),
-            100_000,
-            &line[..1],
-            line.iter(),
-        )
-        .unkept;
-        assert!(
-            unkept
-                .iter()
-                .any(|u| u.contains("no recorded model ran on t3-instance")),
-            "{unkept:?}"
-        );
-        // Nor can one whose environment is unresolved.
-        other.compaction.default.comparison_unknown = Some("T3 instance is disabled".into());
-        let unkept = plan(&other).unkept;
-        assert!(
-            unkept
-                .iter()
-                .any(|u| u.contains("on t3-instance is unknown: T3 instance is disabled")),
-            "{unkept:?}"
-        );
-    }
-
-    #[test]
-    fn a_line_that_ran_only_a_dated_id_is_checked_on_that_id() {
-        let key = crate::controls::PERCENT_KEY;
-        let dated = Some(Text::from("claude-opus-5-5-20261101"));
-        let mut scan = data(4);
-        scan.profiles[0].settings_file = "settings.json".into();
-        let mut compaction = controls(
-            Harness::Claude,
-            json!({
-                "env": {key: "50"},
-                "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}},
-            }),
-            &Env::default(),
-            "settings.json",
-        );
-        // Tuned windows are keyed by the undated ID, which never ran and needs no keeping.
-        compaction.tuned.insert(
-            "claude-opus-5-5".into(),
-            crate::model::TunedWindow {
-                value: Some(967_000),
-                reason: String::new(),
-            },
-        );
-        scan.profiles[0].compaction = compaction;
-        let profile = &scan.profiles[0];
-        let line = std::slice::from_ref(&dated);
-        let reowned = super::reowned(
-            &[profile],
-            &[],
-            &HashMap::default(),
-            profile.compaction.percent.as_ref().unwrap(),
-            100_000,
-            line,
-            line.iter(),
-        );
-        assert!(reowned.unkept.is_empty(), "{:?}", reowned.unkept);
-        assert_eq!(
-            planned(&reowned),
-            [
-                (
-                    "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow".into(),
-                    Some(100_000)
-                ),
-                (format!("settings.json:env.{key}"), None),
-            ]
-        );
-    }
-
-    /// A recorded project's controls: the home file, then the project's own.
-    fn layered(home: &Value, project: &Value) -> CompactionControls {
-        let (home, project) = (
-            home.as_object().cloned().unwrap_or_default(),
-            project.as_object().cloned().unwrap_or_default(),
-        );
-        let scopes = [
-            crate::controls::SettingsScope {
-                config: &home,
-                file: "settings.json",
-            },
-            crate::controls::SettingsScope {
-                config: &project,
-                file: "project.json",
-            },
-        ];
-        compaction_controls(&CompactionSources {
-            harness: Harness::Claude,
-            user: &home,
-            managed: &Map::new(),
-            env: &Env::default(),
-            file: "settings.json",
-            managed_file: "managed.json",
-            scopes: Some(&scopes),
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn a_plan_names_the_triggers_it_cannot_keep_and_projects_that_diverge() {
-        let key = crate::controls::PERCENT_KEY;
-        let window = crate::controls::WINDOW_KEY;
-        let mut scan = data(4);
-        scan.profiles[0].settings_file = "settings.json".into();
-        let rows = json!({
-            "env": {key: "50"},
-            "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}},
-        });
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            rows.clone(),
-            &Env::default(),
-            "settings.json",
-        );
-        let opus = Some(Text::from("claude-opus-5-5"));
-        let haiku = Some(Text::from("claude-haiku-5-5"));
-        let ran = HashMap::from_iter([("t3-instance", IndexSet::from_iter([opus.clone()]))]);
-        let plan =
-            |scan: &Scan, outside: &[&Profile], group: &[Option<Text>], line: &[Option<Text>]| {
-                let profile = &scan.profiles[0];
-                let percent = profile.compaction.percent.as_ref().unwrap();
-                super::reowned(
-                    &[profile],
-                    outside,
-                    &ran,
-                    percent,
-                    100_000,
-                    group,
-                    line.iter(),
-                )
-            };
-        let alone = std::slice::from_ref(&opus);
-        assert!(plan(&scan, &[], alone, alone).unkept.is_empty());
-        // Requests with no recorded model may sit under the override too.
-        let unkept = plan(&scan, &[], alone, &[opus.clone(), None]).unkept;
-        assert!(unkept[0].contains("no recorded model"), "{unkept:?}");
-        // Another line that reads the same file moves with it.
-        let mut other = scan.profiles[0].clone();
-        other.id = "t3-instance".into();
-        let moved = "does not keep claude-opus-5-5: it would compact at 100000 on t3-instance instead of 200000";
-        let unkept = plan(&scan, &[&other], alone, alone).unkept;
-        assert!(unkept.iter().any(|u| u.contains(moved)), "{unkept:?}");
-        // Even when it names the file through a symlink.
-        #[cfg(unix)]
-        {
-            let w = crate::test_support::Workspace::new();
-            let real = w.home.join("settings.json");
-            std::fs::write(&real, "{}").unwrap();
-            let link = w.home.join("linked.json");
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            let mut linked = scan.clone();
-            linked.profiles[0].compaction = controls(
-                Harness::Claude,
-                rows.clone(),
-                &Env::default(),
-                &real.display().to_string(),
-            );
-            other.compaction = controls(
-                Harness::Claude,
-                rows.clone(),
-                &Env::default(),
-                &link.display().to_string(),
-            );
-            let unkept = plan(&linked, &[&other], alone, alone).unkept;
-            assert!(unkept.iter().any(|u| u.contains(moved)), "{unkept:?}");
-        }
-        let project = |home: &Value, own: Value| {
-            let mut idle = crate::controls::idle_controls(&[], &Env::default()).unwrap();
-            idle.compaction = Some(layered(home, &own));
-            Some(IndexMap::from_iter([("/project".into(), idle)]))
-        };
-        // A recorded project that resolves each model's window as the home does needs no
-        // row of its own, even with an empty row of its own.
-        scan.profiles[0].idle_directories =
-            project(&rows, json!({"modelSettings": {"claude-haiku-5-5": {}}}));
-        assert!(plan(&scan, &[], alone, alone).unkept.is_empty());
-        // A recorded project's own window outranks the home file's rows.
-        scan.profiles[0].idle_directories = project(&rows, json!({"autoCompactWindow": 500000}));
-        let unkept = plan(&scan, &[], alone, alone).unkept;
-        assert!(
-            unkept
-                .iter()
-                .any(|u| u.contains("it would compact at 500000 in /project instead of 100000")),
-            "{unkept:?}"
-        );
-        // Lifting a window variable can uncover a project's own window it hid.
-        let lifted = json!({
-            "env": {key: "50", window: "400000"},
-            "modelSettings": {"claude-haiku-5-5": {"autoCompactWindow": 300000}},
-        });
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            lifted.clone(),
-            &Env::default(),
-            "settings.json",
-        );
-        let both = [opus.clone(), haiku.clone()];
-        scan.profiles[0].idle_directories = None;
-        assert!(plan(&scan, &[], alone, &both).unkept.is_empty());
-        scan.profiles[0].idle_directories = project(&lifted, json!({"autoCompactWindow": 500000}));
-        let unkept = plan(&scan, &[], alone, &both).unkept;
-        assert!(
-            unkept
-                .iter()
-                .any(|u| u.contains("claude-opus-5-5: it would compact at 500000 in /project")),
-            "{unkept:?}"
-        );
-        scan.profiles[0].idle_directories = None;
-        // A model that shares the target's row cannot keep its trigger.
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            rows.clone(),
-            &Env::default(),
-            "settings.json",
-        );
-        let dated = Some(Text::from("claude-opus-5-5-20261101"));
-        let unkept = plan(
-            &scan,
-            &[],
-            std::slice::from_ref(&dated),
-            &[dated.clone(), opus.clone()],
-        )
-        .unkept;
-        assert!(
-            unkept
-                .iter()
-                .any(|u| u.contains("does not keep claude-opus-5-5-20261101")),
-            "{unkept:?}"
-        );
-        // A model with an exact row of its own is pinned there, even an empty one.
-        let exact = json!({
-            "env": {key: "50"},
-            "autoCompactWindow": 300000,
-            "modelSettings": {"claude-haiku-5-5-20261101": {}},
-        });
-        scan.profiles[0].compaction =
-            controls(Harness::Claude, exact, &Env::default(), "settings.json");
-        let dated_haiku = Some(Text::from("claude-haiku-5-5-20261101"));
-        let reowned = plan(&scan, &[], alone, &[opus.clone(), dated_haiku]);
-        assert!(reowned.unkept.is_empty(), "{:?}", reowned.unkept);
-        assert!(planned(&reowned).contains(&(
-            "settings.json:modelSettings.claude-haiku-5-5-20261101.autoCompactWindow".into(),
-            Some(150_000)
-        )));
+        assert_eq!(opus.unsettable.as_deref(), Some(&*advice));
 
         // A project whose override differs from the home's leaves the comparison unpriced.
+        scan.profiles[0].compaction =
+            controls(Harness::Claude, rows, &Env::default(), "settings.json");
+        crate::controls::tune_windows(&mut scan);
+        assert!(checks(&scan)[0].base.savings_usd.is_some());
         let mut idle = crate::controls::idle_controls(&[], &Env::default()).unwrap();
         idle.compaction = Some(controls(
             Harness::Claude,
@@ -4799,15 +3952,6 @@ mod tests {
             &Env::default(),
             "project.json",
         ));
-        scan.profiles[0].compaction = controls(
-            Harness::Claude,
-            json!({"modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}}}),
-            &Env::default(),
-            "settings.json",
-        );
-        scan.profiles[0].idle_directories = None;
-        crate::controls::tune_windows(&mut scan);
-        assert!(checks(&scan)[0].base.savings_usd.is_some());
         scan.profiles[0].idle_directories = Some(IndexMap::from_iter([("/project".into(), idle)]));
         crate::controls::tune_windows(&mut scan);
         let check = &checks(&scan)[0];
@@ -6117,10 +5261,8 @@ mod tests {
         }
 
         #[test]
-        fn a_written_window_change_that_pins_other_models_asks_for_a_fresh_vibes() {
-            use crate::doctor::How;
+        fn a_written_window_change_asks_the_other_lines_cards_for_a_fresh_vibes() {
             use crate::report::Origin;
-            let key = crate::controls::PERCENT_KEY;
             let mut scan = data(4);
             let mut haiku = at("haiku", "haiku", HOUR);
             haiku.model = Some("claude-haiku-5-5".into());
@@ -6128,13 +5270,10 @@ mod tests {
             scan.requests.push(haiku);
             scan.profiles[0].compaction = controls(
                 Harness::Claude,
-                json!({
-                    "env": {key: "50"},
-                    "modelSettings": {
-                        "claude-opus-5-5": {"autoCompactWindow": 900000},
-                        "claude-haiku-5-5": {"autoCompactWindow": 300000},
-                    },
-                }),
+                json!({"modelSettings": {
+                    "claude-opus-5-5": {"autoCompactWindow": 900000},
+                    "claude-haiku-5-5": {"autoCompactWindow": 900000},
+                }}),
                 &Env::default(),
                 "synthetic/settings.json",
             );
@@ -6148,34 +5287,21 @@ mod tests {
                     .unwrap()
             };
             let (opus, haiku) = (line("claude-opus-5-5"), line("claude-haiku-5-5"));
-            let CheckResult::Compaction(c) = &report.checks[opus] else {
-                unreachable!()
-            };
-            assert_eq!(
-                (c.base.current, c.base.action, c.reowned.is_some()),
-                (Some(450_000), Action::Change, true)
-            );
             let cards = crate::report::advice(&report, ReportOptions::default());
-            let card = |name: &str| cards.iter().find(|i| i.name.contains(name)).unwrap();
-            // Opus's cap goes through its own plan: the override out, Haiku's trigger pinned.
-            let first = card("claude-opus-5-5");
-            assert_eq!(first.value, "450k -> 400k");
-            let Some(How::Edit(patch)) = &first.how else {
-                panic!("{:?}", first.how)
-            };
-            assert_eq!(patch.edits.len(), 3, "{patch:?}");
-            assert!(card("claude-haiku-5-5").quiet);
-            // Once the walk writes Opus's planned change, neither card's edits fit the files.
-            let rescan = "doctor's walk just wrote a compaction window change that can move this window. Run token-max vibes again to compare the 400k cap with the settings as they are now.";
-            for item in crate::vibes::settled(cards.clone(), &[Origin::Check(opus)])
+            // Once the walk writes Opus's change, Haiku's card no longer fits the files.
+            let settled = crate::vibes::settled(cards.clone(), &[Origin::Check(opus)]);
+            let item = settled
                 .iter()
-                .filter(|i| i.name.starts_with("Auto-compact window"))
-            {
-                assert_eq!(
-                    (item.text.as_str(), item.quiet, &item.how),
-                    (rescan, true, &None)
-                );
-            }
+                .find(|i| i.name.contains("claude-haiku-5-5"))
+                .unwrap();
+            assert_eq!(
+                (item.text.as_str(), item.quiet, &item.how),
+                (
+                    "doctor's walk just wrote a compaction window change that can move this window. Run token-max vibes again to compare the 400k cap with the settings as they are now.",
+                    true,
+                    &None
+                )
+            );
             // A change to another line elsewhere moves neither.
             let kept = crate::vibes::settled(cards.clone(), &[Origin::Check(haiku + opus + 1)]);
             assert_eq!(

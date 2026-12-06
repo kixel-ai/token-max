@@ -483,7 +483,7 @@ const AHEAD: usize = 1;
 /// Reads and decodes one entry after another on one thread.
 struct Loader {
     dir: std::path::PathBuf,
-    /// The identifiers entries read so far name, one copy each.
+    /// The identifiers the entries it read so far name, one copy each.
     texts: HashSet<crate::model::Text>,
     /// The decompressor's tables, and buffers for the entry last read and its contents,
     /// reused from one entry to the next.
@@ -497,25 +497,29 @@ struct Loader {
 /// and handed to it in the transcripts' order.
 pub(crate) struct Ahead<T> {
     /// Reader `i` reads transcripts `i`, `i + n`, `i + 2n` and so on, for `n` readers.
-    readers: Vec<(
-        std::sync::mpsc::Receiver<Read<T>>,
-        Option<std::thread::JoinHandle<()>>,
-    )>,
+    readers: Vec<Reader<T>>,
     next: usize,
+}
+
+/// One reader thread, and what it hands over.
+struct Reader<T> {
+    receiver: std::sync::mpsc::Receiver<Read<T>>,
+    /// Taken once the thread is joined.
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl<T> Ahead<T> {
     /// The next transcript's key and entry; None after the last transcript.
     pub(crate) fn next(&mut self) -> Option<Read<T>> {
         let count = self.readers.len();
-        let (receiver, handle) = self.readers.get_mut(self.next % count.max(1))?;
-        match receiver.recv() {
+        let reader = self.readers.get_mut(self.next % count.max(1))?;
+        match reader.receiver.recv() {
             Ok(read) => {
                 self.next += 1;
                 Some(read)
             }
             // A reader stops early only by panicking, which the scan rethrows.
-            Err(_) => match handle.take().map(std::thread::JoinHandle::join) {
+            Err(_) => match reader.thread.take().map(std::thread::JoinHandle::join) {
                 Some(Err(panic)) => std::panic::resume_unwind(panic),
                 _ => None,
             },
@@ -526,16 +530,13 @@ impl<T> Ahead<T> {
 impl<T> Drop for Ahead<T> {
     /// Stop the readers: each one's next hand-off fails once its receiver is gone.
     fn drop(&mut self) {
-        let handles: Vec<_> = self
+        let threads: Vec<_> = self
             .readers
             .drain(..)
-            .filter_map(|(receiver, handle)| {
-                drop(receiver);
-                handle
-            })
+            .filter_map(|reader| reader.thread)
             .collect();
-        for handle in handles {
-            let _ = handle.join();
+        for thread in threads {
+            let _ = thread.join();
         }
     }
 }
@@ -570,7 +571,7 @@ impl Cache {
                     file: vec![],
                     contents: vec![],
                 };
-                let handle = std::thread::spawn(move || {
+                let thread = std::thread::spawn(move || {
                     for snapshot in snapshots.iter().skip(first).step_by(count) {
                         let key = Key::of(snapshot, &reading);
                         let entry = key.as_ref().and_then(|key| loader.load(key));
@@ -579,7 +580,10 @@ impl Cache {
                         }
                     }
                 });
-                (receiver, Some(handle))
+                Reader {
+                    receiver,
+                    thread: Some(thread),
+                }
             })
             .collect();
         Ahead { readers, next: 0 }
@@ -589,59 +593,7 @@ impl Cache {
     pub(crate) fn used(&mut self, key: &Key) {
         self.used.insert(key.name());
     }
-}
 
-impl Loader {
-    /// The entry stored under `key`, if a whole one is; an unreadable or mismatched entry is
-    /// none.
-    fn load<T: DeserializeOwned>(&mut self, key: &Key) -> Option<Entry<T>> {
-        self.file.clear();
-        let mut file = crate::safe::open_regular(self.dir.join(key.name())).ok()?;
-        std::io::Read::read_to_end(&mut file, &mut self.file).ok()?;
-        let (stored, compressed) = parse(&self.file)?;
-        // A changed transcript's entry is rejected before the work of decompressing it.
-        if stored != *key {
-            return None;
-        }
-        let size = zstd::bulk::Decompressor::upper_bound(compressed)?;
-        let decompressor = match &mut self.decompressor {
-            Some(decompressor) => decompressor,
-            None => self
-                .decompressor
-                .insert(zstd::bulk::Decompressor::new().ok()?),
-        };
-        self.contents.clear();
-        self.contents.try_reserve(size).ok()?;
-        decompressor
-            .decompress_to_buffer(compressed, &mut self.contents)
-            .ok()?;
-        // The counts and lookups follow the effects, whose length ends the contents.
-        let (contents, effects) = self.contents.split_last_chunk::<4>()?;
-        let effects = usize::try_from(u32::from_le_bytes(*effects)).ok()?;
-        let (counts, rest) = postcard::take_from_bytes::<Counts>(contents.get(effects..)?).ok()?;
-        let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
-        if !rest.is_empty() {
-            return None;
-        }
-        let mut decoder = Decoder::new(contents.get(..effects)?, std::mem::take(&mut self.texts));
-        let mut read = vec![];
-        let mut whole = true;
-        while whole && !decoder.is_empty() {
-            match decoder.next() {
-                Ok(effect) => read.push(effect),
-                Err(_) => whole = false,
-            }
-        }
-        self.texts = decoder.texts();
-        whole.then_some(Entry {
-            counts,
-            lookups,
-            effects: read,
-        })
-    }
-}
-
-impl Cache {
     /// Store what reading the transcript under `key` derived; [`write`] replaces its entry.
     pub(crate) fn store(
         &mut self,
@@ -733,6 +685,56 @@ impl Cache {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
+    }
+}
+
+impl Loader {
+    /// The entry stored under `key`, if a whole one is; an unreadable or mismatched entry is
+    /// none.
+    fn load<T: DeserializeOwned>(&mut self, key: &Key) -> Option<Entry<T>> {
+        self.file.clear();
+        let mut file = crate::safe::open_regular(self.dir.join(key.name())).ok()?;
+        std::io::Read::read_to_end(&mut file, &mut self.file).ok()?;
+        let (stored, compressed) = parse(&self.file)?;
+        // A changed transcript's entry is rejected before the work of decompressing it.
+        if stored != *key {
+            return None;
+        }
+        let size = zstd::bulk::Decompressor::upper_bound(compressed)?;
+        let decompressor = match &mut self.decompressor {
+            Some(decompressor) => decompressor,
+            None => self
+                .decompressor
+                .insert(zstd::bulk::Decompressor::new().ok()?),
+        };
+        self.contents.clear();
+        self.contents.try_reserve(size).ok()?;
+        decompressor
+            .decompress_to_buffer(compressed, &mut self.contents)
+            .ok()?;
+        // The counts and lookups follow the effects, whose length ends the contents.
+        let (contents, effects) = self.contents.split_last_chunk::<4>()?;
+        let effects = usize::try_from(u32::from_le_bytes(*effects)).ok()?;
+        let (counts, rest) = postcard::take_from_bytes::<Counts>(contents.get(effects..)?).ok()?;
+        let (lookups, rest) = postcard::take_from_bytes(rest).ok()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut decoder = Decoder::new(contents.get(..effects)?, std::mem::take(&mut self.texts));
+        let mut read = vec![];
+        let mut whole = true;
+        while whole && !decoder.is_empty() {
+            match decoder.next() {
+                Ok(effect) => read.push(effect),
+                Err(_) => whole = false,
+            }
+        }
+        self.texts = decoder.texts();
+        whole.then_some(Entry {
+            counts,
+            lookups,
+            effects: read,
+        })
     }
 }
 

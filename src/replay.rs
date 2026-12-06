@@ -1009,22 +1009,20 @@ fn analyze_scoped<'scope, 'env>(
     // context prices, so earlier checks can run while the worker computes them.
     let scan = Arc::new(scan);
     let context_scan = Arc::clone(&scan);
-    let pricing = thread::Builder::new()
-        .spawn_scoped(scope, move || {
-            let scan = context_scan;
-            let calibration = calibrate(&scan.exposure, &scan.requests);
-            let context = context_costs(&ContextInput {
-                scan: &scan.exposure,
-                requests: &scan.requests,
-                calibration: &calibration,
-                profiles: &scan.profiles,
-                catalog,
-                snapshots: &scan.snapshots,
-                max_cost_per_use_usd,
-            });
-            (calibration, context)
-        })
-        .map_err(|_| ScanError::new("cannot start context pricing"))?;
+    let pricing = scope.spawn(move || {
+        let scan = context_scan;
+        let calibration = calibrate(&scan.exposure, &scan.requests);
+        let context = context_costs(&ContextInput {
+            scan: &scan.exposure,
+            requests: &scan.requests,
+            calibration: &calibration,
+            profiles: &scan.profiles,
+            catalog,
+            snapshots: &scan.snapshots,
+            max_cost_per_use_usd,
+        });
+        (calibration, context)
+    });
     let estimates = estimate_usage(&scan);
     let mut groups: IndexMap<String, Vec<&Request>> = IndexMap::default();
     for r in &scan.requests {
@@ -1261,9 +1259,10 @@ fn analyze_scoped<'scope, 'env>(
     .map(CheckResult::T3Idle)
     .collect();
     checking.land(&t3_idle, &scan);
+    // Rethrow a worker panic as is, as the serial code would have panicked.
     let (calibration, context) = pricing
         .join()
-        .map_err(|_| ScanError::new("context pricing failed"))?;
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     checking.land_context(&context, &scan, now);
     let memory: Vec<CheckResult> = memory_checks(&MemoryInput {
         scan: &scan,

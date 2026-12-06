@@ -1,4 +1,4 @@
-# Faster doctor scans
+# [S] Faster doctor scans
 
 ## Goal
 
@@ -16,6 +16,16 @@ and report wall time, peak memory and the speedup actually achieved. Record
 only aggregate measurements from real histories.
 
 The maintainer chose both first and repeat runs because people wait on both.
-100× expresses the ambition. There is no required multiplier. Once both
-changes land, measure the combined release with an empty token-max scan cache,
-an unchanged history and a small update to an active session.
+100× expresses the ambition. There is no required multiplier.
+
+Both changes have landed: [the scan cache](https://github.com/kixel-ai/token-max/pull/317)
+for repeat runs, and [a context-pricing worker overlapping the other replay
+checks](https://github.com/kixel-ai/token-max/pull/394) for the first run. On
+a pinned 4.00 GB Mac mini corpus with an empty cache, the worker cut the median
+full report from 15.17 s to 13.08 s and the first terminal recommendation from
+15.41 s to 13.29 s. Native transcript reading, about 9 s of that run, is the
+largest remaining cost. Repeat-run work is tracked in
+[issue 393](https://github.com/kixel-ai/token-max/issues/393).
+
+Measure the combined release with an empty token-max scan cache, an unchanged
+history and a small update to an active session.

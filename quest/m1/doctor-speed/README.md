@@ -1,4 +1,4 @@
-# [S] Faster doctor scans
+# Faster doctor scans
 
 ## Goal
 

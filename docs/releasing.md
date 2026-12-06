@@ -65,8 +65,7 @@ commands and fail, so links to 0.1.0's run scripts still explain where to go:
 `_headers` allows scripts, styles and fonts from the page's own origin only.
 The page opens on the `node` tab, the same line on every OS; `site.js` adds
 the copy button and plays the terminal; without it the tabs still switch and
-the terminal shows the whole run. An HTML comment after "How it knows" holds
-notes for the zero-network section, for the maintainer's own copy.
+the terminal shows the whole run.
 
 The page is the maintainer's personal project: its header holds their avatar,
 `avatar.webp` (their GitHub avatar at 96 pixels) linking to kixel.me, and

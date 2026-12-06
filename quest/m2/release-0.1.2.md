@@ -22,11 +22,15 @@ The bundled `models.dev` prices were refreshed and `Cargo.toml` and
 1. Dispatch the **Release** workflow on `main` with `version=0.1.2` and
    `authentication=trusted` (`docs/releasing.md`), and verify all eight
    archives carry crabx attestations.
-2. Wait 24 hours after 0.1.2's crates.io `pubtime` for unpinned `crabx` to
+2. Run the post-publication install checks in `docs/releasing.md` (both
+   max.kixel.me installers, `npx @kixel/crabx token-max@0.1.2`, `cargo
+   binstall`, `cargo install --locked`, and the `/run.sh` and `/run.ps1`
+   stubs).
+3. Wait 24 hours after 0.1.2's crates.io `pubtime` for unpinned `crabx` to
    select 0.1.2, and verify from a clean home that
    `npx @kixel/crabx token-max --version` prints `0.1.2` and
    `npx @kixel/crabx token-max audit slice --help` succeeds.
 
 ## Waiting
 
-- Maintainer (action): dispatch **Release** on `main` with `version=0.1.2` and `authentication=trusted` (`gh workflow run release.yml --ref main -f version=0.1.2 -f authentication=trusted`); it ships whatever is on `main` then, and publishing to crates.io can't be undone. Verify with `gh release view v0.1.2 --repo kixel-ai/token-max` listing eight archives marked latest.
+- Maintainer (action): dispatch **Release** on `main` with `version=0.1.2` and `authentication=trusted` (`gh workflow run release.yml --ref main -f version=0.1.2 -f authentication=trusted`); it ships whatever is on `main` then, and publishing to crates.io can't be undone. Verify with `gh release view v0.1.2 --repo kixel-ai/token-max` listing eight archives marked latest, each passing `gh attestation verify <archive> --repo kixel-ai/token-max --signer-workflow kixel-ai/crabx/.github/workflows/crabx.yml`.

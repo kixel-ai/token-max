@@ -16,6 +16,6 @@ and report wall time, peak memory and the speedup actually achieved. Record
 only aggregate measurements from real histories.
 
 The maintainer chose both first and repeat runs because people wait on both.
-100× expresses the ambition. There is no required multiplier. Once both
-changes land, measure the combined release with an empty token-max scan cache,
+100× expresses the ambition. There is no required multiplier. Once its quests
+land, measure the combined release with an empty token-max scan cache,
 an unchanged history and a small update to an active session.

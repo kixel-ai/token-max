@@ -1,13 +1,9 @@
 # Landing
 
-PRs into `main` land by squash through GitHub's merge queue, which tests
-each entry against the current `main` with the required `Check` job
-(`just check` in the Nix dev shell, plus the Windows tests, or only
-`quest check` when nothing outside `quest/` and the agent docs changed). The
-macOS tests run after pushes to `main` and file an issue when they fail; a
-newer push replaces a pending run, so an intermediate merge may go untested. A
-branch only behind `main` needs no merge; merge `main` only when the PR
-conflicts or the queue refuses its head.
+PRs into `main` land by squash through GitHub's merge queue. The required
+`Check` job tests each entry against the current `main`. See [release
+preparation](docs/releasing.md#release-preparation) for the checks and when
+they run. Merge `main` only when the PR conflicts or the queue refuses its head.
 
 Run local checks and the independent review before requesting landing. GitHub
 keeps auto-merge armed across a push by anyone with write access, so disable

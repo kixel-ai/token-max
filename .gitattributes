@@ -3,5 +3,5 @@ quest/** merge=quest
 test/fixtures/** -text
 # Embedded in the binary byte for byte: a Windows checkout must not print or install CRLF.
 skills/token-audit/SKILL.md -text
-src/skill/* -text
+src/skill/** -text
 src/prices/* -text

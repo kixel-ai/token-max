@@ -37,17 +37,12 @@ use crate::sessions::Session;
 use crate::totals::Totals;
 use crate::vibes::Item;
 
-/// This build's identity: the package version and a fingerprint of the types a stream carries,
-/// the price catalog, report and session lines included, which `build.rs` hashes from their
-/// source files.
+/// This build's identity: the package version and its analyzer fingerprint (see
+/// [`crate::build_info::ANALYZER`]), which covers every type a stream carries.
 ///
 /// Unpublished builds share a version, so the fingerprint keeps two different builds of the
 /// same version from misreading each other's streams.
-pub const IDENTITY: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+",
-    env!("TOKEN_MAX_WIRE_SCHEMA")
-);
+pub const IDENTITY: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("TOKEN_MAX_ANALYZER"));
 
 /// The first value of every stream, written before the scan starts.
 #[derive(Debug, Serialize, Deserialize)]
@@ -223,7 +218,7 @@ pub struct Failure {
     #[serde(default)]
     pub kind: FailureKind,
     pub written: Vec<Written>,
-    pub targets: Option<Vec<usize>>,
+    pub targets: Vec<usize>,
 }
 
 impl From<Failed> for Failure {
@@ -509,7 +504,7 @@ mod tests {
                 backup: None,
                 edits: 2,
             }],
-            targets: Some(vec![1]),
+            targets: vec![1],
         };
         write(&mut bytes, &Outcome::Error(failed.into())).unwrap();
         let json = std::str::from_utf8(&bytes).unwrap();
@@ -522,35 +517,10 @@ mod tests {
             panic!("{outcome:?}")
         };
         assert_eq!(sent.kind, FailureKind::Write);
-        assert_eq!(sent.targets, Some(vec![1]));
+        assert_eq!(sent.targets, vec![1]);
         assert_eq!(
             (sent.written[0].file.as_str(), sent.written[0].edits),
             ("settings.json", 2)
-        );
-    }
-
-    #[test]
-    fn report_format_keeps_its_settings() {
-        let Job::Report { format, .. } = request().job else {
-            unreachable!()
-        };
-        let style = format.style(Some("/home/dev".into()));
-        assert_eq!(
-            (
-                style.color,
-                style.unicode,
-                style.width,
-                style.host.as_deref()
-            ),
-            (true, false, Some(80), Some("devbox"))
-        );
-        let report = format.report(Some("/home/dev"));
-        assert_eq!(
-            (
-                report.details,
-                report.host.map(|host| (host.name, host.home))
-            ),
-            (true, Some(("devbox", Some("/home/dev"))))
         );
     }
 

@@ -262,28 +262,25 @@ mod tests {
             id: "before".into(),
             ..make_request()
         };
-        let attempt = {
-            let mut built = Request {
-                id: "attempt".into(),
-                evidence: RequestEvidence::Unknown,
-                time: attempt_time,
-                end_time: attempt_time,
-                reference: Some("attempt-ref".into()),
-                parts: vec![BillingPart {
-                    usage: Usage::default(),
-                    tier: None,
-                    speed: None,
-                    geo: None,
-                    ..first.parts[0].clone()
-                }],
-                ..make_request()
-            };
-            built.attempt = Some(Attempt {
-                max_output_tokens: Some(100),
-            });
-            built.server_tools = None;
-            built
+        let mut attempt = Request {
+            id: "attempt".into(),
+            evidence: RequestEvidence::Unknown,
+            time: attempt_time,
+            end_time: attempt_time,
+            reference: Some("attempt-ref".into()),
+            parts: vec![BillingPart {
+                usage: Usage::default(),
+                tier: None,
+                speed: None,
+                geo: None,
+                ..first.parts[0].clone()
+            }],
+            ..make_request()
         };
+        attempt.attempt = Some(Attempt {
+            max_output_tokens: Some(100),
+        });
+        attempt.server_tools = None;
         let mut next = Request {
             id: "after".into(),
             time: after_time,
@@ -333,5 +330,17 @@ mod tests {
         // The bracket must fit within the shortest cache lifetime.
         let expired = estimate_usage(&scan(bracketed(300, 300000, usage(1100, 100))));
         assert_eq!(expired["attempt"].evidence, EstimateEvidence::Unknown);
+        // With no read on either side, nothing shows the attempt's prefix was cached.
+        let uncached = |input, write| {
+            claude_usage(ClaudeUsage {
+                input,
+                write,
+                ..ClaudeUsage::default()
+            })
+        };
+        let mut requests = bracketed(300, 3300, uncached(1200, 200));
+        requests[0].parts[0].usage = uncached(1000, 0);
+        let estimates = estimate_usage(&scan(requests));
+        assert_eq!(estimates["attempt"].evidence, EstimateEvidence::Unknown);
     }
 }

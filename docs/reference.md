@@ -208,9 +208,9 @@ another tool rewrites, such as a dotfiles manager. Either answer exits 0. A
 write that fails still prints the files written before it and these sections,
 then the error: an edit reads as not written only when it is known to be
 unapplied. A destination whose write fails names the files it wrote first, as
-this host does. An edit a destination was asked to write when its reply was lost
-or its write was cut short may or may not be made, so it is listed under
-`UNKNOWN IF WRITTEN` instead.
+this host does. When a destination's reply to its write is lost or its write is
+cut short, none of its accepted edits is listed, and the error says it may have
+written its settings files and to run `doctor` again.
 
 Only a profile's own `settings.json` or Codex `config.toml` is edited,
 including Claude's `env` block. An edit sets the setting that decides the
@@ -311,11 +311,11 @@ clean filter, and a cloned project is anyone's to configure. A file that does
 not exist yet has nothing to back up.
 
 Every backup is staged as a temporary sibling before any settings file is
-written, and each replaces the earlier `.bak` only once its own file is
+written, and each replaces the earlier `.bak` just before its own file is
 written. A failure to stage one writes nothing and leaves every earlier backup
-as it was; the run fails with the reason. If the last step fails after its file
-was written, such as a directory sitting at the `.bak` path, the error names the
-staged copy, which is kept as the file's previous text. For `~/.claude.json`, the backup
+as it was; one that cannot replace its `.bak`, such as a directory sitting at
+that path, leaves its file unwritten. Either way the run fails with the reason.
+For `~/.claude.json`, the backup
 holds the text re-read under Claude Code's lock, the text the removal was made
 to, not what the walk read at the start.
 
@@ -387,7 +387,7 @@ line it removes, with secret values masked. Claude Code rewrites `~/.claude.json
 not refused when it changed during the walk, unless an entry it would remove
 now holds something other than what the diff showed. It is written before any other
 file, under Claude Code's own lock (`~/.claude.json.lock`), taken before any
-backup is staged and held until it is replaced and its backup committed, and the removal is made to its
+backup is staged and held until its backup is committed and it is replaced, and the removal is made to its
 current text. A lock held for over 5 seconds stops the run before anything is
 written. A stale lock, one not refreshed for 10 seconds, is not taken over:
 the error asks to remove it if no Claude Code is running, since Claude Code
@@ -428,13 +428,13 @@ host already wrote, and the error names the host that failed and the hosts left
 unwritten. A destination's write is done once it reports its files: one that
 fails after that fails the run when every host has been walked, and stops no
 later host's write. If the connection drops while a destination writes, its files may or
-may not have changed, and the error says to check them and their backups.
+may not have changed, and the error says to run `doctor` again.
 
 Ctrl-C before the confirm stops every destination with nothing written. After
 the yes, Ctrl-C starts no further host's write. A write already under way on
 this host finishes. A destination's write may still finish there after this
-host stops waiting for it, so the error says to check that host's files and
-backups. The run exits 2 when the Ctrl-C left a host unwritten or stopped
+host stops waiting for it, so the error says it may have written its settings
+files and to run `doctor` again. The run exits 2 when the Ctrl-C left a host unwritten or stopped
 waiting for one, naming each. A Ctrl-C that lands as the last write finishes
 cuts nothing short, so the run reports what it wrote and exits 0.
 
@@ -1350,12 +1350,11 @@ holds the line as the bar does, so under `--ssh` it shows over a later phase
 until it ends.
 
 Beside the bar and each phase after it, the line counts the requests,
-sessions, tokens and API-price spend read so far, as the report's header
-counts them: requests once across profiles that share a history and across a
-response's streamed chunks, only those in the window, and each subagent in the
-session that spawned it. The spend appears once public prices load, at first
-pricing everything already read, and is extrapolated per profile and marked
-`~` as the header's is. Some figures only settle after reading, such as a
+sessions, tokens and API-price spend read so far: requests once across
+profiles that share a history and across a response's streamed chunks, only
+those in the window, and each subagent in the session that spawned it. The
+spend appears once public prices load and sums the requests priced so far,
+adding `plus requests with no known price` while any has none. Some figures only settle after reading, such as a
 request record no response answers or a request T3 moves to another profile,
 so the scan counts again once those are known, and once the analysis has
 priced the scan the counts become the header's own. Each SSH host's totals
@@ -1529,11 +1528,7 @@ without scheme, user, port, `.git` or trailing slash, so
 `git@host:o/r.git` matches `https://host/o/r`. An absolute scp-style path
 keeps its leading slash in the key, so `git@host:/o/r.git` uses `host//o/r`.
 
-On the coordinator, filesystem paths and local `file://` URLs compare as paths.
-Relative paths are based at the checkout root. Symlinks are resolved when
-possible, while Windows UNC remotes are compared without opening the share.
-Other remotes, including helper arguments and `git+ssh://` and `ssh+git://`
-addresses, compare as sanitized text. The matcher uses the checkout's own
+The matcher uses the checkout's own
 Git config, without following includes or applying `insteadOf` rewrites.
 SSH destinations receive only the canonical plain remote keys. A repository
 selection combined with `--ssh` requires at least one such remote.
@@ -1824,26 +1819,9 @@ such time, or no such compaction leaves the model's line advisory. A value of
 100 or more never lowers a trigger; one that is not a number, or is below the
 documented minimum of 1, leaves every line that reads it advisory.
 
-A recommended window under the override makes one setting own the trigger: the
-change removes the override from every scope that sets it, recorded projects
-included. Alone on its line, the target's window changes where its owner holds
-it. When the line runs other models, the target goes in its own `modelSettings`
-row, every other model the line's history shows, even one that last ran before
-the window, is pinned at its current trigger in its own row (an exact dated row
-when one exists), and every setting of `CLAUDE_CODE_AUTO_COMPACT_WINDOW` comes
-out, since it outranks every row. The walk shows each of these edits before
-applying them. An owner the walk cannot edit, such as the shell, a project file
-or a T3 instance, leaves the whole change as a step by hand naming it.
-
-The change is checked, not argued. Every scope that reads a changed setting is
-resolved again with the changes applied: the home, each recorded project, and
-any other line, such as a T3 instance's, that reads the same file or
-environment. Each target must land on its target and every other model on its
-current trigger. Any model that would not, or whose current trigger is
-unresolved, keeps the line advisory, and the line names the model and where its
-trigger would move. Requests with no recorded model keep it advisory too, since
-no row holds their trigger. No recorded compaction shows a trigger under the
-changed settings, so an unset window there rests on the tuned default.
+A window change under the override is advisory, never offered: a window setting
+is not the trigger there, so the line says to remove
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` first and run `doctor` again.
 
 Candidates come from current controls, price-tier boundaries, provider limits,
 and measured resumed-prefix geometry. For a setting that covers only models with
@@ -1871,10 +1849,7 @@ advisory. Unset, agy compacts at a default its server sends, which no record
 shows, so the line stays advisory and names no default; so does a secret T3
 entry or a value agy doesn't document. Before 1.5.15 the variable applied only
 to some models, so the line also stays advisory when the newest log runs an
-older agy, with an upgrade line, or when a request the change affects ran one,
-or ran a version its logs don't show. Each request takes the version of the agy
-run that last opened its conversation, from the profile's `log/`;
-a subagent with none of its own takes its parent's. The change is a step by hand: export the value in
+older agy, with an upgrade line. The change is a step by hand: export the value in
 the shell that starts agy, or set the T3 instance's entry, since token-max edits
 neither a shell profile nor T3's settings. Gemini's implicit cache has no
 documented lifetime, so each candidate is priced twice, once with the current
@@ -2133,10 +2108,7 @@ connection that then runs the audit:
   2.28 or later and does not retry with a build that fails to start, so for an
   older or musl Linux destination, run a statically linked
   (musl) build of token-max here, which copies there and runs, or install this
-  build there with `cargo install`. When a Linux copy did not run and the
-  destination reports no glibc, or one older than 2.28, through a `getconf` on
-  an absolute `PATH` entry, crabx is not offered and the run fails naming these
-  two.
+  build there with `cargo install`.
 - **With neither `crabx` nor `npx` there**, on a terminal `doctor` and `vibes`
   ask whether to install crabx on that destination, naming the command,
   `curl --proto =https --tlsv1.2 -fsSL https://crabx.kixel.me/install.sh | sh`,
@@ -2158,15 +2130,11 @@ seconds, or that stops answering keepalives for a minute.
 Copies are cached in `~/.cache/token-max/ssh` there (or under `$XDG_CACHE_HOME`
 when that is an absolute path; a relative one is ignored, as the XDG
 specification says), named by their digest and readable by their user only.
-Later runs refresh their last-used time. Each new upload attempts to prune
-digest-named copies, partial uploads, and abandoned launch links older than
-30 whole days. Older coordinators do not refresh timestamps, so they may
-need to upload their copies again after pruning. If `find` is unavailable or
-pruning fails, the audit continues with a warning on stderr. The `sessions`
-and `audit` commands write each warning as a JSON line with a `warning` string.
-The cache directory must be writable and support hard links. A temporary
-hard link keeps a copy available through launch, and an audit already
-underway can finish even if its cache entry is pruned.
+Later runs refresh their last-used time. Each new upload removes
+digest-named copies and partial uploads older than 30 whole days, so it needs
+`find` there, and a prune that fails fails the run. Older coordinators do not
+refresh timestamps, so they may need to upload their copies again after
+pruning. An audit already underway finishes even if its cache entry is pruned.
 
 `--claude-dir`, `--codex-dir` and `--t3-dir` select this host's profiles only.
 
@@ -2468,25 +2436,19 @@ what the cap costs is not measured, and why: the replay could not price it,
 or priced it at an assumed service tier.
 
 The cap goes through the same edit the line's own change makes: where the
-owner holds it, as a model's `modelSettings` row, or, under
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, by removing the override and pinning every
-other model's trigger. A change the line would leave by hand is left by hand
-here too, and so is one that would move another model's trigger. So is a
-window the line can't rely on its owner to set, such as a Codex limit under
-named profiles or a `body_after_prefix` scope. Antigravity's cap is always a
+owner holds it, as a model's `modelSettings` row. A change the line would leave
+by hand is left by hand here too, and so is a window the line can't rely on its
+owner to set, such as a Codex limit under named profiles, a `body_after_prefix`
+scope, or any window under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, whose step waits
+on removing the override. Antigravity's cap is always a
 step by hand, exporting the variable or setting a T3 instance's entry, after
-any agy upgrade the line names. When the cap's replay changes a request that
-ran agy before 1.5.15 or on a version its logs don't show, the card says what
-the cap costs is not measured and its step gives that reason, and the cap's
-row in `--details` shows the reason in place of its prices.
+any agy upgrade the line names.
 
 When `doctor`'s walk writes the line's change, the card reads as it does after
 it. A recommended window at or under the cap leaves nothing to advise, and one
-above it is the window the card caps. A written change that moved other
-settings too, such as one that removed `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, or
-a written change on another window line of the same harness, leaves edits the
-scan can't check, so the card advises nothing and asks for a fresh
-`token-max vibes`. A change declined, or never confirmed, leaves the card as
+above it is the window the card caps. A written change on another window line
+of the same harness leaves edits the scan can't check, so the card advises
+nothing and asks for a fresh `token-max vibes`. A change declined, or never confirmed, leaves the card as
 the scan read it.
 
 ### Antigravity rule file size

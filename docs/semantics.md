@@ -1449,17 +1449,10 @@ already counts cache reads, so the prefix is the resumed request's input, as
 for Codex. A Gemini request records no cache writes, so a shorter prefix writes
 nothing; a Claude request records
 none either, so its unknown writes leave its session unpriced under the
-candidate. Before 1.5.15 the variable applied to only some models, so each
-request needs its agy version. Transcripts record none, but each run's log in
+candidate. Before 1.5.15 the variable applied to only some models.
+Transcripts record no agy version, but each run's log in
 the profile's `log/`, a CLI's `cli-<start>.log` or an ACP server's
-`acp-server-<start>-<pid>.log`, records the language server's version and
-each conversation the run opens, with a time of day; the start in its name
-supplies the date, rolling to the next year past December. A request takes the
-version of the run that most recently opened its conversation at or before it,
-an open's time floored to the second, since transcripts record whole seconds. A
-subagent with no logged open of its own takes its nearest ancestor's runs,
-since it runs in its parent's process, whose log may name only the parent.
-A request no logged open precedes has no version. The newest run, the one whose
+`acp-server-<start>-<pid>.log`, records the language server's version. The newest run, the one whose
 log's start is latest, is the agy that will read the variable. Only a report
 reads the logs; the `sessions` export reads none. A percentage
 resolves against the catalog's context window for the model across every
@@ -1496,7 +1489,7 @@ the destination's `sh` to run `token-max doctor --ssh-scan`, or
 `token-max sessions --ssh-scan` for session lines or `token-max audit --ssh-scan`
 for an audit, with this build on Linux or
 macOS, x86_64 or arm64. The script first prints one short line:
-`run` before it execs what it found, or `copy`, `nocrabx`, `oldlibc` or `none` when
+`run` before it execs what it found, or `copy`, `nocrabx` or `none` when
 it found nothing to run, after a `skipped <build> <what it ran>` line for each
 stand-in that did not match and a `rejected` line when the coordinator's copy is
 cached there but does not run. A separate `ssh` call streams a copy of this
@@ -1514,10 +1507,7 @@ the script looks for an installed `token-max` that is this build, then runs
 into their own cache, refusing one without a verified attestation. `nocrabx`
 means neither is there, and `none` that one was and neither fetched this build; a
 terminal run of `doctor` or `vibes` then asks whether to install crabx there, and
-every other run fails naming the commands. `oldlibc` is `nocrabx` where the copy
-did not run on Linux and `getconf GNU_LIBC_VERSION`, from an absolute `PATH`
-entry, reports no glibc or one older than 2.28, which crabx needs: it is not
-offered, and the run fails naming a static build and `cargo install`. All
+every other run fails naming the commands. All
 stand-ins must print this build's analyzer fingerprint with `--ssh-build`. The
 fingerprint covers the sources, manifest and lockfile. When there is no match,
 the error names the skipped candidates and gives a way to use this build.

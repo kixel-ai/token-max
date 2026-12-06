@@ -25,8 +25,7 @@ a pinned 4.00 GB Mac mini corpus with an empty cache, the worker cut the median
 full report from 15.17 s to 13.08 s and the first terminal recommendation from
 15.41 s to 13.29 s, with median peak RSS of 618 MiB before and 616 MiB
 after. Native transcript reading, about 9 s of that run, is the
-largest remaining cost. Repeat-run work is tracked in
-[issue 393](https://github.com/kixel-ai/token-max/issues/393).
+largest remaining cost.
 
-Measure the combined release with an empty token-max scan cache, an unchanged
-history and a small update to an active session.
+Once its quests land, measure the combined release with an empty token-max
+scan cache, an unchanged history and a small update to an active session.

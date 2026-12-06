@@ -21,7 +21,6 @@
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
@@ -85,23 +84,21 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=ma
 /// coordinator's OS, architecture, copy name, version and analyzer fingerprint, then
 /// token-max's arguments.
 ///
-/// Prints a `run` line naming what it execs, or `copy`, `nocrabx`, `oldlibc` or `none` and
-/// exits, after a `rejected` line when the coordinator's copy is cached there but does not run.
-/// A `pin-failed` line names the cache where the script could not prepare the launch link.
-/// The path goes through `printf %s`, since dash's `echo` would act on a `\c` in it. On the
+/// Prints a `run` line naming what it execs, or `copy`, `nocrabx` or `none` and exits, after a
+/// `rejected` line when the coordinator's copy is cached there but does not run. The path goes
+/// through `printf %s`, since dash's `echo` would act on a `\c` in it. On the
 /// coordinator's platform its exact copy takes precedence, and asking for one is the first
 /// answer when none is cached; one that is cached is run with `--version` first, each run, so a
 /// cache shared between systems, or an upgrade there, decides by what runs where it is used.
-/// The probe and the exec use a private hard link so a prune of the digest name does not
-/// interrupt launch. The copy removes its link when it starts serving the audit.
+/// Its modification time is refreshed first, so a prune never selects a copy in use; one
+/// already running survives its name's removal.
 /// When no copy runs, or on another platform, an installed `token-max` stands in: the first that
 /// answers `--ssh-build` with this build's analyzer fingerprint. Next `crabx token-max@<version>`,
 /// then `npx -y @kixel/crabx token-max@<version>`, which fetch this version's release into their
 /// own cache, refusing one without a verified attestation, where it must answer the same. Each
 /// rejected candidate produces a `skipped <fingerprint or ?> <what it ran>` line. With no match,
-/// `nocrabx` says neither `crabx` nor `npx` is there, `oldlibc` that neither is and crabx could
-/// not run there either, since a Linux copy that did not run points to a glibc older than crabx's
-/// 2.28 or none, and `none` that one was and neither fetched this build.
+/// `nocrabx` says neither `crabx` nor `npx` is there, and `none` that one was and neither
+/// fetched this build.
 ///
 /// Installed ones are searched on `PATH`, in `$CRABX_INSTALL_DIR`, then in the XDG and Cargo
 /// bin directories. Only `PATH` is a colon-separated list, and only its absolute entries
@@ -110,8 +107,8 @@ const PLATFORM: &str = r#"case "$(uname -s)" in Linux) os=linux ;; Darwin) os=ma
 /// `npx` first, so a `token-max` that is the same file as a `crabx` is crabx's launcher, which
 /// runs the release it saved without requiring an attestation, and is left to the pinned run. A
 /// candidate reads no stdin, which the one that runs inherits.
-/// Use `touch -c` on the hard link because GNU touch otherwise opens it for writing,
-/// which can invalidate the executable's cached signature on macOS.
+/// Use `touch -c` on the copy because GNU touch otherwise opens it for writing, which can
+/// invalidate the executable's cached signature on macOS.
 const RUN: &str = r#"
 want=$5;
 ver=token-max@$4;
@@ -146,52 +143,19 @@ build() {
     [ -n "$crab" ] && [ "$1/token-max" -ef "$crab" ] && return 1;
     probe "$1/token-max" "$1/token-max" && bin=$1/token-max;
 };
-glibc() {
-    lib=;
-    for dir in $PATH; do
-        case $dir in /*) if [ -x "$dir/getconf" ]; then lib=$("$dir/getconf" GNU_LIBC_VERSION 2>/dev/null </dev/null); break; fi ;; esac;
-    done;
-    lib=${lib#glibc };
-    major=${lib%%.*};
-    minor=${lib#*.};
-    minor=${minor%%.*};
-    case $major$minor in ""|*[!0-9]*) return 1 ;; esac;
-    [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 28 ]; };
-};
 bin=;
 via=;
 crab=;
 npx=;
-broken=0;
-unset TOKEN_MAX_SSH_PIN;
 if [ "$os $arch" = "$1 $2" ]; then
     own=$cache/$3;
     if [ ! -f "$own" ]; then echo copy; exit 0; fi;
-    clean() { if [ -n "$dir" ]; then rm -f "$dir/token-max" && rmdir "$dir"; fi; };
-    pin_failed() { clean; trap - EXIT; printf "pin-failed %s" "$cache"; echo; exit 1; };
-    dir=$(mktemp -d "$cache/.run.XXXXXX") || pin_failed;
-    pin=$dir/token-max;
-    trap clean EXIT;
-    if ! ln "$own" "$pin"; then
-        if [ ! -f "$own" ]; then
-            clean || pin_failed;
-            trap - EXIT;
-            echo copy;
-            exit 0;
-        fi;
-        pin_failed;
+    touch -c -m "$own" || exit 1;
+    if "$own" --version >/dev/null 2>&1 </dev/null; then
+        bin=$own;
+    else
+        echo rejected;
     fi;
-    touch -c -m "$pin" || pin_failed;
-    if "$pin" --version >/dev/null 2>&1 </dev/null; then
-        shift 5;
-        printf "run %s" "$own";
-        echo;
-        TOKEN_MAX_SSH_PIN=1 exec "$pin" "$@";
-    fi;
-    clean || pin_failed;
-    trap - EXIT;
-    broken=1;
-    echo rejected;
 fi;
 if [ -z "$bin" ]; then
     set -f;
@@ -204,13 +168,11 @@ if [ -z "$bin" ]; then
             via=crab;
         elif [ -n "$npx" ] && probe "$npx -y @kixel/crabx --require-attestation $ver" "$npx" -y @kixel/crabx --require-attestation "$ver"; then
             via=npx;
+        elif [ -z "$crab$npx" ]; then
+            echo nocrabx;
+            exit 0;
         else
-            verdict=none;
-            if [ -z "$crab$npx" ]; then
-                verdict=nocrabx;
-                if [ "$broken" = 1 ] && [ "$os" = linux ]; then glibc || verdict=oldlibc; fi;
-            fi;
-            echo $verdict;
+            echo none;
             exit 0;
         fi;
     fi;
@@ -232,11 +194,11 @@ const SUM: &str = r#"if command -v sha256sum >/dev/null; then sum=sha256sum; eli
 /// there rather than being sent it again, and decides by running it each time, wherever the
 /// cache is shared. Concurrent uploads publish the same verified bytes with atomic renames.
 /// Probe the staged file before publishing it, so an interrupted upload cannot publish an
-/// inode that is still being validated.
-/// Check the age of digest names, abandoned uploads, and launch links so a name disappearing
-/// during a scan is harmless. A missing find or a failed prune adds 10 or 11 respectively
-/// to the copy's exit status, preserving whether the copy runs.
+/// inode that is still being validated. Then remove digest names and abandoned uploads (`$3`
+/// matches `mktemp`'s suffix) untouched for 30 days; a name that disappears meanwhile is
+/// harmless, and the run script refreshes the copy it uses.
 const COPY: &str = r#"
+command -v find >/dev/null || exit 10;
 tmp=$(mktemp "$cache/.copy.XXXXXX") || exit 1;
 clean() { rm -f "$tmp"; };
 trap clean EXIT;
@@ -248,20 +210,11 @@ status=0;
 "$tmp" --version >/dev/null 2>&1 </dev/null || status=4;
 own=$cache/$1;
 [ ! -d "$own" ] && mv -f "$tmp" "$own" || exit 1;
-command -v find >/dev/null || exit "$((status + 10))";
 hex="[0123456789abcdef]";
 hex=$hex$hex$hex$hex;
-expire() {
-    path=$1;
-    shift;
-    find "$path" -maxdepth 0 -mtime +30 "$@" || [ ! -e "$path" ];
-};
-for candidate in "$cache"/token-max-$hex$hex$hex$hex "$cache"/.copy.$3 "$cache"/.run.$3; do
+for candidate in "$cache"/token-max-$hex$hex$hex$hex "$cache"/.copy.$3; do
     [ -e "$candidate" ] || continue;
-    case ${candidate##*/} in
-        .run.*) expire "$candidate" -type d -exec sh -c "$4" sh {} + ;;
-        *) expire "$candidate" -type f -exec rm -f {} + ;;
-    esac || exit "$((status + 11))";
+    find "$candidate" -maxdepth 0 -type f -mtime +30 -exec rm -f {} + || [ ! -e "$candidate" ] || exit 11;
 done;
 exit "$status""#;
 
@@ -281,10 +234,8 @@ const MISMATCH: i32 = 6;
 const NO_CURL: i32 = 7;
 const NOT_FETCHED: i32 = 8;
 const NOT_INSTALLED: i32 = 9;
-const PRUNE_NO_FIND: i32 = 10;
-const PRUNE_FAILED: i32 = 11;
-const REJECTED_NO_FIND: i32 = DOES_NOT_RUN + PRUNE_NO_FIND;
-const REJECTED_PRUNE_FAILED: i32 = DOES_NOT_RUN + PRUNE_FAILED;
+const NO_FIND: i32 = 10;
+const NOT_PRUNED: i32 = 11;
 const SSH_FAILED: i32 = 255;
 
 /// The most a script's own output may be before this host stops reading it: login scripts
@@ -329,15 +280,8 @@ fn remote(script: &str, args: &[&str]) -> String {
 }
 
 fn copy_command(name: &str, sha256: &str) -> String {
-    // Give abandoned links a grace period based on the private directory's age. Its file
-    // shares a timestamp with the digest name, which can already be old when it is linked.
     let suffix = "[0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ]".repeat(6);
-    let prune_pins =
-        r#"for dir do rm -f "$dir/token-max" && rmdir "$dir" || [ ! -d "$dir" ] || exit 1; done"#;
-    remote(
-        &format!("{SUM}{COPY}"),
-        &[name, sha256, &suffix, prune_pins],
-    )
+    remote(&format!("{SUM}{COPY}"), &[name, sha256, &suffix])
 }
 
 /// What a destination scans for, which it must know before its job arrives.
@@ -626,13 +570,8 @@ enum Found {
     Run(String),
     /// This host's binary is to be copied there.
     Copy,
-    /// The cache directory where the script could not pin the copy.
-    PinFailed(String),
     /// Neither `crabx` nor `npx` is there to fetch this build.
     NoCrabx,
-    /// The same, and crabx could not run there if it were: the copy of this build that did not
-    /// run points to a glibc older than crabx's, or none.
-    OldLibc,
     /// No binary there is this build, and `crabx` or `npx` fetched another.
     Nothing,
 }
@@ -693,13 +632,9 @@ fn found(stdout: &mut BufReader<ChildStdout>) -> Result<(Found, Vec<Skipped>, bo
         let found = match line {
             "copy" => Some(Found::Copy),
             "nocrabx" => Some(Found::NoCrabx),
-            "oldlibc" => Some(Found::OldLibc),
             "none" => Some(Found::Nothing),
             other if other.starts_with("run ") && other.len() > 4 => {
                 Some(Found::Run(other[4..].to_string()))
-            }
-            other if other.starts_with("pin-failed ") && other.len() > 11 => {
-                Some(Found::PinFailed(other[11..].to_string()))
             }
             _ => None,
         };
@@ -729,24 +664,22 @@ const COPY_REJECTED: &str = "a copy of this token-max does not run there";
 
 /// Send this binary to the destination's cache. A copy that does not run there, such as on an
 /// older glibc, is [`Copied::Rejected`], which `crabx` can fetch a build for.
-fn copy(destination: &str) -> Result<(Copied, Option<&'static str>), ScanError> {
+fn copy(destination: &str) -> Result<Copied, ScanError> {
     let binary = binary()?;
     let file = std::env::current_exe()
         .and_then(std::fs::File::open)
         .map_err(|_| ScanError::new("cannot read this token-max binary to copy it"))?;
     let command = copy_command(&binary.name, &binary.sha256);
-    let missing = Some("find is unavailable on the destination");
-    let failed = Some("could not check or remove expired entries on the destination");
     let message = match execute(destination, command, Stdio::from(file))? {
-        Some(0) => return Ok((Copied::Put, None)),
-        Some(DOES_NOT_RUN) => return Ok((Copied::Rejected, None)),
-        Some(PRUNE_NO_FIND) => return Ok((Copied::Put, missing)),
-        Some(PRUNE_FAILED) => return Ok((Copied::Put, failed)),
-        Some(REJECTED_NO_FIND) => return Ok((Copied::Rejected, missing)),
-        Some(REJECTED_PRUNE_FAILED) => return Ok((Copied::Rejected, failed)),
+        Some(0) => return Ok(Copied::Put),
+        Some(DOES_NOT_RUN) => return Ok(Copied::Rejected),
         Some(SSH_FAILED) => connection_failed(destination),
         Some(NO_CHECKSUM) => "needs sha256sum or shasum to check this token-max".to_string(),
         Some(MISMATCH) => "the copy of this token-max arrived damaged".to_string(),
+        Some(NO_FIND) => "needs find to remove expired copies of token-max".to_string(),
+        Some(NOT_PRUNED) => {
+            "could not remove expired copies of token-max from its SSH cache".to_string()
+        }
         status => format!("could not put this token-max there ({})", exit(status)),
     };
     Err(ScanError::new(format!("{destination}: {message}")))
@@ -775,8 +708,6 @@ pub struct Connected {
     since: Option<Millis>,
     scope: Scope,
     profiles: Option<Profiles>,
-    /// A reason the destination could not prune its cache while uploading this build.
-    pub(crate) prune_warning: Option<&'static str>,
 }
 
 /// A report destination's Claude profiles whose billing picks their main TTL's default.
@@ -808,10 +739,8 @@ fn static_build(copied: Copied) -> &'static str {
 enum Fetch {
     /// `crabx` or `npx` is there and fetched another build.
     Fetched,
-    /// Neither is there, and crabx could be installed.
+    /// Neither is there.
     Missing,
-    /// Neither is there, and crabx could not run: it needs glibc 2.28 or later.
-    Unusable,
 }
 
 /// The failure when no binary there is this build, naming each that was skipped and why, and
@@ -828,10 +757,6 @@ fn no_match(skipped: &[Skipped], copied: Copied, fetch: Fetch) -> String {
         Fetch::Fetched => format!("{static_build}{}", install()),
         Fetch::Missing => format!(
             "neither crabx nor npx is there to fetch it; install crabx there with `{CRABX_INSTALL}` or `cargo install crabx`, or {static_build}{}",
-            install()
-        ),
-        Fetch::Unusable => format!(
-            "neither crabx nor npx is there to fetch it, and crabx needs glibc 2.28 or later, which that system lacks or does not report; {static_build}{}",
             install()
         ),
     };
@@ -879,7 +804,6 @@ pub fn connect(
 ) -> Result<Connected, ScanError> {
     let binary = binary()?;
     let mut copied = Copied::Untried;
-    let mut prune_warning = None;
     let mut installed = false;
     let (mut session, stdout, ran) = loop {
         let command = run_command(binary, since, scope);
@@ -904,15 +828,7 @@ pub fn connect(
             Found::Run(ran) => break (session, stdout, ran),
             Found::Copy if copied == Copied::Untried => {
                 session.stop(true);
-                (copied, prune_warning) = copy(destination)?;
-            }
-            Found::PinFailed(cache) => {
-                return Err(session.fail(true, |_| {
-                    format!(
-                        "cannot pin token-max in the SSH cache at {}; the directory must be writable and support hard links",
-                        terminal_text(&cache)
-                    )
-                }));
+                copied = copy(destination)?;
             }
             // Only once: a binary just put there that the script still cannot find means the
             // cache does not keep it.
@@ -925,9 +841,6 @@ pub fn connect(
             // build of the same version.
             Found::Nothing => {
                 return Err(session.fail(true, |_| no_match(&skipped, copied, Fetch::Fetched)));
-            }
-            Found::OldLibc => {
-                return Err(session.fail(true, |_| no_match(&skipped, copied, Fetch::Unusable)));
             }
             Found::NoCrabx => {
                 session.stop(true);
@@ -1018,7 +931,6 @@ pub fn connect(
         since,
         scope,
         profiles,
-        prune_warning,
     })
 }
 
@@ -1226,15 +1138,11 @@ impl Connected {
 
 /// Read `request`'s lines on `destination`, which its own discovery confines as this host's
 /// does and redacts, checking that each is one requested and redacting it again, whatever
-/// the destination sent, with why it could not prune its SSH cache, if it couldn't.
-pub fn slice(
-    destination: &str,
-    request: &SliceRequest,
-) -> Result<(Vec<Line>, Option<&'static str>), ScanError> {
+/// the destination sent.
+pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, ScanError> {
     let Connected {
         mut session,
         mut stream,
-        prune_warning,
         ..
     } = connect(destination, None, Scope::Slice, None)?;
     if let Some(stdin) = session.stdin.as_mut() {
@@ -1292,13 +1200,12 @@ pub fn slice(
             exit(status)
         )));
     }
-    Ok((lines, prune_warning))
+    Ok(lines)
 }
 
 /// Run as a slice's SSH destination: read the coordinator's request, then send the lines this
 /// host's discovery allows, redacted, or why not, returning the exit code.
 pub fn serve_slice() -> u8 {
-    let pin = release_pin();
     let mut stdout = BufWriter::new(io::stdout().lock());
     let header = Header {
         token_max_scan: wire::IDENTITY.to_owned(),
@@ -1307,7 +1214,6 @@ pub fn serve_slice() -> u8 {
         return 2;
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        pin.map_err(|_| ssh_error(FailureKind::CacheLink))?;
         let mut stdin = BufReader::new(io::stdin());
         let Ok(request) = Stream::new(&mut stdin, Limit::NONE).value::<SliceRequest>(Limit::NONE)
         else {
@@ -1422,21 +1328,21 @@ impl Remote {
         }
     }
 
-    /// Write the reviewed changes there, returning each file it reported written. A failure
-    /// the destination reports names what it wrote first; one whose reply was lost or wrong
-    /// may have made any change. The audit stays open for [`Remote::vibes`] or [`Remote::end`].
-    pub fn write(&mut self) -> Result<Vec<Written>, Failed> {
+    /// Write the reviewed changes there, returning each file it reported written, or the
+    /// failure it reported, which names what it wrote first. The outer error is a reply lost
+    /// or wrong, after which it may have made any change. The audit stays open for
+    /// [`Remote::vibes`] or [`Remote::end`].
+    pub fn write(&mut self) -> Result<Result<Vec<Written>, Failed>, ScanError> {
         self.wrote = true;
-        match self.reply(&Answer::Write, Limit::WROTE, WRITING) {
-            Ok(Outcome::Wrote { written }) => Ok(written),
-            Ok(Outcome::Error(failed)) => Err(Failed {
+        Ok(match self.reply(&Answer::Write, Limit::WROTE, WRITING)? {
+            Outcome::Wrote { written } => Ok(written),
+            Outcome::Error(failed) => Err(Failed {
                 error: self.session.remote_error(self.scope, failed.kind, None),
                 written: failed.written,
                 targets: failed.targets,
             }),
-            Ok(_) => Err(Failed::unknown(self.session.wrong_result(Some(WRITING)))),
-            Err(error) => Err(Failed::unknown(error)),
-        }
+            _ => return Err(self.session.wrong_result(Some(WRITING))),
+        })
     }
 
     /// What `vibes` has there after `doctor`'s walk, from the same scan: its advice, and the
@@ -1497,7 +1403,8 @@ impl Remote {
 }
 
 /// What a broken stream cut short once a destination was asked to write.
-const WRITING: &str = "while it was writing, so it may have changed its settings files; check them and their .token-max.bak backups";
+const WRITING: &str =
+    "while it was writing, so it may have written its settings files; run doctor again";
 
 /// A destination's stream that is not what this build writes, and the step it cut short.
 fn invalid_stream(error: &wire::Error, status: Option<i32>, doing: Option<&str>) -> String {
@@ -1569,39 +1476,6 @@ impl Walked {
 /// short.
 static WRITES: AtomicUsize = AtomicUsize::new(0);
 
-/// Unlink only the executable the cache script launched, in its private cache directory.
-fn release_pin() -> io::Result<()> {
-    if std::env::var_os("TOKEN_MAX_SSH_PIN").as_deref() != Some("1".as_ref()) {
-        return Ok(());
-    }
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let base = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|path| Path::new(path).is_absolute())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let mut home = std::env::var_os("HOME").unwrap_or_default();
-            home.push("/.cache");
-            PathBuf::from(home)
-        });
-    let dir = exe.parent().unwrap_or(Path::new(""));
-    let valid_name = dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix(".run."))
-        .is_some_and(|suffix| {
-            suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-        });
-    let cache = base.join("token-max/ssh").canonicalize()?;
-    if !valid_name || dir.parent() != Some(cache.as_path()) || !exe.ends_with("token-max") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected executable path",
-        ));
-    }
-    std::fs::remove_file(&exe)?;
-    std::fs::remove_dir(dir)
-}
-
 /// Run as an SSH audit destination: scan this host, stream what the coordinator's job asks for
 /// to stdout and return the exit code. For a walk, then answer the coordinator's reviews,
 /// write the changes it confirms, and go on to `vibes`' walk when it asks, until it is done.
@@ -1612,7 +1486,6 @@ fn release_pin() -> io::Result<()> {
 /// while this host scans, and the audit stops when stdin closes, which happens when the
 /// coordinator or its connection ends, unless it already asked this host to write.
 pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
-    let pin = release_pin();
     let (sender, incoming) = mpsc::channel();
     std::thread::spawn(move || {
         let mut stdin = BufReader::new(io::stdin());
@@ -1662,7 +1535,6 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         return 2;
     }
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        pin.map_err(|_| ssh_error(FailureKind::CacheLink))?;
         let mut discovery =
             DiscoveryOptions::host().map_err(|error| error.with_kind(FailureKind::Discovery))?;
         if matches!(scope, Scope::Report { defaults: true, .. }) {
@@ -1860,7 +1732,7 @@ fn walk_here(
             Answer::Vibes => FailureKind::Advice,
         };
         let write = kind == FailureKind::Write;
-        let outcome = panic::catch_unwind(AssertUnwindSafe(|| match answer {
+        let outcome = match panic::catch_unwind(AssertUnwindSafe(|| match answer {
             Answer::Done => Ok(None),
             Answer::Review { events } => {
                 // Checked against the files as they were read, which the coordinator's report
@@ -1897,15 +1769,13 @@ fn walk_here(
                 plan = None;
                 Ok(Some(walked.advise()))
             }
-        }))
-        .unwrap_or_else(|_| {
-            // A write that panicked may have written any of its files.
-            Err(if write {
-                Failed::unknown(ssh_error(kind))
-            } else {
-                ssh_error(kind).into()
-            })
-        });
+        })) {
+            Ok(outcome) => outcome,
+            // A write that panicked may have written any of its files, so it sends no reply,
+            // which the coordinator reports as a write cut short.
+            Err(_) if write => return 2,
+            Err(_) => Err(ssh_error(kind).into()),
+        };
         let outcome = match outcome {
             Ok(None) => return 0,
             Ok(Some(outcome)) => outcome,
@@ -1996,17 +1866,13 @@ mod tests {
             let sums = ["sha256sum", "shasum"];
             let required = [
                 "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "find", "touch",
-                "ln", "rmdir",
             ];
-            for tool in required.into_iter().chain(["getconf"]).chain(sums) {
+            for tool in required.into_iter().chain(sums) {
                 let Some(found) = std::env::split_paths(&path)
                     .map(|dir| dir.join(tool))
                     .find(|file| file.is_file())
                 else {
-                    assert!(
-                        sums.contains(&tool) || tool == "getconf",
-                        "{tool} is not on PATH"
-                    );
+                    assert!(sums.contains(&tool), "{tool} is not on PATH");
                     continue;
                 };
                 let found = std::env::current_dir().unwrap().join(found);
@@ -2044,14 +1910,6 @@ mod tests {
 
     fn cache(home: &Path) -> PathBuf {
         home.join(".cache/token-max/ssh")
-    }
-
-    /// A `getconf` on `home`'s `PATH` that reports glibc `version`, as Linux does.
-    fn glibc(home: &Path, version: &str) {
-        tools(home);
-        let path = home.join("tools/getconf");
-        let _ = std::fs::remove_file(&path);
-        script(&path, &format!("echo glibc {version}"));
     }
 
     fn cached(home: &Path) -> Vec<String> {
@@ -2222,7 +2080,6 @@ mod tests {
         // passed over, on every platform, to what installed builds and crabx can do.
         assert_eq!(run(os, BUILD), (Some(0), "copy\n".into()));
         script(&cache(home).join("token-max-copy"), "exit 127");
-        glibc(home, "2.35");
         assert_eq!(run(os, BUILD), (Some(0), "rejected\nnocrabx\n".into()));
         // crabx in an install directory a login shell's `PATH` lacks, pinned to this version.
         let crab = home.join(".local/bin/crabx");
@@ -2294,7 +2151,6 @@ mod tests {
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
         let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
-        glibc(home, "2.35");
         // As on a `noexec` mount, where the shell's own `-x` test already says no.
         let copy = cache(home).join("token-max-copy");
         release(&copy, "0.0.1", BUILD);
@@ -2311,7 +2167,6 @@ mod tests {
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
         let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
-        glibc(home, "2.35");
         let copy = cache(home).join("token-max-copy");
         // Sent once and cached though it does not run, which is not sent again.
         script(&copy, "exit 127");
@@ -2325,46 +2180,6 @@ mod tests {
             sh(home, RUN, &args),
             (Some(0), format!("run {}\ncopy doctor\n", copy.display()))
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn crabx_is_not_offered_where_a_rejected_linux_copy_says_it_cannot_run() {
-        let workspace = Workspace::new();
-        let home = &workspace.home;
-        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-        let args = [os, arch, "token-max-copy", "0.0.1", BUILD, "doctor"];
-        script(&cache(home).join("token-max-copy"), "exit 127");
-        let verdict = |home: &Path| sh(home, RUN, &args).1;
-        // From crabx's glibc 2.28 on, and only a version `getconf` reports.
-        for (version, expected) in [
-            ("2.35", "nocrabx"),
-            ("2.28", "nocrabx"),
-            ("3.0", "nocrabx"),
-            ("2.27", "oldlibc"),
-            ("2.17", "oldlibc"),
-            ("1.9", "oldlibc"),
-            ("x.y", "oldlibc"),
-        ] {
-            glibc(home, version);
-            assert_eq!(
-                verdict(home),
-                format!("rejected\n{expected}\n"),
-                "{version}"
-            );
-        }
-        // A system with no `getconf` on an absolute `PATH` entry, such as musl, reports none. One
-        // in a relative entry, or the empty one, is the directory the shell started in, and is
-        // never run.
-        let _ = std::fs::remove_file(home.join("tools/getconf"));
-        let planted = "echo planted >\"$HOME/getconf.ran\"; echo glibc 2.35";
-        script(&home.join("getconf"), planted);
-        script(&home.join("bin/getconf"), planted);
-        assert_eq!(verdict(home), "rejected\noldlibc\n");
-        assert!(!home.join("getconf.ran").exists());
-        // A crabx that is there is tried whatever the glibc, and a copy that runs needs none.
-        crabx(&home.join(".local/bin/crabx"), BUILD);
-        assert!(verdict(home).contains("run "), "{}", verdict(home));
     }
 
     #[test]
@@ -2529,7 +2344,8 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        // Replacing a published name must leave any launch pin to the old inode intact.
+        // Replacing a published name must leave the old inode, which an audit may be running,
+        // intact.
         let pin = home.join("pin");
         std::fs::hard_link(&path, &pin).unwrap();
         let replacement = home.join("replacement");
@@ -2556,12 +2372,11 @@ mod tests {
     }
 
     #[test]
-    fn pruning_keeps_recent_copies_and_does_not_interrupt_launch() {
+    fn pruning_keeps_recent_and_running_copies() {
         let workspace = Workspace::new();
         let home = &workspace.home;
         let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
         let recent = "token-max-0000000000000000";
-        let active = "token-max-1111111111111111";
         let expired = "token-max-2222222222222222";
         let installed = "token-max-3333333333333333";
         let age = |name: &str| {
@@ -2570,21 +2385,13 @@ mod tests {
                 .set_modified(std::time::UNIX_EPOCH)
                 .unwrap();
         };
-        let retire =
-            r#"if [ "$TOKEN_MAX_SSH_PIN" = 1 ]; then rm -f "$0" && rmdir "${0%/*}" || exit 1; fi"#;
-        script(
-            &cache(home).join(recent),
-            &format!(r#"[ "$1" = --version ] && exit 0; {retire}"#),
-        );
+        // An old copy the run script launches is refreshed, so the prune keeps it.
+        script(&cache(home).join(recent), "exit 0");
         age(recent);
-        let run = |name| command(home, RUN, &[os, arch, name, "0.0.1", BUILD, "doctor"]);
-        assert!(run(recent).output().unwrap().status.success());
-
+        let args = [os, arch, recent, "0.0.1", BUILD, "doctor"];
+        assert!(command(home, RUN, &args).status().unwrap().success());
         script(&cache(home).join(expired), "exit 2");
         age(expired);
-        let abandoned = ".run.000000";
-        script(&cache(home).join(abandoned).join("token-max"), "exit 2");
-        age(abandoned);
         let partial = ".copy.000000";
         std::fs::write(cache(home).join(partial), b"partial upload").unwrap();
         age(partial);
@@ -2594,37 +2401,22 @@ mod tests {
         let binary = home.join("binary");
         release(&binary, "0.0.1", BUILD);
         let hash = crate::safe::hex(&Sha256::digest(std::fs::read(&binary).unwrap()));
-        // Finish the deletion selected below while RUN is probing, after it refreshed the mtime.
-        script(
-            &home.join("prune"),
-            &format!(
-                r#"rm -f "$HOME/.cache/token-max/ssh/{active}" || exit 1; {} <"$HOME/binary""#,
-                copy_command(installed, &hash)
-            ),
-        );
-        let active = cache(home).join(active);
-        script(
-            &active,
-            &format!(
-                r#"if [ "$1" = --version ]; then exec "$HOME/prune"; fi; {retire}; echo audited"#
-            ),
-        );
-        age(active.file_name().unwrap().to_str().unwrap());
-        let selected = sh(
-            home,
-            r#"find "$1" -maxdepth 0 -type f -mtime +30 -print"#,
-            &[active.to_str().unwrap()],
-        );
-        assert_eq!(selected, (Some(0), format!("{}\n", active.display())));
-        let output = run(active.file_name().unwrap().to_str().unwrap())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(
-            String::from_utf8(output.stdout).unwrap(),
-            format!("run {}\naudited\n", active.display())
-        );
+        let copy = || {
+            login(home, &copy_command(installed, &hash))
+                .stdin(std::fs::File::open(&binary).unwrap())
+                .status()
+                .unwrap()
+                .code()
+        };
+        assert_eq!(copy(), Some(0));
         assert_eq!(cached(home), [uploading, recent, installed]);
+        // A prune that fails, or cannot run, fails the copy.
+        let find = home.join("tools/find");
+        std::fs::remove_file(&find).unwrap();
+        script(&find, "exit 1");
+        assert_eq!(copy(), Some(11));
+        std::fs::remove_file(&find).unwrap();
+        assert_eq!(copy(), Some(10));
     }
 
     #[test]

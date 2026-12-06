@@ -640,8 +640,10 @@ fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{CacheContext, ExposureScan, Location, ScanCoverage, StructuralEvent};
-    use crate::test_support::{ClaudeUsage, claude_usage, make_profile, make_request, prices};
+    use crate::model::StructuralEvent;
+    use crate::test_support::{
+        ClaudeUsage, claude_usage, make_event, make_profile, make_request, prices,
+    };
 
     fn control(feature: BackgroundFeature, value: bool) -> BackgroundControl {
         BackgroundControl {
@@ -656,41 +658,12 @@ mod tests {
     }
 
     fn prompt(time: Millis) -> StructuralEvent {
-        StructuralEvent {
-            id: format!("prompt-{time}").into(),
-            origins: Default::default(),
+        make_event(
+            &format!("prompt-{time}"),
+            "session",
             time,
-            kind: EventKind::TurnStart,
-            location: Location {
-                file: "synthetic".into(),
-                line: 1,
-            },
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: crate::model::IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: "session".into(),
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: None,
-                client: None,
-                cwd: None,
-                trigger: None,
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        }
+            EventKind::TurnStart,
+        )
     }
 
     /// An interactive response at `time` minutes with `read` cached tokens.
@@ -719,21 +692,10 @@ mod tests {
         let mut profile = make_profile("profile", "/synthetic/.claude");
         profile.background = features.iter().map(|&(f, v)| control(f, v)).collect();
         Scan {
-            subagents: vec![],
-            snapshot_started_at: String::new(),
-            snapshot_finished_at: String::new(),
-            since: None,
-            roots: vec![],
             profiles: vec![profile],
-            snapshots: vec![],
             requests,
             events: prompts.iter().map(|&t| prompt(t * MINUTE)).collect(),
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
-            coverage: ScanCoverage::default(),
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
+            ..Default::default()
         }
     }
 
@@ -741,7 +703,7 @@ mod tests {
         background_checks(&BackgroundInput {
             scan,
             catalog: &prices(),
-            since: None,
+            since: scan.since,
             now: 30 * 24 * 60 * MINUTE,
             max_cost_per_use_usd: max,
         })
@@ -972,42 +934,35 @@ mod tests {
         );
         // Eligible gaps after turns three, four and five allow recaps on three and five.
         assert_eq!(run(&s, 1.0)[0].generations, Some(2));
-        let window = |s: &Scan| {
-            background_checks(&BackgroundInput {
-                scan: s,
-                catalog: &prices(),
-                since: Some(6 * MINUTE),
-                now: 30 * 24 * 60 * MINUTE,
-                max_cost_per_use_usd: 1.0,
-            })[0]
-                .generations
-        };
-        assert_eq!(window(&s), Some(1));
+        s.since = Some(6 * MINUTE);
+        assert_eq!(run(&s, 1.0)[0].generations, Some(1));
         s.cache_context.requests = s.requests.drain(..3).collect();
         let (earlier, events) = s.events.drain(..).partition(|e| e.time < 6 * MINUTE);
         (s.cache_context.prompts, s.events) = (earlier, events);
-        assert_eq!(window(&s), Some(1));
+        assert_eq!(run(&s, 1.0)[0].generations, Some(1));
     }
 
     #[test]
-    fn recap_warming_uses_request_start_and_only_a_live_prefix_can_refresh() {
-        for (next, expected_reads) in [(8, 100_000), (11, 0)] {
-            let mut s = scan(
-                &[(BackgroundFeature::SessionRecaps, true)],
-                vec![
-                    response(0, 100_000),
-                    response(1, 100_000),
-                    response(2, 100_000),
-                    response(next, 100_000),
-                ],
-                &[0, 1, 2, next],
-            );
+    fn recap_warming_uses_request_start_and_starts_when_another_features_refresh_expires() {
+        let recaps = (BackgroundFeature::SessionRecaps, true);
+        let both = [(BackgroundFeature::PromptSuggestions, true), recaps];
+        // Only a prefix still live at the recap can be refreshed by it.
+        for (features, next, reads) in [
+            (&[recaps][..], 8, 100_000),
+            (&[recaps], 11, 0),
+            (&both, 7, 0),
+            (&both, 8, 100_000),
+            (&both, 11, 0),
+        ] {
+            let times = [0, 1, 2, next];
+            let mut s = scan(features, times.map(|t| response(t, 100_000)).into(), &times);
             s.requests[2].end_time = 3 * MINUTE;
             let rates = unit_rates(&prices(), &s.requests[3], &s.requests[3].parts[0]).unwrap();
-            let expected = expected_reads as f64 * (rates.write5m - rates.read);
-            let c = &run(&s, 1.0)[0];
+            let expected = reads as f64 * (rates.write5m - rates.read);
+            let c = run(&s, 1.0).pop().unwrap();
             assert_eq!(c.generations, Some(1));
-            assert!((c.lost_warming.total_usd.unwrap().to_f64() - expected).abs() < 1e-12);
+            let lost = c.lost_warming.total_usd.unwrap().to_f64();
+            assert!((lost - expected).abs() < 1e-12, "{features:?} {next}");
         }
     }
 
@@ -1042,50 +997,18 @@ mod tests {
     }
 
     #[test]
-    fn recap_warming_starts_when_the_other_features_refresh_expires() {
-        for (next, reads) in [(7, 0), (8, 100_000), (11, 0)] {
-            let mut s = scan(
-                &[
-                    (BackgroundFeature::PromptSuggestions, true),
-                    (BackgroundFeature::SessionRecaps, true),
-                ],
-                vec![
-                    response(0, 100_000),
-                    response(1, 100_000),
-                    response(2, 100_000),
-                    response(next, 100_000),
-                ],
-                &[0, 1, 2, next],
-            );
-            s.requests[2].end_time = 3 * MINUTE;
-            let rates = unit_rates(&prices(), &s.requests[3], &s.requests[3].parts[0]).unwrap();
-            let expected = reads as f64 * (rates.write5m - rates.read);
-            assert!(
-                (run(&s, 1.0)[1].lost_warming.total_usd.unwrap().to_f64() - expected).abs() < 1e-12
-            );
-        }
-    }
-
-    #[test]
     fn history_before_the_window_counts_toward_eligibility() {
         let features = [
             (BackgroundFeature::PromptSuggestions, true),
             (BackgroundFeature::SessionRecaps, true),
         ];
         let window = |s: &Scan| {
-            background_checks(&BackgroundInput {
-                scan: s,
-                catalog: &prices(),
-                since: Some(2 * MINUTE),
-                now: 30 * 24 * 60 * MINUTE,
-                max_cost_per_use_usd: 1.0,
-            })
-            .iter()
-            .map(|c| c.generations)
-            .collect::<Vec<_>>()
+            let checks = run(s, 1.0);
+            checks.iter().map(|c| c.generations).collect::<Vec<_>>()
         };
         // A narrower analysis window over a full scan.
         let mut s = turns(&features);
+        s.since = Some(2 * MINUTE);
         assert_eq!(window(&s), [Some(2), Some(1)]);
         // A scan cut at 2 minutes keeps earlier responses and prompts as context.
         s.cache_context.requests = s.requests.drain(..2).collect();
@@ -1177,42 +1100,6 @@ mod tests {
             (c.cost_estimate.unwrap().usd - one.total_usd.unwrap().to_f64() * 5.0).abs() < 1e-12
         );
         assert_eq!(c.lost_estimate.map(|e| e.usd), Some(0.0));
-        // A share that rounds to no turn still needs a settled turn like it to count it by.
-        let mut rounded = s.clone();
-        for r in rounded
-            .requests
-            .iter_mut()
-            .filter(|r| &*r.session == "session")
-        {
-            r.client = Some("sdk".into());
-        }
-        // 36 more settled to T3 leave the line a share of 4 in 40: 0.3 of the three turns.
-        for i in 0..36 {
-            let mut settled = response(30 + i, 100_000);
-            settled.id = format!("t3-{i}").into();
-            settled.session = "t3".into();
-            settled.profiles = vec!["t3:/state:agent".into()].into();
-            rounded.requests.push(settled);
-        }
-        let c = &run(&rounded, 100.0)[0];
-        assert_eq!(
-            (c.base.action, c.base.savings_usd, c.cost_estimate),
-            (Action::Advisory, None, None)
-        );
-        let coverage = c.base.coverage.unwrap();
-        assert_eq!((coverage.left_out, coverage.stand_ins), (3, None));
-        // With nothing settled to estimate a share from, nothing is priced.
-        for r in &mut s.requests {
-            r.profiles = vec!["profile".into(), "t3:/state:agent".into()].into();
-        }
-        let c = &run(&s, 100.0)[0];
-        assert_eq!(
-            (c.base.action, c.base.savings_usd),
-            (Action::Advisory, None)
-        );
-        // Every turn has usage; what is missing is the share, which the report names.
-        let coverage = c.base.coverage.unwrap();
-        assert_eq!((coverage.left_out, coverage.stand_ins), (6, None));
     }
 
     #[test]

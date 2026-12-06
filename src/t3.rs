@@ -662,6 +662,7 @@ pub(crate) fn discover(
     );
     let mut states = Vec::new();
     let mut seen = HashSet::default();
+    let policy_unresolved = managed_policy_unresolved();
     for (path, required) in paths {
         let path = absolute(path)?;
         let path = match crate::discovery::realpath(&path.to_string_lossy()) {
@@ -670,18 +671,8 @@ pub(crate) fn discover(
                 states.push(T3State {
                     path: path.to_string_lossy().into_owned(),
                     status: "missing".into(),
-                    exclusions: vec![],
                     metadata: "not selected".into(),
-                    snapshot_started_at: None,
-                    snapshot_finished_at: None,
-                    ambiguous_requests: 0,
-                    unresolved: IndexMap::default(),
-                    removed: IndexMap::default(),
-                    unsupported: 0,
-                    missing: 0,
-                    instances: HashSet::default(),
-                    text_generation: None,
-                    unaudited: vec![],
+                    ..Default::default()
                 });
                 continue;
             }
@@ -749,19 +740,12 @@ pub(crate) fn discover(
             status: "selected".into(),
             exclusions: vec!["Native terminal suggestions, away summaries, goal check-ins, Codex TUI recaps and terminal keepalive guidance do not apply to T3; their native toggles do not control T3 helpers".into()],
             metadata: "not read".into(),
-            snapshot_started_at: None,
-            snapshot_finished_at: None,
-            ambiguous_requests: 0,
-            unresolved: IndexMap::default(),
-            removed: IndexMap::default(),
-            unsupported: 0,
-            missing: 0,
             instances: instances.keys().cloned().collect(),
             text_generation: Some(text_generation(&settings, &instances, &file)),
-            unaudited: vec![],
+            ..Default::default()
         };
         // Recorded before any home is probed: policy may have moved a missing home elsewhere.
-        if managed_policy_unresolved() {
+        if policy_unresolved {
             state.exclusions.push(POLICY_GAP.into());
         }
         for (id, instance) in instances {
@@ -781,35 +765,44 @@ pub(crate) fn discover(
                     }
                     continue;
                 }
-                "opencode" => {
+                "opencode" | "antigravity" => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    let found = opencode_instance(options, &state, &id, instance, &file)?;
+                    let found = if instance.driver == "opencode" {
+                        opencode_instance(options, &state.path, &id, instance, &file)?
+                    } else {
+                        let threshold = antigravity_override(&id, &instance, &options.env, &file);
+                        antigravity_instance(&state.path, &id, threshold)?
+                    };
                     match found {
-                        Ok(profile) => profiles.push(profile),
+                        Ok((mut profile, environment)) => {
+                            profile.t3 = Some(T3Instance {
+                                state: state.path.clone(),
+                                idle_owner: format!("{}:providerInstances.{id}", file.display()),
+                                instance: id,
+                                enabled,
+                                // T3's idle compaction drives Claude sessions only.
+                                idle_mode: T3IdleMode::Off,
+                                settings_unresolved: policy_unresolved,
+                                limitations: if policy_unresolved {
+                                    vec![POLICY_GAP.into()]
+                                } else {
+                                    vec![]
+                                },
+                                env: None,
+                                inherited_window: true,
+                                environment,
+                                retained_since: None,
+                            });
+                            profiles.push(profile);
+                        }
                         Err(exclusion) => {
                             if exclusion.missing && enabled && named.contains(&id) {
                                 state.missing += 1;
                             }
                             if exclusion.unsupported {
                                 state.unsupported += 1;
-                            }
-                            state.exclusions.push(exclusion.reason);
-                        }
-                    }
-                    continue;
-                }
-                "antigravity" => {
-                    if !slug(&id) {
-                        return Err(fail("invalid supported T3 provider identity", &file));
-                    }
-                    let threshold = antigravity_override(&id, &instance, &options.env, &file);
-                    match antigravity_instance(&state, &id, enabled, &file, threshold)? {
-                        Ok(profile) => profiles.push(profile),
-                        Err(exclusion) => {
-                            if exclusion.missing && enabled && named.contains(&id) {
-                                state.missing += 1;
                             }
                             state.exclusions.push(exclusion.reason);
                         }
@@ -885,7 +878,6 @@ pub(crate) fn discover(
                     ..Config::default()
                 };
             }
-            let policy_unresolved = managed_policy_unresolved();
             let variable = if harness == Harness::Claude {
                 "CLAUDE_CONFIG_DIR"
             } else {
@@ -1005,7 +997,6 @@ pub(crate) fn discover(
                     &file.display().to_string(),
                     &id,
                     !config.auto_compact_window.is_empty(),
-                    &options.env,
                 );
             }
             let resolved = enabled && !unresolved_env && !launch_unresolved && !policy_unresolved;
@@ -1080,7 +1071,7 @@ pub(crate) fn discover(
     Ok(states)
 }
 
-/// Why a T3 OpenCode instance has no profile.
+/// Why a T3 OpenCode or Antigravity instance has no profile.
 struct Excluded {
     reason: String,
     /// Its data directory does not exist.
@@ -1089,22 +1080,41 @@ struct Excluded {
     unsupported: bool,
 }
 
+/// A T3 OpenCode or Antigravity instance's profile, before its T3 side is filled in, with the
+/// variables the instance's own environment sets; or why it has none.
+type SideProfile = Result<(Profile, Vec<String>), Excluded>;
+
+/// The T3 instance `id`'s history home `native_root` resolved, or why it is excluded.
+fn instance_root(id: &str, native_root: &Path) -> Result<Result<String, Excluded>, ScanError> {
+    match crate::discovery::realpath(&native_root.to_string_lossy()) {
+        Ok(root) => Ok(Ok(root)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(Excluded {
+            reason: format!(
+                "T3 instance {id}: native history home {} is missing",
+                native_root.display()
+            ),
+            missing: true,
+            unsupported: false,
+        })),
+        Err(_) => Err(fail("cannot inspect T3 provider home", native_root)),
+    }
+}
+
 /// A T3 OpenCode instance's profile: the data directory and config the server T3 spawns
 /// reads, under T3's environment and the instance's own. An instance that connects to a
 /// server at `serverUrl` keeps its history wherever that server runs, so it is excluded.
 fn opencode_instance(
     options: &DiscoveryOptions,
-    state: &T3State,
+    state: &str,
     id: &str,
     instance: Instance,
     file: &Path,
-) -> Result<Result<Profile, Excluded>, ScanError> {
+) -> Result<SideProfile, ScanError> {
     #[derive(Default, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct OpenCodeConfig {
         server_url: String,
     }
-    let enabled = instance.resolved_enabled();
     let config = instance
         .config
         .map(|raw| serde_json::from_str::<OpenCodeConfig>(raw.get()))
@@ -1161,27 +1171,15 @@ fn opencode_instance(
         env.insert(entry.name, value);
     }
     let native_root = crate::opencode::data_dir(&options.home, &env);
-    let root = match crate::discovery::realpath(&native_root) {
+    let root = match instance_root(id, Path::new(&native_root))? {
         Ok(root) => root,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(Err(Excluded {
-                reason: format!("T3 instance {id}: native history home {native_root} is missing"),
-                missing: true,
-                unsupported: false,
-            }));
-        }
-        Err(_) => {
-            return Err(fail(
-                "cannot inspect T3 provider home",
-                Path::new(&native_root),
-            ));
-        }
+        Err(excluded) => return Ok(Err(excluded)),
     };
     let local = DiscoveryOptions {
         env,
         ..options.clone()
     };
-    let key = profile_key(&state.path, id);
+    let key = profile_key(state, id);
     // The instance's entry in T3's settings owns its inline config.
     let owner = format!(
         "{}:providerInstances.{id}.environment.{}",
@@ -1192,47 +1190,21 @@ fn opencode_instance(
         owner: &owner,
         secret: secret.as_deref(),
     };
-    let mut profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
-    let policy_unresolved = managed_policy_unresolved();
-    profile.t3 = Some(T3Instance {
-        state: state.path.clone(),
-        instance: id.into(),
-        enabled,
-        // T3's idle compaction drives Claude sessions only.
-        idle_mode: T3IdleMode::Off,
-        idle_owner: format!("{}:providerInstances.{id}", file.display()),
-        settings_unresolved: policy_unresolved,
-        limitations: if policy_unresolved {
-            vec![POLICY_GAP.into()]
-        } else {
-            vec![]
-        },
-        env: None,
-        inherited_window: true,
-        environment: own_environment,
-        retained_since: None,
-    });
-    Ok(Ok(profile))
+    let profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
+    Ok(Ok((profile, own_environment)))
 }
 
 /// A T3 instance's main-session default, which T3 picks per thread.
 fn thread_effort(id: &str) -> crate::model::EffortControl {
     let owner = format!("T3 instance {id}: thread model selection");
     crate::model::EffortControl {
-        model: None,
         model_owner: owner.clone(),
-        level: None,
         owner,
-        effective: None,
-        lowered: None,
-        caps: vec![],
-        default: None,
         unresolved: Some(
             "T3 picks the model and effort for each thread, and its current selection is unavailable"
                 .into(),
         ),
-        picked: None,
-        provider: None,
+        ..Default::default()
     }
 }
 
@@ -1270,28 +1242,16 @@ pub(crate) fn antigravity_home(state: &str, id: &str) -> PathBuf {
 /// `--gemini-dir` T3 gives the instance, `providers/antigravity/<SHA-256 of its ID>` in the
 /// state directory, whatever its environment says.
 fn antigravity_instance(
-    state: &T3State,
+    state: &str,
     id: &str,
-    enabled: bool,
-    file: &Path,
     threshold: crate::antigravity::Override<'_>,
-) -> Result<Result<Profile, Excluded>, ScanError> {
-    let native_root = antigravity_home(&state.path, id).join(crate::antigravity::ACP);
-    let root = match crate::discovery::realpath(&native_root.to_string_lossy()) {
+) -> Result<SideProfile, ScanError> {
+    let native_root = antigravity_home(state, id).join(crate::antigravity::ACP);
+    let root = match instance_root(id, &native_root)? {
         Ok(root) => root,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(Err(Excluded {
-                reason: format!(
-                    "T3 instance {id}: native history home {} is missing",
-                    native_root.display()
-                ),
-                missing: true,
-                unsupported: false,
-            }));
-        }
-        Err(_) => return Err(fail("cannot inspect T3 provider home", &native_root)),
+        Err(excluded) => return Ok(Err(excluded)),
     };
-    let key = profile_key(&state.path, id);
+    let key = profile_key(state, id);
     let own = threshold.owner != crate::antigravity::OVERRIDE;
     let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
     // T3's own path to the root names the `--gemini-dir` it gives the instance, which a
@@ -1300,30 +1260,9 @@ fn antigravity_instance(
     if native != root {
         profile.aliases.push(native);
     }
-    let policy_unresolved = managed_policy_unresolved();
     profile.effort = Some(thread_effort(id));
-    profile.t3 = Some(T3Instance {
-        state: state.path.clone(),
-        instance: id.into(),
-        enabled,
-        // T3's idle compaction drives Claude sessions only.
-        idle_mode: T3IdleMode::Off,
-        idle_owner: format!("{}:providerInstances.{id}", file.display()),
-        settings_unresolved: policy_unresolved,
-        limitations: if policy_unresolved {
-            vec![POLICY_GAP.into()]
-        } else {
-            vec![]
-        },
-        env: None,
-        inherited_window: true,
-        environment: own
-            .then(|| crate::antigravity::OVERRIDE.to_string())
-            .into_iter()
-            .collect(),
-        retained_since: None,
-    });
-    Ok(Ok(profile))
+    let environment = own.then(|| crate::antigravity::OVERRIDE.to_string());
+    Ok(Ok((profile, environment.into_iter().collect())))
 }
 
 /// Link explicit T3 idle run identity through the shared native summary/boundary owner.
@@ -3214,6 +3153,13 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    /// The T3 instance `id`'s profile.
+    fn t3_profile<'a>(profiles: &'a [Profile], id: &str) -> &'a Profile {
+        profiles
+            .iter()
+            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == id))
+            .unwrap()
+    }
     fn state(w: &Workspace, settings: Value) -> PathBuf {
         let root = w.home.join(".t3/userdata");
         write(root.join("settings.json"), settings.to_string());
@@ -3678,11 +3624,7 @@ mod tests {
             credited.sort();
             assert_eq!(credited, owners);
             let t3 = &scan.t3[0];
-            let current = scan
-                .profiles
-                .iter()
-                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "codex"))
-                .unwrap();
+            let current = t3_profile(&scan.profiles, "codex");
             // Settings resolution also reflects platform policy (always unresolved on
             // Windows), so check the native speed T3 overrides, which shared-history
             // ambiguity leaves unresolved. So does the TTL: T3 names `elsewhere`, which
@@ -3901,11 +3843,7 @@ mod tests {
             ]}}}),
         );
         let scan = scan(&w.scan_options()).unwrap();
-        let p = scan
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "claudeAgent"))
-            .expect("the instance's profile");
+        let p = t3_profile(&scan.profiles, "claudeAgent");
         assert_eq!(
             p.t3.as_ref().unwrap().settings_unresolved,
             managed_policy_unresolved()
@@ -3952,11 +3890,7 @@ mod tests {
             ]}}}),
         );
         let secret = crate::reader::scan(&w.scan_options()).unwrap();
-        let p = secret
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "claudeAgent"))
-            .expect("the instance's profile");
+        let p = t3_profile(&secret.profiles, "claudeAgent");
         assert!(p.agents.effort.is_none());
         assert_eq!(p.agents.unresolved, None);
         assert_eq!(
@@ -4075,11 +4009,7 @@ mod tests {
             json!({"compactIdleThreads":true,"providerInstances":{"claudeAgent":{"driver":"claudeAgent","config":{"autoCompactWindow":"300000","idleCompaction":"default"}},"off":{"driver":"claudeAgent","enabled":false,"config":{"idleCompaction":"off"}}}}),
         );
         let data = crate::discovery::discover(&w.scan_options().discovery).unwrap();
-        let t3 = data
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "claudeAgent"))
-            .unwrap();
+        let t3 = t3_profile(&data.profiles, "claudeAgent");
         assert_eq!(t3.compaction.default.value, Some(300000));
         assert!(t3.compaction.models.is_empty());
         assert!(
@@ -4095,11 +4025,7 @@ mod tests {
             t3.t3.as_ref().unwrap().idle_mode,
             T3IdleMode::BeforeCacheExpires
         );
-        let off = data
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "off"))
-            .unwrap();
+        let off = t3_profile(&data.profiles, "off");
         assert!(!off.t3.as_ref().unwrap().enabled);
         assert!(!off.histories.is_empty());
         write(
@@ -5398,11 +5324,7 @@ mod tests {
         )
         .unwrap();
         let scan = scan(&w.scan_options()).unwrap();
-        let instance = scan
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-            .unwrap();
+        let instance = t3_profile(&scan.profiles, "opencode");
         let native = scan
             .profiles
             .iter()
@@ -5557,46 +5479,6 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_opencode_instance_reads_its_own_database() {
-        use crate::test_support::opencode_database;
-        let w = Workspace::new();
-        let native = opencode_database(&w.home);
-        let moved = w.home.join("moved.db");
-        std::fs::copy(&native, &moved).unwrap();
-        std::fs::remove_file(&native).unwrap();
-        state(
-            &w,
-            json!({"providerInstances": {"opencode": {"driver": "opencode", "enabled": true,
-                "environment": [{"name": "OPENCODE_DB", "value": moved.to_str().unwrap()}]}}}),
-        );
-        // `--defaults` keeps where the instance's history is.
-        for defaults in [false, true] {
-            let mut options = w.scan_options();
-            options.discovery.defaults = defaults;
-            let scan = scan(&options).unwrap();
-            assert!(
-                !scan.t3[0]
-                    .exclusions
-                    .iter()
-                    .any(|e| e.starts_with("T3 instance opencode")),
-                "{:?}",
-                scan.t3[0].exclusions
-            );
-            let instance = scan
-                .profiles
-                .iter()
-                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-                .unwrap();
-            assert!(
-                scan.requests
-                    .iter()
-                    .any(|r| r.profiles.contains(&instance.id)),
-                "defaults: {defaults}"
-            );
-        }
-    }
-
-    #[test]
     fn a_t3_opencode_instance_reads_inline_config_from_its_own_environment() {
         let w = Workspace::new();
         // Its own database, so no native session shares its history.
@@ -5618,13 +5500,7 @@ mod tests {
                 r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "5m"}}}}}"#.into(),
             );
             let scan = scan(&options).unwrap();
-            scan.profiles
-                .iter()
-                .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-                .unwrap()
-                .ttl
-                .main
-                .clone()
+            t3_profile(&scan.profiles, "opencode").ttl.main.clone()
         };
         // This shell's inline config never reaches the server T3 spawns.
         let host = ttl(json!([]));
@@ -5697,17 +5573,22 @@ mod tests {
                 "environment": [{"name": "OPENCODE_DB", "value": moved.to_str().unwrap()},
                     {"name": "XDG_CONFIG_HOME", "value": config.to_str().unwrap()}]}}}),
         );
-        let scan = scan(&w.scan_options()).unwrap();
-        let instance = scan
-            .profiles
-            .iter()
-            .find(|p| p.t3.as_ref().is_some_and(|t| t.instance == "opencode"))
-            .unwrap();
-        assert!(
-            scan.requests
-                .iter()
-                .any(|r| r.profiles.contains(&instance.id))
-        );
-        assert!(instance.settings.contains_key(crate::opencode::WARMING));
+        // `--defaults` keeps where the instance's history is.
+        for defaults in [false, true] {
+            let mut options = w.scan_options();
+            options.discovery.defaults = defaults;
+            let scan = scan(&options).unwrap();
+            let instance = t3_profile(&scan.profiles, "opencode");
+            assert!(
+                scan.requests
+                    .iter()
+                    .any(|r| r.profiles.contains(&instance.id)),
+                "defaults: {defaults}"
+            );
+            assert_eq!(
+                instance.settings.contains_key(crate::opencode::WARMING),
+                !defaults
+            );
+        }
     }
 }

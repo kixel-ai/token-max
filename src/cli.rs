@@ -17,8 +17,8 @@ use crate::collections::IndexMap;
 use crate::defaults::Credit;
 use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
-    BillingQuestions, Confirm, Event, Fix, Found, Landed, Offers, Owner, Selection, Style, Total,
-    Walking, ask, confirm, finish, opening, preview, write, wrote,
+    BillingQuestions, Confirm, Event, Failed, Fix, Found, Landed, Offers, Owner, Selection, Style,
+    Total, Walking, ask, confirm, finish, opening, preview, write, wrote,
 };
 use crate::model::{Billing, Harness, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, load_prices};
@@ -1758,7 +1758,7 @@ fn join(hosts: &mut [WalkHost]) {
 /// One host before its job runs here: this host's scan, or a destination's reply.
 enum Scanned {
     Local(Box<Scan>),
-    Remote(Reply, Option<&'static str>),
+    Remote(Reply),
 }
 
 /// What reaches the coordinator while hosts scan, in whatever order it finishes.
@@ -2059,18 +2059,7 @@ fn slice(args: &[String]) -> Result<(Output, u8), ScanError> {
                     "directory flags select this host's profiles, so they conflict with --ssh",
                 ));
             }
-            let (lines, prune_warning) = ssh::slice(destination, &request)?;
-            if let Some(reason) = prune_warning {
-                let message = format!(
-                    "{}: SSH cache pruning skipped ({reason})",
-                    crate::safe::terminal_text(destination)
-                );
-                let _ = write_json(
-                    &mut io::stderr().lock(),
-                    &serde_json::json!({ "warning": message }),
-                );
-            }
-            lines
+            ssh::slice(destination, &request)?
         }
         _ => return Err(Options::Slice.error("audit slice reads one host, so pass --ssh once")),
     };
@@ -2714,16 +2703,14 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                     }
                     None => Paid::default(),
                 };
-                let prune_warning = connected.prune_warning;
-                let reply = connected.audit(paid, receiver)?;
-                Ok(Scanned::Remote(reply, prune_warning))
+                Ok(Scanned::Remote(connected.audit(paid, receiver)?))
             };
             let result = panic::catch_unwind(AssertUnwindSafe(audit))
                 .unwrap_or_else(|_| Err(ScanError::new("analysis failed; no report produced")));
             // Counted as it arrives, even while this host's report is still being rendered.
             if let (
                 Some(shown),
-                Ok(Scanned::Remote(Reply::Report(printed) | Reply::Walk { printed, .. }, _)),
+                Ok(Scanned::Remote(Reply::Report(printed) | Reply::Walk { printed, .. })),
             ) = (&shown, &result)
             {
                 shown.settle(index, &printed.totals);
@@ -2834,7 +2821,6 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     });
     let local_job = labeled(remote.then_some("this host"));
     let mut replies: Vec<Option<Reply>> = hosts.iter().map(|_| None).collect();
-    let mut prune_warnings = vec![None; hosts.len()];
     let gathered = (|| {
         let inline = inline
             .map(|(index, job)| job().map(|scan| (index, scan)))
@@ -2917,10 +2903,7 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                             Reply::Audit(Box::new(audit))
                         }
                     },
-                    Scanned::Remote(reply, warning) => {
-                        prune_warnings[index] = warning;
-                        reply
-                    }
+                    Scanned::Remote(reply) => reply,
                 });
                 // The line ends on what the report's header or total counts; a
                 // destination's totals counted when they arrived.
@@ -2933,21 +2916,6 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     })();
     drop(meter);
     gathered.inspect_err(|_| ssh::cancel())?;
-    for (host, warning) in hosts.iter().zip(prune_warnings) {
-        if let (Some(host), Some(reason)) = (host, warning) {
-            let message = format!(
-                "{}: SSH cache pruning skipped ({reason})",
-                crate::safe::terminal_text(host)
-            );
-            let mut stderr = io::stderr().lock();
-            let _ = match scope {
-                Scope::Report { .. } => writeln!(stderr, "token-max: {message}"),
-                Scope::Sessions | Scope::Audit | Scope::Slice => {
-                    write_json(&mut stderr, &serde_json::json!({ "warning": message }))
-                }
-            };
-        }
-    }
     Ok(hosts
         .into_iter()
         .zip(replies)
@@ -3644,7 +3612,9 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                     (Side::Here { written, .. }, Some(plan)) => write(&plan).inspect(|_| {
                         written.extend(plan.accepted());
                     }),
-                    (Side::There { remote, .. }, None) => remote.write(),
+                    (Side::There { remote, .. }, None) => {
+                        remote.write().unwrap_or_else(|lost| Err(lost.into()))
+                    }
                     _ => unreachable!("a plan for each local host"),
                 };
                 // A failed write's files written before it stand, so they print too.
@@ -3998,7 +3968,15 @@ fn settle(
             (Side::Here { written, .. }, Some(plan)) => write(&plan).inspect(|_| {
                 written.extend(plan.accepted());
             }),
-            (Side::There { remote, .. }, None) => remote.write(),
+            // A reply that was lost may follow any change it was asked to make, so none of
+            // them reads as unwritten.
+            (Side::There { remote, .. }, None) => remote.write().unwrap_or_else(|lost| {
+                Err(Failed {
+                    error: lost,
+                    written: vec![],
+                    targets: selection.targets(),
+                })
+            }),
             _ => unreachable!("a plan for each host here"),
         };
         match result {
@@ -4007,22 +3985,12 @@ fn settle(
                 written.push(files);
                 landed.push(Landed {
                     written: selection.targets(),
-                    unknown: vec![],
                 });
             }
             Err(failed) => {
                 written.push(failed.written);
-                // A write cut short, such as a destination's whose reply was lost, may have
-                // made any change it was asked to.
-                landed.push(match failed.targets {
-                    Some(targets) => Landed {
-                        written: targets,
-                        unknown: vec![],
-                    },
-                    None => Landed {
-                        written: vec![],
-                        unknown: selection.targets(),
-                    },
+                landed.push(Landed {
+                    written: failed.targets,
                 });
                 error = Some(failed.error);
             }
@@ -4047,12 +4015,9 @@ fn settle(
         finish(&done, style)
     };
     // Every edit not written, declined at its card or at the confirm or left by a failed
-    // write, so it can still be made by hand, and every one a failed write may have made,
-    // listed first so a host's steps by hand close its sections.
+    // write, so it can still be made by hand.
     if let Some(options) = settling.left {
         for ((host, selection), landed) in hosts.iter().zip(selections).zip(&landed) {
-            let unknown = selection.unconfirmed(host.offers(), landed, &host.style);
-            closing += &crate::report::closing(&unknown, "UNKNOWN IF WRITTEN", options);
             let left = selection.unwritten(host.offers(), landed, &host.style);
             closing += &crate::report::closing(&left, "NOT WRITTEN", options);
         }

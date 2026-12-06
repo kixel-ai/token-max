@@ -627,8 +627,8 @@ impl<'b> CacheChain<'b> {
 mod tests {
     use super::*;
     use crate::collections::HashSet;
-    use crate::model::{IdleAttribution, Location, Origin};
-    use crate::test_support::{ClaudeUsage, claude_usage, make_request};
+    use crate::model::Origin;
+    use crate::test_support::{ClaudeUsage, claude_usage, make_event, make_request};
 
     fn feed(
         chain: &mut CacheChain,
@@ -873,64 +873,31 @@ mod tests {
             }],
             ..make_request()
         };
-        let location = Location {
-            file: "synthetic".into(),
-            line: 1,
-        };
-        let boundary = StructuralEvent {
-            id: "copied-boundary".into(),
-            origins: ["original", "copy"]
-                .into_iter()
-                .map(|session| Origin {
-                    session: session.into(),
-                    location: location.clone(),
-                })
-                .collect(),
-            time: 18 * 60000,
-            kind: EventKind::Compaction,
-            location,
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: "original".into(),
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: Some("2.1.314".into()),
-                client: Some("sdk-ts".into()),
-                cwd: None,
-                trigger: None,
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        };
+        let mut boundary = make_event(
+            "copied-boundary",
+            "original",
+            18 * 60000,
+            EventKind::Compaction,
+        );
+        boundary.origins = ["original", "copy"]
+            .into_iter()
+            .map(|session| Origin {
+                session: session.into(),
+                location: boundary.location.clone(),
+            })
+            .collect();
+        boundary.version = Some("2.1.314".into());
+        boundary.client = Some("sdk-ts".into());
         for session in ["original", "copy"] {
             let boundaries = CacheBoundaries::new([&boundary]);
             let mut chain = CacheChain::new([&boundaries]);
             for r in [&first, &missing] {
-                let r = {
-                    let mut built = Request { ..r.clone() };
-                    built.session = session.into();
-                    built
-                };
+                let mut r = r.clone();
+                r.session = session.into();
                 feed(&mut chain, &r, Ttl::FiveMinutes, false, false);
             }
-            let r = {
-                let mut built = Request { ..last.clone() };
-                built.session = session.into();
-                built
-            };
+            let mut r = last.clone();
+            r.session = session.into();
             let result = feed(&mut chain, &r, Ttl::FiveMinutes, true, false).unwrap();
             assert!(!result.unknown);
             assert_eq!(result.p.usage.read, Some(1000));

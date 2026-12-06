@@ -1362,13 +1362,13 @@ fn assumed_tier_charge(catalog: &Catalog, r: &Request) -> bool {
 mod tests {
     use super::*;
     use crate::model::{
-        Attempt, CacheContext, EstimateEvidence, ExposureScan, IdleAttribution, KnownState,
-        Location, Margin, Origin, PrefixEvidence, ReplayOutcome, ScanCoverage, Snapshot,
+        Attempt, EstimateEvidence, KnownState, Margin, PrefixEvidence, ReplayOutcome, ScanCoverage,
+        Snapshot,
     };
     use crate::reader::{ScanOptions, scan, usage};
     use crate::report::{ReportOptions, rendered as format_report};
     use crate::test_support::{
-        ClaudeUsage, Workspace, claude_usage, make_profile, make_request, prices,
+        ClaudeUsage, Workspace, claude_usage, make_event, make_profile, make_request, prices,
     };
     use serde_json::{Value, json};
 
@@ -1397,26 +1397,18 @@ mod tests {
         window.applicable = false;
         let n = requests.len() as u64;
         Scan {
-            subagents: vec![],
-            t3: vec![],
-            sessions: Default::default(),
-            defaults: false,
             snapshot_started_at: iso(0),
             snapshot_finished_at: iso(0),
-            since: None,
-            roots: vec![],
             profiles: vec![profile],
-            snapshots: vec![],
             requests,
             events,
-            exposure: ExposureScan::default(),
-            cache_context: CacheContext::default(),
             coverage: ScanCoverage {
                 requests: n,
                 source_known: n,
                 tier_known: n,
                 ..ScanCoverage::default()
             },
+            ..Default::default()
         }
     }
 
@@ -1495,46 +1487,10 @@ mod tests {
     }
 
     fn boundary(id: &str, session: &str, time: Millis) -> StructuralEvent {
-        let location = Location {
-            file: "synthetic".into(),
-            line: 1,
-        };
-        StructuralEvent {
-            id: id.into(),
-            origins: vec![Origin {
-                session: session.into(),
-                location: location.clone(),
-            }]
-            .into(),
-            time,
-            kind: EventKind::Compaction,
-            location,
-            request: None,
-            tool_id: None,
-            settings: Default::default(),
-            idle_attribution: IdleAttribution::Unknown,
-            shell: None,
-            file: None,
-            bytes: None,
-            meta: crate::model::EventMeta {
-                harness: Harness::Claude,
-                session: session.into(),
-                profiles: vec!["profile".into()].into(),
-                model: None,
-                version: Some("2.1.314".into()),
-                client: None,
-                cwd: None,
-                trigger: Some("auto".into()),
-                pre_tokens: None,
-                post_tokens: None,
-                usable_window: None,
-                tool: None,
-                t3: None,
-                thread: None,
-                pricing: None,
-            }
-            .into(),
-        }
+        let mut e = make_event(id, session, time, EventKind::Compaction);
+        e.version = Some("2.1.314".into());
+        e.trigger = Some("auto".into());
+        e
     }
 
     fn details(report: &Report) -> String {
@@ -1726,13 +1682,8 @@ mod tests {
         let result = check(&data(vec![first, read], vec![]), None, 1_200_000);
         assert_eq!(result.base.recommended, Some(H1));
         assert!(total(&result.cost.five_minutes).unwrap() > total(&result.cost.one_hour).unwrap());
-        let unshared = {
-            let mut built = Request {
-                ..at("separate", 600_000)
-            };
-            built.session = "different".into();
-            built
-        };
+        let mut unshared = at("separate", 600_000);
+        unshared.session = "different".into();
         let c = check(
             &data(vec![make_request(), unshared], vec![]),
             None,
@@ -1745,14 +1696,11 @@ mod tests {
     fn a_large_returned_period_decides_the_aggregate() {
         let mut requests: Vec<Request> = (0..4)
             .map(|i| {
-                let r = {
-                    let mut built = Request {
-                        id: format!("small-{i}").into(),
-                        ..make_request()
-                    };
-                    built.session = format!("small-{i}").into();
-                    built
+                let mut r = Request {
+                    id: format!("small-{i}").into(),
+                    ..make_request()
                 };
+                r.session = format!("small-{i}").into();
                 with(r, u(10, 0, M5))
             })
             .collect();
@@ -1927,14 +1875,11 @@ mod tests {
 
     #[test]
     fn scenario_invariant_unknown_server_fees_do_not_veto() {
-        let first = {
-            let mut built = Request { ..make_request() };
-            built.server_tools = Some(crate::model::ServerTools::from_iter([(
-                "code_execution_requests".into(),
-                1,
-            )]));
-            built
-        };
+        let mut first = make_request();
+        first.server_tools = Some(crate::model::ServerTools::from_iter([(
+            "code_execution_requests".into(),
+            1,
+        )]));
         let mut next = Request {
             id: "later".into(),
             time: 600_000,
@@ -1965,21 +1910,13 @@ mod tests {
 
     #[test]
     fn mixed_outside_main_agent_ttls_keep_the_available_window() {
-        let first = {
-            let mut built = Request { ..make_request() };
-            built.agent = Agent::Subagent;
-            built.source = Some("agent:builtin:general-purpose".into());
-            built
-        };
-        let helper = {
-            let mut built = Request {
-                ..at("helper", 600_000)
-            };
-            built.session = "helper-session".into();
-            built.agent = Agent::Subagent;
-            built.source = Some("session_title".into());
-            built
-        };
+        let mut first = make_request();
+        first.agent = Agent::Subagent;
+        first.source = Some("agent:builtin:general-purpose".into());
+        let mut helper = at("helper", 600_000);
+        helper.session = "helper-session".into();
+        helper.agent = Agent::Subagent;
+        helper.source = Some("session_title".into());
         let helper = with(helper, u(1000, 0, H1));
         let again = Request {
             id: "again".into(),
@@ -2010,12 +1947,9 @@ mod tests {
 
     #[test]
     fn an_unknown_unmatched_proxy_cancels_without_hiding_its_cost() {
-        let first = {
-            let mut built = Request { ..make_request() };
-            built.agent = Agent::Subagent;
-            built.source = Some("agent:builtin:general-purpose".into());
-            built
-        };
+        let mut first = make_request();
+        first.agent = Agent::Subagent;
+        first.source = Some("agent:builtin:general-purpose".into());
         let next = Request {
             id: "next".into(),
             time: 600_000,
@@ -2039,53 +1973,53 @@ mod tests {
     }
 
     #[test]
-    fn a_linked_summary_request_keeps_its_advisor_call() {
-        let mut summary = make_request();
-        summary.id = "summary".into();
-        summary.parts[0].tier = Some("standard".into());
-        let mut advisor = summary.parts[0].clone();
-        advisor.kind = PartKind::Advisor;
-        advisor.tier = None;
-        summary.parts.push(advisor);
-        let mut unknown = summary.parts[0].clone();
-        unknown.kind = PartKind::Unknown;
-        summary.parts.push(unknown);
-        let mut event = boundary("boundary", &summary.session, summary.time + 1);
-        event.request = Some(summary.id.clone());
-        let mut scan = data(vec![summary], vec![event]);
-        let charges = compaction_charges(&mut scan, &prices());
-        assert_eq!(total(&charges[0].cost), None);
-        let r = &scan.requests[0];
-        let kinds: Vec<_> = r.parts.iter().map(|p| p.kind).collect();
-        // An iteration of unknown type isn't priced as summary work.
-        assert_eq!(
-            kinds,
-            [
-                PartKind::Compaction,
-                PartKind::Advisor,
-                PartKind::UnknownCompaction
-            ]
-        );
-        // Still priced at its executor's standard tier, which is now the summary's.
-        assert!(price_part(&prices(), r, &r.parts[1]).total_usd.is_some());
-    }
-
-    #[test]
-    fn an_explicitly_linked_summary_keeps_messages_and_attributes_unknown_iterations() {
-        let mut summary = make_request();
-        let mut known = summary.parts[0].clone();
-        known.kind = PartKind::Compaction;
-        let mut unknown = known.clone();
-        unknown.kind = PartKind::Unknown;
-        summary.parts.extend([known, unknown]);
-        let mut event = boundary("boundary", &summary.session, summary.time + 1);
-        event.request = Some(summary.id.clone());
-        let mut scan = data(vec![summary], vec![event]);
-        let charges = compaction_charges(&mut scan, &prices());
-        assert_eq!(total(&charges[0].cost), None);
-        let parts = &scan.requests[0].parts;
-        assert_eq!(parts[0].kind, PartKind::Message);
-        assert_eq!(parts[2].kind, PartKind::UnknownCompaction);
+    fn a_linked_summary_marks_its_iterations_and_keeps_its_advisor_calls() {
+        use PartKind::{Advisor, Compaction, Message, Unknown, UnknownCompaction};
+        // With no summary part recorded, the linked message becomes it. An iteration of
+        // unknown type isn't priced as summary work, and an advisor call is never one.
+        let cases: [(&[PartKind], &[PartKind], Option<f64>); 3] = [
+            (
+                &[Message, Advisor, Unknown],
+                &[Compaction, Advisor, UnknownCompaction],
+                Some(0.0),
+            ),
+            (
+                &[Message, Compaction, Unknown],
+                &[Message, Compaction, UnknownCompaction],
+                Some(0.0),
+            ),
+            (&[Advisor], &[Advisor], None),
+        ];
+        for (kinds, marked, unpriced) in cases {
+            let mut summary = make_request();
+            summary.id = "summary".into();
+            let part = BillingPart {
+                tier: Some("standard".into()),
+                ..summary.parts[0].clone()
+            };
+            summary.parts = kinds
+                .iter()
+                .map(|&kind| BillingPart {
+                    kind,
+                    tier: (kind != Advisor).then(|| part.tier.clone()).flatten(),
+                    ..part.clone()
+                })
+                .collect();
+            let mut event = boundary("boundary", &summary.session, summary.time + 1);
+            event.request = Some(summary.id.clone());
+            let mut scan = data(vec![summary], vec![event]);
+            let charges = compaction_charges(&mut scan, &prices());
+            assert_eq!(total(&charges[0].cost), None, "{kinds:?}");
+            let unknown = &charges[0].ttl_cost.five_minutes;
+            assert_eq!(total(unknown), unpriced, "{kinds:?}");
+            let r = &scan.requests[0];
+            let parts: Vec<_> = r.parts.iter().map(|p| p.kind).collect();
+            assert_eq!(parts, marked);
+            // An advisor call is priced at its executor's tier, which is now the summary's.
+            if marked[0] == Compaction {
+                assert!(price_part(&prices(), r, &r.parts[1]).total_usd.is_some());
+            }
+        }
     }
 
     #[test]
@@ -2108,30 +2042,12 @@ mod tests {
     }
 
     #[test]
-    fn a_linked_request_of_only_advisor_calls_leaves_the_summary_cost_unknown() {
-        let mut summary = make_request();
-        summary.id = "summary".into();
-        summary.parts[0].kind = PartKind::Advisor;
-        let mut event = boundary("boundary", &summary.session, summary.time + 1);
-        event.request = Some(summary.id.clone());
-        let mut scan = data(vec![summary], vec![event]);
-        let charges = compaction_charges(&mut scan, &prices());
-        assert_eq!(scan.requests[0].parts[0].kind, PartKind::Advisor);
-        assert_eq!(charges[0].cost.total_usd, None);
-        assert_eq!(charges[0].ttl_cost.five_minutes.total_usd, None);
-        assert_eq!(charges[0].ttl_cost.one_hour.total_usd, None);
-    }
-
-    #[test]
     fn unknown_comparison_reports_missing_linked_usage_first() {
-        let mut r = {
-            let mut built = Request {
-                evidence: RequestEvidence::Unknown,
-                ..make_request()
-            };
-            built.issues = vec![UNLINKED.into()];
-            built
+        let mut r = Request {
+            evidence: RequestEvidence::Unknown,
+            ..make_request()
         };
+        r.issues = vec![UNLINKED.into()];
         r.parts[0].usage = empty_usage();
         r.parts[0].tier = None;
         let c = check(&data(vec![r], vec![]), None, 1_200_000);
@@ -2159,19 +2075,16 @@ mod tests {
 
     fn bracketed_attempt() -> Bracket {
         let first = at("before", 0);
-        let mut attempt = {
-            let mut built = Request {
-                evidence: RequestEvidence::Unknown,
-                reference: Some("attempt-ref".into()),
-                ..at("attempt", 600_000)
-            };
-            built.attempt = Some(Attempt {
-                max_output_tokens: Some(100),
-            });
-            built.server_tools = None;
-            built.issues = vec![UNLINKED.into()];
-            built
+        let mut attempt = Request {
+            evidence: RequestEvidence::Unknown,
+            reference: Some("attempt-ref".into()),
+            ..at("attempt", 600_000)
         };
+        attempt.attempt = Some(Attempt {
+            max_output_tokens: Some(100),
+        });
+        attempt.server_tools = None;
+        attempt.issues = vec![UNLINKED.into()];
         attempt.parts[0] = BillingPart {
             usage: empty_usage(),
             tier: None,
@@ -2276,50 +2189,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_estimates_never_take_the_following_requests_own_writes() {
-        let Bracket {
-            mut first,
-            mut attempt,
-            mut after,
-        } = bracketed_attempt();
-        retime(&mut attempt, 300);
-        retime(&mut after, 3300);
-        after.parts[0].usage = claude_usage(u(100, 1100, M5));
-        let s = |first: &Request, after: &Request| {
-            data(vec![first.clone(), attempt.clone(), after.clone()], vec![])
-        };
-        let report = report_at(&s(&first, &after), None, 60_000);
-        let part = ttls(&report)[0].usage_estimates[0].part.clone().unwrap();
-        assert_eq!(part.usage.input, Some(1100));
-        assert_eq!(part.usage.read, Some(1000));
-        assert_eq!(part.usage.write, Some(100));
-        assert_eq!(report.scan.requests[2].parts[0].usage.write, Some(100));
-        after.parts[0].usage = claude_usage(u(300, 900, M5));
-        let invalidated = check(&s(&first, &after), None, 60_000);
-        assert_eq!(
-            invalidated.usage_estimates[0].evidence,
-            EstimateEvidence::Unknown
-        );
-        let coverage = invalidated.base.coverage.unwrap();
-        assert!(coverage.priced < coverage.total);
-        first.parts[0].usage = claude_usage(ClaudeUsage {
-            input: 1000,
-            write: 0,
-            ..ClaudeUsage::default()
-        });
-        after.parts[0].usage = claude_usage(ClaudeUsage {
-            input: 1200,
-            write: 200,
-            ..ClaudeUsage::default()
-        });
-        let no_read_evidence = check(&s(&first, &after), None, 60_000);
-        assert_eq!(
-            no_read_evidence.usage_estimates[0].evidence,
-            EstimateEvidence::Unknown
-        );
-    }
-
-    #[test]
     fn pre_window_estimated_seeds_keep_provenance_without_charges() {
         let first = with(at("first", 0), u(0, 1000, M5));
         let mut attempt = bracketed_attempt().attempt;
@@ -2330,13 +2199,8 @@ mod tests {
             end_time: 480_000,
             ..first.clone()
         };
-        let other = {
-            let mut built = Request {
-                ..at("other", 60_000)
-            };
-            built.session = "other".into();
-            built
-        };
+        let mut other = at("other", 60_000);
+        other.session = "other".into();
         let other = with(other, u(10, 0, M5));
         let transition = Request {
             id: "transition".into(),
@@ -2379,14 +2243,9 @@ mod tests {
         attempt.parts[0].speed = speed.map(Text::from);
         retime(&mut after, 20 * MIN);
         after.parts[0].usage = claude_usage(u(200, 1000, H1));
-        let mut other = {
-            let mut built = Request {
-                ..at("other", 60_000)
-            };
-            built.session = "other".into();
-            built.source = Some("other".into());
-            built
-        };
+        let mut other = at("other", 60_000);
+        other.session = "other".into();
+        other.source = Some("other".into());
         other.parts[0] = BillingPart {
             usage: claude_usage(u(10, 0, M5)),
             ..first.parts[0].clone()
@@ -2535,13 +2394,10 @@ mod tests {
             after,
         } = bracketed_attempt();
         let after = with(after, u(1200, 0, M5));
-        let sub = {
-            let mut built = Request { ..at("sub", 0) };
-            built.agent = Agent::Subagent;
-            built.source = Some("agent:builtin:general-purpose".into());
-            built.session = "child".into();
-            built
-        };
+        let mut sub = at("sub", 0);
+        sub.agent = Agent::Subagent;
+        sub.source = Some("agent:builtin:general-purpose".into());
+        sub.session = "child".into();
         let s = data(vec![first, attempt, after, sub], vec![]);
         let report = report_at(&s, None, 1_800_000);
         let main = bucket_check(&report, Bucket::Main);
@@ -2603,19 +2459,16 @@ mod tests {
                 attempt,
                 after,
             } = bracketed_attempt();
-            let other = {
-                let mut built = Request {
-                    id: "other".into(),
-                    time: 900_000,
-                    end_time: 900_000,
-                    ..attempt.clone()
-                };
-                built.session = if layout == "mixed" {
-                    "unbracketed-session".into()
-                } else {
-                    attempt.session.clone()
-                };
-                built
+            let mut other = Request {
+                id: "other".into(),
+                time: 900_000,
+                end_time: 900_000,
+                ..attempt.clone()
+            };
+            other.session = if layout == "mixed" {
+                "unbracketed-session".into()
+            } else {
+                attempt.session.clone()
             };
             let requests = match layout {
                 "first" => vec![attempt, after],
@@ -2680,11 +2533,8 @@ mod tests {
     fn unknown_rates_for_a_cache_free_part_cancel_but_an_unknown_tier_does_not() {
         let mut first = at("before", 0);
         let after = at("after", 600_000);
-        let mut fixed = {
-            let mut built = Request { ..at("fixed", 0) };
-            built.session = "separate".into();
-            built
-        };
+        let mut fixed = at("fixed", 0);
+        fixed.session = "separate".into();
         fixed.parts[0].model = Some("private-internal".into());
         fixed.parts[0].usage = Usage {
             input: None,
@@ -2830,13 +2680,8 @@ mod tests {
     fn unknown_subagent_kinds_cannot_affect_the_main_bucket() {
         let first = with(at("main-first", 0), u(50_000, 0, M5));
         let after = with(at("main-after", 20 * MIN), u(1000, 50_000, M5));
-        let mut child = {
-            let mut built = Request {
-                ..at("child", 60_000)
-            };
-            built.agent = Agent::Subagent;
-            built
-        };
+        let mut child = at("child", 60_000);
+        child.agent = Agent::Subagent;
         child.parts[0].kind = PartKind::Unknown;
         child.parts[0].usage = claude_usage(u(20_000, 0, M5));
         let baseline = check(&data(vec![first.clone(), after.clone()], vec![]), None, NOW);

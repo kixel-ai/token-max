@@ -282,7 +282,7 @@ enum Focus {
     Vibe(usize),
 }
 
-/// Complete interactive TUI state, cleanly testable without a terminal.
+/// Interactive TUI state, testable without a terminal.
 pub(crate) struct App {
     pub tab: Tab,
     start_vibes_only: bool,
@@ -363,8 +363,7 @@ impl App {
                         .collect(),
                     extras: false,
                 };
-                // Costly tradeoffs (e.g. a single $87/mo skill like `dataviz`) stay ungrouped
-                // as their own top-level rows with their own bar graph so huge outliers stand out.
+                // A costly tradeoff keeps its own row, so an outlier stands out.
                 let keep_individual = matches!(fix.section.kind, Kind::Feature(_, Reason::Costly));
                 if !keep_individual
                     && let Some(existing) = groups.iter_mut().find(|g| g.members[0].fix.joins(fix))
@@ -419,7 +418,7 @@ impl App {
             let usd = group_usd(g, BillingMode::Auto);
             let is_minor = usd.is_some_and(|u| u < ASKED_USD);
             g.minor = is_minor;
-            // Smart default pre-selection: safe measured wins (`!suggested`, >= $1/mo) pre-checked.
+            // Pre-check the safe measured wins: `!suggested`, and at least $1/mo.
             let precheck = !is_minor && usd.is_some() && g.members.iter().any(|m| !m.fix.suggested);
             for m in &mut g.members {
                 m.checked = precheck && !m.fix.suggested;
@@ -892,7 +891,6 @@ impl App {
         fit_plain(text, max_cells, self.unicode)
     }
 
-    /// Render the Hero Savings Card with generous padding and clean wrapping (never cuts off mid-sentence).
     /// The summary box; `compact` keeps only its headline, unboxed, for a short terminal.
     fn render_hero(&self, w: usize, compact: bool) -> Vec<String> {
         let box_w = w.saturating_sub(2);
@@ -1944,7 +1942,7 @@ impl App {
         self.style(BRAND, if self.unicode { "│" } else { "|" })
     }
 
-    /// Render the expandable inline proof drawer for a group (lists every member cleanly with bars, no cutoffs, no file paths).
+    /// The proof drawer of a group, naming each member and never a file path.
     fn render_group_proof(&self, g: &Group, w: usize) -> Vec<String> {
         if g.members.len() == 1 {
             return self.render_fix_proof(&g.members[0].fix, w);
@@ -1953,38 +1951,24 @@ impl App {
         let wrap_w = proof_wrap(w);
         let mut out = vec![];
 
-        // If members are CacheTtl with Proof::CacheTtl, show aggregated real 5m vs 1h cost chart!
-        let mut five = 0.0;
-        let mut one = 0.0;
-        let mut reqs = 0u64;
-        let mut ttl_count = 0usize;
+        let (mut five, mut one, mut reqs) = (0.0, 0.0, 0u64);
+        let mut winners = vec![];
         for m in &g.members {
             if let Some(Proof::CacheTtl {
                 five_m_usd,
                 one_h_usd,
                 requests,
-            }) = &m.fix.proof
+            }) = m.fix.proof
             {
                 five += five_m_usd;
                 one += one_h_usd;
                 reqs += requests;
-                ttl_count += 1;
+                winners.push(one_h_usd <= five_m_usd);
             }
         }
+        let ttl_count = winners.len();
         // One chart speaks for the group only when every member was replayed and all favor
         // the same TTL; otherwise each member shows its own comparison.
-        let winners: Vec<bool> = g
-            .members
-            .iter()
-            .filter_map(|m| match m.fix.proof {
-                Some(Proof::CacheTtl {
-                    five_m_usd,
-                    one_h_usd,
-                    ..
-                }) => Some(one_h_usd <= five_m_usd),
-                _ => None,
-            })
-            .collect();
         let agree = winners.windows(2).all(|w| w[0] == w[1]);
         if ttl_count == g.members.len() && agree && (five > 0.0 || one > 0.0) {
             out.push(trim_ansi(&format!("      {pipe}"), w));
@@ -2015,7 +1999,6 @@ impl App {
                 }
             }
         } else {
-            // Render EVERY member on its own clean row with a proportional bar + exact saving — never cut off names!
             out.push(trim_ansi(&format!("      {pipe}"), w));
             let top_member_usd = g
                 .members
@@ -2303,7 +2286,7 @@ pub(crate) fn run(
         app.set_vibes(bridge.load_vibes()?);
     }
 
-    // All-clear fast path: print crisp Hero Card + already-good green checks + manual steps.
+    // With nothing to ask, print the summary, the kept rows and the steps by hand.
     if app.is_all_clear() {
         let width = style.width.unwrap_or(80).clamp(48, 104);
         let mut stdout = io::stdout().lock();
@@ -2340,7 +2323,8 @@ pub(crate) fn run(
     let mut stdout = io::stdout();
     let mut viewport = InlineViewport::default();
 
-    loop {
+    // Each way out that writes nothing says so, with the steps by hand when they still apply.
+    let (verb, by_hand) = loop {
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 28));
         let frame = app.render(cols as usize, (rows as usize).saturating_sub(1));
         viewport
@@ -2402,15 +2386,7 @@ pub(crate) fn run(
                         .set(app.block_scroll.get().saturating_sub(1));
                 }
                 KeyCode::Char('q') => {
-                    viewport.clear(&mut stdout).ok();
-                    drop(_raw);
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        app.style(DIM, &format!("  Nothing written; {}.", app.unchanged()))
-                    );
-                    let _ = stdout.flush();
-                    return Ok(ExitKind::Done);
+                    break ("Nothing written", false);
                 }
                 KeyCode::Esc => {
                     if app.expanded.is_some() {
@@ -2418,15 +2394,7 @@ pub(crate) fn run(
                     } else if app.show_caveats {
                         app.show_caveats = false;
                     } else {
-                        viewport.clear(&mut stdout).ok();
-                        drop(_raw);
-                        let _ = writeln!(
-                            stdout,
-                            "{}",
-                            app.style(DIM, &format!("  Nothing written; {}.", app.unchanged()))
-                        );
-                        let _ = stdout.flush();
-                        return Ok(ExitKind::Done);
+                        break ("Nothing written", false);
                     }
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -2503,16 +2471,7 @@ pub(crate) fn run(
                 }
                 KeyCode::Enter => {
                     if app.checked_count() == 0 {
-                        viewport.clear(&mut stdout).ok();
-                        drop(_raw);
-                        let _ = writeln!(
-                            stdout,
-                            "{}",
-                            app.style(DIM, &format!("  Nothing selected; {}.", app.unchanged()))
-                        );
-                        let _ = write_by_hand(&mut stdout, &app.steps_by_hand(false), app.color);
-                        let _ = stdout.flush();
-                        return Ok(ExitKind::Done);
+                        break ("Nothing selected", true);
                     }
                     let result = match app.tab {
                         Tab::Measured => {
@@ -2542,15 +2501,7 @@ pub(crate) fn run(
                     app.diff = None;
                 }
                 KeyCode::Char('q') => {
-                    viewport.clear(&mut stdout).ok();
-                    drop(_raw);
-                    let _ = writeln!(
-                        stdout,
-                        "{}",
-                        app.style(DIM, &format!("  Cancelled; {}.", app.unchanged()))
-                    );
-                    let _ = stdout.flush();
-                    return Ok(ExitKind::Done);
+                    break ("Cancelled", false);
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     app.diff_scroll.set(app.diff_scroll.get().saturating_sub(1));
@@ -2581,7 +2532,6 @@ pub(crate) fn run(
                         let _ = stdout.flush();
                         return Err(failed);
                     }
-                    // Snappy coin-drop celebration before printing the permanent receipt!
                     play_coin_drop(&mut stdout, &mut viewport, app.color, app.unicode);
                     viewport.clear(&mut stdout).ok();
                     drop(_raw);
@@ -2611,7 +2561,19 @@ pub(crate) fn run(
                 _ => {}
             },
         }
+    };
+    viewport.clear(&mut stdout).ok();
+    drop(_raw);
+    let _ = writeln!(
+        stdout,
+        "{}",
+        app.style(DIM, &format!("  {verb}; {}.", app.unchanged()))
+    );
+    if by_hand {
+        let _ = write_by_hand(&mut stdout, &app.steps_by_hand(false), app.color);
     }
+    let _ = stdout.flush();
+    Ok(ExitKind::Done)
 }
 
 /// Ask whether to show `vibes`' `count` pieces of advice once `doctor`'s checklist closes,
@@ -3061,6 +3023,52 @@ mod tests {
     use crate::doctor::{Edit, Op, Owner, Patch, Section};
     use crate::model::{ContextKind, Harness};
     use crate::report::Origin;
+    use crate::test_support::Workspace;
+
+    fn section(kind: Kind, label: &str, member: &str) -> Section {
+        Section {
+            kind,
+            label: label.into(),
+            member: member.into(),
+            location: None,
+        }
+    }
+
+    fn style(width: usize, fancy: bool) -> Style {
+        Style {
+            width: Some(width),
+            color: fancy,
+            unicode: fancy,
+            home: None,
+            host: None,
+        }
+    }
+
+    fn member(offer_index: usize, fix: Fix, checked: bool) -> MemberItem {
+        MemberItem {
+            host: 0,
+            host_label: None,
+            offer_index,
+            fix,
+            entries_count: 0,
+            denials_count: 0,
+            checked,
+            answered: false,
+            manual: vec![],
+            extras: false,
+        }
+    }
+
+    /// An empty settings file in `w`, as a path.
+    fn settings(w: &Workspace) -> String {
+        let settings = w.claude.join("settings.json");
+        std::fs::write(
+            &settings, "{}
+",
+        )
+        .unwrap();
+        settings.to_string_lossy().into_owned()
+    }
 
     fn sample_fix(
         name: &str,
@@ -3099,11 +3107,8 @@ mod tests {
 
     #[test]
     fn safe_wins_prechecked_costly_ungrouped_minor_folded_no_file_paths() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
+        let w = Workspace::new();
+        let file = settings(&w);
 
         let fixes = vec![
             Fix {
@@ -3118,12 +3123,7 @@ mod tests {
                     "unset -> 1h",
                     413.0,
                     false,
-                    Section {
-                        kind: Kind::CacheTtl,
-                        label: "Prompt cache TTL".into(),
-                        member: "main".into(),
-                        location: None,
-                    },
+                    section(Kind::CacheTtl, "Prompt cache TTL", "main"),
                     &file,
                 )
             },
@@ -3139,12 +3139,11 @@ mod tests {
                     "on -> typed only",
                     87.0,
                     true,
-                    Section {
-                        kind: Kind::Feature(ContextKind::Skill, Reason::Costly),
-                        label: "Skills over $1 per use".into(),
-                        member: "dataviz".into(),
-                        location: None,
-                    },
+                    section(
+                        Kind::Feature(ContextKind::Skill, Reason::Costly),
+                        "Skills over $1 per use",
+                        "dataviz",
+                    ),
                     &file,
                 )
             },
@@ -3160,12 +3159,11 @@ mod tests {
                     "on -> typed only",
                     16.0,
                     true,
-                    Section {
-                        kind: Kind::Feature(ContextKind::Skill, Reason::Costly),
-                        label: "Skills over $1 per use".into(),
-                        member: "clean".into(),
-                        location: None,
-                    },
+                    section(
+                        Kind::Feature(ContextKind::Skill, Reason::Costly),
+                        "Skills over $1 per use",
+                        "clean",
+                    ),
                     &file,
                 )
             },
@@ -3174,24 +3172,17 @@ mod tests {
                 "on -> off",
                 0.05,
                 false,
-                Section {
-                    kind: Kind::Feature(ContextKind::Tool, Reason::Unused),
-                    label: "Never-used tools".into(),
-                    member: "CronList".into(),
-                    location: None,
-                },
+                section(
+                    Kind::Feature(ContextKind::Tool, Reason::Unused),
+                    "Never-used tools",
+                    "CronList",
+                ),
                 &file,
             ),
         ];
 
         let owner = Owner::new(fixes, vec![], None, 1000.0.into());
-        let style = Style {
-            width: Some(80),
-            color: true,
-            unicode: true,
-            home: None,
-            host: None,
-        };
+        let style = style(80, true);
         let hosts = [Walking {
             label: None,
             offers: owner.offers(),
@@ -3286,8 +3277,6 @@ mod tests {
                 }
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn item(name: &str) -> VibeItem {
@@ -3391,30 +3380,23 @@ mod tests {
             "on -> off",
             5.0,
             false,
-            Section {
-                kind: Kind::Feature(ContextKind::McpServer, Reason::Unused),
-                label: "Never-used MCP servers".into(),
-                member: "gmail".into(),
-                location: None,
-            },
+            section(
+                Kind::Feature(ContextKind::McpServer, Reason::Unused),
+                "Never-used MCP servers",
+                "gmail",
+            ),
             "/synthetic/settings.json",
         );
         app.groups.push(Group {
             host_label: None,
             members: vec![MemberItem {
-                host: 0,
-                host_label: None,
-                offer_index: 0,
-                fix,
                 entries_count: 2,
                 denials_count: 1,
-                checked: true,
-                answered: false,
                 manual: vec![(
                     "remove it from /etc/managed.json".into(),
                     "it is managed".into(),
                 )],
-                extras: false,
+                ..member(0, fix, true)
             }],
             split: false,
             minor: false,
@@ -3472,29 +3454,19 @@ mod tests {
         let evil = "gmail\u{1b}]0;owned\u{7}\u{1b}[2J";
         let mut app = App::new(&[], Hero::default(), Tab::Measured, false, true);
         app.host_count = 1;
-        let section = |member: &str| Section {
-            kind: Kind::Feature(ContextKind::McpServer, Reason::Unused),
-            label: "Never-used MCP servers".into(),
-            member: member.into(),
-            location: None,
+        let section = |member| {
+            section(
+                Kind::Feature(ContextKind::McpServer, Reason::Unused),
+                "Never-used MCP servers",
+                member,
+            )
         };
         let members = [evil, "drive"]
             .into_iter()
             .enumerate()
-            .map(|(offer_index, name)| MemberItem {
-                host: 0,
-                host_label: None,
-                offer_index,
-                fix: clean_fix(
-                    &sample_fix(name, "on -> off", 5.0, false, section(name), "/s"),
-                    None,
-                ),
-                entries_count: 0,
-                denials_count: 0,
-                checked: false,
-                answered: false,
-                manual: vec![],
-                extras: false,
+            .map(|(offer_index, name)| {
+                let fix = sample_fix(name, "on -> off", 5.0, false, section(name), "/s");
+                member(offer_index, clean_fix(&fix, None), false)
             })
             .collect();
         app.groups.push(Group {
@@ -3545,23 +3517,15 @@ mod tests {
 
     #[test]
     fn a_section_spans_hosts_as_the_walk_asks_it() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-hosts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
+        let w = Workspace::new();
+        let file = settings(&w);
         let fix = || {
             sample_fix(
                 "Auto memory",
                 "on -> off",
                 0.6,
                 false,
-                Section {
-                    kind: Kind::Setting,
-                    label: "Auto memory".into(),
-                    member: "Auto memory".into(),
-                    location: None,
-                },
+                section(Kind::Setting, "Auto memory", "Auto memory"),
                 &file,
             )
         };
@@ -3569,13 +3533,7 @@ mod tests {
             Owner::new(vec![fix()], vec![], None, 100.0.into()),
             Owner::new(vec![fix()], vec![], None, 100.0.into()),
         ];
-        let style = Style {
-            width: Some(80),
-            color: false,
-            unicode: false,
-            home: None,
-            host: None,
-        };
+        let style = style(80, false);
         let hosts: Vec<Walking> = owners
             .iter()
             .zip([None, Some("devbox")])
@@ -3591,32 +3549,17 @@ mod tests {
         assert_eq!(app.groups[0].members.len(), 2);
         assert!(!app.groups[0].minor);
         assert_eq!(app.groups[0].host_label, None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_ttl_section_spanning_hosts_names_each_host_and_continues_under_its_row() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-ttl-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
+        let w = Workspace::new();
+        let file = settings(&w);
         let ttl = |value: &str| {
-            let section = Section {
-                kind: Kind::CacheTtl,
-                label: "Prompt cache TTL".into(),
-                member: "main".into(),
-                location: None,
-            };
+            let section = section(Kind::CacheTtl, "Prompt cache TTL", "main");
             sample_fix("Main TTL", value, 5.0, false, section, &file)
         };
-        let style = Style {
-            width: Some(80),
-            color: false,
-            unicode: false,
-            home: None,
-            host: None,
-        };
+        let style = style(80, false);
         // The row of a TTL section changing `here` on this host and `there` on devbox.
         let rows = |here: &str, there: &str, width: usize| {
             let owners =
@@ -3637,7 +3580,6 @@ mod tests {
         // The first change too long for the row starts the values under it.
         let long = rows("5m (default) -> 1h", "unset -> 1h", 80);
         let wide = rows("1h -> 5m", "5m -> 1h", 160);
-        let _ = std::fs::remove_dir_all(&dir);
         // Each host's change shows whole, the second under the first's.
         assert!(
             short[0].contains("  main (this host) 1h -> 5m "),
@@ -3689,17 +3631,9 @@ mod tests {
 
     #[test]
     fn both_savings_keep_their_margins_in_a_narrow_headline() {
-        let dir = std::env::temp_dir().join(format!("token-max-tui-narrow-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let settings = dir.join("settings.json");
-        std::fs::write(&settings, "{}\n").unwrap();
-        let file = settings.to_string_lossy().into_owned();
-        let section = |kind, member: &str| Section {
-            kind,
-            label: member.into(),
-            member: member.into(),
-            location: None,
-        };
+        let w = Workspace::new();
+        let file = settings(&w);
+        let section = |kind, member| section(kind, member, member);
         let fixes = vec![
             Fix {
                 margin: Some(crate::model::Margin::Usd(123.0)),
@@ -3726,13 +3660,7 @@ mod tests {
             },
         ];
         let owner = Owner::new(fixes, vec![], None, 3000.0.into());
-        let style = Style {
-            width: Some(48),
-            color: false,
-            unicode: false,
-            home: None,
-            host: None,
-        };
+        let style = style(48, false);
         let hosts = [Walking {
             label: None,
             offers: owner.offers(),
@@ -3810,38 +3738,22 @@ mod tests {
         let billing = app.billing;
         app.cycle_billing();
         assert_eq!(app.billing, billing);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_group_writing_different_ttls_proves_each_member() {
         let app = App::new(&[], Hero::default(), Tab::Measured, false, false);
         let member = |name: &str, value: &str, five: f64, one: f64| {
-            let section = Section {
-                kind: Kind::CacheTtl,
-                label: "Prompt cache TTL".into(),
-                member: name.into(),
-                location: None,
+            let section = section(Kind::CacheTtl, "Prompt cache TTL", name);
+            let fix = Fix {
+                proof: Some(Proof::CacheTtl {
+                    five_m_usd: five,
+                    one_h_usd: one,
+                    requests: 100,
+                }),
+                ..sample_fix(name, value, (five - one).abs(), false, section, "/s")
             };
-            MemberItem {
-                host: 0,
-                host_label: None,
-                offer_index: 0,
-                fix: Fix {
-                    proof: Some(Proof::CacheTtl {
-                        five_m_usd: five,
-                        one_h_usd: one,
-                        requests: 100,
-                    }),
-                    ..sample_fix(name, value, (five - one).abs(), false, section, "/s")
-                },
-                entries_count: 0,
-                denials_count: 0,
-                checked: true,
-                answered: false,
-                manual: vec![],
-                extras: false,
-            }
+            member(0, fix, true)
         };
         let mut group = Group {
             host_label: None,
@@ -3880,16 +3792,16 @@ mod tests {
         let row = app.render_kept_row(0, true, true, 40.0, 48).join("\n");
         // The title leads with the profile, cut only where the path itself is too long, and
         // the proof names it whole.
-        assert!(row.contains("+ [~/.claude-api"), "{row}"); // slash ok: the profile label passes through unchanged
+        assert!(row.contains("+ [~/.claude-api"), "{row}");
         assert!(row.contains("up to"), "{row}");
-        assert!(row.contains("On ~/.claude-api-credits:"), "{row}"); // slash ok: the profile label passes through unchanged
-        app.hero.kept[0].profile = Some("~/.claude-\u{1b}]0;x\u{7}".into()); // slash ok: a profile label
+        assert!(row.contains("On ~/.claude-api-credits:"), "{row}");
+        app.hero.kept[0].profile = Some("~/.claude-\u{1b}]0;x\u{7}".into());
         let row = app.render_kept_row(0, true, true, 40.0, 200).join("\n");
         assert!(
             !row.contains('\u{7}') && !row.contains("\u{1b}]"),
             "{row:?}"
         );
-        assert!(row.contains("On ~/.claude-\\u001b]0;x\\u0007:"), "{row:?}"); // slash ok: a profile label
+        assert!(row.contains("On ~/.claude-\\u001b]0;x\\u0007:"), "{row:?}");
     }
 
     #[test]

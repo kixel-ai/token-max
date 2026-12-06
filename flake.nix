@@ -45,10 +45,11 @@
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
-          # nixpkgs' Cargo setup hook makes rusqlite link the system SQLite, so
-          # the build needs it and pkg-config, bundled feature or not.
+          # nixpkgs' Cargo setup hook makes rusqlite link the system SQLite, bundled
+          # feature or not, and `zstd-sys` finds libzstd through pkg-config, so the
+          # build needs both libraries and pkg-config.
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.sqlite ];
+          buildInputs = [ pkgs.sqlite pkgs.zstd ];
           # The commit this build names when `--ssh` cannot run it on another platform, which
           # `build.rs` reads from git elsewhere. A dirty tree has none.
           TOKEN_MAX_REVISION = self.rev or "";

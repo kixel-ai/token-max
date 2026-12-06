@@ -2,10 +2,9 @@
 
 use serde_json::json;
 
+use super::tests::{at, millis};
 use super::*;
 use crate::context::control_text;
-use crate::controls::Env;
-use crate::discovery::DiscoveryOptions;
 use crate::model::{ContextCost, ContextKind, MemoryAccess, Report, Scan, Verdict};
 use crate::reader::{ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
@@ -14,14 +13,6 @@ use crate::test_support::{Workspace, prices, report_line};
 
 /// A fixed report time; none of these assertions depend on it.
 const NOW: Millis = 1_800_000_000_000;
-
-fn at(second: u32) -> String {
-    format!("2026-11-01T00:00:{second:02}.000Z")
-}
-
-fn millis(second: u32) -> Millis {
-    safe::parse_instant(&at(second)).unwrap()
-}
 
 fn codex_meta() -> Value {
     json!({
@@ -121,32 +112,6 @@ fn length(value: &Value) -> usize {
     serde_json::to_string(value).unwrap().encode_utf16().count()
 }
 
-fn options(w: &Workspace, since: Option<Millis>) -> ScanOptions {
-    let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-    ScanOptions {
-        cache: None,
-        discovery: DiscoveryOptions {
-            home: text(&w.home),
-            env: Env::default(),
-            claude_dirs: vec![],
-            codex_dirs: vec![],
-            opencode_dirs: vec![],
-            antigravity_dirs: vec![],
-            unreplayed: true,
-            t3_dirs: vec![],
-            managed_settings_file: text(&w.managed_settings_file()),
-            codex_system_config_file: text(&w.home.join("system.toml")),
-            codex_requirements_file: text(&w.home.join("requirements.toml")),
-            skills: true,
-            defaults: false,
-            billing: Default::default(),
-        },
-        since,
-        reach: crate::reader::Reach::History,
-        reading: None,
-    }
-}
-
 /// Scan one synthetic main-session transcript in a fresh workspace.
 fn transcript(
     harness: Harness,
@@ -162,7 +127,10 @@ fn transcript(
         }
     };
     std::fs::write(file, jsonl(records)).unwrap();
-    scan(&options(&w, since))
+    scan(&ScanOptions {
+        since,
+        ..w.scan_options()
+    })
 }
 
 fn report(data: &Scan, max_cost_per_use_usd: f64) -> Report {
@@ -699,7 +667,7 @@ fn copied_history_is_one_request_exposure_and_conflicting_copies_stay_unknown() 
     let sessions = w.codex.join("sessions");
     std::fs::write(sessions.join("a.jsonl"), jsonl(&records)).unwrap();
     std::fs::write(sessions.join("b.jsonl"), jsonl(&records)).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     assert_eq!(data.exposure.requests.len(), 1);
     assert_eq!(data.exposure.requests[0].view.candidates.len(), 1);
     records[2] = world(
@@ -708,7 +676,7 @@ fn copied_history_is_one_request_exposure_and_conflicting_copies_stay_unknown() 
         true,
     );
     std::fs::write(sessions.join("b.jsonl"), jsonl(&records)).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let view = &data.exposure.requests[0].view;
     assert_eq!(view.linkage, Linkage::Unknown);
     assert!(view.reasons.join(",").contains("disagree"));
@@ -1106,7 +1074,7 @@ fn attachments_take_their_latest_cache_position_and_media_or_copied_calls_do_not
         })
         .collect();
     std::fs::write(other.join("c.jsonl"), jsonl(&uncalled)).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let report = report(&data, 1.0);
     let calibration = &report.exposure.calibration[0];
     // Only the text-only request calibrates, with its tool input counted.
@@ -1532,7 +1500,7 @@ fn copied_mcp_calls_deduplicate_across_inherited_session_aliases() {
     let mut fork = records.clone();
     fork[0]["payload"]["id"] = json!("fork");
     std::fs::write(sessions.join("b.jsonl"), jsonl(&fork)).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     assert_eq!(data.exposure.invocations.len(), 1);
     assert_eq!(data.exposure.invocations[0].sessions.len(), 2);
 }
@@ -1774,14 +1742,7 @@ fn codex_catalog_conditional_prices_preserve_evidence_and_duplicate_controls() {
             < 1e-12
     );
 
-    let output = format_report(
-        &split,
-        ReportOptions {
-            width: None,
-            details: true,
-            ..Default::default()
-        },
-    );
+    let output = text(&split);
     let line = report_line(&output, "Skill same (/skills/a)");
     assert!(line.head.contains(" costs <$0.01"), "{output}");
     let unresolved = line.evidence;
@@ -1911,14 +1872,7 @@ fn codex_skills_and_mcp_details_keep_independent_evidence_controls_and_prices() 
             Some("read")
         );
         assert_eq!(row(&report, "AGENTS.md").instruction_size.unwrap().lines, 2);
-        let output = format_report(
-            &report,
-            ReportOptions {
-                width: None,
-                details: true,
-                ..Default::default()
-            },
-        );
+        let output = text(&report);
         assert!(output.contains("1 requested; 1 confirmed SKILL.md loads"));
         assert!(output.contains("Codex MCP loading:"));
         // Under the byte budget, the file is a cost with no warning.
@@ -1965,7 +1919,7 @@ fn codex_path_usage_deduplicates_copies_and_separates_requests_loads_and_success
     for file in ["a.jsonl", "b.jsonl"] {
         std::fs::write(w.codex.join("sessions").join(file), jsonl(&records)).unwrap();
     }
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let r = report(&data, 1.0);
     let a = skill_row(&r, "/skills/a/SKILL.md");
     let b = skill_row(&r, "/skills/b/SKILL.md");
@@ -2147,14 +2101,7 @@ fn windows_aliases_match_loads_and_detail_controls_remain_single_line() {
     assert_eq!(c.calls, Some(1));
     assert_eq!(c.skill.as_ref().unwrap().loaded, 1);
     assert!(data.exposure.invocations.iter().all(|i| i.group.is_none()));
-    let rendered = format_report(
-        &r,
-        ReportOptions {
-            width: None,
-            details: true,
-            ..Default::default()
-        },
-    );
+    let rendered = text(&r);
     assert!(!rendered.contains("enabled = false in"));
     assert!(rendered.contains("Turn off: skills.config = ["));
     let control = control_text(c.control.as_ref().unwrap(), Harness::Codex);
@@ -2402,7 +2349,7 @@ fn claude_auto_memory_is_priced_apart_from_the_system_prompt_and_judged_by_its_c
         jsonl(&records),
     )
     .unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let e = &data.exposure;
     let component = |name: &str| e.components.iter().find(|c| c.name == name).unwrap();
     // The section is measured as JSON text, so its quotes count escaped.
@@ -2449,23 +2396,16 @@ fn claude_auto_memory_is_priced_apart_from_the_system_prompt_and_judged_by_its_c
         check.base.savings_usd,
         Some(memory.estimated_usd.unwrap() + check.writes_usd.unwrap())
     );
-    let details = ReportOptions {
-        width: None,
-        color: false,
-        unicode: false,
-        details: true,
-        host: None,
-    };
-    let text = format_report(&report, details);
+    let shown = text(&report);
     assert!(shows(
-        &text,
+        &shown,
         "keep",
         "Auto memory on costs ",
         &[
             "Its cost per read or write is within --max-cost-per-use. Measured: used 2 times (1 read, 1 write)."
         ]
     ));
-    assert!(!text.contains("MEMORY.md"));
+    assert!(!shown.contains("MEMORY.md"));
     assert!(!leaks(&report, &["SYNTHETIC_PRIVATE"]));
     // Above the limit per use it is worth considering off, which leaves the exit code alone.
     let costly = self::report(&data, 0.0001);
@@ -2473,7 +2413,7 @@ fn claude_auto_memory_is_priced_apart_from_the_system_prompt_and_judged_by_its_c
     assert_eq!(check.base.action, crate::model::Action::Advisory);
     assert_eq!(check.base.recommended, Some(false));
     assert!(shows(
-        &format_report(&costly, details),
+        &text(&costly),
         "consider",
         "Auto memory on -> off saves ",
         &[
@@ -2498,7 +2438,7 @@ fn claude_auto_memory_unused_is_turned_off_only_when_its_transcripts_prove_it() 
         jsonl(&records),
     )
     .unwrap();
-    let mut data = scan(&options(&w, None)).unwrap();
+    let mut data = scan(&w.scan_options()).unwrap();
     // With no read or write recorded, memory that is on and costs something is turned off.
     data.exposure.memory.clear();
     let unused = report(&data, 1.0);
@@ -2634,7 +2574,7 @@ fn claude_auto_memory_turned_off_is_kept_off() {
         jsonl(&records),
     )
     .unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     assert_eq!(categories(&data.exposure, Category::Memory), 0);
     let first = report(&data, 1.0);
     let check = memory_check(&first, Harness::Claude);
@@ -2654,7 +2594,7 @@ fn claude_auto_memory_turned_off_is_kept_off() {
     );
     // As a default user sees it, memory is on, though no request carried it: unknown, not free.
     let defaults = |w: &Workspace| {
-        let mut o = options(w, None);
+        let mut o = w.scan_options();
         o.discovery.pretend_defaults();
         report(&scan(&o).unwrap(), 1.0)
     };
@@ -2683,7 +2623,7 @@ fn claude_auto_memory_turned_off_is_kept_off() {
         jsonl(&later(claude_memory_session(&root, false))),
     )
     .unwrap();
-    let turned_off = report(&scan(&options(&w, None)).unwrap(), 1.0);
+    let turned_off = report(&scan(&w.scan_options()).unwrap(), 1.0);
     let check = memory_check(&turned_off, Harness::Claude);
     assert_eq!(check.base.current, Some(false));
     assert!(check.writes_usd.unwrap() > 0.0);
@@ -2709,7 +2649,7 @@ fn claude_auto_memory_turned_off_is_kept_off() {
 
     // A T3 instance whose launch arguments or environment could override the
     // setting leaves it unknown, advised off as it may be on.
-    let mut data = scan(&options(&w, None)).unwrap();
+    let mut data = scan(&w.scan_options()).unwrap();
     for profile in &mut data.profiles {
         profile.t3 = Some(crate::model::T3Instance {
             state: "/synthetic/t3".into(),
@@ -2783,7 +2723,7 @@ fn claude_auto_memory_follows_settings_at_the_latest_sessions_directory() {
     }));
     early.push(assistant(50, json!([])));
     std::fs::write(w.claude.join("projects/project/main.jsonl"), jsonl(&early)).unwrap();
-    let first = report(&scan(&options(&w, None)).unwrap(), 1.0);
+    let first = report(&scan(&w.scan_options()).unwrap(), 1.0);
     let check = memory_check(&first, Harness::Claude);
     assert_eq!(check.base.current, Some(false));
     assert_eq!(check.base.action, crate::model::Action::Keep);
@@ -2826,23 +2766,14 @@ fn claude_auto_memory_follows_settings_at_the_latest_sessions_directory() {
         jsonl(&records),
     )
     .unwrap();
-    let report = report(&scan(&options(&w, None)).unwrap(), 1.0);
+    let report = report(&scan(&w.scan_options()).unwrap(), 1.0);
     let check = memory_check(&report, Harness::Claude);
     assert_eq!(check.base.current, Some(true));
     let local = std::fs::canonicalize(&local).unwrap();
     let local = local.to_string_lossy();
     assert_eq!(check.off_file.as_deref(), Some(&*local));
     // The context row's details name the same setting, not the user settings file.
-    let details = format_report(
-        &report,
-        ReportOptions {
-            width: None,
-            color: false,
-            unicode: false,
-            details: true,
-            host: None,
-        },
-    );
+    let details = text(&report);
     assert!(details.lines().any(|l| {
         l.trim_start()
             .strip_prefix("Turn off: \"autoMemoryEnabled\": false in ")
@@ -2878,7 +2809,7 @@ fn claude_auto_memory_without_recorded_context_has_an_unknown_cost() {
         jsonl(&records),
     )
     .unwrap();
-    let first = report(&scan(&options(&w, None)).unwrap(), 1.0);
+    let first = report(&scan(&w.scan_options()).unwrap(), 1.0);
     let check = memory_check(&first, Harness::Claude);
     assert_eq!(check.context_usd, None);
     assert_eq!(check.base.savings_usd, None);
@@ -2897,7 +2828,7 @@ fn claude_auto_memory_without_recorded_context_has_an_unknown_cost() {
         jsonl(&later(claude_memory_session(&root.to_string_lossy(), true))),
     )
     .unwrap();
-    let both = report(&scan(&options(&w, None)).unwrap(), 1.0);
+    let both = report(&scan(&w.scan_options()).unwrap(), 1.0);
     let check = memory_check(&both, Harness::Claude);
     let coverage = check.base.coverage.unwrap();
     assert_eq!((coverage.priced, coverage.total), (2, 3));
@@ -2975,7 +2906,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     ];
     let file = w.codex.join("sessions/main.jsonl");
     std::fs::write(&file, jsonl(&records)).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let e = &data.exposure;
     let summary = e
         .components
@@ -3054,7 +2985,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
 
     // Turned on in settings, it has no verdict while its writes go unpriced.
     std::fs::write(w.codex.join("config.toml"), "[features]\nmemories = true\n").unwrap();
-    let on = report(&scan(&options(&w, None)).unwrap(), 1.0);
+    let on = report(&scan(&w.scan_options()).unwrap(), 1.0);
     let check = memory_check(&on, Harness::Codex);
     assert_eq!(check.base.current, Some(true));
     assert_eq!(check.base.recommended, None);
@@ -3087,7 +3018,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
                              "payload": { "message": "", "replacement_history": history } }));
         records.push(billed(5));
         std::fs::write(&file, jsonl(&records)).unwrap();
-        let data = scan(&options(&w, None)).unwrap();
+        let data = scan(&w.scan_options()).unwrap();
         let e = &data.exposure;
         let carried = e.requests[0].view.candidates.iter().any(|id| {
             e.components
@@ -3104,7 +3035,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
         true,
     );
     std::fs::write(&file, jsonl(&[codex_meta(), turn(), context, billed(5)])).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let rendered = text(&report(&data, 1.0));
     assert!(shows(
         &rendered,
@@ -3119,7 +3050,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     // A memory store shows Codex generated memories at some point, in requests it
     // records only in telemetry, so the line cannot say they cost nothing.
     std::fs::create_dir_all(w.codex.join("memories")).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let rendered = text(&report(&data, 1.0));
     assert!(shows(
         &rendered,
@@ -3137,7 +3068,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     // A request that recorded no context may have loaded memories while they were
     // on, so turning them off does not make its cost zero.
     std::fs::write(&file, jsonl(&[codex_meta(), turn(), billed(5)])).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     assert!(shows(
         &text(&report(&data, 1.0)),
         "keep",
@@ -3164,7 +3095,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     let mut meta = codex_meta();
     meta["payload"]["cwd"] = json!(project);
     std::fs::write(&file, jsonl(&[meta, turn(), billed(5)])).unwrap();
-    let data = scan(&options(&w, None)).unwrap();
+    let data = scan(&w.scan_options()).unwrap();
     let check = memory_check(&report(&data, 1.0), Harness::Codex).clone();
     assert_eq!(check.base.current, Some(true));
     assert_eq!(check.off_file.as_deref(), Some(&*project_config));
@@ -3175,21 +3106,13 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     let unresolved = |data: &crate::model::Scan| {
         let r = report(data, 1.0);
         let check = memory_check(&r, Harness::Codex).clone();
-        let wide = ReportOptions {
-            width: None,
-            color: false,
-            unicode: false,
-            details: true,
-            host: None,
-        };
-        (check, format_report(&r, wide))
+        (check, text(&r))
     };
-    let (check, rendered) = unresolved(&scan(&options(&w, None)).unwrap());
+    let (check, rendered) = unresolved(&scan(&w.scan_options()).unwrap());
     assert_eq!(check.base.current, None);
     assert_eq!(check.base.action, crate::model::Action::Advisory);
     assert_eq!(
         check.unresolved.as_deref(),
-        // slash ok: prose naming a kind of file
         Some("a project .codex/config.toml sets memories, but the project's trust is not recorded")
     );
     assert!(shows(
@@ -3202,7 +3125,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
         ]
     ));
     assert!(
-        !report(&scan(&options(&w, None)).unwrap(), 1.0)
+        !report(&scan(&w.scan_options()).unwrap(), 1.0)
             .checks
             .iter()
             .any(|c| c.action() == crate::model::Action::Change)
@@ -3213,7 +3136,7 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     std::fs::write(w.codex.join("config.toml"), &trusted).unwrap();
     let named = w.codex.join("loud.config.toml");
     std::fs::write(&named, "[features]\nmemories = false\n").unwrap();
-    let (check, rendered) = unresolved(&scan(&options(&w, None)).unwrap());
+    let (check, rendered) = unresolved(&scan(&w.scan_options()).unwrap());
     assert_eq!(check.base.current, None);
     assert!(
         check
@@ -3237,16 +3160,15 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
         "project_root_markers = []\n",
     )
     .unwrap();
-    let (check, _) = unresolved(&scan(&options(&w, None)).unwrap());
+    let (check, _) = unresolved(&scan(&w.scan_options()).unwrap());
     assert_eq!(check.base.current, None);
     assert!(
         check
             .unresolved
             .unwrap()
-            // slash ok: prose naming a kind of file
             .starts_with("a .codex/config.toml above the latest session's directory sets memories")
     );
     std::fs::remove_file(&project_config).unwrap();
-    let (check, _) = unresolved(&scan(&options(&w, None)).unwrap());
+    let (check, _) = unresolved(&scan(&w.scan_options()).unwrap());
     assert_eq!((check.base.current, check.unresolved), (Some(false), None));
 }

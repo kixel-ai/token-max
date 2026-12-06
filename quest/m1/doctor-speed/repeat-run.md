@@ -23,12 +23,18 @@ Peak RSS on an unchanged run is about 0.4 GiB above the uncached build's.
 
 Decided 2026-12-06 (maintainer, /quest-import): this quest owns reusing
 work across runs whose inputs haven't changed: decoding and applying cache
-entries, and T3 attribution. [The first-run
-quest](/quest/m1/doctor-speed/first-run.md) owns making analysis and a fresh
-T3 attribution faster, which helps both kinds of run, and this quest measures
-after it lands. Caching analysis results is out of scope ✅ (rejected: reusing
-whole reports), because a clock tick or a price or profile change can change
-the output with no transcript rewrite. Candidates:
+entries, and T3 attribution. The first-run quest owns making analysis and a
+fresh T3 attribution faster, which helps both kinds of run, and this quest
+measures after it lands. Caching analysis results is out of scope ✅ (rejected:
+reusing whole reports), because a clock tick or a price or profile change can
+change the output with no transcript rewrite.
+
+The first-run quest ended with
+[kixel-ai/token-max#394](https://github.com/kixel-ai/token-max/pull/394), which
+overlaps context pricing with the other replay checks; measure against a build
+that includes it. No quest now owns a faster fresh T3 attribution.
+
+Candidates:
 
 - Decode cache entries on worker threads ahead of applying them, or apply a
   hit's effects as they decode rather than collecting them first.
@@ -56,10 +62,6 @@ unpinned totals varied by 10% between identical runs. Pinned to the P-cores
 Relative `--since` windows still skip the cache.
 [kixel-ai/token-max#392](https://github.com/kixel-ai/token-max/issues/392)
 was closed as not worth the risk of drifting from a fresh scan.
-
-## Required
-
-- [Shorten the first doctor scan](/quest/m1/doctor-speed/first-run.md) - owns analysis and fresh T3 attribution speed, which both kinds of run pay
 
 ## Closes
 

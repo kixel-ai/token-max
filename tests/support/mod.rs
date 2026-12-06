@@ -9,6 +9,22 @@ use std::process::{Command, ExitStatus, Output};
 mod paths;
 pub use paths::native_path;
 
+/// Resolve symlinks and spell the path as `discovery::realpath` does.
+pub fn realpath(path: &Path) -> PathBuf {
+    let canonical = path.canonicalize().unwrap();
+    #[cfg(windows)]
+    {
+        let path = canonical.to_str().unwrap();
+        if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        if let Some(path) = path.strip_prefix(r"\\?\") {
+            return PathBuf::from(path);
+        }
+    }
+    canonical
+}
+
 /// `command` without this process's environment, except what Windows needs to run one
 /// (without `SystemRoot`, Winsock cannot open a socket) and where a coverage run keeps its
 /// profiles, which a child would otherwise write to its working directory, often a test's

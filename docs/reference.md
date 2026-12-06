@@ -1666,9 +1666,9 @@ command: the skill pre-approves only an installed `token-max skill audit` and
 `token-max audit`, with or without arguments, `token-max audit slice` included.
 The capability check uses `token-max audit slice --help`, available since
 0.1.1. If neither invocation works, the skill reports the failure and points
-to the installation page. An earlier release's
-`SKILL.md` pre-approved the npx fallback, so `vibes` counts it as missing and
-`token-max skill install` replaces it.
+to the installation page. `token-max skill install` replaces any earlier
+release's `SKILL.md` without `--force`. `vibes` counts 0.1.0's as missing,
+since it pre-approved the npx fallback.
 
 The agent reads every transcript line with
 [`token-max audit slice`](#reading-a-findings-lines), on this host or, for a

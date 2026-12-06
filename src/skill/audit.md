@@ -23,7 +23,7 @@ token-max audit slice 'FILE' --lines '120-140,300-310'
 token-max audit slice 'FILE' --lines '120-140' --ssh HOST
 ```
 
-Add `--ssh HOST` when a pointer names a host. For a local pointer, reuse any profile flags you gave `token-max audit`. Quote the ranges for PowerShell. Pass the file path as one argument. When writing shell text, single-quote the path, escaping embedded quotes according to the shell's rules. See `token-max audit slice --help` for its redacted record format and flags. If slice refuses a file, give the file and line numbers to the user.
+Add `--ssh HOST` when a pointer names a host. For a local pointer, pass the same `--claude-dir`, `--codex-dir` and `--t3-dir` flags you gave `token-max audit`, if any. Quote the ranges for PowerShell. Pass the file path as one argument. When writing shell text, single-quote the path, writing each `'` in it as `'\''` in `sh`, and doubling each `'`, `‘`, `’`, `‚` and `‛` in PowerShell, which reads all of them as quotes. See `token-max audit slice --help` for its redacted record format and flags. If slice refuses a file, give the file and line numbers to the user.
 
 Look at, in order of cost:
 

@@ -16,15 +16,27 @@ pub const STUB: &str = include_str!("../skills/token-audit/SKILL.md");
 /// The stub's published copy, for comparing with one that differs.
 const SOURCE: &str = "https://github.com/kixel-ai/token-max/blob/main/skills/token-audit/SKILL.md";
 
-/// Stubs earlier releases installed, which hold no edits of the person's, so an install
-/// replaces them without --force. A change to `skills/token-audit/SKILL.md` adds the latest
-/// release's copy here when it isn't yet.
-const RELEASED: &[&str] = &[
+/// Stubs earlier releases installed that pre-approve an `npx` a checkout can redirect or
+/// need `jq`, so discovery counts them as missing.
+const OUTDATED: &[&str] = &[
     include_str!("skill/released/0.1.0.md"),
-    include_str!("skill/released/0.1.1.md"),
     // What `npx skills add` installed from `main` after #329, which still named `jq`.
     include_str!("skill/released/main-329.md"),
 ];
+
+/// Stubs earlier releases installed that still work, so discovery counts them as installed.
+/// A change to `skills/token-audit/SKILL.md` adds the latest release's copy here, or to
+/// `OUTDATED` if it no longer works, when it isn't yet.
+const COMPATIBLE: &[&str] = &[include_str!("skill/released/0.1.1.md")];
+
+/// Every earlier release's stub, which holds no edits of the person's, so an install
+/// replaces it without --force.
+fn released(bytes: &[u8]) -> bool {
+    OUTDATED
+        .iter()
+        .chain(COMPATIBLE)
+        .any(|r| bytes == r.as_bytes())
+}
 
 /// What `token-max skill audit` prints: the audit's instructions.
 pub const PROMPT: &str = include_str!("skill/audit.md");
@@ -96,7 +108,7 @@ pub fn install(options: &Install) -> Result<String, ScanError> {
     for target in &targets {
         states.push(match fs::read(&target.resolved) {
             Ok(bytes) if bytes == STUB.as_bytes() => State::Current,
-            Ok(bytes) if RELEASED.iter().any(|r| bytes == r.as_bytes()) => State::Missing,
+            Ok(bytes) if released(&bytes) => State::Missing,
             Ok(_) => State::Different,
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::Missing,
             Err(_) => return Err(cannot("read", &target.path)),
@@ -279,24 +291,24 @@ pub struct Homes<'a> {
 /// Whether the profile rooted at `root` finds the skill: Claude Code in its home's `skills`,
 /// Codex in `~/.agents/skills` or its deprecated `$CODEX_HOME/skills`, OpenCode in
 /// `~/.agents/skills` or `~/.claude/skills`, and Antigravity where its inventory resolves
-/// user skills for each `GEMINI_HOME`, through any link. An earlier stub, one that
+/// user skills for each `GEMINI_HOME`, through any link. An outdated stub, one that
 /// pre-approves an `npx` a checkout can redirect or needs `jq`, doesn't count; nothing else
 /// is read past its metadata. None when that can't be told, as when an Antigravity config
 /// doesn't parse.
 pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Option<Found> {
     let agents = Path::new(homes.user).join(".agents");
-    // Read no more than the longest release, so a huge file can't exhaust memory.
-    let longest = RELEASED.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
-    let released = |path: &Path| {
+    // Read no more than the longest outdated stub, so a huge file can't exhaust memory.
+    let longest = OUTDATED.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
+    let outdated = |path: &Path| {
         let mut bytes = Vec::new();
         fs::File::open(path)
             .and_then(|f| f.take(longest + 1).read_to_end(&mut bytes))
             .is_ok()
-            && RELEASED.iter().any(|r| bytes == r.as_bytes())
+            && OUTDATED.iter().any(|r| bytes == r.as_bytes())
     };
     let at = |dir: &Path| {
         let path = dir.join("skills").join("token-audit").join("SKILL.md");
-        path.is_file() && !released(&path)
+        path.is_file() && !outdated(&path)
     };
     // A bare install writes the Claude Code home the shell selects, and ~/.agents when it or
     // the shell's Codex home exists.
@@ -338,7 +350,7 @@ pub fn found(harness: Harness, root: &str, homes: &Homes<'_>) -> Option<Found> {
                 let loaded = crate::antigravity::user_skill(&inventory, "token-audit").ok()?;
                 // A home that loads none falls back to the copy a bare install writes.
                 found.shared |= loaded.is_empty();
-                for file in loaded.iter().filter(|f| released(Path::new(f))) {
+                for file in loaded.iter().filter(|f| outdated(Path::new(f))) {
                     let path = Path::new(file);
                     let linked = path.is_symlink();
                     if linked {
@@ -662,9 +674,12 @@ mod tests {
         // Codex still reads its deprecated home copy.
         put(&w.codex);
         assert!(installed(Harness::Codex, &codex));
-        // An earlier release's copy pre-approves npx, so it counts as missing.
-        fs::write(w.codex.join("skills/token-audit/SKILL.md"), RELEASED[0]).unwrap();
+        // An outdated copy pre-approves npx, so it counts as missing.
+        fs::write(w.codex.join("skills/token-audit/SKILL.md"), OUTDATED[0]).unwrap();
         assert!(!installed(Harness::Codex, &codex));
+        // A release's copy that still works counts.
+        fs::write(w.codex.join("skills/token-audit/SKILL.md"), COMPATIBLE[0]).unwrap();
+        assert!(installed(Harness::Codex, &codex));
         put(&w.codex);
         // A link to a SKILL.md counts; a dangling one doesn't.
         #[cfg(unix)]
@@ -851,7 +866,7 @@ mod tests {
         // root links elsewhere, so an earlier release's copy there is the one it loads.
         let config = w.home.join(".gemini").join("config");
         put(&config);
-        fs::write(config.join("skills/token-audit/SKILL.md"), RELEASED[0]).unwrap();
+        fs::write(config.join("skills/token-audit/SKILL.md"), OUTDATED[0]).unwrap();
         let linked = look(Harness::Antigravity, &w.home.join("elsewhere/cli"), &gone);
         assert!(!linked.installed);
         assert_eq!(linked.stale, vec![text(&config)]);
@@ -878,7 +893,7 @@ mod tests {
             .join("skills")
             .join("old-token-audit");
         fs::create_dir_all(&renamed).unwrap();
-        fs::write(renamed.join("SKILL.md"), RELEASED[0]).unwrap();
+        fs::write(renamed.join("SKILL.md"), OUTDATED[0]).unwrap();
         fs::remove_dir_all(w.home.join(".agents/skills/token-audit")).unwrap();
         let found_renamed = look(Harness::Antigravity, &agy, &gone);
         assert_eq!(found_renamed.update, vec![text(&renamed.join("SKILL.md"))]);
@@ -887,7 +902,7 @@ mod tests {
         put(&w.home.join(".agents"));
         fs::write(
             w.home.join(".agents/skills/token-audit/SKILL.md"),
-            RELEASED[0],
+            OUTDATED[0],
         )
         .unwrap();
         let shared_stale = look(Harness::Antigravity, &agy, &gone);

@@ -844,3 +844,47 @@ fn checksum(bytes: &[u8]) -> u64 {
     use std::hash::BuildHasher;
     foldhash::fast::FixedState::with_seed(0).hash_one(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Readers hand each transcript over in order, and stop when the scan stops early.
+    #[test]
+    fn ahead_reads_in_order_and_stops_with_the_scan() {
+        let w = crate::test_support::Workspace::new();
+        let snapshots: Vec<_> = (0..4 * READERS)
+            .map(|i| {
+                let file = w.home.join(format!("{i}.jsonl"));
+                std::fs::write(&file, "{}\n").unwrap();
+                let opened = std::fs::File::open(&file).unwrap();
+                let (device, inode) = crate::reader::file_identity(&opened).unwrap();
+                crate::model::Snapshot {
+                    file: file.to_string_lossy().into_owned(),
+                    device,
+                    inode,
+                    bytes: 3,
+                    ..crate::test_support::make_snapshot("p", &[], 0)
+                }
+            })
+            .collect();
+        let reading = Arc::new(Reading {
+            since: None,
+            replay: false,
+            t3: false,
+            roots: HashMap::default(),
+        });
+        let cache = Cache::new(w.home.join("cache"));
+        let mut ahead = cache.ahead::<u8>(snapshots.clone(), reading.clone());
+        for snapshot in &snapshots {
+            let (key, entry) = ahead.next().unwrap();
+            assert_eq!(key.unwrap().file, snapshot.file);
+            assert!(entry.is_none());
+        }
+        assert!(ahead.next().is_none());
+        // Every reader is blocked handing over a transcript the scan never takes.
+        let mut ahead = cache.ahead::<u8>(snapshots, reading);
+        ahead.next().unwrap();
+        drop(ahead);
+    }
+}

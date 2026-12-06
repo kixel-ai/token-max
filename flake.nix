@@ -45,9 +45,9 @@
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
-          # nixpkgs' Cargo setup hook makes rusqlite link the system SQLite, and
-          # `zstd-sys` finds libzstd through pkg-config, so the build needs both
-          # libraries and pkg-config, bundled feature or not.
+          # nixpkgs' Cargo setup hook makes rusqlite link the system SQLite, bundled
+          # feature or not, and `zstd-sys` finds libzstd through pkg-config, so the
+          # build needs both libraries and pkg-config.
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.sqlite pkgs.zstd ];
           # The commit this build names when `--ssh` cannot run it on another platform, which

@@ -2908,47 +2908,48 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             (p.id.clone(), roots.collect())
         })
         .collect();
-    let keyed = crate::evidence::Reading {
+    let keyed = Arc::new(crate::evidence::Reading {
         since,
         replay: normalizer.replay,
         t3: normalizer.t3,
-        roots: &profile_roots,
-    };
+        roots: profile_roots,
+    });
     let mut cache = options.cache.clone().map(crate::evidence::Cache::new);
+    let mut ahead = cache
+        .as_ref()
+        .map(|cache| cache.ahead::<Effect>(snapshots.clone(), keyed.clone()));
     let started = SystemTime::now();
     // Bytes in the transcripts already read.
     let mut finished = 0;
     let mut pace = Pace::new(Instant::now());
     for snapshot in &mut snapshots {
-        let key = cache
-            .as_ref()
-            .and_then(|_| crate::evidence::Key::of(snapshot, &keyed));
+        let (key, entry) = match &mut ahead {
+            Some(ahead) => ahead.next().expect("one read per transcript"),
+            None => (None, None),
+        };
         if let (Some(cache), Some(key)) = (&mut cache, &key) {
-            // An entry holds only while what it read from earlier transcripts is unchanged.
-            let effects = cache
-                .load(key)
-                .filter(|entry| reader.holds(&entry.lookups))
-                .and_then(|entry| Some((cache.effects::<Effect>(&entry)?, entry.counts)));
-            if let Some((effects, counts)) = effects {
-                #[cfg(test)]
-                crate::evidence::HITS.with(|h| h.set(h.get() + 1));
-                let file = Text::from(snapshot.file.as_str());
-                for effect in effects {
-                    reader.apply(&file, effect);
-                }
-                counts.restore(snapshot);
-                finished += snapshot.bytes;
-                if let Some(reading) = &options.reading {
-                    reading.read.store(finished, Ordering::Relaxed);
-                    let now = Instant::now();
-                    let catalog = reading.catalog.get();
-                    if pace.due(now, catalog.is_some()) {
-                        reader.count(reading, catalog, &profiles);
-                        pace.counted(now, Instant::now(), catalog.is_some());
-                    }
-                }
-                continue;
+            cache.used(key);
+        }
+        // An entry holds only while what it read from earlier transcripts is unchanged.
+        if let Some(entry) = entry.filter(|entry| reader.holds(&entry.lookups)) {
+            #[cfg(test)]
+            crate::evidence::HITS.with(|h| h.set(h.get() + 1));
+            let file = Text::from(snapshot.file.as_str());
+            for effect in entry.effects {
+                reader.apply(&file, effect);
             }
+            entry.counts.restore(snapshot);
+            finished += snapshot.bytes;
+            if let Some(reading) = &options.reading {
+                reading.read.store(finished, Ordering::Relaxed);
+                let now = Instant::now();
+                let catalog = reading.catalog.get();
+                if pace.due(now, catalog.is_some()) {
+                    reader.count(reading, catalog, &profiles);
+                    pace.counted(now, Instant::now(), catalog.is_some());
+                }
+            }
+            continue;
         }
         // Each transcript's effects are kept as they are applied, for its entry.
         let mut kept = key
@@ -3006,6 +3007,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             reading.read.store(finished, Ordering::Relaxed);
         }
     }
+    drop(ahead);
     if let Some(cache) = cache {
         cache.collect();
     }

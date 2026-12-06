@@ -23,10 +23,14 @@ Peak RSS on an unchanged run is about 0.4 GiB above the uncached build's.
 
 Decided 2026-12-06 (maintainer, /quest-import): this quest owns reusing
 work across runs whose inputs haven't changed: decoding and applying cache
-entries, and T3 attribution. Faster analysis helps both kinds of run;
-[the first-run change](https://github.com/kixel-ai/token-max/pull/394), which
-overlaps context pricing with the other replay checks, has landed, so measure
-against a build that includes it. Caching analysis results is out of scope ✅ (rejected: reusing
+entries, and T3 attribution. The first-run quest owns making analysis and a
+fresh T3 attribution faster, which helps both kinds of run, and this quest
+measures after it lands.
+
+The first-run quest ended with
+[kixel-ai/token-max#394](https://github.com/kixel-ai/token-max/pull/394), which
+overlaps context pricing with the other replay checks; measure against a build
+that includes it. No quest now owns a faster fresh T3 attribution. Caching analysis results is out of scope ✅ (rejected: reusing
 whole reports), because a clock tick or a price or profile change can change
 the output with no transcript rewrite. Candidates:
 

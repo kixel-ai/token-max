@@ -258,20 +258,6 @@
 </span></code></pre><!-- /doctor --></div>
   </div>
 </section>
-
-<!-- Stub for the maintainer's own copy (quest/m2/promote-site.md); notes only, nothing here renders.
-
-## Zero network
-
-- Makes zero outbound network requests; the one exception is --ssh, and only when you pass it
-- No HTTP or TLS client compiled into the binary at all
-  - `just lockfile` fails CI if Cargo.lock gains one (ureq, reqwest, hyper, rustls, openssl, ...)
-- Prices come from a models.dev snapshot bundled at build time
-  - --prices-file swaps in your own copy
-- CI proof: `just zero-network` runs doctor, vibes, sessions and audit in an empty Linux network namespace under strace
-  - fails on any IPv4 or IPv6 socket, even one that couldn't connect
-  - a control connection first shows the trace would catch one
--->
 </main>
 
 <footer>

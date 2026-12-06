@@ -257,19 +257,19 @@ fn cannot(verb: &str, path: &Path) -> ScanError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
     /// A `token-audit/SKILL.md` is where the harness reads user skills, this build's or an
-    /// edited one, but not an earlier release's.
+    /// edited one, but not an outdated one.
     pub installed: bool,
     /// `token-max skill install` without `--claude-dir` writes this profile's copy.
     pub default: bool,
     /// The copy a bare install writes to `~/.agents` is one this profile is missing.
     pub shared: bool,
-    /// Directories whose earlier release's copy Antigravity loads in place of `~/.agents`',
+    /// Directories whose outdated copy Antigravity loads in place of `~/.agents`',
     /// each replaced by `token-max skill install --claude-dir` with it.
     pub stale: Vec<String>,
-    /// Links to an earlier release's copy Antigravity loads, which the install never writes
+    /// Links to an outdated copy Antigravity loads, which the install never writes
     /// through, so each is removed first.
     pub links: Vec<String>,
-    /// Earlier releases' copies Antigravity loads from where a manifest names them, outside
+    /// Outdated copies Antigravity loads from where a manifest names them, outside
     /// any `skills/token-audit` directory the install writes, each to update in place.
     pub update: Vec<String>,
 }

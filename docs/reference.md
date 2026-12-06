@@ -1655,18 +1655,18 @@ transcript audit in OpenCode, Antigravity or any harness that reads Agent
 Skills. Whichever harness runs it, the audit reads Claude Code's and Codex's
 transcripts.
 
-The installed `SKILL.md` only runs `token-max skill audit`, which prints the
-instructions from the installed `token-max`, so updating `token-max` updates
-the skill. When `token-max` is not on `PATH`, or is a release without
+The installed `SKILL.md` checks for `token-max audit slice`, then runs
+`token-max skill audit` to load the instructions from the binary. When
+`token-max` is not on `PATH`, or is a release without
 `token-max audit slice`, the skill runs it through `npx @kixel/crabx` from the home
 directory, giving `token-max audit` the checkout with `--repo` unless it
 audits the whole host, since npx in a checkout resolves packages through that
 checkout's `node_modules` and `.npmrc`. Claude Code asks before each such
 command: the skill pre-approves only an installed `token-max skill audit` and
 `token-max audit`, with or without arguments, `token-max audit slice` included.
-It first checks that `token-max audit slice --help` runs, since an older
-token-max's instructions need `jq`. When neither runs it, it says it needs
-token-max 0.1.2 or newer, the first release with `token-max audit slice`. An earlier release's
+The capability check uses `token-max audit slice --help`, available since
+0.1.1. If neither invocation works, the skill reports the failure and points
+to the installation page. An earlier release's
 `SKILL.md` pre-approved the npx fallback, so `vibes` counts it as missing and
 `token-max skill install` replaces it.
 

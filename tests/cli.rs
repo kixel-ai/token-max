@@ -3618,20 +3618,22 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     assert_eq!(std::fs::read_to_string(skill(&agents)).unwrap(), stub);
     assert_eq!(std::fs::read_to_string(skill(&w.claude)).unwrap(), stub);
 
-    // An earlier release's stub holds no edits, so it is replaced without --force.
-    let released = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/skill/released/0.1.0.md"),
-    )
-    .unwrap();
-    assert_ne!(released, stub);
-    std::fs::write(skill(&agents), &released).unwrap();
-    let (status, stdout, stderr) = install(&[]);
-    assert_eq!((status, &*stderr), (0, ""));
-    assert!(
-        stdout.contains(&format!("installed: {}\n", shown(&agents))),
-        "{stdout}"
-    );
-    assert_eq!(std::fs::read_to_string(skill(&agents)).unwrap(), stub);
+    // Released stubs hold no edits, so they are replaced without --force.
+    for version in ["0.1.0", "0.1.1"] {
+        let released = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/skill/released/{version}.md")),
+        )
+        .unwrap();
+        assert_ne!(released, stub);
+        std::fs::write(skill(&agents), &released).unwrap();
+        let (status, stdout, stderr) = install(&[]);
+        assert_eq!((status, &*stderr), (0, ""));
+        assert!(
+            stdout.contains(&format!("installed: {}\n", shown(&agents))),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read_to_string(skill(&agents)).unwrap(), stub);
+    }
 
     // A directory flag installs into the named homes only, which must exist.
     let other = w.home.join("other");

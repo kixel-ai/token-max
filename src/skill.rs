@@ -10,7 +10,7 @@ use crate::model::{Harness, Profile};
 use crate::safe::{ScanError, display};
 use crate::vibes::Item;
 
-/// The skill's `SKILL.md`, which only runs `token-max skill audit`, so installs never go stale.
+/// The skill's `SKILL.md`, which checks for slice support and loads the binary's instructions.
 pub const STUB: &str = include_str!("../skills/token-audit/SKILL.md");
 
 /// The stub's published copy, for comparing with one that differs.
@@ -21,6 +21,7 @@ const SOURCE: &str = "https://github.com/kixel-ai/token-max/blob/main/skills/tok
 /// release's copy here when it isn't yet.
 const RELEASED: &[&str] = &[
     include_str!("skill/released/0.1.0.md"),
+    include_str!("skill/released/0.1.1.md"),
     // What `npx skills add` installed from `main` after #329, which still named `jq`.
     include_str!("skill/released/main-329.md"),
 ];

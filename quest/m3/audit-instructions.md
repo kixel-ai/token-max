@@ -12,7 +12,7 @@ Run the `instructions` audit: `quest audit instructions` prints what it checks, 
 - The local Codex prompt contained the complete project instructions and all 11 descriptions before the edits. The tracked Claude import supports older loaders and setups with native AGENTS discovery disabled. OpenCode prefers the `.agents` copy of matching skill IDs. Antigravity discovers `AGENTS.md` and `.agents/skills`.
 - Official guidance checked on 2026-12-06: all links in `quest guide prompting`, model guidance for GPT-6/6.1/6.2 and Claude Opus/Sonnet/Haiku 5.5 and Fable 5.2, and official T3 Code, Antigravity Gemini 4 Neon, OpenCode Go and DeepSeek V4.1 references. Check the live guidance and actual harness loads again for changed budgets and newly observed models.
 - Keep the repo-specific doctor/vibes evidence and confirmation rules, transcript privacy and synthetic fixtures, and demo verification. These carry the product's data boundary or tell agents what ordinary checks do not cover. Keep contributor queue and credential rules plus the skill's home-directory fallback and restricted approvals. Upstream owns the mirrored Quest stubs.
-- Before changing the installed skill stub, verify its capability checks against the latest published CLI and register its prior released bytes in `src/skill/released/`. Check review tiers for agent-instruction-only PRs against `RISK.md`.
+- Before changing the installed skill stub, verify its capability checks against the latest published CLI and save its prior released bytes under `src/skill/released/`. List that file in `src/skill.rs`'s `OUTDATED` or `COMPATIBLE` too, or `skill install` treats the old stub as a user edit. Check review tiers for agent-instruction-only PRs against `RISK.md`.
 
 ## Audit
 

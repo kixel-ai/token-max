@@ -15,9 +15,11 @@ Two failures on `main` (c5689a1), both missing on CI:
   the unresolved `target\tmp` while the CLI prints the resolved
   `D:\mbx\targets\...` path.
   [kixel-ai/token-max#380](https://github.com/kixel-ai/token-max/pull/380)
-  fixed the same mismatch on macOS. Normalize the way the CLI does, as
-  `src/test_support.rs` already does through `discovery::realpath`, rather
-  than stripping a `\\?\` prefix by hand (that would change a UNC path).
+  fixed the same mismatch on macOS. Normalize the way the CLI does:
+  `discovery::realpath` maps `\\?\UNC\` back to `\\` and drops `\\?\`
+  otherwise. It is `pub(crate)`, so `tests/cli.rs` can't call it; mirror
+  it in `tests/support`, never stripping `\\?\` alone (that would change
+  a UNC path).
   Keep the exact output assertions and the scratch cleanup.
 - `tests/ssh_windows.rs`'s `cancelling_stops_every_destination` hangs until
   the fake `slow` destination's `exec sleep 600` ends, then fails with

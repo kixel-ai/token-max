@@ -21,17 +21,25 @@ unchanged run spent about:
 
 Peak RSS on an unchanged run is about 0.4 GiB above the uncached build's.
 
-Decided 2026-12-06 (maintainer, /quest-import): this quest takes only the
-costs a repeat run pays and a first run doesn't ✅ (rejected: also caching
-analysis results here). Analysis costs the same on first and repeat runs, so
-[the first-run quest](/quest/m1/doctor-speed/first-run.md) owns it, and this
-quest measures after it lands. Candidates:
+Decided 2026-12-06 (maintainer, /quest-import): this quest owns reusing
+work across runs whose inputs haven't changed: decoding and applying cache
+entries, and T3 attribution. [The first-run
+quest](/quest/m1/doctor-speed/first-run.md) owns making analysis and a fresh
+T3 attribution faster, which helps both kinds of run, and this quest measures
+after it lands. Caching analysis results is out of scope ✅ (rejected: reusing
+whole reports), because a clock tick or a price or profile change can change
+the output with no transcript rewrite. Candidates:
 
 - Decode cache entries on worker threads ahead of applying them, or apply a
   hit's effects as they decode rather than collecting them first.
-- Reuse T3's attribution while its database state is unchanged. A key on the
-  database file alone misses commits that are only in the WAL, so read one
-  consistent snapshot before defining reuse.
+- Reuse T3's attribution only when the database state and the join's inputs
+  both match: the native scan's records and the scan bounds, `--since`
+  included. A narrower absolute `--since` on the same database can narrow a
+  request from several possible owners to one T3 owner (as
+  `t3::tests::subagents_inherit_their_roots_resolution_inside_the_window`
+  exercises), so otherwise cache the database-derived facts and rerun
+  the join. A key on the database file alone misses commits that are only in
+  the WAL, so read one consistent snapshot before defining reuse.
 
 Merging a file's consecutive Session effects into one was tried and changed
 neither instructions nor the cache's size measurably, so it was dropped.
@@ -51,7 +59,7 @@ was closed as not worth the risk of drifting from a fresh scan.
 
 ## Required
 
-- [Shorten the first doctor scan](/quest/m1/doctor-speed/first-run.md) - owns analysis, which both kinds of run pay
+- [Shorten the first doctor scan](/quest/m1/doctor-speed/first-run.md) - owns analysis and fresh T3 attribution speed, which both kinds of run pay
 
 ## Closes
 

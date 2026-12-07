@@ -32,7 +32,7 @@ struct Writing {
 }
 
 /// What reading an entry has met: its shared values by index, and the identifiers every
-/// entry a scan reads shares one copy of.
+/// entry one cache reader decodes shares one copy of.
 struct Decoding {
     table: Vec<Box<dyn Any>>,
     texts: HashSet<crate::model::Text>,
@@ -273,8 +273,8 @@ where
     }
 }
 
-/// `texts` as the copies every entry read shares: a list names identifiers many lists in
-/// many transcripts name, which a fresh read shares too.
+/// `texts` as the copies every entry this reader decodes shares: a list names identifiers
+/// many lists in many transcripts name, which a fresh read shares too.
 fn shared_texts(texts: Arc<[crate::model::Text]>) -> Arc<[crate::model::Text]> {
     READING.with(|r| match r.borrow_mut().as_mut() {
         Some(r) => texts

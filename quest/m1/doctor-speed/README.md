@@ -31,18 +31,23 @@ largest remaining cost.
 scan](https://github.com/kixel-ai/token-max/pull/412) followed for repeat
 runs. On a frozen copy of a 19 GB history (32,986 transcripts, 697k
 requests) pinned to eight cores, an unchanged run's median fell from 52 s to
-47 s, and its transcript phase from 9 to 18 s to 6 to 9 s. Analysis, 24 to
+47 s, its transcript phase from 9 to 18 s to 6 to 9 s, and its peak RSS
+went from 3.68-3.71 GB to 3.70-3.77 GB. Analysis, 24 to
 35 s and never cached, is now most of an unchanged run; T3 attribution took
 about 8 s with its 10 GB database in the page cache and 23 to 185 s once
-evicted. Reusing T3 attribution across runs was dropped ✅ (rejected: caching
-each T3 thread's facts, planning a leaner fresh attribution), because T3
-writes its database on every agent turn, so reuse would rarely hit.
+evicted. Decided 2026-12-06 (maintainer, on that PR): ✅ stop at the
+read-ahead (rejected: caching each T3 thread's facts; planning a quest for a
+leaner fresh T3 attribution now), because T3 writes its database on every
+agent turn, so reuse would rarely hit. No quest owns a leaner fresh T3
+attribution.
 
 Measure the combined release with an empty token-max scan cache, an unchanged
 history and a small update to an active session.
 
 To compare reports exactly, fix time and external inputs: a frozen copy of
-the history (reflinked transcripts and a checkpointed T3 database) and
+the history (reflinked transcripts and a checkpointed T3 database), the
+recorded working directories and their project settings, which `doctor`
+reads live, and
 libfaketime with `NO_FAKE_STAT=1`. Without it, libfaketime also fakes file
 times, which changes every scan cache key and silently makes every run cold.
 Count instructions with the run pinned to one core type: on an Intel hybrid

@@ -36,10 +36,10 @@ const SOURCES: [&str; 8] = [
 ];
 
 /// What an Antigravity compaction line rests on: agy's own account of its threshold, and
-/// Google's of the implicit cache, which documents no lifetime.
+/// Google's of the implicit cache, which keeps a prefix best-effort for no guaranteed time.
 const AGY_SOURCES: [&str; 2] = [
     "agy changelog 1.5.15: AGY_CLI_AUTO_COMPACT_OVERRIDE (checked 2026-11-29)",
-    "https://ai.google.dev/gemini-api/docs/caching (2026-11-29)",
+    "https://aistudio.google.com/docs/caching#implicit-caching (2026-12-07)",
 ];
 
 /// What a version gate's reason calls the window setting.
@@ -817,7 +817,7 @@ pub struct WindowOptions<'a> {
 }
 
 /// How an Antigravity request after a modeled compaction reads a recorded cache hit, since
-/// Gemini's implicit cache lifetime is undocumented. The replacement prefix was warmed only
+/// Gemini's implicit cache guarantees no lifetime. The replacement prefix was warmed only
 /// by the conversation's own requests, so a hit carries over only within a gap after which a
 /// fresh prefix was seen read back; past it, the recorded hit could rest on warming the
 /// replacement never got.
@@ -832,7 +832,7 @@ pub struct Fresh<'a> {
 }
 
 /// Why an Antigravity comparison is left unpriced when its cache hits and misses disagree.
-const FRESH_DISAGREE: &str = "Gemini's implicit cache lifetime is undocumented, and whether this window saves depends on whether later cache hits carry over to the shorter context, so the comparison is unpriced";
+const FRESH_DISAGREE: &str = "Gemini's implicit cache guarantees no lifetime, and whether this window saves depends on whether later cache hits carry over to the shorter context, so the comparison is unpriced";
 
 /// [`Fresh::survives`] over `requests`, in time order, from the calibration's samples: for
 /// each first request resumed after a recorded checkpoint, how long until its
@@ -894,7 +894,7 @@ fn fresh_assumption(survives: &[(Option<Text>, Millis)]) -> String {
         )
     };
     format!(
-        "Gemini's implicit cache lifetime is undocumented: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
+        "Gemini's implicit cache guarantees no lifetime: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
     )
 }
 

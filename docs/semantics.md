@@ -1435,9 +1435,11 @@ ignored. A server's `tools` maps each tool's name to its settings, so
 `tools.<tool>.eager` marks one tool eager; `agy mcp disable` writes
 `"disabled": true` on the server. An agent is a Markdown file in an `agents/`
 folder or a directory holding its `AGENT.md`, and one whose frontmatter names
-none is skipped. Gemini's implicit cache lifetime is
-undocumented and has no setting, so no cache check replays an Antigravity
-profile.
+none is skipped. Gemini's implicit cache has no setting, and Google keeps a
+prefix only best-effort, up to 24 hours in memory (and on Gemini 4 up to 12
+hours on disk), with no guaranteed retention
+([implicit caching](https://aistudio.google.com/docs/caching#implicit-caching),
+checked 2026-12-07), so no cache check replays an Antigravity profile.
 
 Its compaction threshold, `AGY_CLI_AUTO_COMPACT_OVERRIDE`, is replayed as
 [compaction windows](#compaction-windows) are. Each `CHECKPOINT` step is a
@@ -1461,7 +1463,7 @@ unresolved. A line whose history's models, before the window too, resolve it to
 different windows, or only some of them, shows no current window and is
 unpriced, since replacing it would move each one's threshold.
 
-Gemini's implicit cache lifetime is undocumented, so a modeled compaction's
+Gemini's implicit cache guarantees no lifetime, so a modeled compaction's
 cache is priced from the checkpoints the profile recorded. Every recorded
 first request after a checkpoint read its prefix uncached, so the first
 request after a modeled compaction does too. For each model, the longest gap

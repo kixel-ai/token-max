@@ -1851,8 +1851,8 @@ entry or a value agy doesn't document. Before 1.5.15 the variable applied only
 to some models, so the line also stays advisory when the newest log runs an
 older agy, with an upgrade line. The change is a step by hand: export the value in
 the shell that starts agy, or set the T3 instance's entry, since token-max edits
-neither a shell profile nor T3's settings. Gemini's implicit cache has no
-documented lifetime, so each candidate is priced twice, once with the current
+neither a shell profile nor T3's settings. Gemini's implicit cache guarantees
+no lifetime, so each candidate is priced twice, once with the current
 window keeping every uncertain cache hit and the candidate losing it, and once
 the reverse, and only a saving both agree
 on counts; see [Replay semantics](semantics.md#antigravity).

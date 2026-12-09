@@ -13,13 +13,16 @@ documented exception leaves the estimate uncertain and names the reason.
   2.1.334, previously 1M (near 967K). The
   [2.1.335 notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21335)
   describe a staged rollout. `src/controls.rs` still assumes 967K when it has
-  no eligible observation. Keep an applicable observation first, and use
-  `Needs::claude(1, 334)` and documented client/model evidence before assuming
-  the new trigger. Match the observation to the install and setting in effect
-  so an older trigger cannot establish the new default. Handle scheduled or
+  no eligible observation. Keep an applicable observation first. Use
+  `Needs::claude(1, 334).met(version)` and documented client/model evidence
+  to select the applicable default. Older installs use the old default
+  without an upgrade recommendation. Match an observation to the install and
+  setting in effect so an older trigger cannot establish the new default.
+  Handle scheduled or
   self-hosted sessions, resumed long contexts, large fixed prefixes and gateway
-  rules as documented. When the transcript can't distinguish which regime
-  applies, explain the gap and withhold that estimate.
+  rules as documented. When neither the recorded trigger nor known rollout
+  conditions settle which regime applies, leave the baseline unknown and
+  explain the gap.
 - The same reference documents a 1M assumption for unknown IDs, and that
   `CLAUDE_CODE_MAX_CONTEXT_TOKENS` applies to bare unknown `claude-` IDs from
   2.1.324. Model the documented cap, declaration and `[1m]` precedence on the

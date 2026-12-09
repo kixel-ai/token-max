@@ -18,12 +18,12 @@ disable setting when the observed cost justifies losing those summaries.
 - Reuse the Claude request reader and side-request pricing. Sum eligible
   `agent_summary` requests once across a profile, preserving their actual
   cache usage and rate. Hold the user's work and other requests fixed, and
-  count the summaries actually delivered when the transcript can identify
-  them. Use the normal capability cost-per-use policy when spend and use are
-  both known. A generated update does not establish that someone read it.
-  Leave the line advisory when only spend is known, and report unknown cost
-  when coverage is unknown. Avoid double-counting the savings in the
-  `Subagent models` line.
+  count each delivered summary as one use when the transcript can identify
+  delivery, regardless of whether someone read it. Use the normal
+  capability cost-per-use policy when spend and use are both known. Leave
+  the line advisory when only spend is known, and report unknown cost when
+  coverage is unknown. Avoid double-counting the savings in the `Subagent
+  models` line.
 - Use `Needs::claude(1, 318)`, existing environment precedence and the
   confirmation flow for the setting. Cover priced, unpriced and already
   disabled profiles with synthetic histories. Update the reference, replay

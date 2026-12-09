@@ -14490,7 +14490,10 @@ pub(crate) mod tests {
         let lock = format!("{}:lockedEffortLevel", managed.to_string_lossy());
         let line = report_line(&text(&locked, None, true), "Main-session effort");
         assert!(line.head.contains("low"), "{line:?}");
-        assert!(line.evidence.contains(&lock), "{line:?}");
+        // The report shows a path under the real home from `~`, as a CI runner's temp dir is.
+        let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
+        let shown = crate::doctor::home_in(&lock, home.as_deref());
+        assert!(line.evidence.contains(&shown), "{line:?}");
         let card = named(&locked, "Main-session default").unwrap();
         let Some(How::Manual { step, reason }) = card.how else {
             panic!("the lock is changed by hand: {:?}", card.how)

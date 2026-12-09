@@ -952,6 +952,9 @@ struct FileState {
     previous_total: Option<Usage>,
     /// The model of the last pre-window Codex request kept; None before the first.
     earlier_model: Option<Option<Text>>,
+    /// The thread total of the last pre-window Codex `token_usage_record`, which the
+    /// `token_count` that follows it repeats.
+    earlier_modern: Option<Usage>,
     /// A Claude subagent transcript's spawn metadata, read from the file beside it.
     spawn: Option<Spawn>,
 }
@@ -1024,6 +1027,7 @@ impl FileState {
             subagent,
             native: None,
             earlier_model: None,
+            earlier_modern: None,
             session_raw: None,
             previous_total: None,
         }
@@ -2393,6 +2397,10 @@ impl Normalizer {
             // for a compaction), which can differ from the turn's after a mid-turn switch.
             let recorded = text(member(p, "model"));
             if !selected {
+                let total = nested(p, "thread_token_usage");
+                file.earlier_modern = (!total.is_empty())
+                    .then(|| usage_of(total, Harness::Codex).ok())
+                    .flatten();
                 self.earlier(snapshot, file, location, time, recorded);
                 return Ok(());
             }
@@ -2460,7 +2468,10 @@ impl Normalizer {
             let repeated = file.previous_total == Some(total);
             if !selected {
                 file.previous_total = Some(total);
-                self.earlier(snapshot, file, location, time, None);
+                // The modern record it repeats already kept the request, on its own model.
+                if file.earlier_modern != Some(total) {
+                    self.earlier(snapshot, file, location, time, None);
+                }
                 return Ok(());
             }
             let mut u = if !nested(info, "last_token_usage").is_empty() {
@@ -4152,7 +4163,16 @@ mod tests {
                     "token_usage_record",
                     "2026-10-02T00:00:02Z",
                     json!({ "response_id": "a4", "model": "gpt-6.2-astra",
-                        "usage": { "input_tokens": 10, "output_tokens": 1 } }),
+                        "usage": { "input_tokens": 10, "output_tokens": 1 },
+                        "thread_token_usage": { "input_tokens": 40, "output_tokens": 4 } }),
+                ),
+                // The token_count Codex writes after it repeats it, not a switch back.
+                line(
+                    "event_msg",
+                    "2026-10-02T00:00:02Z",
+                    json!({ "type": "token_count", "info": {
+                        "total_token_usage": { "input_tokens": 40, "output_tokens": 4 },
+                        "last_token_usage": { "input_tokens": 10, "output_tokens": 1 } } }),
                 ),
                 usage("a5", "2026-10-02T00:00:03Z"),
                 usage("a6", "2026-11-02T00:00:01Z"),

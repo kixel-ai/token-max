@@ -1389,10 +1389,27 @@ server off while another turns it on leaves it on. A read of a `SKILL.md` credit
 any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
 no longer exists, the skill it is. A skill is named as `agy`'s `/skills` names
 it: by its `SKILL.md` frontmatter's `name`, else by its directory, which is also
-the name of a read whose file is gone. A skill known only from such reads,
-not found where Antigravity looks, says whether Antigravity listed it for the
-model is unverified, since a recorded call proves neither. So one skill in many workspaces is one
-line, and the built-in `native_swarm` is `swarm`. A skill with
+the name of a read whose file is gone.
+
+When `skills.json` names a package directory, directly or through
+`include_only`, token-max follows the selector observed in `agy` 1.5.21.
+A direct `SKILL.md` takes precedence. Otherwise the package's
+`channels.json` can map `"stable"` to a version directory with a
+`SKILL.md`. Without that mapping, the highest version with a `SKILL.md`
+loads. agy compares the numeric components of the directory names and
+accepts short versions, a `v` prefix and prereleases. A manifest can still
+name an individual version directory or a direct skill in a directory
+named `stable`. Excluding the selected version leaves the package unlisted.
+Automatic skill folders still scan their immediate children for direct skills.
+
+The chosen package version's `SKILL.md` is listed beside its manifest. A
+recorded read of another version under the same package credits the chosen
+skill, even if the earlier file is gone. Only the chosen file supplies the
+skill's name and whether it is offered to the model.
+
+A recorded read of a skill outside the inventory leaves its place in the
+model's list unverified. One skill in many workspaces is one line, and the
+built-in `native_swarm` is `swarm`. A skill with
 `disable-model-invocation: true` stays off the model's list and loads only when
 the user types its `/name`, so its line says so; whether such a load leaves a
 `read_file` call is unconfirmed. `disable-slash-command: true` hides a skill

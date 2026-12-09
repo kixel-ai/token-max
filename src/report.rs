@@ -6048,6 +6048,7 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             match f.sources.as_slice() {
                 [] => "its SKILL.md".into(),
                 [one] => out.home(one),
+                sources if out.options.details => listed(sources),
                 [first, rest @ ..] => {
                     format!("{} and {} more", out.home(first), count(rest.len() as u64))
                 }
@@ -10576,7 +10577,7 @@ pub(crate) mod tests {
             feature(
                 ContextKind::Skill,
                 "review",
-                &["/s/review/SKILL.md"],
+                &["/g/config/skills.json", "/s/review/2.0.0/SKILL.md"],
                 1,
                 Some(NOV1),
             ),
@@ -10649,6 +10650,10 @@ pub(crate) mod tests {
             )
         );
         let skill = report_line(&details, "Skill review");
+        assert_eq!(
+            skill.setting,
+            "/g/config/skills.json, /s/review/2.0.0/SKILL.md",
+        );
         assert_eq!(
             skill.evidence,
             format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")

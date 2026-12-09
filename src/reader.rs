@@ -3332,7 +3332,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             .filter(|r| {
                 r.parts
                     .iter()
-                    .any(|p| p.usage.input.is_none() || p.usage.output.is_none())
+                    .any(|p| p.usage.window().is_none() || p.usage.output.is_none())
             })
             .count() as u64,
         deferred_files: snapshots.iter().filter(|s| s.deferred_bytes > 0).count() as u64,

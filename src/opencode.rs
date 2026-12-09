@@ -65,7 +65,7 @@ pub(crate) const WRITE_LIFETIME: &str = "OpenCode records one cache-write count 
 /// Why a step's prompt is left unpriced: OpenCode 2.4.4 and later store its prompt counts at
 /// the final attempt's context size, which a route that can bill more than that leaves apart
 /// from what was billed.
-pub(crate) const CONTEXT_SIZED: &str = "OpenCode 2.4.4 and later record this route's prompt at the final attempt's context size, not as billed, so its input, cache reads and cache writes are unpriced";
+pub(crate) const CONTEXT_SIZED: &str = "OpenCode 2.4.4 and later may record this route's prompt at the final attempt's context size rather than as billed, so its input, cache reads and cache writes are unpriced";
 
 /// When OpenCode began storing prompt counts at the context size
 /// (<https://github.com/anomalyco/opencode/pull/67833>, merged 2026-12-02T19:49:12Z and
@@ -1200,14 +1200,15 @@ impl Prompt {
     /// two routes report one: Anthropic Messages, larger when Anthropic answered through its
     /// refusal fallback, and Google Interactions, whose server-side continuation rebills the
     /// prompt. Nothing a step records says which route sent it or whether either happened, so
-    /// a Claude model, or a provider that can route to either, may have been rewritten.
+    /// a Claude or Gemini model, which a gateway such as OpenCode's own can route to either,
+    /// or a provider that can route to either, may have been rewritten.
     fn of(time: Millis, provider: Option<&str>, model: Option<&str>) -> Self {
         let anthropic = matches!(provider, Some("anthropic" | "google-vertex-anthropic"))
             || model.is_some_and(|m| m.contains("claude"));
         let google = matches!(
             provider,
             Some("google" | "google-vertex" | "google-ai-plan")
-        );
+        ) || model.is_some_and(|m| m.contains("gemini"));
         if time >= CONTEXT_SIZED_SINCE && (anthropic || google) {
             Self::ContextSized
         } else {
@@ -2457,6 +2458,7 @@ mod tests {
                 ("msg_after", after, "anthropic", "claude-opus-5-5"),
                 ("msg_zen_claude", after, "opencode", "claude-opus-5-5"),
                 ("msg_gemini", after, "google", "gemini-4-neon"),
+                ("msg_zen_gemini", after, "opencode", "gemini-4-neon"),
                 ("msg_zen", after, "opencode", "zen-flash"),
             ],
         );
@@ -2490,6 +2492,8 @@ mod tests {
             // OpenCode's own gateway sends Claude through Anthropic Messages too.
             ("msg_zen_claude", context_sized),
             ("msg_gemini", context_sized),
+            // And Gemini through Google Interactions.
+            ("msg_zen_gemini", context_sized),
             // No other route reports a context size, so its counts stay billed.
             ("msg_zen", billed),
         ] {
@@ -2531,8 +2535,11 @@ mod tests {
             ],
         );
         let catalog = prices();
+        let scan = crate::reader::scan(&w.scan_options()).unwrap();
+        // Their output and window are recorded, so they are not requests with no usage.
+        assert_eq!(scan.coverage.missing_usage, 0);
         let report = crate::replay::analyze(crate::replay::AnalyzeOptions {
-            scan: crate::reader::scan(&w.scan_options()).unwrap(),
+            scan,
             catalog: &catalog,
             since: None,
             now: minutes(60),

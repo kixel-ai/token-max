@@ -368,8 +368,9 @@ A window sized by either variable is owned by the row under that variable and
 value, so directories sized apart never share a replayed window.
 The latest recorded automatic, non-idle boundary comes first, including
 one before `--since`. It must match the install's latest recorded version and
-client, the model, and the current window settings. A transcript from before
-the settings file changed cannot establish the current trigger. An explicit
+client, the model, and the current window settings. As a conservative cutoff,
+the session must start after the latest settings-file modification, even if
+the file was last changed for another reason. An explicit
 window or percentage override cannot supply evidence for the unset default.
 
 Without a matching boundary, native-1M models (Fable, Sonnet 5 and later,
@@ -381,7 +382,9 @@ does not establish enrollment or reveal a lower limit imposed by the gateway.
 A recorded scheduled or self-hosted client uses the 1M window. Ambiguous
 hosted clients, missing versions, and unconfirmed rollout enrollment leave
 the trigger unknown. A session starting above 400K may have resumed a long
-conversation, which keeps 1M until it compacts. An initial request above
+conversation, which keeps 1M until it compacts. A version change within the
+conversation marks a new launch. A latest request above 400K can also follow
+a same-version resume. An initial request above
 about 180K can contain enough fixed instructions and tools to raise the
 window. Aggregate token counts cannot isolate that prefix or recover the
 raised trigger. If installs share a setting, they must agree on the trigger
@@ -390,14 +393,17 @@ to establish a baseline.
 [Claude Code 2.1.334 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21334)
 
 Older known models default to 200K unless a recorded input above it suggests
-an unrecorded `[1m]` launch. An unrecognized ID that Claude Code proactively
-compacts uses its assumed context of 200K before 2.1.323 and 1M from 2.1.323.
+an unrecorded `[1m]` launch. Starting with 2.1.223, Claude Code proactively
+compacts unrecognized IDs at their assumed context. It assumes 200K before
+2.1.323 and 1M from 2.1.323.
 `CLAUDE_CODE_MAX_CONTEXT_TOKENS` declares the context for unrecognized
 custom IDs. Bare unknown `claude-` IDs honor it from 2.1.324 only. A
 `[1m]` selection takes precedence over the declaration unless the 1M
-opt-out applies. When an alias mapping or a version that decides sizing
-cannot be resolved, the context stays unknown.
+opt-out applies. A `[1m]` selection establishes context size, but the trigger
+still needs a recorded boundary. An opaque provider pin, alias mapping, or
+unknown version can also leave context size unresolved.
 [Unknown-model settings](https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to)
+[Claude Code 2.1.223 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21223)
 [Claude Code 2.1.323 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323)
 
 An explicit window takes precedence over the tuned default. Claude Code caps

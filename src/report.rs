@@ -6718,18 +6718,6 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         after: vec![],
         defers: None,
     };
-    if claude
-        && c.unset
-        && c.base.current == Some(crate::controls::TUNED_400K)
-        && !matches!(doctor, Doctor::Wrote(_))
-    {
-        item.text = "Claude Code compacts this model near 367k, the trigger documented for its 400k automatic window. The 400k cap needs no edit.".into();
-        item.sources.push(
-            "https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model"
-                .into(),
-        );
-        return item;
-    }
     let (window, now) = match (doctor, c.base.current) {
         (Doctor::Wrote(to), _) => (
             to,
@@ -10014,6 +10002,7 @@ pub(crate) mod tests {
             windows: vec![ScenarioWindow {
                 owner: "default".into(),
                 models: vec![Some("claude-opus-5-5".into()), None],
+                current: Some(200_000),
                 value: Some(200_000),
             }],
             periods,
@@ -10855,6 +10844,7 @@ pub(crate) mod tests {
             TunedWindow {
                 value: Some(1_000_000),
                 reason: "synthetic".into(),
+                conflicting_cap: None,
             },
         );
         // Workflow's switch is on, Retired was turned off after it was sent, and Monitor

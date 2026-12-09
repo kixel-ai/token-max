@@ -3697,6 +3697,39 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_explicit_window_requires_install_caps_to_agree() {
+        let model = "claude-sonnet-latest";
+        let request = |client: &str, version: &str, time| {
+            let mut r = at(client, client, time);
+            r.model = Some(model.into());
+            r.parts[0].model = Some(model.into());
+            r.parts[0].usage = writes(1000);
+            r.client = Some(client.into());
+            r.version = Some(version.into());
+            r
+        };
+        let mut scan = data(0);
+        scan.requests = vec![
+            request("cli", "2.1.324", HOUR),
+            request("sdk-ts", "2.1.323", 2 * HOUR),
+        ];
+        scan.profiles[0].compaction = controls(
+            Harness::Claude,
+            json!({"autoCompactWindow": 600000, "env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}}),
+            &Env::default(),
+            "settings.json",
+        );
+        let window = |scan: &Scan| window_control(&scan.profiles[0].compaction, Some(model));
+        crate::controls::tune_windows(&mut scan);
+        let shared = window(&scan);
+        assert_eq!((shared.value, shared.setting), (None, Some(600_000)));
+        assert!(!shared.applicable);
+        scan.requests.pop();
+        crate::controls::tune_windows(&mut scan);
+        assert_eq!(window(&scan).value, Some(300_000));
+    }
+
+    #[test]
     fn the_percent_override_lowers_each_trigger_where_it_resolves() {
         let key = crate::controls::PERCENT_KEY;
         let mut scan = data(4);

@@ -319,6 +319,16 @@ impl<'p> Scopes<'p> {
             .insert(key.to_string(), w.clone());
         w
     }
+
+    pub(crate) fn has_window(
+        &self,
+        scope: Scope,
+        scenario: &ScenarioWindow,
+        model: Option<&str>,
+    ) -> bool {
+        let window = self.window(scope, model);
+        window.owner == scenario.owner && window.value == scenario.current
+    }
 }
 
 /// A member's directory control with its settings file spelled as the lead's, when both
@@ -476,13 +486,15 @@ struct Period<'r> {
 /// Known-on cohorts by version, client and flag state.
 type Cohorts<'r> = IndexMap<(&'r str, &'r str, &'static str), ActivationCohort>;
 
-/// The first window owning each (owner, model); later duplicates never win.
-fn window_lookup(windows: &[ScenarioWindow]) -> HashMap<(&str, Option<&str>), Option<i64>> {
+type WindowKey<'a> = (&'a str, Option<&'a str>, Option<i64>);
+
+/// Match the effective trigger as well as its editable setting and model.
+fn window_lookup(windows: &[ScenarioWindow]) -> HashMap<WindowKey<'_>, Option<i64>> {
     let mut lookup = HashMap::default();
     for w in windows {
         for model in &w.models {
             lookup
-                .entry((w.owner.as_str(), model.as_deref()))
+                .entry((w.owner.as_str(), model.as_deref(), w.current))
                 .or_insert(w.value);
         }
     }
@@ -1307,20 +1319,23 @@ impl<'a> Profiled<'a> {
                 .unwrap_or(group[0]);
             let scope = self.scopes.scope(source);
             let policy = self.scopes.ttls(scope, ttls);
-            let owned = |scope: Scope, model: &Option<Text>| {
-                self.scopes.window(scope, model.as_deref()).owner.clone()
-            };
             let keys: Vec<&ScenarioWindow> = windows
                 .iter()
-                .filter(|w| w.models.iter().any(|m| owned(scope, m) == w.owner))
+                .filter(|w| {
+                    w.models
+                        .iter()
+                        .any(|m| self.scopes.has_window(scope, w, m.as_deref()))
+                })
                 .collect();
             // Requests in one scope share every control, so check each scope once.
             let scopes: IndexSet<Scope> = group.iter().map(|r| self.scopes.scope(r)).collect();
             if scopes.iter().any(|&s| {
                 self.scopes.ttls(s, ttls) != policy
-                    || keys
-                        .iter()
-                        .any(|w| w.models.iter().any(|m| owned(s, m) != w.owner))
+                    || keys.iter().any(|w| {
+                        w.models
+                            .iter()
+                            .any(|m| !self.scopes.has_window(s, w, m.as_deref()))
+                    })
             }) {
                 result.errors.push(POLICY_CHANGE.to_string());
                 result.failed.insert(session, POLICY_CHANGE.to_string());
@@ -1458,7 +1473,7 @@ impl<'a> Profiled<'a> {
         index: &ReplayIndex<'r>,
         (session, group): (&'r str, &[&'r Request]),
         ttls: &Ttls,
-        lookup: &HashMap<(&str, Option<&str>), Option<i64>>,
+        lookup: &HashMap<WindowKey<'_>, Option<i64>>,
         owner: &str,
     ) -> Vec<Period<'r>> {
         let mut periods = vec![];
@@ -1526,7 +1541,7 @@ impl<'a> Profiled<'a> {
                 .met(r.version.as_deref())
             {
                 lookup
-                    .get(&(native.owner.as_str(), p.model.as_deref()))
+                    .get(&(native.owner.as_str(), p.model.as_deref(), native.value))
                     .copied()
                     .flatten()
             } else {
@@ -1966,17 +1981,18 @@ fn current_windows(scopes: &Scopes, main: &[&Request]) -> Vec<ScenarioWindow> {
         .flat_map(|r| r.parts.iter().filter(|p| is_conversation(p)))
         .map(|p| p.model.as_deref())
         .collect();
-    // A request whose scope was already seen adds no new (owner, model) pair.
+    // Distinct effective triggers can share one editable setting.
     let main_scopes: IndexSet<Scope> = main.iter().map(|r| scopes.scope(r)).collect();
     let mut current_windows: Vec<ScenarioWindow> = vec![];
-    let mut seen: HashSet<(String, Option<&str>)> = HashSet::default();
+    let mut seen: HashSet<(String, Option<&str>, Option<i64>)> = HashSet::default();
     for &scope in &main_scopes {
         for &model in &models {
             let c = scopes.window(scope, model);
-            if seen.insert((c.owner.clone(), model)) {
+            if seen.insert((c.owner.clone(), model, c.value)) {
                 current_windows.push(ScenarioWindow {
                     owner: c.owner.clone(),
                     models: vec![model.map(Text::from)],
+                    current: c.value,
                     value: c.value,
                 });
             }
@@ -4083,6 +4099,24 @@ mod tests {
                 ),
             ]
         );
+
+        // Rollout settings can split the replay even if both scopes inherit the same row.
+        for r in &mut s.requests {
+            r.version = Some("2.1.334".into());
+            r.client = Some("cli".into());
+        }
+        let env = Env::from_iter([("DISABLE_TELEMETRY".into(), "1".into())]);
+        let dirs = s.profiles[0].idle_directories.as_mut().unwrap();
+        dirs["/capped"].compaction = Some(unset(&env));
+        crate::controls::tune_windows(&mut s);
+        let check = check(&s, 200.0);
+        let windows: Vec<_> = check
+            .current_settings
+            .windows
+            .iter()
+            .map(|w| (w.owner.as_str(), w.value))
+            .collect();
+        assert_eq!(windows, [(row, None), (row, Some(367_000))]);
     }
 
     #[test]

@@ -57,12 +57,6 @@ pub(crate) const ENVIRONMENT: &[&str] = &[
     "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP",
     "CLAUDE_CODE_DISABLE_FAST_MODE",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
-    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-    "CLAUDE_CODE_DISABLE_1M_CONTEXT",
-    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
-    "DISABLE_COMPACT",
     "BASH_MAX_OUTPUT_LENGTH",
     "MAX_MCP_OUTPUT_TOKENS",
     "BASH_MAX_TIMEOUT_MS",
@@ -73,6 +67,7 @@ pub(crate) const ENVIRONMENT: &[&str] = &[
 /// Claude provider's.
 fn readable_variable(name: &str) -> bool {
     ENVIRONMENT.contains(&name)
+        || crate::controls::window_environment(name)
         || crate::controls::CLAUDE_PROVIDERS
             .iter()
             .any(|p| p.variable == name)

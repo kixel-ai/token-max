@@ -117,9 +117,8 @@ pub(crate) const VARIABLES: &[&str] = &[
 /// Whether some reader reads the environment variable `key`: every reader's table, so
 /// the allowlist can't drift from what the readers read.
 pub(crate) fn readable(key: &str) -> bool {
-    let tables: [&[&str]; 9] = [
+    let tables: [&[&str]; 8] = [
         VARIABLES,
-        WINDOW_ENVIRONMENT,
         crate::discovery::VARIABLES,
         crate::advisor::VARIABLES,
         crate::effort::VARIABLES,
@@ -129,6 +128,7 @@ pub(crate) fn readable(key: &str) -> bool {
         crate::t3::ENVIRONMENT,
     ];
     tables.iter().any(|table| table.contains(&key))
+        || window_environment(key)
         || CLAUDE_PROVIDERS.iter().any(|p| p.variable == key)
         || CLAUDE_FLAGS_OFF.iter().any(|(k, _)| *k == key)
 }
@@ -256,7 +256,7 @@ pub fn idle_controls(scopes: &[SettingsScope], env: &Env) -> Result<IdleControl,
             }
         }
     }
-    if environment.is("DISABLE_AUTO_COMPACT", "1") {
+    if auto_compact_disabled(&environment) {
         auto_compact = false;
     }
     let key = "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS";
@@ -288,6 +288,10 @@ pub fn idle_controls(scopes: &[SettingsScope], env: &Env) -> Result<IdleControl,
         ttl: None,
         compaction: None,
     })
+}
+
+fn auto_compact_disabled(environment: &ScopedEnvironment) -> bool {
+    environment.is("DISABLE_AUTO_COMPACT", "1") || environment.is("DISABLE_COMPACT", "1")
 }
 
 /// A boolean environment value in the forms Claude Code accepts; None for anything else.
@@ -841,8 +845,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
         && raw
             .as_deref()
             .is_some_and(|r| r.ends_with(['k', 'K', 'm', 'M']));
-    let disabled = environment.is("DISABLE_AUTO_COMPACT", "1")
-        || environment.is("DISABLE_COMPACT", "1")
+    let disabled = auto_compact_disabled(&environment)
         || highest(scopes, "autoCompactEnabled").map(|(v, _)| v) == Some(&Value::Bool(false));
     // The caller supplies the effective environment and its explicitly owned keys.
     let resolve = |model: Option<&str>| -> Result<WindowControl, ScanError> {
@@ -948,7 +951,20 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
 
 /// The variables a Claude window resolves from.
 const UNKNOWN_ENFORCEMENT_OFF: &str = "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT";
+const TELEMETRY_OFF: &[&str] = &[
+    "DISABLE_TELEMETRY",
+    "DO_NOT_TRACK",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+];
+const MODEL_PINS: &[&str] = &[
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+];
 const WINDOW_ENVIRONMENT: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
     WINDOW_KEY,
     PERCENT_KEY,
     "DISABLE_COMPACT",
@@ -959,6 +975,13 @@ const WINDOW_ENVIRONMENT: &[&str] = &[
     "CLAUDE_CODE_REMOTE",
     "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
 ];
+
+/// Environment variables read for Claude Code's compaction controls.
+pub(crate) fn window_environment(key: &str) -> bool {
+    [WINDOW_ENVIRONMENT, TELEMETRY_OFF, MODEL_PINS]
+        .iter()
+        .any(|keys| keys.contains(&key))
+}
 
 /// The window settings files name, in precedence order.
 #[derive(Clone, Debug, PartialEq)]
@@ -1112,6 +1135,9 @@ pub fn t3_percent(
     instance: &str,
     window: bool,
 ) {
+    if let Some(layers) = &mut compaction.layers {
+        layers.since = layers.since.max(modified(file).ok());
+    }
     // The window variable the instance sets is the effective one, so its own entry owns it.
     if environment.iter().any(|k| k == WINDOW_KEY) {
         let own = format!("{file}:providerInstances.{instance}.environment.{WINDOW_KEY}");
@@ -1353,8 +1379,9 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
         };
     }
     let mut control = current.clone();
+    let tuned = compaction.tuned.get(canonical);
     if control.unset
-        && let Some(tuned) = compaction.tuned.get(canonical)
+        && let Some(tuned) = tuned
     {
         control.reason = tuned.reason.clone();
         control.value = tuned.value;
@@ -1366,6 +1393,17 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
         if let Some(sized) = context_owner(compaction, canonical) {
             control.owner += &sized;
         }
+    } else if let (Some(setting), Some(cap)) =
+        (control.value, tuned.and_then(|t| t.conflicting_cap))
+        && setting > cap
+    {
+        control.value = None;
+        control.setting = Some(setting);
+        control.applicable = false;
+        let reason =
+            "the installs that share this setting can cap its window at different context sizes";
+        control.reason = reason.into();
+        control.comparison_unknown = Some(reason.into());
     } else if let (Some(setting), Some(&context)) =
         (control.value, compaction.contexts.get(canonical))
         && setting > context
@@ -1393,12 +1431,14 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
 }
 
 /// Built-in trigger for the 400K window on native-1M models.
-pub(crate) const TUNED_400K: i64 = 367_000;
+const TUNED_400K: i64 = 367_000;
 const TUNED_MILLION: i64 = 967_000;
 const TUNED_STANDARD: i64 = 200_000;
 const AUTO_400K: Needs = Needs::claude(1, 334);
 const UNKNOWN_1M: Needs = Needs::claude(1, 323);
 const DECLARE_CLAUDE_ID: Needs = Needs::claude(1, 324);
+// The 2.1.223 changelog starts proactive compaction for unrecognized models.
+const COMPACT_UNKNOWN: Needs = Needs::claude(1, 223);
 
 /// The part of rollout enrollment the current environment establishes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1415,7 +1455,7 @@ struct AutoWindow {
     rollout: Rollout,
     hosted: bool,
     unenforced: bool,
-    extended: Option<String>,
+    extended: std::collections::BTreeSet<String>,
     aliases: std::collections::BTreeSet<String>,
 }
 
@@ -1431,15 +1471,9 @@ impl AutoWindow {
             .is_some_and(|url| {
                 !url.is_empty() && url.trim_end_matches('/') != "https://api.anthropic.com"
             });
+        // The rollout notes name telemetry opt-outs, rather than all flag-fetch controls.
         let enrolled = claude_flags_off(env)
-            .filter(|key| {
-                [
-                    "DISABLE_TELEMETRY",
-                    "DO_NOT_TRACK",
-                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-                ]
-                .contains(key)
-            })
+            .filter(|key| TELEMETRY_OFF.contains(key))
             .or_else(|| {
                 claude_provider(env)
                     .filter(|provider| provider.pricing != "anthropic")
@@ -1457,14 +1491,26 @@ impl AutoWindow {
             .get("ANTHROPIC_MODEL")
             .or_else(|| highest(scopes, "model").map(|(value, _)| value))
             .and_then(Value::as_str);
-        let extended = model.and_then(extended_model).map(str::to_string);
-        let mut aliases = std::collections::BTreeSet::new();
+        let pins = MODEL_PINS
+            .iter()
+            .filter_map(|key| env.values.get(key).and_then(Value::as_str));
+        let extended = pins
+            .clone()
+            .chain(model)
+            .filter_map(extended_model)
+            .map(|model| undated_model(model).to_string())
+            .collect();
+        let mut aliases = pins
+            .map(|model| extended_model(model).unwrap_or(model))
+            .filter(|model| native_million(model).is_none())
+            .map(|model| undated_model(model).to_string())
+            .collect::<std::collections::BTreeSet<_>>();
         for scope in scopes {
             aliases.extend(
                 members(scope.config.get("modelOverrides"))
                     .values()
                     .filter_map(Value::as_str)
-                    .map(str::to_string),
+                    .map(|model| undated_model(model).to_string()),
             );
             if let Some(rows) = scope
                 .config
@@ -1476,7 +1522,7 @@ impl AutoWindow {
                     rows.iter()
                         .filter(|row| row.get("behavesAs").is_some())
                         .filter_map(|row| row.get("model").and_then(Value::as_str))
-                        .map(str::to_string),
+                        .map(|model| undated_model(model).to_string()),
                 );
             }
         }
@@ -1494,7 +1540,7 @@ impl AutoWindow {
             rollout: Rollout::Staged,
             hosted: false,
             unenforced: false,
-            extended: None,
+            extended: std::collections::BTreeSet::new(),
             aliases: std::collections::BTreeSet::new(),
         };
         compaction
@@ -1550,6 +1596,10 @@ fn extended_model(model: &str) -> Option<&str> {
     suffix.eq_ignore_ascii_case("[1m]").then_some(base)
 }
 
+fn undated_model(model: &str) -> &str {
+    strip_dated(model, 8).unwrap_or(model)
+}
+
 /// What sets a model's context window, and so its tuned window, under one scope's environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Sizing {
@@ -1569,23 +1619,26 @@ impl Sizing {
     fn of(compaction: &CompactionControls, model: &str, version: Option<&str>) -> Self {
         let settings = AutoWindow::of(compaction);
         let suffix = extended_model(model);
-        let model = suffix.unwrap_or(model);
+        let model = undated_model(suffix.unwrap_or(model));
         let known = native_million(model);
         if settings.aliases.contains(model)
             || matches!(
                 model,
                 "default" | "opus" | "opusplan" | "sonnet" | "haiku" | "fable" | "mythos"
             )
-            || model.starts_with("claude-mythos")
+        {
+            return Self::Unresolved("effective model alias or gateway mapping is unresolved");
+        }
+        if model.starts_with("claude-mythos")
             || model
                 .strip_prefix("claude-")
                 .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit))
         {
-            return Self::Unresolved("effective model alias or gateway mapping is unresolved");
+            return Self::Unresolved("Claude Code documents no default for this model ID");
         }
         if !compaction.capped
             && known != Some(true)
-            && (suffix.is_some() || settings.extended.as_deref() == Some(model))
+            && (suffix.is_some() || settings.extended.contains(model))
         {
             return Self::Extended;
         }
@@ -1674,7 +1727,32 @@ impl Trigger<'_> {
                 .or_else(|| self.start?.client.as_deref())
                 == run.client
     }
+
+    fn matches_default(
+        &self,
+        run: &Run,
+        at: &CompactionControls,
+        model: &str,
+        session: SessionWindow,
+    ) -> bool {
+        let version = run.request.version.as_deref();
+        let settings = AutoWindow::of(at);
+        self.matches(run)
+            && Sizing::of(self.scope, model, version) == Sizing::of(at, model, version)
+            && AutoWindow::of(self.scope) == settings
+            && [at, self.scope].into_iter().all(|c| {
+                c.layers
+                    .as_ref()
+                    .and_then(|layer| layer.since)
+                    .is_none_or(|since| self.start.is_some_and(|r| r.time > since))
+            })
+            && (!AUTO_400K.met(version)
+                || native_million(model) != Some(true)
+                || session == SessionWindow::of(self.start, run.client, settings))
+    }
 }
+
+type Starts<'a> = HashMap<(&'a str, Option<&'a str>), &'a crate::model::Request>;
 
 /// What one line's requests show about its compaction windows.
 struct Observation<'a> {
@@ -1682,9 +1760,9 @@ struct Observation<'a> {
     largest: IndexMap<String, i64>,
     /// Automatic compactions on each model under an unset window.
     observed: IndexMap<String, Vec<Trigger<'a>>>,
-    /// The latest automatic compaction trigger under each percent override.
-    percented: IndexMap<PercentKey, (Millis, i64)>,
-    started: HashMap<&'a str, &'a crate::model::Request>,
+    /// Automatic compactions under each percent override.
+    percented: IndexMap<PercentKey, Vec<Trigger<'a>>>,
+    started: Starts<'a>,
     runs: Vec<Run<'a>>,
 }
 
@@ -1697,11 +1775,14 @@ fn observe<'a>(
     let history = crate::version::history(scan).filter(|r| group.covers(&r.profiles));
     let runs = latest_runs(&group.members, history.clone(), &scan.sessions);
     let mut largest: IndexMap<String, i64> = IndexMap::default();
-    let mut started: HashMap<&str, &crate::model::Request> = HashMap::default();
+    let mut started = Starts::default();
     for r in history {
-        let first = started.entry(&r.session).or_insert(r);
-        if r.time < first.time {
-            *first = r;
+        // A version change proves a new process started even if the session ID stayed the same.
+        for version in [None, r.version.as_deref()] {
+            let first = started.entry((&r.session, version)).or_insert(r);
+            if r.time < first.time {
+                *first = r;
+            }
         }
         for p in &r.parts {
             if crate::compaction::is_conversation(p)
@@ -1715,7 +1796,7 @@ fn observe<'a>(
     // Idle and keepalive read a recorded directory's own controls, else the profile's;
     // an event's are those of the line's profile that recorded it, which holds its cwd.
     let mut observed: IndexMap<String, Vec<Trigger<'_>>> = IndexMap::default();
-    let mut percented: IndexMap<PercentKey, (Millis, i64)> = IndexMap::default();
+    let mut percented: IndexMap<PercentKey, Vec<Trigger<'_>>> = IndexMap::default();
     for e in scan.cache_context.boundaries.iter().chain(&scan.events) {
         if let (
             EventKind::Compaction,
@@ -1734,7 +1815,7 @@ fn observe<'a>(
         {
             let origin = group.recorder(&e.profiles);
             let at = controls_at(origin, e.cwd.as_deref());
-            let start = started.get(&*e.session).copied();
+            let start = started.get(&(&*e.session, e.version.as_deref())).copied();
             let trigger = Trigger {
                 event: e,
                 scope: at,
@@ -1744,26 +1825,22 @@ fn observe<'a>(
             };
             let unset = window_setting(at, Some(model)).unset;
             // A percentage can lower a trigger below the smallest window a setting may name.
-            if let Some(percent) = &at.percent
-                && let Some(since) = percent.since
-                && start.is_some_and(|start| start.time > since)
-                && (!unset || runs.iter().any(|run| trigger.matches(run)))
-            {
-                // The recorded ID, since an exact dated row may set its window.
-                let key = percent_key(at, percent, model);
-                let latest = percented
-                    .entry((model.to_string(), key))
-                    .or_insert((e.time, tokens));
-                if e.time >= latest.0 {
-                    *latest = (e.time, tokens);
+            if let Some(percent) = &at.percent {
+                if let Some(since) = percent.since
+                    && start.is_some_and(|start| start.time > since)
+                {
+                    // The recorded ID, since an exact dated row may set its window.
+                    let key = percent_key(at, percent, model);
+                    percented
+                        .entry((model.to_string(), key))
+                        .or_default()
+                        .push(trigger);
                 }
+                continue;
             }
             // A trigger under an explicit window, or one an override may have lowered, does
             // not show the default.
-            if at.percent.is_some()
-                || !(CLAUDE_WINDOW_MINIMUM..=CLAUDE_WINDOW_MAXIMUM).contains(&tokens)
-                || !unset
-            {
+            if !(CLAUDE_WINDOW_MINIMUM..=CLAUDE_WINDOW_MAXIMUM).contains(&tokens) || !unset {
                 continue;
             }
             observed.entry(undated(model)).or_default().push(trigger);
@@ -1822,6 +1899,7 @@ enum SessionWindow {
     ScheduledOrSelfHosted,
     PossiblyHosted,
     LongStart,
+    PossibleLongResume,
     PossibleLargePrefix,
     UnknownStart,
 }
@@ -1834,10 +1912,9 @@ impl SessionWindow {
     ) -> Self {
         match client {
             Some("scheduled-task" | "self-hosted-runner") => return Self::ScheduledOrSelfHosted,
-            Some("desktop" | "claude-desktop") | None => return Self::PossiblyHosted,
-            Some(client) if client.starts_with("remote") => return Self::PossiblyHosted,
             _ if settings.hosted => return Self::PossiblyHosted,
-            _ => {}
+            Some("cli" | "claude-vscode" | "ssh-remote" | "sdk-cli") => {}
+            _ => return Self::PossiblyHosted,
         }
         let input = request
             .into_iter()
@@ -1894,9 +1971,8 @@ fn tuned_default(
             };
         }
         Sizing::Extended => {
-            return assumed(
-                CLAUDE_WINDOW_MAXIMUM,
-                "the selected [1m] variant uses its full 1M context window",
+            return unknown(
+                "the selected [1m] variant uses a 1M context window, but its compaction trigger is unrecorded",
             );
         }
         _ => {}
@@ -1918,7 +1994,7 @@ fn tuned_default(
         );
     };
     if native.is_none() {
-        if !Needs::claude(1, 223).met(Some(version)) {
+        if !COMPACT_UNKNOWN.met(Some(version)) {
             return unknown(
                 "this Claude Code version predates proactive compaction at the assumed context of an unrecognized ID",
             );
@@ -1953,6 +2029,9 @@ fn tuned_default(
         SessionWindow::LongStart => unknown(
             "a request exceeded 400k at session start, so a resumed conversation can keep the 1M window until it compacts",
         ),
+        SessionWindow::PossibleLongResume => unknown(
+            "the latest request exceeded 400k and may follow an unrecorded resume, which can keep the 1M window until compaction",
+        ),
         SessionWindow::PossibleLargePrefix => unknown(
             "the first request is large enough for a fixed prefix above about 180k tokens, which can raise the 400k window. Its fixed prefix size is unrecorded",
         ),
@@ -1984,6 +2063,24 @@ struct Tuning {
 }
 
 impl Observation<'_> {
+    fn session(&self, run: &Run, settings: &AutoWindow) -> SessionWindow {
+        let start = self
+            .started
+            .get(&(&*run.request.session, run.request.version.as_deref()))
+            .copied();
+        let session = SessionWindow::of(start, run.client, settings);
+        if matches!(
+            session,
+            SessionWindow::Ordinary | SessionWindow::PossibleLargePrefix
+        ) && SessionWindow::of(Some(run.request), run.client, settings)
+            == SessionWindow::LongStart
+        {
+            // A same-version resume is indistinguishable from growth within one launch.
+            return SessionWindow::PossibleLongResume;
+        }
+        session
+    }
+
     fn tune(
         &self,
         profile: &crate::model::Profile,
@@ -2003,23 +2100,14 @@ impl Observation<'_> {
                 let settings = AutoWindow::of(at);
                 let sizing = Sizing::of(at, model, version);
                 let context = sizing.context(model, version, largest, at.capped);
-                let start = self.started.get(&*run.request.session).copied();
-                let session = SessionWindow::of(start, run.client, settings);
+                let session = self.session(run, settings);
                 let trigger = (!matches!(sizing, Sizing::Capped | Sizing::Unresolved(_)))
                     .then(|| self.observed.get(model)).flatten()
                     .into_iter().flatten()
                     .filter(|trigger| {
                         let event_model = trigger.event.model.as_deref();
-                        trigger.matches(run)
-                            && Sizing::of(trigger.scope, model, version) == sizing
-                            && AutoWindow::of(trigger.scope) == settings
-                            && window_setting(at, event_model).unset
-                            && [at, trigger.scope].into_iter().all(|c| {
-                                c.layers.as_ref().and_then(|layer| layer.since)
-                                    .is_none_or(|since| trigger.start.is_some_and(|r| r.time > since))
-                            })
-                            && (!AUTO_400K.met(version) || native_million(model) != Some(true)
-                                || session == SessionWindow::of(trigger.start, run.client, settings))
+                        window_setting(at, event_model).unset
+                            && trigger.matches_default(run, at, model, session)
                     })
                     .max_by_key(|trigger| trigger.event.time);
                 let (trigger, reason) = match trigger {
@@ -2034,8 +2122,14 @@ impl Observation<'_> {
             let Some((mut context, mut trigger, mut reason)) = estimates.next() else {
                 continue;
             };
+            let mut min_cap = context;
+            let mut context_conflict = false;
             for (other_context, other_trigger, other_reason) in estimates {
+                if let Some(cap) = other_context {
+                    min_cap = Some(min_cap.map_or(cap, |min| min.min(cap)));
+                }
                 if context != other_context {
+                    context_conflict = true;
                     context = None;
                 }
                 if trigger != other_trigger {
@@ -2054,6 +2148,7 @@ impl Observation<'_> {
                 model.clone(),
                 TunedWindow {
                     value: trigger,
+                    conflicting_cap: min_cap.filter(|_| context_conflict),
                     reason: format!(
                         "no setting names a window. {}",
                         crate::report::capitalize(&reason)
@@ -2068,7 +2163,25 @@ impl Observation<'_> {
                 self.percented
                     .iter()
                     .filter(|((model, key), _)| *key == percent_key(compaction, percent, model))
-                    .map(|((model, _), &(_, tokens))| (model.clone(), tokens))
+                    .filter_map(|((model, _), triggers)| {
+                        let unset = window_setting(compaction, Some(model)).unset;
+                        let settings = AutoWindow::of(compaction);
+                        let trigger = triggers
+                            .iter()
+                            .filter(|t| {
+                                !unset
+                                    || self.runs.iter().any(|run| {
+                                        t.matches_default(
+                                            run,
+                                            compaction,
+                                            model,
+                                            self.session(run, settings),
+                                        )
+                                    })
+                            })
+                            .max_by_key(|trigger| trigger.event.time)?;
+                        Some((model.clone(), trigger.tokens))
+                    })
                     .collect()
             })
             .unwrap_or_default();

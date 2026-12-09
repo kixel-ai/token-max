@@ -1459,7 +1459,11 @@ fn doctor_replays_the_installs_claude_auto_compaction_default() {
                 "entrypoint": "cli", "timestamp": "2026-11-01T00:01:00Z",
                 "compactMetadata": {"trigger": "auto", "preTokens": trigger}}));
             }
-            records.push(reply("latest", version, 2, input));
+            let mut latest = reply("latest", version, 2, input);
+            if input > 400_000 && older.is_some() {
+                latest["sessionId"] = json!("earlier");
+            }
+            records.push(latest);
             let jsonl = records
                 .iter()
                 .map(Value::to_string)
@@ -1491,6 +1495,14 @@ fn doctor_replays_the_installs_claude_auto_compaction_default() {
         (opus, "2.1.333", 1_000, json!({}), None, "967k"),
         (opus, "2.1.334", 1_000, json!({}), None, "staged rollout"),
         (opus, "2.1.334", 1_000, telemetry_off.clone(), None, "367k"),
+        (
+            opus,
+            "2.1.334",
+            410_000,
+            telemetry_off.clone(),
+            Some(("2.1.333", 967_000, false)),
+            "400k at session start",
+        ),
         (
             opus,
             "2.1.334",
@@ -1543,6 +1555,14 @@ fn doctor_replays_the_installs_claude_auto_compaction_default() {
         (custom, "2.1.323", 1_000, json!({}), None, "1M"),
         (
             custom,
+            "2.1.324",
+            1_000,
+            json!({"ANTHROPIC_DEFAULT_SONNET_MODEL": custom}),
+            None,
+            "alias or gateway mapping is unresolved",
+        ),
+        (
+            custom,
             "2.1.323",
             1_000,
             json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}),
@@ -1561,7 +1581,7 @@ fn doctor_replays_the_installs_claude_auto_compaction_default() {
             custom,
             "2.1.324",
             1_000,
-            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000", "ANTHROPIC_MODEL": format!("{custom}[1M]")}),
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000", "ANTHROPIC_MODEL": format!("{custom}-20261101[1M]")}),
             None,
             "1M",
         ),

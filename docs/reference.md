@@ -1786,8 +1786,15 @@ keepalive and idle comparisons do, so an advisory TTL is not applied; they use
 the current window as their baseline. Claude controls resolve environment overrides,
 managed and user settings, including `modelSettings.<model>.autoCompactWindow`;
 Codex uses `model_auto_compact_token_limit`. An unset Claude window uses each
-model's latest observed automatic-compaction trigger, else Claude Code's
-documented default. A window larger than the model's context window replays
+model's latest observed automatic-compaction trigger under matching settings,
+client, and version. Otherwise it uses Claude Code's documented default where
+the version, model and rollout establish one. Native-1M models compact near
+967K before Claude Code 2.1.334. The staged 400K default window compacts near
+367K. Scheduled or self-hosted sessions, resumed long conversations, and a
+large fixed prefix can use a larger window. Unrecognized IDs without a context
+declaration use the client's 200K assumption before 2.1.323 and its 1M
+assumption from that release. A bare unknown `claude-` ID honors a context
+declaration from 2.1.324. A window larger than the model's context window replays
 at that context window, as Claude Code caps it. Unresolved defaults, disabled
 compaction, unsupported versions/scopes, and ambiguous named Codex profiles stay
 advisory. A window that is set still gets its line when no selected request
@@ -2419,8 +2426,10 @@ on Kixel's pick alone and say so. Gemini 4's 1M window matches Claude's
 native-1M models, hence the same cap.
 
 The card advises the cap when the window is above it, including an unset
-window on a native-1M Claude model, which compacts near 967K. A window at or
-under the cap, such as a 200K model's, gets a card that advises nothing, and
+window on a native-1M Claude model that still compacts near 967K. When the
+400K Claude default applies, its 367K trigger already satisfies the cap and
+the card offers no edit. A smaller window, such as a 200K model's, also gets
+a card that advises nothing, and
 so does one token-max can't resolve, such as an unset Codex limit or an unset
 `AGY_CLI_AUTO_COMPACT_OVERRIDE`, whose default Google's server sends and no
 record shows: setting the cap there could raise a smaller default.

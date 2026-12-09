@@ -4139,7 +4139,7 @@ fn held_back(r: &Common<'_>) -> Option<(String, String)> {
 }
 
 /// One plain sentence on why a check could not reach a verdict.
-fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
+fn unresolved(result: &CheckResult, r: &Common<'_>, profile: Option<&Profile>) -> String {
     if r.uncertainty.iter().any(|s| s == TIER_SENSITIVITY) {
         let baseline = match result {
             CheckResult::Compaction(c) => c
@@ -4176,6 +4176,13 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
     }
+    if let CheckResult::Compaction(c) = result
+        && profile.is_some_and(|profile| profile.harness == Harness::Claude)
+        && r.current.is_none()
+        && let Some(reason) = &c.unsettable
+    {
+        return format!("{}.", capitalize(reason.trim_end_matches('.')));
+    }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
             "The replay favors the current value, but could not confirm it applies to your current sessions.".into()
@@ -4195,12 +4202,6 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
         CheckResult::Compaction(c) => {
             if r.current.is_none() {
                 return if r
-                    .uncertainty
-                    .iter()
-                    .any(|u| u.contains("default is not established"))
-                {
-                    "No window is set for this model and neither a recorded compaction nor Claude Code's documented defaults establish its default."
-                } else if r
                     .uncertainty
                     .iter()
                     .any(|u| u.contains(crate::antigravity::SERVER_DEFAULT))
@@ -6717,6 +6718,18 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         after: vec![],
         defers: None,
     };
+    if claude
+        && c.unset
+        && c.base.current == Some(crate::controls::TUNED_400K)
+        && !matches!(doctor, Doctor::Wrote(_))
+    {
+        item.text = "Claude Code compacts this model near 367k, the trigger documented for its 400k automatic window. The 400k cap needs no edit.".into();
+        item.sources.push(
+            "https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model"
+                .into(),
+        );
+        return item;
+    }
     let (window, now) = match (doctor, c.base.current) {
         (Doctor::Wrote(to), _) => (
             to,
@@ -8030,7 +8043,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             format!(
                 "{}{}{} {set_in}",
                 held.as_ref().map_or_else(
-                    || not_enough(&unresolved(result, r)),
+                    || not_enough(&unresolved(result, r, out.lead(r))),
                     |(_, favors)| favors.clone()
                 ),
                 context_sizes(report, result, r.profile),
@@ -8316,7 +8329,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     }
                     Mark::Keep if r.current == Some(Setting::Speed("standard")) => String::new(),
                     Mark::Keep => "Its premium over the recorded usage came to nothing.".into(),
-                    _ => not_enough(&unresolved(result, r)),
+                    _ => not_enough(&unresolved(result, r, out.lead(r))),
                 };
                 [measured, set_in]
                     .into_iter()

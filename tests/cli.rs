@@ -3751,3 +3751,118 @@ fn skill_install_writes_a_shared_skills_directory_once() {
     );
     assert!(!shared.join("token-audit/SKILL.md").exists());
 }
+
+/// A Codex session through a provider models.dev doesn't list prices at the public OpenAI rate
+/// of its model, with no `[model_providers.*]` entry left in `config.toml`; a provider
+/// models.dev lists keeps its own catalog, even one the `--prices-file` leaves out.
+#[test]
+fn custom_codex_providers_price_as_openai_equivalents() {
+    let w = Workspace::new();
+    // Today's config names the proxy but no longer defines it.
+    std::fs::write(
+        w.codex.join("config.toml"),
+        "model_provider = 'cliproxy'\nservice_tier = 'fast'\nmodel = 'gpt-6.1-sol'\n",
+    )
+    .unwrap();
+    let thread = |id: &str, provider: &str, model: &str, source: Value| {
+        let meta = json!({"type": "session_meta", "timestamp": "2026-11-01T00:00:00Z",
+            "payload": {"id": id, "model_provider": provider, "source": source}});
+        let context = json!({"type": "turn_context", "timestamp": "2026-11-01T00:00:00Z",
+            "payload": {"turn_id": format!("turn-{id}"), "model": model}});
+        let usage = json!({"type": "token_usage_record", "timestamp": "2026-11-01T00:00:01Z",
+            "payload": {"response_id": format!("response-{id}"), "turn_id": format!("turn-{id}"),
+                "usage": {"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": 0,
+                "cache_write_input_tokens": 0}}});
+        std::fs::write(
+            w.codex.join(format!("sessions/rollout-{id}.jsonl")),
+            format!("{meta}\n{context}\n{usage}\n"),
+        )
+        .unwrap();
+    };
+    let spawn = json!({"subagent": {"thread_spawn": {"parent_thread_id": "proxy", "depth": 1}}});
+    thread("proxy", "cliproxy", "gpt-6.1-sol", json!("cli"));
+    thread("child", "cliproxy", "gpt-6.1-sol", spawn);
+    thread("unlisted", "cliproxy", "proxy-only-model", json!("cli"));
+    thread("azure", "azure", "gpt-6.1-sol", json!("cli"));
+    thread("router", "openrouter", "gpt-6.1-sol", json!("cli"));
+
+    let report = analysis(&w, |d| d.codex_dirs = vec![native_path(&w.codex)], 1.0);
+    let row = &report.historical[0];
+    // 1,000 input and 100 output tokens at the fixture's OpenAI rates, twice; the rest unpriced.
+    assert!(
+        (row.cost.known_usd.to_f64() - 0.006).abs() < 1e-12,
+        "{:?}",
+        row.cost
+    );
+    let assumptions = row.cost.assumptions.join("\n");
+    assert!(
+        assumptions.contains("Codex provider cliproxy is not in the public catalog"),
+        "{assumptions}"
+    );
+    // The tier stays a conditional estimate, as for `openai` itself.
+    assert!(
+        assumptions.contains("conditional default-rate"),
+        "{assumptions}"
+    );
+    // The proxy need not serve OpenAI's cheapest model.
+    let subagents: Vec<_> = report.subagents.iter().map(|s| &s.cheapest).collect();
+    assert!(!subagents.is_empty() && subagents.iter().all(|c| c.is_none()));
+    // Today's proxy still leaves the speed setting unresolved.
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "doctor",
+            "--details",
+            "--codex-dir",
+            &native_path(&w.codex),
+            "--prices-file",
+            &native_path(fixture("prices.json")),
+        ],
+    ));
+    assert!((0..=1).contains(&status), "{stderr}");
+    assert!(
+        stdout.contains("custom provider speed support and ownership are unresolved"),
+        "{stdout}"
+    );
+
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "sessions",
+            "--codex-dir",
+            &native_path(&w.codex),
+            "--prices-file",
+            &native_path(fixture("prices.json")),
+        ],
+    ));
+    assert_eq!((status, &*stderr), (0, ""));
+    let sessions: std::collections::HashMap<String, Value> = stdout
+        .lines()
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap();
+            (line["session"].as_str().unwrap().to_string(), line)
+        })
+        .collect();
+    let model = |id: &str| sessions[id]["models"][0].clone();
+    for id in ["proxy", "child"] {
+        let m = model(id);
+        assert_eq!(m["complete"], true, "{m}");
+        assert!(
+            (m["costUsd"].as_f64().unwrap() - 0.003).abs() < 1e-12,
+            "{m}"
+        );
+        assert!(m.get("unpricedReasons").is_none(), "{m}");
+    }
+    let reasons = |id: &str| model(id)["unpricedReasons"].clone();
+    assert_eq!(
+        reasons("unlisted"),
+        json!(["custom Codex provider's model has no public OpenAI catalog price"])
+    );
+    for id in ["azure", "router"] {
+        assert_eq!(model(id)["complete"], false);
+        assert_eq!(
+            reasons(id),
+            json!(["exact model/provider has no public catalog price"])
+        );
+    }
+}

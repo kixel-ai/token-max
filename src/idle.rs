@@ -2077,7 +2077,7 @@ fn profile_checks<'a>(
         now,
         groups,
         window_events: WindowEvents::new(events.iter().copied()),
-        calibration: compaction_samples(&requests, &events, options.summaries),
+        calibration: compaction_samples(options.catalog, &requests, &events, options.summaries),
         split: crate::t3::Split::new(&scan.profiles, &scan.requests, &group.ids, Some(since)),
     };
     let scopes = &profiled.scopes;
@@ -2310,7 +2310,7 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
             ..*options
         };
         let History { requests, events } = History::new(options.scan, &group);
-        let samples = compaction_samples(&requests, &events, options.summaries);
+        let samples = compaction_samples(options.catalog, &requests, &events, options.summaries);
         let first = requests.iter().map(|r| r.time).min();
         let since = options.since.or(first);
         let mut groups = IndexMap::default();

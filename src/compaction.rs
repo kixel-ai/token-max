@@ -208,7 +208,7 @@ pub(crate) struct Calibration<'a> {
 }
 
 impl<'a> Calibration<'a> {
-    fn new(samples: Vec<CompactionSample<'a>>) -> Self {
+    fn new(catalog: &Catalog, samples: Vec<CompactionSample<'a>>) -> Self {
         let summaries: HashSet<_> = samples
             .iter()
             .map(|s| {
@@ -216,7 +216,7 @@ impl<'a> Calibration<'a> {
                     s.summary_request.provider.as_deref(),
                     s.summary.model.as_deref(),
                     s.summary.tier.as_deref(),
-                    assumed_tier(s.summary_request, s.summary),
+                    assumed_tier(catalog, s.summary_request, s.summary),
                     s.summary.speed.as_deref(),
                     s.summary.geo.as_deref(),
                 )
@@ -272,12 +272,12 @@ pub struct CompactionSamples<'a> {
 
 impl<'a> CompactionSamples<'a> {
     /// Calibrate every cohort and idle key the samples cover.
-    pub fn new(samples: Vec<CompactionSample<'a>>) -> Self {
+    pub fn new(catalog: &Catalog, samples: Vec<CompactionSample<'a>>) -> Self {
         let mut calibrations = vec![];
-        let cohorts = group(&samples, &mut calibrations, |s| {
+        let cohorts = group(catalog, &samples, &mut calibrations, |s| {
             SampleCohort::of(s.request, s.p)
         });
-        let keys = group(&samples, &mut calibrations, |s| {
+        let keys = group(catalog, &samples, &mut calibrations, |s| {
             SampleKey::of(s.request, s.p)
         });
         Self {
@@ -309,6 +309,7 @@ impl<'a> CompactionSamples<'a> {
 /// Group samples by `key`, keeping their order within each group, and calibrate each group
 /// into `calibrations`; a sample without a key calibrates nothing.
 fn group<'a, K: Eq + std::hash::Hash>(
+    catalog: &Catalog,
     samples: &[CompactionSample<'a>],
     calibrations: &mut Vec<Calibration<'a>>,
     key: impl Fn(&CompactionSample<'a>) -> Option<K>,
@@ -325,7 +326,7 @@ fn group<'a, K: Eq + std::hash::Hash>(
         }
     }
     let start = calibrations.len();
-    calibrations.extend(groups.into_iter().map(Calibration::new));
+    calibrations.extend(groups.into_iter().map(|g| Calibration::new(catalog, g)));
     for position in index.values_mut() {
         *position += start;
     }
@@ -600,6 +601,7 @@ fn first_between(
 
 /// Calibrate summaries from billed output and full resumed requests, never postTokens alone.
 pub fn compaction_samples<'a>(
+    catalog: &Catalog,
     requests: &[&'a Request],
     events: &[&'a StructuralEvent],
     summaries: &[CompactionCharge],
@@ -713,7 +715,7 @@ pub fn compaction_samples<'a>(
             summary,
         });
     }
-    CompactionSamples::new(result)
+    CompactionSamples::new(catalog, result)
 }
 
 /// A summary pass over `input` tokens, `read` of them from a warm cache and the rest at
@@ -1159,7 +1161,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
             } else {
                 unknown_cost(DISAGREE)
             },
-            summary_scale: tier_scale(&at_summary, &part),
+            summary_scale: tier_scale(self.options.catalog, &at_summary, &part),
             prefix_cost: zero_cost(),
         });
         self.result.added.len() - 1
@@ -1828,7 +1830,7 @@ impl Candidate<'_, '_, '_> {
             self.pairs.add(b, a);
             if let (Some(b), Some(a)) = (b.total_usd, a.total_usd) {
                 let session = &item.request.session;
-                let scale = |r: &ReplayedPart| tier_scale(r.request, &r.p);
+                let scale = |r: &ReplayedPart| tier_scale(catalog, r.request, &r.p);
                 self.savings.add(session, scale(original).as_ref(), b);
                 self.savings.add(session, scale(item).as_ref(), -a);
             }
@@ -1864,7 +1866,7 @@ struct Observed<'r> {
     input: i64,
     /// The largest ordinary input beyond the cached prefix, or zero.
     ordinary: i64,
-    /// Every recorded provider, for the model's catalog tier sizes.
+    /// Every provider billing the model, for its catalog tier sizes.
     providers: IndexSet<&'r str>,
 }
 
@@ -2251,8 +2253,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     (Some(input), Some(prefix)) => facts.ordinary.max(input - prefix),
                     _ => facts.ordinary.max(0),
                 };
-                if let (Some(provider), Some(_)) = (&item.request.provider, &item.p.model) {
-                    facts.providers.insert(&**provider);
+                if let (Some(provider), Some(_)) =
+                    (catalog.billing_provider(item.request), &item.p.model)
+                {
+                    facts.providers.insert(provider);
                 }
             }
             if let Some(evidence) = item.evidence.take() {
@@ -2264,7 +2268,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         // Totals of totals: Usd sums are exact and first-seen reasons keep their order.
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
         let observed_summary_cost = add_costs([&inputs.unmatched, &baseline_summaries.cost()]);
-        let calibration = compaction_samples(requests, events, options.summaries);
+        let calibration = compaction_samples(catalog, requests, events, options.summaries);
         // One Antigravity percentage over models of different context windows has no one window
         // for the line to replay, show as current or replace, counting every model the line's
         // history ran, before the window too, since a replacement moves each one's threshold.
@@ -4368,7 +4372,7 @@ mod tests {
     ) -> CompactionSamples<'a> {
         let requests: Vec<&Request> = requests.iter().collect();
         let events: Vec<&StructuralEvent> = events.iter().collect();
-        compaction_samples(&requests, &events, summaries)
+        compaction_samples(&prices(), &requests, &events, summaries)
     }
 
     #[test]
@@ -4471,15 +4475,21 @@ mod tests {
         let standard = samples_of(&standard, &events, &[]).samples;
         let priority = samples_of(&priority, &events, &[]).samples;
         assert!(assumed_tier(
+            &prices(),
             standard[0].summary_request,
             standard[0].summary
         ));
         assert!(!assumed_tier(
+            &prices(),
             priority[0].summary_request,
             priority[0].summary
         ));
-        assert!(Calibration::new(vec![standard[0].clone(), standard[0].clone()]).uniform);
-        assert!(!Calibration::new(vec![standard[0].clone(), priority[0].clone()]).uniform);
+        assert!(
+            Calibration::new(&prices(), vec![standard[0].clone(), standard[0].clone()]).uniform
+        );
+        assert!(
+            !Calibration::new(&prices(), vec![standard[0].clone(), priority[0].clone()]).uniform
+        );
     }
 
     #[test]
@@ -4641,7 +4651,7 @@ mod tests {
                 }
                 let refs: Vec<&Request> = requests.iter().collect();
                 let events: Vec<&StructuralEvent> = events.iter().collect();
-                let indexed: Vec<(Id, Text)> = compaction_samples(&refs, &events, &[])
+                let indexed: Vec<(Id, Text)> = compaction_samples(&prices(), &refs, &events, &[])
                     .samples
                     .iter()
                     .map(|s| (s.event.id.clone(), s.request.id.clone()))
@@ -4776,7 +4786,7 @@ mod tests {
         let mut requests: Vec<&Request> = scan.requests.iter().collect();
         requests.sort_by_key(|r| r.time);
         let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-        let samples = compaction_samples(&requests, &events, &[]);
+        let samples = compaction_samples(&catalog, &requests, &events, &[]);
         let index = WindowEvents::new(events.iter().copied());
         let options = window_options(&index, &estimates, &catalog, &samples);
         let models = [Some(Text::from("claude-opus-5-5"))];
@@ -6266,7 +6276,7 @@ mod tests {
             let resumed = scan.requests[resumed].id.clone();
             let requests: Vec<&Request> = scan.requests.iter().collect();
             let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[]);
             let [sample] = &samples.samples[..] else {
                 panic!("expected one sample");
             };
@@ -6302,7 +6312,7 @@ mod tests {
             let scan = agy_scan(&w, Some("25K"), "1.5.17");
             let requests: Vec<&Request> = scan.requests.iter().collect();
             let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[]);
             let survives = super::super::fresh_survival(&requests, &samples);
             let [(model, gap)] = survives.as_slice() else {
                 panic!("{survives:?}");

@@ -590,7 +590,9 @@ impl Replayer<'_> {
                     run.conditional |= tier_sensitive(&priced);
                     run.assumed |= standard_assumed(&priced);
                     cost += priced.total_usd?;
-                    *run.tiers.entry(tier_scale(r, &billed)).or_default() += priced.total_usd?;
+                    *run.tiers
+                        .entry(tier_scale(self.options.catalog, r, &billed))
+                        .or_default() += priced.total_usd?;
                 }
             }
             if r.time < self.since {
@@ -749,7 +751,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
         .into_iter()
         .filter(|e| e.kind == EventKind::Compaction)
         .collect();
-    let samples = compaction_samples(&requests, &all_events, options.summaries);
+    let samples = compaction_samples(options.catalog, &requests, &all_events, options.summaries);
     let mut window_events = WindowEvents::new(all_events.iter().copied());
     window_events.suppress_idle(since);
     let mut groups: IndexMap<&str, Vec<&Request>> = IndexMap::default();
@@ -1545,7 +1547,7 @@ mod tests {
         };
         let requests: Vec<_> = scan.requests.iter().collect();
         let events: Vec<_> = events.iter().collect();
-        let samples = compaction_samples(&requests, &events, &[]);
+        let samples = compaction_samples(&catalog, &requests, &events, &[]);
         let mut window_events = WindowEvents::new(events.iter().copied());
         window_events.suppress_idle(0);
         let lifetime = Lifetime {

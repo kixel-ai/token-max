@@ -22,11 +22,11 @@ const SOURCES: [&str; 9] = [
 ];
 
 /// Whether a part was billed at a premium speed; None when the record cannot say.
-fn premium(r: &Request, p: &BillingPart) -> Option<bool> {
+fn premium(catalog: &Catalog, r: &Request, p: &BillingPart) -> Option<bool> {
     let tier = p.tier.as_deref().unwrap_or("");
     let standard_tier = matches!(tier, "standard" | "default");
     if r.harness == Harness::Claude {
-        if !standard_tier && !crate::prices::assumed_tier(r, p) {
+        if !standard_tier && !crate::prices::assumed_tier(catalog, r, p) {
             return None;
         }
         return match p.speed.as_deref() {
@@ -199,7 +199,7 @@ fn check(
             add(&mut estimated, unknown_cost("request parts are absent"));
         }
         for p in &r.parts {
-            match premium(r, p) {
+            match premium(catalog, r, p) {
                 Some(true) => {
                     premium_parts += 1;
                     add(&mut observed, difference(catalog, r, p));
@@ -383,9 +383,9 @@ mod tests {
         let mut r = make_request();
         r.parts[0].tier = None;
         r.parts[0].speed = Some("fast".into());
-        assert_eq!(premium(&r, &r.parts[0]), Some(true));
+        assert_eq!(premium(&prices(), &r, &r.parts[0]), Some(true));
         r.parts[0].speed = None;
-        assert_eq!(premium(&r, &r.parts[0]), None);
+        assert_eq!(premium(&prices(), &r, &r.parts[0]), None);
         r.parts[0].speed = Some("fast".into());
         let priority = BillingPart {
             kind: PartKind::Compaction,
@@ -393,7 +393,7 @@ mod tests {
             ..r.parts[0].clone()
         };
         r.parts.push(priority);
-        assert_eq!(premium(&r, &r.parts[0]), None);
+        assert_eq!(premium(&prices(), &r, &r.parts[0]), None);
     }
 
     const DAY_MS: Millis = 86_400_000;

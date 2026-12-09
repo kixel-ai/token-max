@@ -1351,7 +1351,7 @@ fn analyze_scoped<'scope, 'env>(
 /// counts when part of it is priced, since that part still reaches the spend floor.
 fn assumed_tier_charge(catalog: &Catalog, r: &Request) -> bool {
     r.parts.iter().any(|p| {
-        assumed_tier(r, p) && {
+        assumed_tier(catalog, r, p) && {
             let c = price_part(catalog, r, p);
             c.total_usd.is_some() || c.known_usd > Usd::ZERO
         }

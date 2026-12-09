@@ -218,7 +218,8 @@ have changed since the session; branches, each Git branch
 its records in the window name with the first and last time, or else the last named before
 it; start and end of its requests; models, one entry per model and reasoning effort with
 requests (each request once in every entry it reaches), inputTokens (uncached),
-cacheWriteTokens, cacheReadTokens, outputTokens, costUsd and complete; costUsd, the exact
+cacheWriteTokens, cacheReadTokens, outputTokens, costUsd, complete and unpricedReasons, why
+a request it reaches could not be priced, each reason once, omitted when none; costUsd, the exact
 total, which can differ in the last digit from adding the models' costUsd; complete;
 skippedLines, the unreadable lines in its files; deferredBytes, the bytes of unfinished
 trailing lines its snapshot left out, which a writer may finish later; files. A cost is a

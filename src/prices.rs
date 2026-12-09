@@ -1,10 +1,11 @@
 //! Public API prices from the models.dev catalog, and the rules that apply them to requests.
 
-use crate::collections::{HashMap, IndexSet};
+use crate::collections::{HashMap, HashSet, IndexSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -75,11 +76,11 @@ pub struct TierScale {
 }
 
 /// The scale of a part priced at an assumed tier; None for a recorded tier or an unpriced part.
-pub fn tier_scale(r: &Request, p: &BillingPart) -> Option<TierScale> {
+pub fn tier_scale(catalog: &Catalog, r: &Request, p: &BillingPart) -> Option<TierScale> {
     if !conditional_tier(r, p) {
         return None;
     }
-    let assumed = service_tier(r, p).ok()?;
+    let assumed = service_tier(catalog, r, p).ok()?;
     let model = p.model.as_deref().or(r.model.as_deref()).unwrap_or("");
     let input = p.usage.input;
     let rate = |tier: &str| match tier {
@@ -105,9 +106,8 @@ pub fn tier_scale(r: &Request, p: &BillingPart) -> Option<TierScale> {
             long: false,
         });
     }
-    let limit = r
-        .provider
-        .as_deref()
+    let limit = catalog
+        .billing_provider(r)
         .and_then(|provider| threshold(provider, model));
     Some(TierScale {
         ratios,
@@ -197,8 +197,8 @@ pub(crate) fn claude_proxy_pricing(r: &Request) -> Pricing {
 
 /// Whether `p` records no service tier yet prices at an assumed one: a Codex scenario tier, or
 /// standard for a Claude part on a request that shows no other tier.
-pub(crate) fn assumed_tier(r: &Request, p: &BillingPart) -> bool {
-    p.tier.is_none() && service_tier(r, p).is_ok()
+pub(crate) fn assumed_tier(catalog: &Catalog, r: &Request, p: &BillingPart) -> bool {
+    p.tier.is_none() && service_tier(catalog, r, p).is_ok()
 }
 
 /// Carry onto the tierless executor parts a replay keeps any other tier that a part it drops
@@ -216,7 +216,11 @@ pub(crate) fn keep_tier_evidence(original: &Request, kept: &mut [BillingPart]) {
 }
 
 /// Choose a pricing scenario without promoting requested controls into billing evidence.
-fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'static str> {
+fn service_tier<'a>(
+    catalog: &Catalog,
+    r: &'a Request,
+    p: &'a BillingPart,
+) -> Result<&'a str, &'static str> {
     if r.issues
         .iter()
         .any(|s| &**s == "conflicting effective service tiers")
@@ -249,7 +253,7 @@ fn service_tier<'a>(r: &'a Request, p: &'a BillingPart) -> Result<&'a str, &'sta
         return Ok("standard");
     }
     if r.harness != Harness::Codex
-        || r.provider.as_deref() != Some("openai")
+        || catalog.billing_provider(r) != Some("openai")
         || r.api != Api::Responses
     {
         return Err("effective service tier is not recorded");
@@ -327,6 +331,29 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// The provider whose public prices and rules bill `r`: OpenAI's for a Codex provider
+    /// that neither this catalog nor models.dev lists, such as a custom OpenAI-compatible
+    /// proxy, otherwise the recorded one.
+    pub(crate) fn billing_provider<'r>(&self, r: &'r Request) -> Option<&'r str> {
+        let provider = r.provider.as_deref().filter(|s| !s.is_empty())?;
+        Some(if self.custom(r.harness, provider) {
+            "openai"
+        } else {
+            provider
+        })
+    }
+
+    /// Whether `provider` is a Codex provider models.dev doesn't know, which Codex can only
+    /// reach as an OpenAI-compatible endpoint. Checking the bundled list too keeps a trimmed
+    /// `--prices-file` from recasting a known provider, such as `azure`, as OpenAI. Codex's
+    /// built-in `ollama` provider runs open models locally, which no API bills.
+    fn custom(&self, harness: Harness, provider: &str) -> bool {
+        harness == Harness::Codex
+            && provider != "ollama"
+            && !self.models.contains_key(provider)
+            && (self.bundled || !bundled_providers().contains(provider))
+    }
+
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
         self.models.get(provider)?.get(model)
     }
@@ -641,6 +668,17 @@ pub(crate) fn parse_catalog(reader: impl Read) -> Result<Catalog, Failure> {
 /// The models.dev catalog this build bundles, holding only the fields pricing reads; `just
 /// prices` refreshes it.
 const BUNDLED: &str = include_str!("prices/models.json");
+
+/// The providers [`BUNDLED`] lists, parsed once for a run priced from a `--prices-file`.
+fn bundled_providers() -> &'static HashSet<String> {
+    static PROVIDERS: OnceLock<HashSet<String>> = OnceLock::new();
+    PROVIDERS.get_or_init(|| {
+        let Ok(catalog) = parse_catalog(BUNDLED.as_bytes()) else {
+            unreachable!("the bundled catalog parses, as its tests check");
+        };
+        catalog.models.into_keys().collect()
+    })
+}
 
 /// When `just prices` fetched [`BUNDLED`].
 const BUNDLED_AT: &str = include_str!("prices/fetched");
@@ -1275,13 +1313,17 @@ fn selected_rates(
     p: &BillingPart,
 ) -> Result<Selected, &'static str> {
     let (Some(provider), Some(model_name)) = (
-        r.provider.as_deref().filter(|s| !s.is_empty()),
+        catalog.billing_provider(r),
         p.model.as_deref().filter(|s| !s.is_empty()),
     ) else {
         return Err("model/provider attribution is unknown");
     };
     let Some(model) = catalog.model(provider, model_name) else {
-        return Err("exact model/provider has no public catalog price");
+        return Err(if r.provider.as_deref() == Some(provider) {
+            "exact model/provider has no public catalog price"
+        } else {
+            "custom Codex provider's model has no public OpenAI catalog price"
+        });
     };
     if model.invalid {
         return Err("unsupported catalog tier dimensions");
@@ -1290,6 +1332,15 @@ fn selected_rates(
         return Err("unknown sampling iteration semantics");
     }
     let mut assumptions = Vec::new();
+    if let Some(custom) = r
+        .provider
+        .as_deref()
+        .filter(|&recorded| recorded != provider)
+    {
+        assumptions.push(format!(
+            "Codex provider {custom} is not in the public catalog; priced as the public OpenAI API equivalent of the same model"
+        ));
+    }
     let mut selected = model.base;
     let documented = threshold(provider, model_name);
     if model.legacy.is_some() || !model.tiers.is_empty() {
@@ -1321,7 +1372,7 @@ fn selected_rates(
         }
     }
     let mut factor = 1.0;
-    let tier = service_tier(r, p)?;
+    let tier = service_tier(catalog, r, p)?;
     if p.tier.is_none() && (p.kind == PartKind::Advisor || r.harness == Harness::Claude) {
         assumptions.push(
             if p.kind != PartKind::Advisor {
@@ -1772,15 +1823,20 @@ pub(crate) fn request_evidence(r: &Request, mut result: Cost) -> Cost {
         }
     }
     result.assumptions = assumptions.into_iter().collect();
-    if r.issues.iter().any(|issue| {
+    let unpriced = |issue: &&Text| {
         issue.contains("no verified request delta")
             || issue.contains("usage is absent")
             || issue.contains("no linked assistant usage")
-    }) {
+    };
+    if r.issues.iter().any(|issue| unpriced(&issue)) {
         result.total_usd = None;
-        result
-            .unknown
-            .extend(r.issues.iter().map(|issue| issue.to_string()));
+        // Other issues, such as a pricing assumption, stay in `assumptions` only.
+        result.unknown.extend(
+            r.issues
+                .iter()
+                .filter(unpriced)
+                .map(|issue| issue.to_string()),
+        );
     }
     result
 }
@@ -1952,7 +2008,7 @@ mod tests {
             r.parts[0].speed = None;
             r.parts[0].geo = None;
             r.parts[0].usage.input = Some(input);
-            tier_scale(&r, &r.parts[0])
+            tier_scale(&crate::test_support::prices(), &r, &r.parts[0])
         };
         let base = part("gpt-6.1-sol", 1000, None, None);
         assert!(base.is_some());
@@ -2083,8 +2139,28 @@ mod tests {
             assert_eq!(price_request(&c, &r).total_usd, None);
         }
         r.issues.clear();
-        r.provider = Some("custom".into());
+        // A provider models.dev lists keeps its own catalog; an unlisted one bills as OpenAI.
+        r.provider = Some("azure".into());
         assert_eq!(price_request(&c, &r).total_usd, None);
+        r.provider = Some("custom".into());
+        let custom = price_request(&c, &r);
+        r.provider = Some("openai".into());
+        assert_eq!(custom.total_usd, price_request(&c, &r).total_usd);
+        assert!(
+            custom
+                .assumptions
+                .iter()
+                .any(|a| a.contains("Codex provider custom"))
+        );
+        // The bundled catalog, which lists every models.dev provider, resolves alike.
+        let bundled = load_prices(None).unwrap();
+        r.provider = Some("custom".into());
+        assert_eq!(bundled.billing_provider(&r), Some("openai"));
+        for listed in ["azure", "openrouter", "ollama"] {
+            r.provider = Some(listed.into());
+            assert_eq!(bundled.billing_provider(&r), Some(listed));
+            assert_eq!(c.billing_provider(&r), Some(listed));
+        }
         r.provider = Some("openai".into());
         r.parts[0].model = Some("unknown".into());
         assert_eq!(price_request(&c, &r).total_usd, None);

@@ -318,6 +318,9 @@ pub struct ModelUsage {
     /// The priced cost; a lower bound unless `complete`.
     pub cost_usd: Usd,
     pub complete: bool,
+    /// Why some charge in the row is unpriced, first seen first; empty when `complete`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_reasons: Vec<String>,
 }
 
 /// One session's priced usage: one line of `token-max sessions`.
@@ -484,9 +487,7 @@ pub fn export(
         totals.end = totals.end.max(r.end_time);
         let costs: Vec<_> = r.parts.iter().map(|p| price_part(catalog, r, p)).collect();
         let server = server_cost(r);
-        let priced = request_evidence(r, add_costs(costs.iter().chain([&server])))
-            .total_usd
-            .is_some();
+        let evidence = request_evidence(r, add_costs(costs.iter().chain([&server])));
         for (index, (p, cost)) in r.parts.iter().zip(&costs).enumerate() {
             let key = (p.model.as_deref(), r.effort.as_deref());
             let row = totals.rows.entry(key).or_insert_with(|| ModelUsage {
@@ -499,6 +500,7 @@ pub fn export(
                 output_tokens: 0,
                 cost_usd: Usd::ZERO,
                 complete: true,
+                unpriced_reasons: vec![],
             });
             let u = &p.usage;
             let read = u.read.unwrap_or(0);
@@ -508,7 +510,16 @@ pub fn export(
             row.cache_read_tokens += read;
             row.output_tokens += u.output.unwrap_or(0);
             row.cost_usd += cost.known_usd;
-            row.complete &= priced && cost.total_usd.is_some();
+            // A part, the server fee or the request's own record can leave the request
+            // unpriced; every row it reaches says why.
+            if evidence.total_usd.is_none() {
+                row.complete = false;
+                for reason in &evidence.unknown {
+                    if !row.unpriced_reasons.contains(reason) {
+                        row.unpriced_reasons.push(reason.clone());
+                    }
+                }
+            }
             // A request counts once in each row its parts reach.
             if !r.parts[..index].iter().any(|q| q.model.as_deref() == key.0) {
                 row.requests += 1;
@@ -516,7 +527,6 @@ pub fn export(
             // Server fees belong to the request, which its first part stands for.
             if index == 0 {
                 row.cost_usd += server.known_usd;
-                row.complete &= server.total_usd.is_some();
             }
         }
     }
@@ -1189,6 +1199,75 @@ mod tests {
                 (Some("claude-haiku-5-5"), 1, 50)
             ]
         );
+    }
+
+    /// A row keeps the known cost of every request it reaches and says once why any of them,
+    /// through another model's part or a server fee, is unpriced.
+    #[test]
+    fn a_row_names_each_reason_a_request_it_reaches_is_unpriced() {
+        let w = Workspace::new();
+        let at = |second: u32| format!("2026-11-01T00:00:{second:02}Z");
+        let advised = |id: &str, second: u32| {
+            let mut r = reply("session", id, &at(second), "main", "high");
+            let usage = r["message"]["usage"].clone();
+            let mut advisor = usage.clone();
+            advisor["type"] = json!("advisor_message");
+            advisor["model"] = json!("claude-unpriced");
+            let mut message = usage;
+            message["type"] = json!("message");
+            r["message"]["usage"]["iterations"] = json!([message, advisor]);
+            r
+        };
+        let mut fee = reply("session", "fee", &at(4), "main", "high");
+        fee["message"]["usage"]["server_tool_use"] = json!({"code_execution_requests": 1});
+        let records = [
+            reply("session", "plain", &at(1), "main", "high"),
+            advised("advised-a", 2),
+            advised("advised-b", 3),
+            fee,
+        ];
+        write(
+            &w.claude.join("projects/project/session.jsonl"),
+            &records,
+            "",
+        );
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
+        let rows: Vec<_> = sessions[0]
+            .models
+            .iter()
+            .map(|m| {
+                (
+                    m.model.as_deref().unwrap(),
+                    m.requests,
+                    (m.cost_usd.to_f64() * 1e4).round() / 1e4,
+                    m.complete,
+                    m.unpriced_reasons.clone(),
+                )
+            })
+            .collect();
+        let part = "exact model/provider has no public catalog price".to_string();
+        let server = "server-tool charge requires execution time, free allowance, tool version, or provider rate".to_string();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "claude-opus-5-5",
+                    4,
+                    0.0164,
+                    false,
+                    vec![part.clone(), server]
+                ),
+                ("claude-unpriced", 2, 0.0, false, vec![part]),
+            ]
+        );
+        // The export names the reasons in camelCase.
+        let json = serde_json::to_value(&sessions[0].models[1]).unwrap();
+        assert_eq!(json["unpricedReasons"].as_array().unwrap().len(), 1);
     }
 
     /// A reply from a gateway that records no service tier anywhere still bills its executor and

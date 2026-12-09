@@ -135,7 +135,16 @@ or a `--prices-file`. Missing costs have both a known subtotal and
 an unknown total, with reasons. An internal model is never replaced with a public one.
 A Claude profile with a custom `ANTHROPIC_BASE_URL`, such as a gateway or proxy,
 still speaks the Anthropic API and is priced as the public Anthropic API
-equivalent. Unsupported providers/tiers are not assigned standard rates.
+equivalent. A Codex request through a custom `[model_providers.<id>]`, such
+as an OpenAI-compatible proxy, records that provider's ID; when neither the
+catalog nor the bundled models.dev snapshot lists the ID, the request is priced
+as the public OpenAI API equivalent of its model, with OpenAI's context and
+service-tier rules, and says so in its assumptions. This reads only the
+recorded ID, so it holds after `config.toml` drops the provider. A provider
+models.dev lists, such as `azure` or `openrouter`, keeps its own catalog
+prices, even when a `--prices-file` lacks it, and its model stays unpriced
+there. Speed settings on a custom provider stay unresolved.
+Unsupported providers/tiers are not assigned standard rates.
 Without historical endpoint metadata, a standard Claude profile uses an explicitly
 labelled public Anthropic API equivalent. Conflicting provider conditions on a
 shared history stay unknown. Historical spend is never assigned to all aliases.

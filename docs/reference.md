@@ -683,6 +683,12 @@ settings file and the shell, not from project settings, so a project whose
 settings choose a different provider, or turn the profile's off, is still
 priced at the profile's catalog.
 
+A Codex request through a custom provider, one whose ID neither the catalog
+nor the bundled snapshot lists, such as an OpenAI-compatible proxy, is priced
+at the `openai` entry of its model as a labelled OpenAI API equivalent; a model
+`openai` lacks stays unpriced. A provider models.dev lists, such as `azure` or
+`openrouter`, is priced only at its own entry.
+
 An OpenCode request is priced only at the catalog entry of the provider and
 model it recorded, such as `opencode`, `opencode-go` or `anthropic`; a model
 that provider's catalog lacks stays unpriced, even when another provider
@@ -1444,6 +1450,10 @@ several models, such as an advisor call, counts once in each model's entry. A re
 into another transcript, as a fork does, counts once, with its original
 session. A cost is a lower bound, marked `"complete": false`, when a request
 could not be priced or a transcript had unreadable or unfinished lines.
+A model's entry whose requests could not all be priced lists why in
+`unpricedReasons`, each reason once, in the order first met; the field is
+omitted when every request it reaches is priced, and an exporter older than it
+omits it too. Adding the field is additive.
 Compaction summaries the transcripts never recorded are not estimated here.
 
 `skippedLines` counts a session's unreadable lines. `deferredBytes` counts the

@@ -993,6 +993,71 @@ mod tests {
     }
 
     #[test]
+    fn codex_requests_are_priced_on_the_model_their_record_names() {
+        let w = Workspace::new();
+        let meta = json!({"type": "session_meta", "timestamp": "2026-11-01T00:00:00Z",
+            "payload": {"id": "switch", "source": "exec", "model_provider": "openai"}});
+        let context = json!({"type": "turn_context", "timestamp": "2026-11-01T00:00:01Z",
+            "payload": {"turn_id": "turn", "model": "gpt-6.2-sol"}});
+        let usage = |n: u32, model: Option<&str>, input: i64| {
+            let mut r = json!({"type": "token_usage_record",
+                "timestamp": format!("2026-11-01T00:00:0{}Z", n + 1),
+                "payload": {"response_id": format!("response-{n}"), "turn_id": "turn",
+                    "usage": {"input_tokens": input, "cached_input_tokens": 0,
+                    "cache_write_input_tokens": 0, "output_tokens": input / 10}}});
+            if let Some(model) = model {
+                r["payload"]["model"] = json!(model);
+            }
+            r
+        };
+        // A mid-turn switch to Astra, a compaction on the turn-start model, and a record
+        // from before Codex named the model, which keeps the turn's.
+        let records = [
+            meta,
+            context,
+            usage(1, Some("gpt-6.2-sol"), 1000),
+            usage(2, Some("gpt-6.2-astra"), 2000),
+            usage(3, Some("gpt-6.2-sol"), 4000),
+            usage(4, None, 8000),
+        ];
+        write(&w.codex.join("sessions/rollout-switch.jsonl"), &records, "");
+        let catalog = crate::test_support::prices_with_gpt_6_2();
+        let sessions = export(
+            &scan(&w.scan_options()).unwrap(),
+            &catalog,
+            &Options::default(),
+        )
+        .unwrap();
+        let [session] = &sessions[..] else {
+            panic!("one session: {sessions:?}")
+        };
+        let mut found: Vec<_> = session
+            .models
+            .iter()
+            .map(|m| {
+                let cost = (m.cost_usd.to_f64() * 1e6).round();
+                (
+                    m.model.as_deref(),
+                    m.requests,
+                    m.input_tokens,
+                    m.output_tokens,
+                    cost,
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        // Sol is $2/$10 and Astra $8/$40 per million input/output tokens.
+        assert_eq!(
+            found,
+            [
+                (Some("gpt-6.2-astra"), 1, 2000, 200, 24_000.0),
+                (Some("gpt-6.2-sol"), 3, 13_000, 1300, 39_000.0),
+            ]
+        );
+        assert!(session.complete);
+    }
+
+    #[test]
     fn a_nested_codex_spawn_names_its_immediate_parent_not_the_root() {
         let w = Workspace::new();
         let thread = |id: &str, source: Value| {

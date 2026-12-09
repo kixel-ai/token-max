@@ -1792,19 +1792,23 @@ impl Normalizer {
 
     /// Keep a pre-window Codex request, without usage, when it starts its transcript or changes
     /// its model: subagent attribution needs a run's start and its parent's model at spawn.
+    /// `recorded` is the model the request's own record names, over the turn's.
     fn earlier(
         &mut self,
         snapshot: &Snapshot,
         file: &mut FileState,
         location: &Location,
         time: Option<Millis>,
+        recorded: Option<Text>,
     ) {
         let Some(time) = time else { return };
-        if file.earlier_model.as_ref() == Some(&file.context.model) {
+        let model = recorded.or_else(|| file.context.model.clone());
+        if file.earlier_model.as_ref() == Some(&model) {
             return;
         }
-        file.earlier_model = Some(file.context.model.clone());
+        file.earlier_model = Some(model.clone());
         let mut r = request(snapshot, location, &file.context, time, String::new());
+        r.model = model;
         r.requested_speed = None;
         self.effects.push(Effect::Earlier(r));
     }
@@ -2385,8 +2389,11 @@ impl Normalizer {
                 self.add_event(e);
             }
         } else if kind == Some("token_usage_record") {
+            // Codex 0.174.0 names the model that served each response (the turn-start model
+            // for a compaction), which can differ from the turn's after a mid-turn switch.
+            let recorded = text(member(p, "model"));
             if !selected {
-                self.earlier(snapshot, file, location, time);
+                self.earlier(snapshot, file, location, time, recorded);
                 return Ok(());
             }
             let time = time.ok_or_else(|| ScanError::new("missing request timestamp"))?;
@@ -2401,6 +2408,9 @@ impl Normalizer {
                 Some(turn) => Some(turn.into()),
                 None => context.turn.clone(),
             };
+            if recorded.is_some() {
+                r.model = recorded;
+            }
             r.parts = vec![BillingPart {
                 kind: PartKind::Message,
                 model: r.model.clone(),
@@ -2437,7 +2447,7 @@ impl Normalizer {
                 Ok(total) => total,
                 Err(_) if !selected => {
                     file.previous_total = None;
-                    self.earlier(snapshot, file, location, time);
+                    self.earlier(snapshot, file, location, time, None);
                     return Ok(());
                 }
                 Err(error) => {
@@ -2450,7 +2460,7 @@ impl Normalizer {
             let repeated = file.previous_total == Some(total);
             if !selected {
                 file.previous_total = Some(total);
-                self.earlier(snapshot, file, location, time);
+                self.earlier(snapshot, file, location, time, None);
                 return Ok(());
             }
             let mut u = if !nested(info, "last_token_usage").is_empty() {
@@ -4137,7 +4147,15 @@ mod tests {
                     json!({ "model": "gpt-6.1-sol" }),
                 ),
                 usage("a3", "2026-10-02T00:00:01Z"),
-                usage("a4", "2026-11-02T00:00:01Z"),
+                // A mid-turn switch the record names, then a record that names none.
+                line(
+                    "token_usage_record",
+                    "2026-10-02T00:00:02Z",
+                    json!({ "response_id": "a4", "model": "gpt-6.2-astra",
+                        "usage": { "input_tokens": 10, "output_tokens": 1 } }),
+                ),
+                usage("a5", "2026-10-02T00:00:03Z"),
+                usage("a6", "2026-11-02T00:00:01Z"),
             ]),
         );
         let data = scan(&since(options(&w), "2026-11-01T00:00:00Z")).unwrap();
@@ -4155,6 +4173,8 @@ mod tests {
             [
                 (at("2026-10-01T00:00:01Z"), Some("gpt-6-luna"), 0),
                 (at("2026-10-02T00:00:01Z"), Some("gpt-6.1-sol"), 0),
+                (at("2026-10-02T00:00:02Z"), Some("gpt-6.2-astra"), 0),
+                (at("2026-10-02T00:00:03Z"), Some("gpt-6.1-sol"), 0),
             ]
         );
         assert!(data.cache_context.requests.is_empty());

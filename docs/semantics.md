@@ -1811,7 +1811,9 @@ or can't be read; when a `managed-settings.d` JSON file or a macOS
 `com.anthropic.claudecode` managed preferences file exists, since token-max
 reads neither; or when a lock may apply and the version isn't recorded. A
 recorded version before 2.1.340 keeps the precedence above. The Windows
-registry is not read, so an HKLM lock there goes unseen.
+registry is not read, so an HKLM or HKCU lock there goes unseen: the line shows
+the level the lock replaces, and the card still offers an edit the lock
+overrides, as the model-allowlist cards do for a registry list.
 
 Codex takes `model_reasoning_effort` from the highest config layer Codex reads
 (system, user, then trusted project layers), else the model's

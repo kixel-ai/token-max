@@ -2509,7 +2509,9 @@ either setting, a managed `lockedEffortLevel` owns the level, or a
 `maxEffortLevel` below the pick's level would lower it,
 the whole change is a step by hand naming each setting; so is a new model on
 a cloud provider, such as Bedrock, which spells model IDs its own way, whether
-the profile's or the project's settings turn it on. A Codex level with no model set or recorded has no card.
+the profile's or the project's settings turn it on. The Windows registry is
+not read, so a `lockedEffortLevel` set there goes unseen and the card still
+offers its edit. A Codex level with no model set or recorded has no card.
 
 A Claude pick that the [`availableModels` allowlist](#model-allowlist) blocks,
 for any profile on the card or any other whose model the edit would change,

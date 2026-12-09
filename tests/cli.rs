@@ -2906,7 +2906,11 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
     assert!(evidence.contains("its uses are not recorded"));
     // Summaries are never recorded: kept only where no subagent ran. Left on, they need
     // no upgrade even on 2.1.314, which predates the switch.
-    assert!(stdout.contains("No subagent ran, so no progress summaries did. Set \"env\": {\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"} in ~/off/.claude/settings.local.json to turn it off."), "{stdout}");
+    let kept = format!(
+        "No subagent ran, so no progress summaries did. Set \"env\": {{\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"}} in {} to turn it off.",
+        native_path("~/off/.claude/settings.local.json")
+    );
+    assert!(stdout.contains(&kept), "{stdout}");
     assert!(!stdout.contains("Turning it off needs"), "{stdout}");
     assert!(
         stdout.contains("Cost unknown: Claude Code does not record progress summary requests.")

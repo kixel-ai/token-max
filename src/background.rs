@@ -498,9 +498,22 @@ fn check(
     let resolved = value.is_some();
     // Summaries follow running subagents, so a window without any wrote none. A subagent
     // belongs to the session that launched it, whose directory may differ from its own,
-    // such as an isolated worktree.
+    // such as an isolated worktree, and which may have made its last request before the
+    // window.
     let idle = summaries && enabled && {
-        let sessions: IndexSet<&str> = requests.iter().map(|r| &*r.session).collect();
+        let sessions: IndexSet<&str> = input
+            .scan
+            .cache_context
+            .requests
+            .iter()
+            .chain(&input.scan.requests)
+            .filter(|r| {
+                r.agent == crate::model::Agent::Main
+                    && line.covers(&r.profiles)
+                    && controls(line.recorder(&r.profiles), r).contains(control)
+            })
+            .map(|r| &*r.session)
+            .collect();
         let parents: crate::collections::IndexMap<&str, &str> = input
             .scan
             .subagents
@@ -1185,15 +1198,22 @@ mod tests {
             model: None,
             effort: None,
         });
-        let checks = run(&s, 1.0);
-        let project = checks
-            .iter()
-            .find(|c| c.directories == [Some("/synthetic/a".into())])
-            .unwrap();
-        assert_eq!(
-            (project.base.action, project.cost.total_usd),
-            (Action::Advisory, None)
-        );
+        let project = |s: &Scan| {
+            let checks = run(s, 1.0);
+            let c = checks
+                .iter()
+                .find(|c| c.directories == [Some("/synthetic/a".into())])
+                .unwrap();
+            (c.base.action, c.cost.total_usd)
+        };
+        assert_eq!(project(&s), (Action::Advisory, None));
+        // A scan cut after the launching session's last request still finds it.
+        s.since = Some(10 * MINUTE + 1);
+        let mut child = s.requests.pop().unwrap();
+        (child.time, child.end_time) = (20 * MINUTE, 20 * MINUTE + 1000);
+        s.cache_context.requests = std::mem::take(&mut s.requests);
+        s.requests.push(child);
+        assert_eq!(project(&s), (Action::Advisory, None));
     }
 
     #[test]

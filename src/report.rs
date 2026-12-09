@@ -8265,9 +8265,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         format!("Costs nothing. {set_in}")
                     }
                     Mark::Keep if b.feature == BackgroundFeature::AgentProgressSummaries => {
-                        format!(
-                            "No subagent ran, so no progress summaries did. {off} to turn it off."
-                        )
+                        let step = match &ignored {
+                            Some(ignored) => format!("{ignored}."),
+                            None => format!("{off} to turn it off."),
+                        };
+                        format!("No subagent ran, so no progress summaries did. {step}")
                     }
                     Mark::Keep if b.generations == Some(0) => format!(
                         "No recorded interactive terminal turn would have run it, so it cost nothing. {off} to turn it off."
@@ -15403,6 +15405,20 @@ pub(crate) mod tests {
             "{shown}"
         );
         assert!(!shown.contains("to turn it off"), "{shown}");
+        // With no subagent in the window it costs nothing, and the switch is still not offered.
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        b.base.action = Action::Keep;
+        b.cost = cost(Some(0.0), 0.0);
+        let shown = text(&report, None, true);
+        assert!(shown.contains("No subagent ran, so no progress summaries did. Turning it off needs Claude Code 2.1.318 or later, but a client that pins"), "{shown}");
+        assert!(!shown.contains("to turn it off"), "{shown}");
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        b.base.action = Action::Advisory;
+        b.cost = cost(None, 0.0);
         // The switch is already set, so an upgrade it waits on is the only step.
         let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
             unreachable!()

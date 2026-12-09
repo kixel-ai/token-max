@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use super::{Place, config, is_file, join};
+use super::{Place, is_file, join};
 use crate::safe::ScanError;
 
 /// agy compares numeric components, padding them with zeros, then prerelease components.
@@ -60,36 +60,62 @@ impl<'a> Version<'a> {
     }
 }
 
-/// The stable channel from `channels.json`, else the highest version with a confined SKILL.md.
+/// One selected version, or numeric children of a mixed directory that load individually.
+pub(super) enum Versions {
+    Selected(String),
+    Unselected(Vec<String>),
+}
+
+/// The stable channel from `channels.json`, else the highest version of a package.
 pub(super) fn select(
     package: &str,
     names: &[String],
     place: &Place<'_>,
-) -> Result<Option<String>, ScanError> {
+) -> Result<Versions, ScanError> {
+    if is_file(&join(&[package, "SKILL.md"]))? {
+        return Ok(Versions::Unselected(vec![]));
+    }
     let mut versions = vec![];
+    let mut mixed = false;
     for name in names {
-        if let Some(version) = Version::parse(name) {
-            let file = join(&[package, name, "SKILL.md"]);
-            if place.allows(&file) && is_file(&file)? {
-                versions.push((version, name));
+        let file = join(&[package, name, "SKILL.md"]);
+        if place.allows(&file) && is_file(&file)? {
+            match Version::parse(name) {
+                Some(version) => versions.push((version, name)),
+                None => mixed = true,
             }
         }
     }
-    if versions.is_empty() {
-        return Ok(None);
+    if mixed || versions.is_empty() {
+        return Ok(Versions::Unselected(
+            versions.into_iter().map(|(_, name)| name.clone()).collect(),
+        ));
     }
     let channels = join(&[package, "channels.json"]);
-    let stable = if place.allows(&channels) {
-        config(&channels)?
-            .get("stable")
-            .and_then(serde_json::Value::as_str)
-            .map(|name| name.trim().to_string())
-    } else {
-        None
-    };
-    Ok(versions
+    #[derive(serde::Deserialize)]
+    struct Channels {
+        stable: Option<String>,
+    }
+    // agy falls back to numeric ordering when the optional channel map is unreadable.
+    let stable = place
+        .allows(&channels)
+        .then(|| crate::safe::read_regular_capped(&channels, crate::safe::MAX_CONFIG_BYTES).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Channels>(&bytes).ok())
+        .and_then(|channels| channels.stable);
+    let version = versions
         .into_iter()
-        .map(|(version, name)| (stable.as_ref() == Some(name), version, Reverse(name)))
+        .map(|(version, name)| {
+            (
+                stable.as_deref().map(str::trim) == Some(name.as_str()),
+                version,
+                Reverse(name),
+            )
+        })
         .max()
-        .map(|(_, _, Reverse(name))| name.clone()))
+        .map(|(_, _, Reverse(name))| name.clone());
+    Ok(match version {
+        Some(version) => Versions::Selected(version),
+        None => Versions::Unselected(vec![]),
+    })
 }

@@ -1392,17 +1392,18 @@ it: by its `SKILL.md` frontmatter's `name`, else by its directory, which is also
 the name of a read whose file is gone.
 
 When `skills.json` names a package directory, directly or through
-`include_only`, token-max follows the selector observed in `agy` 1.5.21.
-A direct `SKILL.md` takes precedence. Otherwise the package's
+`include_only`, token-max models the selector introduced in `agy` 1.5.21.
+A direct `SKILL.md` takes precedence. A directory with both version and
+ordinary skill children uses ordinary skill discovery. For a versioned package,
 `channels.json` can map `"stable"` to a version directory with a
-`SKILL.md`. Without that mapping, the highest version with a `SKILL.md`
+`SKILL.md`. Without a valid mapping, the highest version with a `SKILL.md`
 loads. agy compares the numeric components of the directory names and
 accepts short versions, a `v` prefix and prereleases. A manifest can still
 name an individual version directory or a direct skill in a directory
 named `stable`. Excluding the selected version leaves the package unlisted.
 Automatic skill folders still scan their immediate children for direct skills.
 
-The chosen package version's `SKILL.md` is listed beside its manifest. A
+The chosen package version's `SKILL.md` is listed beside its manifest in `--details`. A
 recorded read of another version under the same package credits the chosen
 skill, even if the earlier file is gone. Only the chosen file supplies the
 skill's name and whether it is offered to the model.

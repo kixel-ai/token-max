@@ -1191,6 +1191,8 @@ pub struct Feature {
     /// Empty for a server only the client that started Antigravity supplies, such as T3
     /// Code's, and for a rule file found where Antigravity looks for one.
     pub sources: Vec<String>,
+    /// The current `SKILL.md` files for selected package versions.
+    pub package_files: Vec<String>,
     /// Calls to a server's tools, reads of a skill's `SKILL.md` or of a `model_decision` rule
     /// file, or the window's conversations an `always_on` rule file applies to now. Zero for a
     /// `glob` or `manual` rule file, whose loads no transcript records.
@@ -1615,36 +1617,49 @@ fn items(
         }
     };
     // An explicitly named package opts into version discovery. A folder scan stays shallow.
-    let package = kind == Kind::Skill && entry.is_some() && only.is_none();
-    let selected = if package {
-        skill_version::select(dir, &names, place)?
-    } else {
-        None
-    };
+    if kind == Kind::Skill
+        && entry.is_some()
+        && only.is_none()
+        && let skill_version::Versions::Selected(version) =
+            skill_version::select(dir, &names, place)?
+    {
+        let path = join(&[dir, &version]);
+        // The manifest filters the chosen path. An exclusion does not pick a fallback.
+        return if keeps(dir) && keeps(&path) {
+            Ok(vec![skill_item(
+                join(&[&path, "SKILL.md"]),
+                Some(dir.into()),
+            )?])
+        } else {
+            Ok(vec![])
+        };
+    }
     let mut found = vec![];
     for name in names {
         let path = join(&[dir, &name]);
         if !keeps(&path) || !place.allows(&path) {
             continue;
         }
-        if package && skill_version::Version::parse(&name).is_some() {
-            // The manifest filters the chosen path. An exclusion does not pick a fallback.
-            if selected.as_deref() == Some(&name) && keeps(dir) {
-                found.push(skill_item(join(&[&path, "SKILL.md"]), Some(dir.into()))?);
+        if let Some(item) = item(kind, &path, place)? {
+            if place.allows(item.file()) {
+                found.push(item);
             }
-        } else if let Some(item) = item(kind, &path, place)?
-            && place.allows(item.file())
-        {
-            found.push(item);
-        } else if kind == Kind::Skill
-            && only.is_some()
-            && let Some(version) = skill_version::select(&path, &entries(&path, true)?, place)?
-            && !entry.is_some_and(|entry| entry.exclude.contains(&version))
-        {
-            found.push(skill_item(
-                join(&[&path, &version, "SKILL.md"]),
-                Some(path),
-            )?);
+        } else if kind == Kind::Skill && only.is_some() {
+            let (versions, package) =
+                match skill_version::select(&path, &entries(&path, true)?, place)? {
+                    skill_version::Versions::Selected(version) => {
+                        (vec![version], Some(path.clone()))
+                    }
+                    skill_version::Versions::Unselected(versions) => (versions, None),
+                };
+            for version in versions {
+                if !entry.is_some_and(|entry| entry.exclude.contains(&version)) {
+                    found.push(skill_item(
+                        join(&[&path, &version, "SKILL.md"]),
+                        package.clone(),
+                    )?);
+                }
+            }
         }
     }
     Ok(found)
@@ -1722,7 +1737,7 @@ struct Skill {
     files: IndexSet<String>,
     sources: IndexSet<String>,
     /// The package directories whose selected file this skill is.
-    packages: IndexSet<String>,
+    packages: IndexMap<String, String>,
     /// Whether any of its files is offered to the model, not only to the user's `/name`.
     listed: bool,
     /// Known only from transcripts' reads of its `SKILL.md`, not found where Antigravity looks.
@@ -1809,8 +1824,7 @@ impl Finder<'_> {
                     .sources
                     .insert(source.map_or_else(|| file.clone(), String::from));
                 if let Some(package) = package {
-                    skill.packages.insert(package);
-                    skill.sources.insert(file.clone());
+                    skill.packages.insert(package, file.clone());
                 }
                 skill.files.insert(file);
                 skill.listed |= listed;
@@ -2332,7 +2346,7 @@ pub(crate) fn features(
         for file in &skill.files {
             index(file, ContextKind::Skill, name);
         }
-        for package in &skill.packages {
+        for package in skill.packages.keys() {
             packages.insert(package.clone(), name);
             if let Ok(real) = crate::discovery::realpath(package) {
                 packages.insert(real, name);
@@ -2441,6 +2455,7 @@ pub(crate) fn features(
             name,
             profiles: at.profiles.to_vec(),
             sources: sources.into_iter().collect(),
+            package_files: vec![],
             uses,
             last_used: (uses > 0).then_some(last),
             trigger: None,
@@ -2460,6 +2475,7 @@ pub(crate) fn features(
         let mut line = feature(ContextKind::Skill, name, skill.sources);
         line.trigger = (!skill.listed).then_some(Trigger::Manual);
         line.read_only = skill.read_only;
+        line.package_files = skill.packages.into_values().collect();
         features.push(line);
     }
     for (file, rule) in found.rules {

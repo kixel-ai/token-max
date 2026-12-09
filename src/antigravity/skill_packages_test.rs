@@ -20,6 +20,8 @@ fn versioned_skill_entries_offer_only_the_selected_version_and_keep_older_uses()
             {"path":"store", "include_only":["format","pinned/2.0.0"]},
             {"path":"store/excluded", "exclude":["10.0.0"]},
                 {"path":"store/stable-only/stable"},
+                {"path":"store/mixed"},
+                {"path":"store/invalid-channel"},
             {"path":"store/plain"}
         ]}"#,
     );
@@ -45,6 +47,15 @@ fn versioned_skill_entries_offer_only_the_selected_version_and_keep_older_uses()
     let pinned = skill("store/pinned/2.0.0/SKILL.md", "pinned");
     skill("store/pinned/10.0.0/SKILL.md", "unpinned");
     let literal_stable = skill("store/stable-only/stable/SKILL.md", "stable-only");
+    let mixed_direct = skill("store/mixed/ordinary/SKILL.md", "mixed-ordinary");
+    let mixed_2025 = skill("store/mixed/2025/SKILL.md", "mixed-2025");
+    let mixed_2026 = skill("store/mixed/2026/SKILL.md", "mixed-2026");
+    write("store/invalid-channel/channels.json", "{");
+    skill(
+        "store/invalid-channel/2.0.0/SKILL.md",
+        "invalid-channel-lower",
+    );
+    let malformed = skill("store/invalid-channel/10.0.0/SKILL.md", "invalid-channel");
     skill("store/excluded/2.0.0/SKILL.md", "excluded-fallback");
     skill("store/excluded/10.0.0/SKILL.md", "excluded");
     skill(
@@ -78,15 +89,20 @@ fn versioned_skill_entries_offer_only_the_selected_version_and_keep_older_uses()
         ..History::default()
     };
     let (features, _) = features(&at, &history).unwrap();
-    assert_eq!(features.len(), 6, "{features:?}");
+    assert_eq!(features.len(), 10, "{features:?}");
     let feature = features.iter().find(|f| f.name == "formatter").unwrap();
     assert_eq!(feature.uses, 3);
-    assert_eq!(feature.sources, [manifest, latest.clone()]);
+    assert_eq!(feature.sources, [manifest]);
+    assert_eq!(feature.package_files, std::slice::from_ref(&latest));
     for (name, file) in [
         ("formatter", latest),
         ("notes", stable),
         ("pinned", pinned),
         ("stable-only", literal_stable),
+        ("mixed-ordinary", mixed_direct),
+        ("mixed-2025", mixed_2025),
+        ("mixed-2026", mixed_2026),
+        ("invalid-channel", malformed),
         ("plain", plain),
         ("direct", direct),
     ] {

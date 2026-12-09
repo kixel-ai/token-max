@@ -6038,6 +6038,16 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         }
         ContextKind::Skill => (
             match (f.trigger, f.uses) {
+                (trigger, uses) if !f.package_files.is_empty() => {
+                    let mut used = format!(
+                        "Recorded {} across package versions{last}",
+                        plural(uses, "read")
+                    );
+                    if trigger == Some(Trigger::Manual) && uses == 0 {
+                        used.push_str(", and a typed /name may load it without a read");
+                    }
+                    used
+                }
                 (Some(Trigger::Manual), 0) => {
                     "Its SKILL.md was never read, and a typed /name may load it without a read"
                         .into()
@@ -6048,7 +6058,6 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
             match f.sources.as_slice() {
                 [] => "its SKILL.md".into(),
                 [one] => out.home(one),
-                sources if out.options.details => listed(sources),
                 [first, rest @ ..] => {
                     format!("{} and {} more", out.home(first), count(rest.len() as u64))
                 }
@@ -6082,7 +6091,11 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
     row.evidence = format!(
         "{used}. Antigravity's transcripts record no prompt, so what it cost is unmeasured, and no change is offered."
     );
-    row.setting = setting.clone();
+    row.setting = if out.options.details && !f.package_files.is_empty() {
+        format!("{setting}, selected {}", listed(&f.package_files))
+    } else {
+        setting.clone()
+    };
     (row.group, row.key) = (kind_group(f.kind), setting);
     // Each profile's features are its own lines.
     row.apart = true;
@@ -10551,6 +10564,7 @@ pub(crate) mod tests {
             name: name.into(),
             profiles: vec!["profile".into()],
             sources: sources.iter().map(|s| s.to_string()).collect(),
+            package_files: vec![],
             uses,
             last_used,
             trigger: None,
@@ -10574,13 +10588,16 @@ pub(crate) mod tests {
                     None,
                 )
             },
-            feature(
-                ContextKind::Skill,
-                "review",
-                &["/g/config/skills.json", "/s/review/2.0.0/SKILL.md"],
-                1,
-                Some(NOV1),
-            ),
+            Feature {
+                package_files: vec!["/s/review/2.0.0/SKILL.md".into()],
+                ..feature(
+                    ContextKind::Skill,
+                    "review",
+                    &["/g/config/skills.json"],
+                    1,
+                    Some(NOV1),
+                )
+            },
             Feature {
                 read_only: true,
                 ..feature(
@@ -10652,11 +10669,11 @@ pub(crate) mod tests {
         let skill = report_line(&details, "Skill review");
         assert_eq!(
             skill.setting,
-            "/g/config/skills.json, /s/review/2.0.0/SKILL.md",
+            "/g/config/skills.json, selected /s/review/2.0.0/SKILL.md",
         );
         assert_eq!(
             skill.evidence,
-            format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")
+            format!("Recorded 1 read across package versions, last on 2026-11-01. {unmeasured}")
         );
         let swarm = report_line(&details, "Skill swarm");
         assert_eq!(

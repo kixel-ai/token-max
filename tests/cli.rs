@@ -1477,7 +1477,9 @@ fn doctor_replays_the_installs_claude_auto_compaction_default() {
             } else {
                 std::time::UNIX_EPOCH
             };
-            std::fs::File::open(w.claude.join("settings.json"))
+            std::fs::File::options()
+                .write(true)
+                .open(w.claude.join("settings.json"))
                 .unwrap()
                 .set_times(std::fs::FileTimes::new().set_modified(written))
                 .unwrap();

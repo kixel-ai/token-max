@@ -2867,7 +2867,9 @@ mod tests {
             assistant(20, "last", 100_000, 2000),
         ];
         let w = profile_with(&records);
-        std::fs::File::open(w.claude.join("settings.json"))
+        std::fs::File::options()
+            .write(true)
+            .open(w.claude.join("settings.json"))
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
             .unwrap();

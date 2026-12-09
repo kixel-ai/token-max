@@ -53,36 +53,79 @@ Each run:
 
 The recurrence ends when the maintainer drops this quest.
 
-Baseline, from the 2026-11-23 survey that planned the
-[vibes cards](/docs/reference.md#vibes): Claude Code 2.1.322, codex-cli
-0.167.1. Rejected then, so not to propose again unless changed: Codex
-`features.code_mode` (the model catalog already forces code mode on for every
-OpenAI model, T3's included), `includeGitInstructions: false` (right only
+Baseline checked 2026-12-08: Claude Code 2.1.340, codex-cli 0.175.0,
+OpenCode 2.4.6 and agy 1.5.27. Read stable notes since 2.1.322, 0.167.1,
+2.4.1 and 1.5.20 respectively. `agy changelog` on 1.5.26 included 1.5.27.
+
+Keep the earlier survey's rejections unless changed: Claude Code
+`includeGitInstructions: false` (right only
 for users with their own git workflow), spend caps (`workflowSizeGuideline:
 small`, Codex `goals.max_goal_token_budget`), telemetry opt-outs (privacy,
 not cost or capability), `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` tuning
 (decided 2026-11-17 in [m0](/quest/m0/README.md)).
 
-Baseline for OpenCode and agy, decided 2026-11-29 (maintainer,
-`/quest-plan` asking which Antigravity and Gemini settings token-max misses):
+OpenCode and agy coverage, decided 2026-11-29 (maintainer, `/quest-plan`
+asking which Antigravity and Gemini settings token-max misses):
 ✅ track both from now, without waiting for
 [the harness epic](/quest/m1/harnesses/README.md) to finish (rejected: agy
-only). OpenCode 2.4.1, the source
-[the OpenCode replays quest](/quest/m1/harnesses/opencode-replays.md) read;
-agy 1.5.20, whose changelog that plan surveyed into the Antigravity quests
-under the harness epic. Rejected then, so not to propose again unless
-changed: agy's `showThinking`, `agentMode`, `trustedWorkspaces`, themes and
+only). Keep the earlier rejections unless changed: agy's `showThinking`,
+`agentMode`, `trustedWorkspaces`, themes and
 telemetry (not cost or capability); the Antigravity IDE and desktop app
 (`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
 card for agy, since Kixel has no agy pick yet.
 
-Check first: whether Codex's catalog still forces code mode, and whether
-code mode's `wait` polling
-([openai/codex#38495](https://github.com/openai/codex/issues/38495)) became
-user-controllable, which would make it a `doctor` line. Then whether Claude
-Code moved a subagent's cache breakpoint before its per-spawn brief
-([anthropics/claude-code#112089](https://github.com/anthropics/claude-code/issues/112089)),
-or added a setting for it; a fix needs nothing.
+Survey, 2026-12-08:
+
+- Check again whether Codex makes its code-mode `wait` polling
+  [user-controllable](https://github.com/openai/codex/issues/38495). The
+  [0.175.0 handler](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/code_mode/wait_handler.rs)
+  still takes a model-chosen yield or its fixed fallback. The existing
+  `features.code_mode.default_exec_yield_time_ms` and
+  `background_terminal_max_timeout` control `exec` and nested `write_stdin`,
+  respectively. Both were already in the 0.167.1 schema. `codex debug models`
+  on 0.174.0 still showed `code_mode_only` for GPT-6.2 Sol and Astra, and
+  no catalog override for GPT-5.5. Keep the rejection of a general
+  `features.code_mode` recommendation. The transcript can't price the
+  tool-surface change where the switch is available.
+- Keep watching whether Claude Code moves the cache breakpoint ahead of a
+  subagent's per-spawn brief or adds a setting. The
+  [upstream issue](https://github.com/anthropics/claude-code/issues/112089)
+  remains open and the notes do not identify a fix. The separate change
+  to progress summaries affects side requests after spawning.
+- The Claude Code notes extend configurable prices for gateways, add a
+  switch for the invalid-thinking retry probe, and expand the short system
+  prompt default for some custom IDs. The first changes harness-side
+  estimates, the second is a gateway recovery workaround, and the last
+  changes instructions and tool descriptions. Skip new advice. The plan-mode
+  compaction model change is already priced from the linked summary request;
+  the VS Code expansion of prompt suggestions remains an unmeasured client.
+- Codex's reasoning summary picker governs what is displayed. Deferred
+  startup for cached optional stdio MCP servers does not remove their
+  recorded tool definitions. Skip cost advice for those changes and for
+  disabling incremental tool updates on legacy Vertex, whose release
+  recommends the default behavior. Custom provider pricing is tracked by
+  [token-max#416](https://github.com/kixel-ai/token-max/issues/416).
+- OpenCode 2.4.5's pinned-only Code Mode catalog still records namespace
+  counts and visible tool lines in the shape `token-max` reads. The title
+  model picker exposes the existing `agents.title.model` key, whose side
+  requests are outside the observed message reader. Skip advice for its
+  model choice and for `compatibility.requireSignature`, an endpoint
+  compatibility override that changes retained reasoning. The removed
+  `model_speeds` experiment had no token-max check.
+- agy 1.5.26 lazily loads client-supplied ACP MCP tools by default. Its eager
+  overrides are client launch metadata, outside the on-disk MCP settings
+  this tool reads, so skip a card. A synthetic 1.1.0 plugin still got each
+  custom extension field ignored in `agy plugin validate` on 1.5.26. Keep
+  the [extension quest](/quest/m1/harnesses/antigravity-plugin-extensions.md)
+  parked. The 1.5.21 direct Gemini continuation fix describes context
+  reporting, with no separately documented change to transcript billing
+  fields.
+- The eight official typed-language LSP entries still match the table's
+  commands and extension keys, and none sets `defaultEnabled`. Leave the
+  table as is. The price refresh accepted the two confirmed zero-rate
+  changes for SubQ Savant 1.4 from Kilo and Vercel. Empty `accepted.json`
+  before the next refresh, as the [price reference](/docs/reference.md#prices)
+  specifies.
 
 Decided 2026-11-25 (maintainer, /quest-plan over three posts):
 
@@ -106,4 +149,4 @@ Decided 2026-11-25 (maintainer, /quest-plan over three posts):
 
 ## Scheduled
 
-- 2026-12-07 - two weeks after the baseline survey
+- 2026-12-21 - two weeks after the 2026-12-07 scheduled run

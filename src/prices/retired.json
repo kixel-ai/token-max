@@ -2,24 +2,41 @@
 "source": "https://models.dev/api.json",
 "models": {
 "aimlapi": {
-"stepfun/step-5-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":1.058,"output":2.8566,"cache_read":0.0529}}
+"anthracite-org/magnum-v4-72b": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"magnum","release_date":"2024-10-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32000},"cost":{"input":3.174,"output":5.29}},
+"mistralai/mixtral-8x22b-instruct": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"mixtral","release_date":"2024-04-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":65536},"cost":{"input":2.116,"output":6.348,"cache_read":0.2116}},
+"stepfun/step-5-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":1.058,"output":2.8566,"cache_read":0.0529}},
+"undi95/remm-slerp-l2-13b": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"remm","release_date":"2023-07-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":6144},"cost":{"input":0.529,"output":0.7935}}
 },
 "anthropic": {
 "claude-sonnet-4-5": {"fetched_at":"2026-11-30T19:02:48.000Z","family":"claude-sonnet","release_date":"2025-09-29","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}},
 "claude-sonnet-4-5-20250929": {"fetched_at":"2026-11-30T19:02:48.000Z","family":"claude-sonnet","release_date":"2025-09-29","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}}
 },
 "chutes": {
-"deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"deepseek-flash","release_date":"2026-10-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.25,"output":1.07,"cache_read":0.025}}
+"OpenUncensored/Inkling-2-Mini-Uncensored-TEE": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"inkling-mini","release_date":"2026-11-20","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.1,"output":0.4,"cache_read":0.01}},
+"coder3101/gemma-4-31B-it-heretic-TEE": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"gemma","release_date":"2026-04-02","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.12,"output":0.37,"cache_read":0.012}},
+"deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"deepseek-flash","release_date":"2026-10-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.25,"output":1.07,"cache_read":0.025}},
+"zai-org/GLM-5.2-W4AFP8-TEE": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"glm","release_date":"2026-06-13","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":1.05,"output":3.35,"cache_read":0.105}}
 },
 "cloudflare-ai-gateway": {
 "unbiased/pareto": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"pareto","release_date":"2026-09-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":2.5,"output":7.5,"cache_read":0.25}}
 },
+"concentrate": {
+"inkling": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"inkling","release_date":"2026-07-15","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":1.2,"output":5,"cache_read":0.27}}
+},
 "digitalocean": {
 "openai-gpt-image-1.5": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt-image","release_date":"2025-11-25","tool_call":false,"status":"deprecated","modalities":{"output":["text","image"]},"limit":{"context":0},"cost":{"input":5,"output":10,"cache_read":1}}
 },
+"hetzner": {
+"Qwen/Qwen3.6-35B-A3B-FP8": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"qwen","release_date":"2026-04-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0,"cache_read":0}},
+"Qwen3.8-27B": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"qwen","release_date":"2026-08-14","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0,"cache_read":0}}
+},
 "huggingface": {
-"deepseek-ai/DeepSeek-V3-0324": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"deepseek","release_date":"2025-03-24","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":1,"output":2.625}},
+"Undi95/ReMM-SLERP-L2-13B": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"remm","release_date":"2023-07-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":6144},"cost":{"input":0.3,"output":0.5,"cache_read":0.2}},
+"anthracite-org/magnum-v4-72b": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"magnum","release_date":"2024-10-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32768},"cost":{"input":2.5,"output":5,"cache_read":2.5}},
 "moondream/moondream3.1-9B-A2B": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"moondream","release_date":"2026-07-07","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32000},"cost":{"input":0.3,"output":2.5}}
+},
+"inferall": {
+"z-ai/glm-5.3-flash": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"glm-flash","release_date":"2026-08-26","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":0,"output":0}}
 },
 "kenari": {
 "beam-1-0:free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"beam-free","release_date":"2026-10-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0}},
@@ -28,8 +45,9 @@
 "step-5-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":1.14,"output":2.86,"cache_read":0.0571}}
 },
 "kilo": {
+"amazon/nova-premier-v1": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"nova-premier","release_date":"2025-04-30","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":2.5,"output":12.5,"cache_read":0.625}},
 "anthracite-org/magnum-v4-72b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"magnum","release_date":"2024-10-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32768},"cost":{"input":2.5,"output":5,"cache_read":2.5}},
-"inclusionai/ling-3.2-flash": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"ling-flash","release_date":"2026-11-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.3,"output":0.9,"cache_read":0.06}},
+"baidu/ernie-5.5-flash-preview:free": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"ernie-free","release_date":"2026-11-10","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1024000},"cost":{"input":0,"output":0}},
 "mancer/weaver": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"weaver","release_date":"2023-08-02","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":8000},"cost":{"input":0.3,"output":0.5,"cache_read":0.3}},
 "mistralai/devstral-2512": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"devstral","release_date":"2025-12-09","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.4,"output":2,"cache_read":0.04}},
 "mistralai/mistral-large": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"mistral-large","release_date":"2024-02-26","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":128000},"cost":{"input":2,"output":6,"cache_read":0.2}},
@@ -43,8 +61,12 @@
 "recursive/flint-v1.0": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"flint","release_date":"2026-11-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0,"reasoning":0}},
 "recursive/flint-v1.0:free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"flint-free","release_date":"2026-10-21","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0}},
 "reflection/beam-free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"beam-free","release_date":"2026-10-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}},
+"stealth/tinsel-alpha": {"fetched_at":"2026-12-06T18:45:14.000Z","release_date":"2026-12-04","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}},
 "undi95/remm-slerp-l2-13b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"remm","release_date":"2023-07-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":6144},"cost":{"input":0.3,"output":0.5,"cache_read":0.2}},
 "upstage/solar-mini4": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"solar-mini","release_date":"2026-09-22","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":524288},"cost":{"input":0.1,"output":0.4,"cache_read":0.01}}
+},
+"liquid": {
+"liquid.auto": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"auto","release_date":"2026-10-20","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":10000000}}
 },
 "llmgateway": {
 "granite-4.2-8b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"granite","release_date":"2026-08-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.06,"output":0.25,"cache_read":0.015}},
@@ -60,6 +82,7 @@
 "aws-bedrock/llama-4-maverick-17b-instruct": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"llama","release_date":"2025-04-05","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":8192},"cost":{"input":0.24,"output":0.97}},
 "aws-bedrock/llama-4-scout-17b-instruct": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"llama","release_date":"2025-04-05","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":8192},"cost":{"input":0.17,"output":0.66}},
 "deepinfra/granite-4.2-8b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"granite","release_date":"2026-08-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.06,"output":0.25,"cache_read":0.015}},
+"deepinfra/hy4-preview": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.834,"output":2.501,"cache_read":0.042}},
 "inference.net/llama-3.2-11b-instruct": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"llama","release_date":"2024-09-25","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":128000},"cost":{"input":0.07,"output":0.33}},
 "minimax/minimax-text-01": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"minimax","release_date":"2025-01-15","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":0.2,"output":1.1}},
 "novita/glm-4.5v": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"glmv","release_date":"2025-08-11","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":65536},"cost":{"input":0.6,"output":1.8,"cache_read":0.11}},
@@ -76,14 +99,20 @@
 "novita/qwen3.6-35b-a3b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"qwen","release_date":"2026-04-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.248,"output":1.485}},
 "novita/qwen3.7-max": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"qwen-max","release_date":"2026-05-21","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":1.25,"output":3.75,"cache_read":0.25}},
 "novita/qwen35-397b-a17b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"qwen","release_date":"2026-02-15","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.6,"output":3.6}},
+"together-ai/deepseek-v4-pro": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"deepseek-pro","release_date":"2026-04-24","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":1.32,"output":3.96,"cache_read":0.13}},
 "xai/grok-build-0-1": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"grok-build","release_date":"2026-04-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":256000},"cost":{"input":1,"output":2,"cache_read":0.2,"tiers":[{"input":2,"output":4,"cache_read":0.4,"tier":{"type":"context","size":200000}}],"context_over_200k":{"input":2,"output":4,"cache_read":0.4}}}
+},
+"melious": {
+"kimi-k3": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"kimi","release_date":"2026-07-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":3.17775,"output":15.88875,"cache_read":0.79165}}
 },
 "nano-gpt": {
 "Qwen3.5-27B-BlueStar-v3-Derestricted": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"qwen","release_date":"2026-04-30","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.306,"output":0.306,"cache_read":0.153}},
+"TEE/inkling-2-mini-uncensored": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"inkling","release_date":"2026-12-01","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.1,"output":0.4,"cache_read":0.01}},
 "TheDrummer/Artemis-v1.1": {"fetched_at":"2026-12-01T19:50:35.000Z","release_date":"2026-09-06","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.1,"output":0.45,"cache_read":0.05}},
+"arnict/sillying-beta": {"fetched_at":"2026-12-06T18:45:14.000Z","release_date":"2026-12-04","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0,"output":0,"cache_read":0}},
+"arnict/sillying-beta:thinking": {"fetched_at":"2026-12-06T18:45:14.000Z","release_date":"2026-12-04","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0,"output":0,"cache_read":0}},
 "inclusionai/ling-3.0-tiny": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"ling-tiny","release_date":"2026-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.015,"output":0.045,"cache_read":0.003}},
 "inclusionai/ling-3.0-tiny:thinking": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"ling-tiny","release_date":"2026-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.015,"output":0.045,"cache_read":0.003}},
-"inclusionai/ling-3.2-flash": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"ling-flash","release_date":"2026-11-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.3,"output":0.9,"cache_read":0.06}},
 "kitani/evolve-beta": {"fetched_at":"2026-12-01T19:50:35.000Z","release_date":"2026-11-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":0,"output":0}},
 "minimax/minimax-m2.7-turbo": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"minimax-m","release_date":"2026-03-18","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":204800},"cost":{"input":0.6,"output":2.4,"cache_read":0.3}},
 "tencent/hy4-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.7506,"output":2.2509,"cache_read":0.0378}},
@@ -110,8 +139,9 @@
 "kimi-k2.7-code": {"fetched_at":"2026-11-30T19:02:48.000Z","family":"kimi-code","release_date":"2026-06-12","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.95,"output":4,"cache_read":0.19}}
 },
 "openrouter": {
+"amazon/nova-premier-v1": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"nova-premier","release_date":"2025-04-30","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":2.5,"output":12.5,"cache_read":0.625}},
 "anthracite-org/magnum-v4-72b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"magnum","release_date":"2024-10-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32768},"cost":{"input":2.5,"output":5,"cache_read":2.5}},
-"inclusionai/ling-3.2-flash": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"ling-flash","release_date":"2026-11-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.3,"output":0.9,"cache_read":0.06}},
+"baidu/ernie-5.5-flash-preview:free": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"ernie-free","release_date":"2026-11-10","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1024000},"cost":{"input":0,"output":0}},
 "mancer/weaver": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"weaver","release_date":"2023-08-02","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":8000},"cost":{"input":0.3,"output":0.5,"cache_read":0.3}},
 "mistralai/devstral-2512": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"devstral","release_date":"2025-12-09","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.4,"output":2,"cache_read":0.04}},
 "mistralai/mistral-large": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"mistral-large","release_date":"2024-02-26","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":128000},"cost":{"input":2,"output":6,"cache_read":0.2}},
@@ -123,9 +153,20 @@
 "openai/gpt-3.5-turbo-16k": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt","release_date":"2023-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":16385},"cost":{"input":3,"output":4}},
 "openai/gpt-4": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt","release_date":"2023-11-06","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":8191},"cost":{"input":30,"output":60}},
 "recursive/flint-v1.0:free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"flint-free","release_date":"2026-10-21","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0}},
+"stealth/tinsel-alpha": {"fetched_at":"2026-12-06T18:45:14.000Z","release_date":"2026-12-04","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}},
 "stepfun/step-5-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":1,"output":2.7,"cache_read":0.1}},
 "undi95/remm-slerp-l2-13b": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"remm","release_date":"2023-07-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":6144},"cost":{"input":0.3,"output":0.5,"cache_read":0.2}},
 "upstage/solar-mini4": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"solar-mini","release_date":"2026-09-22","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":524288},"cost":{"input":0.05,"output":0.2,"cache_read":0.005}}
+},
+"prime": {
+"mistralai/mistral-nemo": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"mistral-nemo","release_date":"2024-07-18","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.165,"output":0.17}},
+"mistralai/mixtral-8x22b-instruct": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"mixtral","release_date":"2024-04-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":65536},"cost":{"input":2.2,"output":6.6}}
+},
+"runinfra": {
+"Inferact/Qwen3.8-2.4T-A95B-NVFP4": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"qwen","release_date":"2026-08-12","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":2,"output":6,"cache_read":0.2}},
+"deepseek-ai/DeepSeek-V4-Flash-0731": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"deepseek-flash","release_date":"2026-07-31","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.13,"output":0.27,"cache_read":0.01}},
+"deepseek-ai/DeepSeek-V4-Pro-0813": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"deepseek-pro","release_date":"2026-08-13","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.6,"output":1.9,"cache_read":0.03}},
+"stepfun-ai/Step-5-Preview": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.9,"output":2.43,"cache_read":0.09}}
 },
 "venice": {
 "hy4-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":1.0425,"output":3.12625,"cache_read":0.0525}},
@@ -137,7 +178,8 @@
 },
 "vercel": {
 "recursive/flint-v1.0": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"flint","release_date":"2026-11-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0}},
-"reflection/beam-free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"beam-free","release_date":"2026-10-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}}
+"reflection/beam-free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"beam-free","release_date":"2026-10-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}},
+"stealth/tinsel-alpha": {"fetched_at":"2026-12-06T18:45:14.000Z","release_date":"2026-12-04","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}}
 }
 }
 }

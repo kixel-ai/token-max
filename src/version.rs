@@ -44,6 +44,31 @@ pub(crate) fn installs<'a>(
     requests: impl IntoIterator<Item = &'a Request>,
     sessions: &crate::sessions::Sessions,
 ) -> Vec<Install<'a>> {
+    latest_runs(members, requests, sessions)
+        .into_iter()
+        .map(|run| Install {
+            profile: run.profile,
+            interactive: interactive(run.profile, run.client),
+            own: run.own,
+            version: run.request.version.as_deref(),
+        })
+        .collect()
+}
+
+/// The latest request and client label of a distinct install.
+pub(crate) struct Run<'a> {
+    pub profile: &'a Profile,
+    pub request: &'a Request,
+    pub client: Option<&'a str>,
+    own: bool,
+}
+
+/// The latest request from each install sharing these settings.
+pub(crate) fn latest_runs<'a>(
+    members: &[&'a Profile],
+    requests: impl IntoIterator<Item = &'a Request>,
+    sessions: &crate::sessions::Sessions,
+) -> Vec<Run<'a>> {
     // OpenCode records the version that created a session on each of its requests, so a
     // resumed older session is not the latest.
     let when = |r: &Request| match r.harness {
@@ -97,11 +122,11 @@ pub(crate) fn installs<'a>(
     // By member, its own install first, as Upgrade::ran names the first one too old.
     last.sort_by_key(|&((i, pinned), _)| (i, pinned.is_some()));
     last.into_iter()
-        .map(|((i, pinned), r)| Install {
+        .map(|((i, pinned), r)| Run {
             profile: members[i],
-            interactive: interactive(members[i], client(r)),
+            request: r,
+            client: client(r),
             own: pinned.is_none(),
-            version: r.version.as_deref(),
         })
         .collect()
 }

@@ -4139,7 +4139,7 @@ fn held_back(r: &Common<'_>) -> Option<(String, String)> {
 }
 
 /// One plain sentence on why a check could not reach a verdict.
-fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
+fn unresolved(result: &CheckResult, r: &Common<'_>, profile: Option<&Profile>) -> String {
     if r.uncertainty.iter().any(|s| s == TIER_SENSITIVITY) {
         let baseline = match result {
             CheckResult::Compaction(c) => c
@@ -4176,6 +4176,13 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
     }
+    if let CheckResult::Compaction(c) = result
+        && profile.is_some_and(|profile| profile.harness == Harness::Claude)
+        && r.current.is_none()
+        && let Some(reason) = &c.unsettable
+    {
+        return format!("{}.", capitalize(reason.trim_end_matches('.')));
+    }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
             "The replay favors the current value, but could not confirm it applies to your current sessions.".into()
@@ -4195,12 +4202,6 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
         CheckResult::Compaction(c) => {
             if r.current.is_none() {
                 return if r
-                    .uncertainty
-                    .iter()
-                    .any(|u| u.contains("default is not established"))
-                {
-                    "No window is set for this model and neither a recorded compaction nor Claude Code's documented defaults establish its default."
-                } else if r
                     .uncertainty
                     .iter()
                     .any(|u| u.contains(crate::antigravity::SERVER_DEFAULT))
@@ -8044,7 +8045,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             format!(
                 "{}{}{} {set_in}",
                 held.as_ref().map_or_else(
-                    || not_enough(&unresolved(result, r)),
+                    || not_enough(&unresolved(result, r, out.lead(r))),
                     |(_, favors)| favors.clone()
                 ),
                 context_sizes(report, result, r.profile),
@@ -8330,7 +8331,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     }
                     Mark::Keep if r.current == Some(Setting::Speed("standard")) => String::new(),
                     Mark::Keep => "Its premium over the recorded usage came to nothing.".into(),
-                    _ => not_enough(&unresolved(result, r)),
+                    _ => not_enough(&unresolved(result, r, out.lead(r))),
                 };
                 [measured, set_in]
                     .into_iter()
@@ -10015,6 +10016,7 @@ pub(crate) mod tests {
             windows: vec![ScenarioWindow {
                 owner: "default".into(),
                 models: vec![Some("claude-opus-5-5".into()), None],
+                current: Some(200_000),
                 value: Some(200_000),
             }],
             periods,
@@ -10864,6 +10866,7 @@ pub(crate) mod tests {
             TunedWindow {
                 value: Some(1_000_000),
                 reason: "synthetic".into(),
+                conflicting_cap: None,
             },
         );
         // Workflow's switch is on, Retired was turned off after it was sent, and Monitor

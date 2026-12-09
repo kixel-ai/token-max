@@ -1437,6 +1437,175 @@ fn sessions_exports_antigravity_conversations_the_directory_flag_selects() {
     assert_eq!(line["complete"], false);
 }
 
+#[test]
+fn doctor_replays_the_installs_claude_auto_compaction_default() {
+    let w = Workspace::new();
+    let opus = "claude-opus-5-5";
+    let custom = "claude-sonnet-latest";
+    let render =
+        |model: &str, version: &str, input: i64, env: Value, older: Option<(&str, i64, bool)>| {
+            let reply = |session: &str, version: &str, day: u32, input: i64| {
+                json!({"type": "assistant", "uuid": session, "sessionId": session,
+                "timestamp": format!("2026-11-{day:02}T00:00:00Z"), "version": version,
+                "entrypoint": "cli", "message": {"id": session, "model": model,
+                    "usage": {"input_tokens": input, "output_tokens": 10,
+                        "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+            };
+            let mut records = vec![];
+            if let Some((old_version, trigger, _)) = older {
+                records.push(reply("earlier", old_version, 1, 1_000));
+                records.push(json!({"type": "system", "subtype": "compact_boundary",
+                "uuid": "boundary", "sessionId": "earlier", "version": old_version,
+                "entrypoint": "cli", "timestamp": "2026-11-01T00:01:00Z",
+                "compactMetadata": {"trigger": "auto", "preTokens": trigger}}));
+            }
+            let mut latest = reply("latest", version, 2, input);
+            if input > 400_000 && older.is_some() {
+                latest["sessionId"] = json!("earlier");
+            }
+            records.push(latest);
+            let jsonl = records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(w.transcript(), format!("{jsonl}\n")).unwrap();
+            w.settings(&json!({"env": env}).to_string());
+            let written = if older.is_some_and(|(_, _, stale)| stale) {
+                // Midday between the two session starts.
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_534_400)
+            } else {
+                std::time::UNIX_EPOCH
+            };
+            std::fs::File::options()
+                .write(true)
+                .open(w.claude.join("settings.json"))
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(written))
+                .unwrap();
+            let args = prices_args(&w);
+            let (status, report, stderr) =
+                run(command(&w, &["doctor", "--plain", "--details"]).args(args));
+            assert!(
+                status <= 1 && stderr.is_empty(),
+                "{status} {stderr}\n{report}"
+            );
+            report
+        };
+    let telemetry_off = json!({"DISABLE_TELEMETRY": "1"});
+    for (model, version, input, env, older, expected) in [
+        (opus, "2.1.333", 1_000, json!({}), None, "967k"),
+        (opus, "2.1.334", 1_000, json!({}), None, "staged rollout"),
+        (opus, "2.1.334", 1_000, telemetry_off.clone(), None, "367k"),
+        (
+            opus,
+            "2.1.334",
+            410_000,
+            telemetry_off.clone(),
+            Some(("2.1.333", 967_000, false)),
+            "400k at session start",
+        ),
+        (
+            opus,
+            "2.1.334",
+            410_000,
+            telemetry_off.clone(),
+            None,
+            "400k at session start",
+        ),
+        (
+            opus,
+            "2.1.334",
+            190_000,
+            telemetry_off.clone(),
+            None,
+            "fixed prefix",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({}),
+            Some(("2.1.333", 967_000, false)),
+            "staged rollout",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({}),
+            Some(("2.1.334", 410_000, false)),
+            "410k",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({}),
+            Some(("2.1.334", 410_000, true)),
+            "staged rollout",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({"ANTHROPIC_BASE_URL": "https://proxy.invalid"}),
+            None,
+            "custom ANTHROPIC_BASE_URL",
+        ),
+        (custom, "2.1.322", 1_000, json!({}), None, "200k"),
+        (custom, "2.1.323", 1_000, json!({}), None, "1M"),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"ANTHROPIC_DEFAULT_SONNET_MODEL": custom}),
+            None,
+            "alias or gateway mapping is unresolved",
+        ),
+        (
+            custom,
+            "2.1.323",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}),
+            None,
+            "1M",
+        ),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}),
+            None,
+            "300k",
+        ),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000", "ANTHROPIC_MODEL": format!("{custom}-20261101[1M]")}),
+            None,
+            "1M",
+        ),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
+                   "ANTHROPIC_MODEL": format!("{custom}[1M]")}),
+            None,
+            "300k",
+        ),
+    ] {
+        let report = render(model, version, input, env, older);
+        let (_, heading, evidence) = report_line(&report, "Auto-compact window");
+        assert!(
+            heading.contains(expected) || evidence.contains(expected),
+            "{model} {version} (input {input}, earlier {older:?}) expected {expected}: {heading} {evidence}\n{report}"
+        );
+    }
+}
+
 /// An Antigravity profile's `Main-session effort` line reads the label `/model` saved in
 /// its `settings.json`, byte order mark and all, with no verdict, and `vibes` has no pick
 /// for it.

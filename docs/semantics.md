@@ -377,34 +377,52 @@ tuned window, owned by that model's `modelSettings` row because the defaults
 differ by model. The profile's controls and each recorded directory's, which
 idle and keepalive read, are tuned under what sizes the model's context there.
 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` holds every model at 200k,
-except an ID outside the table when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` may size it.
+except an unrecognized ID that honors `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
 A window sized by either variable is owned by the row under that variable and
 value, so directories sized apart never share a replayed window.
-Otherwise the trigger of the latest automatic, non-idle compaction between 100k
-and 1M on the model, across the profiles whose window one file sets, under the
-same sizing with no explicit window and no `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`,
-comes first, including
-one before `--since`, since the server can
-retune the default without a release. Failing that, the [documented defaults](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds),
-checked 2026-11-11, are an assumption: about 967k for native-1M models (Fable,
-Sonnet 5 and later, Haiku 5.5, Opus 4.7 and later), and 200k for older Opus,
-Sonnet and Haiku models.
-A recorded request above 200k on an older model leaves its default unresolved,
-because a `[1m]` variant may have set it; so does a model ID outside that table,
-such as a gateway alias or Mythos, unless `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is
-set. Claude Code then [compacts](https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to)
-(checked 2026-11-11) a provider or custom ID at the declared window, which is
-assumed as its default unless the ID is a bare `claude-` name, where the variable
-applies only with compaction off, or a recorded request above the declared
-window without the 1M opt-out shows a `[1m]` spelling ran, which ignores it.
-Claude Code caps any window at the model's context window, so a larger explicit
-window replays at that context window where it is known: 200k under
-`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, or for an older model unless a recorded
-request above 200k shows its `[1m]` variant ran; and the
-`CLAUDE_CODE_MAX_CONTEXT_TOKENS` value for an ID outside the table, unless,
-without the opt-out, a recorded request above it shows a `[1m]` spelling ran.
-Without that variable, an ID outside the table may be one Claude Code
-recognizes, so its window stays uncapped. The report names both the setting's
+The latest recorded automatic, non-idle boundary comes first, including
+one before `--since`. It must match the install's latest recorded version and
+client, the model, and the current window settings. As a conservative cutoff,
+the session must start after the latest settings-file modification, even if
+the file was last changed for another reason. An explicit
+window or percentage override cannot supply evidence for the unset default.
+
+Without a matching boundary, native-1M models (Fable, Sonnet 5 and later,
+Haiku 5.5, and Opus 4.7 and later) use the documented pre-2.1.334 trigger
+near 967K. Starting with 2.1.334, Claude Code began rolling out a 400K default
+window with a trigger near 367K. Third-party provider or telemetry opt-out
+settings can establish that the rollout applies. A custom base URL alone
+does not establish enrollment or reveal a lower limit imposed by the gateway.
+A recorded scheduled or self-hosted client uses the 1M window. Ambiguous
+hosted clients, missing versions, and unconfirmed rollout enrollment leave
+the trigger unknown. A session starting above 400K may have resumed a long
+conversation, which keeps 1M until it compacts. A version change within the
+conversation marks a new launch. A latest request above 400K can also follow
+a same-version resume. An initial request above
+about 180K can contain enough fixed instructions and tools to raise the
+window. Aggregate token counts cannot isolate that prefix or recover the
+raised trigger. If installs share a setting, they must agree on the trigger
+to establish a baseline.
+[Claude model configuration](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds)
+[Claude Code 2.1.334 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21334)
+
+Older known models default to 200K unless a recorded input above it suggests
+an unrecorded `[1m]` launch. Starting with 2.1.223, Claude Code proactively
+compacts unrecognized IDs at their assumed context. It assumes 200K before
+2.1.323 and 1M from 2.1.323.
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` declares the context for unrecognized
+custom IDs. Bare unknown `claude-` IDs honor it from 2.1.324 only. A
+`[1m]` selection takes precedence over the declaration unless the 1M
+opt-out applies. A `[1m]` selection establishes context size, but the trigger
+still needs a recorded boundary. An opaque provider pin, alias mapping, or
+unknown version can also leave context size unresolved.
+[Unknown-model settings](https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to)
+[Claude Code 2.1.223 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21223)
+[Claude Code 2.1.323 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323)
+
+An explicit window takes precedence over the tuned default. Claude Code caps
+it at the model's context window when that context is known.
+The report names both the setting's
 value and the capped window. A capped user or managed global window is owned by
 the model's `modelSettings` row, the only setting that changes it alone; a
 capped environment or T3 window applies to every model, so it stays advisory.

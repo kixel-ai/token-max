@@ -919,6 +919,8 @@ pub struct TunedWindow {
     /// The trigger in tokens, or None when neither a compaction nor the documented table establishes it.
     pub value: Option<i64>,
     pub reason: String,
+    /// A context cap known to apply to only some installs sharing the setting.
+    pub conflicting_cap: Option<i64>,
 }
 
 /// A current TTL control for one bucket.
@@ -2418,6 +2420,8 @@ pub struct OnOff<T> {
 pub struct ScenarioWindow {
     pub owner: String,
     pub models: Vec<Option<Text>>,
+    /// The effective trigger in the scopes that this scenario applies to.
+    pub current: Option<i64>,
     pub value: Option<i64>,
 }
 

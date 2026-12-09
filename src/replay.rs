@@ -2858,7 +2858,7 @@ mod tests {
     #[test]
     fn a_pre_window_automatic_compaction_still_sets_an_unset_window() {
         let records = [
-            assistant(0, "first", 100_000, 2000),
+            assistant(1, "first", 100_000, 2000),
             compact_boundary(
                 18,
                 "boundary",
@@ -2867,6 +2867,12 @@ mod tests {
             assistant(20, "last", 100_000, 2000),
         ];
         let w = profile_with(&records);
+        std::fs::File::options()
+            .write(true)
+            .open(w.claude.join("settings.json"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
         let mut selected = scan(&options(&w, Some(19 * MIN))).unwrap();
         assert_eq!(
             selected.cache_context.boundaries[0].pre_tokens,

@@ -24,10 +24,11 @@ use crate::prices::{
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls, ReplayedPart, replay_parts};
 use crate::version::Needs;
 
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 9] = [
     "https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction (2026-11-07)",
     "https://code.claude.com/docs/en/env-vars (2026-11-18)",
-    "https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds (2026-11-11)",
+    "https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds (2026-12-08)",
+    "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21334 (2026-12-08)",
     "https://platform.claude.com/docs/en/build-with-claude/context-windows (2026-11-11)",
     "https://platform.claude.com/docs/en/build-with-claude/compaction (2026-11-11)",
     "https://code.claude.com/docs/en/settings-reference#modelsettings (2026-11-07)",
@@ -2313,6 +2314,9 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let (owned, models) = groups
                 .entry(control.owner.clone())
                 .or_insert_with(|| (control.clone(), vec![]));
+            if owned.comparison_unknown.is_none() && control.comparison_unknown.is_some() {
+                *owned = control;
+            }
             if split && owned.comparison_unknown.is_none() {
                 *owned = WindowControl {
                     value: None,
@@ -3350,13 +3354,13 @@ mod tests {
         );
         assert_eq!(window(&scan, "claude-fable-5-2").value, Some(967_000));
         assert_eq!(window(&scan, "claude-opus-4-6").value, Some(200_000));
-        // A [1m] variant may have run the request above 200k, and the gateway ID is undocumented.
-        for model in ["claude-sonnet-4-6", "gateway-opus"] {
-            let control = window(&scan, model);
-            assert_eq!(control.value, None);
-            assert!(!control.applicable);
-            assert!(control.reason.contains("default is not established"));
-        }
+        // A [1m] variant may have run the request above 200k. The old client assumes
+        // 200k for an unrecognized ID.
+        let sonnet = window(&scan, "claude-sonnet-4-6");
+        assert_eq!(sonnet.value, None);
+        assert!(!sonnet.applicable);
+        assert!(sonnet.reason.contains("default is not established"));
+        assert_eq!(window(&scan, "gateway-opus").value, Some(200_000));
 
         let mut capped = scan.clone();
         let mut env = Env::default();
@@ -3387,7 +3391,7 @@ mod tests {
         let control = window(&declared, "gateway-opus");
         assert_eq!(control.value, Some(400_000));
         assert!(control.applicable);
-        assert!(control.reason.contains("assumed"));
+        assert!(control.reason.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
         assert!(
             control
                 .owner
@@ -3519,8 +3523,8 @@ mod tests {
                 .owner
                 .ends_with("(under CLAUDE_CODE_MAX_CONTEXT_TOKENS=400000)")
         );
-        assert!(redeclared.reason.contains("assumed"));
-        assert_eq!(window(&directories, "gateway-opus").value, None);
+        assert!(redeclared.reason.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
+        assert_eq!(window(&directories, "gateway-opus").value, Some(200_000));
 
         env.insert("DISABLE_AUTO_COMPACT".into(), "1".into());
         capped.profiles[0].compaction = unset(&env);
@@ -3559,8 +3563,13 @@ mod tests {
         assert!(opus.applicable);
         let opus_row = "settings.json:modelSettings.claude-opus-4-6.autoCompactWindow";
         assert_eq!(opus.owner, format!("{opus_row} (capped at 200000)"));
-        // Without a declared window, an ID outside the table may be one Claude Code recognizes.
-        for model in ["claude-sonnet-4-6", "claude-opus-5-5", "gateway-opus"] {
+        // The old client caps its unrecognized ID at 200k too.
+        let gateway = window(&top, "gateway-opus");
+        assert_eq!(
+            (gateway.value, gateway.setting),
+            (Some(200_000), Some(400_000))
+        );
+        for model in ["claude-sonnet-4-6", "claude-opus-5-5"] {
             let control = window(&top, model);
             assert_eq!((control.value, control.setting), (Some(400_000), None));
             assert_eq!(control.owner, "settings.json:autoCompactWindow");
@@ -3692,6 +3701,68 @@ mod tests {
             format!("settings.json:modelSettings.claude-opus-5-5.autoCompactWindow{held}")
         );
         assert!(check.base.assumptions[0].contains("context window"));
+    }
+
+    #[test]
+    fn the_400k_rollout_applies_to_a_local_t3_client() {
+        let mut scan = data(1);
+        scan.requests.remove(0);
+        scan.events.clear();
+        scan.requests[0].version = Some("2.1.334".into());
+        scan.requests[0].client = Some("t3-code".into());
+        scan.profiles[0].t3 = crate::test_support::make_t3_profile("profile", "synthetic").t3;
+        for (hosted, expected) in [("0", Some(367_000)), ("1", None)] {
+            scan.profiles[0].compaction = controls(
+                Harness::Claude,
+                json!({"env": {"DISABLE_TELEMETRY": "1", "CLAUDE_CODE_REMOTE": hosted}}),
+                &Env::default(),
+                "settings.json",
+            );
+            crate::controls::tune_windows(&mut scan);
+            let control = window_control(&scan.profiles[0].compaction, Some("claude-opus-5-5"));
+            assert_eq!(control.value, expected);
+        }
+    }
+
+    #[test]
+    fn a_shared_explicit_window_requires_install_caps_to_agree() {
+        let model = "claude-sonnet-latest";
+        let request = |client: &str, version: &str, time| {
+            let mut r = at(client, client, time);
+            r.model = Some(model.into());
+            r.parts[0].model = Some(model.into());
+            r.parts[0].usage = writes(1000);
+            r.client = Some(client.into());
+            r.version = Some(version.into());
+            r
+        };
+        let mut scan = data(0);
+        scan.requests = vec![
+            request("cli", "2.1.324", HOUR),
+            request("sdk-ts", "2.1.323", 2 * HOUR),
+        ];
+        let mut recognized = at("recognized", "recognized", HOUR / 2);
+        recognized.client = Some("cli".into());
+        recognized.version = Some("2.1.324".into());
+        recognized.parts[0].usage = writes(1000);
+        scan.requests.insert(0, recognized);
+        scan.profiles[0].compaction = controls(
+            Harness::Claude,
+            json!({"autoCompactWindow": 600000, "env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}}),
+            &Env::default(),
+            "settings.json",
+        );
+        let window = |scan: &Scan| window_control(&scan.profiles[0].compaction, Some(model));
+        crate::controls::tune_windows(&mut scan);
+        let shared = window(&scan);
+        assert_eq!((shared.value, shared.setting), (None, Some(600_000)));
+        assert!(!shared.applicable);
+        let checks = checks(&scan);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].base.current, None);
+        scan.requests.pop();
+        crate::controls::tune_windows(&mut scan);
+        assert_eq!(window(&scan).value, Some(300_000));
     }
 
     #[test]
@@ -3839,12 +3910,11 @@ mod tests {
         assert_eq!(window(&split, id).value, None);
         // An ID whose context Claude Code does not document compacts where only a recording
         // shows, even under an explicit window.
-        let mut gateway = tuned(
+        let gateway = tuned(
             json!({"env": {key: "50"}, "autoCompactWindow": 300000}),
             &Env::default(),
             None,
         );
-        gateway.profiles[0].compaction.contexts.clear();
         assert_eq!(window(&gateway, "gateway-opus").value, None);
         assert_eq!(window(&gateway, "claude-opus-5-5").value, Some(150_000));
         // A trigger an override lowered never stands for a scope's untouched default.

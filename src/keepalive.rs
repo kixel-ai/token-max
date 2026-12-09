@@ -867,7 +867,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
                 .filter(|w| {
                     w.models
                         .iter()
-                        .any(|m| scopes.window(scope, m.as_deref()).owner == w.owner)
+                        .any(|m| scopes.has_window(scope, w, m.as_deref()))
                 })
                 .cloned()
                 .collect();
@@ -878,7 +878,7 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
                         || owned.iter().any(|w| {
                             w.models
                                 .iter()
-                                .any(|m| scopes.window(s, m.as_deref()).owner != w.owner)
+                                .any(|m| !scopes.has_window(s, w, m.as_deref()))
                         })
                 });
             let prepared = Session {

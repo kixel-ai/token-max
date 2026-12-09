@@ -24,10 +24,13 @@ follow-up quest) and changing `doctor`, `vibes`, or `audit` discovery.
   root discovery, transcript snapshotting, `reader.opencode()`, and
   `reader.antigravity()` for unselected harnesses rather than filtering only in
   `sessions::export()` (`src/sessions.rs:477`).
-- Carry the harness set through `Job::Sessions` in `src/ssh.rs` (including
-  response validation at `src/ssh.rs:1096-1100` and remote `ssh::serve`
-  execution at `src/ssh.rs:1605-1618`) so remote destinations skip unselected
-  harnesses before scanning too.
+- Pass the repeatable `--harness` set to remote destinations as `--ssh-scan`
+  command-line arguments (allowing `--harness` in the `ssh_conflict` exemption
+  for `Options::Sessions` at `src/cli.rs:1351-1375` and passing it into
+  `ssh::serve` at `src/cli.rs:1916`), because `ssh::serve` runs `scan()`
+  (`src/ssh.rs:1578-1585`) before reading `Incoming::Request`
+  (`src/ssh.rs:1586-1589`). Keep the harness set in `Job::Sessions` for export
+  filtering and response validation (`src/ssh.rs:1096-1100`, `1605-1618`).
 - Verify with synthetic CLI and SSH tests confirming that selecting one or
   multiple harnesses skips reading unselected backends (for example, an
   unreadable or corrupt `opencode.db` or Antigravity directory does not run or

@@ -23,23 +23,28 @@ text or raw identifiers on disk.
     kind can price or fail (`assistant`, `api-request`, `system`) and all
     untimed Codex records.
   - Switch `window::reads()` from `foldhash::fast::RandomState` to a
-    deterministic 64-bit hash (such as `foldhash::fast::FixedState` with a
-    versioned format tag) so `joins` hashes can be persisted and combined in
-    memory with freshly parsed transcripts on every run.
+    version-stable deterministic 64-bit hash (such as truncated SHA-256 using
+    the existing `sha2` crate, or keying entries by `build_info::ANALYZER` plus
+    the hasher version) so `joins` hashes never silently drift across dependency
+    upgrades and can be combined in memory with freshly parsed transcripts on
+    every run.
 - Persist summaries under a versioned local cache beside the existing scan cache
   (separate from `ScanOptions.cache`, since `token-max sessions` passes
   `cache: false` at `src/cli.rs:1945` for scan effects and `window::reads()`
   runs before effect caching at `src/reader.rs:2885`). Key each cached entry by
-  the same settled-file metadata `src/evidence.rs` already validates (`analyzer`
-  / summary format version, `file`, `harness`, `device`, `inode`, `bytes`,
-  `modified`, `changed`, settled at least 2 s before scan start) so any append,
-  truncation, replacement, or clock-unsettled write invalidates the entry and
-  falls back to live parsing.
+  a digest of the transcript path (never writing raw paths or `agent-*.jsonl`
+  filenames into persisted cache keys, keeping raw session IDs off disk) plus
+  the same settled-file metadata `src/evidence.rs` validates (`analyzer` /
+  summary format version, `harness`, `device`, `inode`, `bytes`, `modified`,
+  `changed`, settled at least 2 s before scan start) so any append, truncation,
+  replacement, or clock-unsettled write invalidates the entry and falls back to
+  live parsing.
 - Keep the transitive `joins` closure running in memory on every invocation over
   the combined cached and freshly parsed summaries. Keep the cache bounded
-  (pruning stale entries whose transcript no longer exists, similar to
-  `Cache::collect`), private (`0o700` / `0o600` on Unix), safe to delete, and
-  resilient to corrupt or truncated cache files by falling back to parsing.
+  (pruning stale entries by last use / entry mtime rather than storing raw
+  transcript paths on disk), private (`0o700` / `0o600` on Unix), safe to
+  delete, and resilient to corrupt or truncated cache files by falling back to
+  parsing.
 - Verify with synthetic tests covering moving `--since` windows (narrow and
   wide), transcript appends, truncation/replacement, unsettled files, corrupt
   cache entries, untimed priced records, and cross-cutoff parent/subagent joins

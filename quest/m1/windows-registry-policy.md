@@ -25,17 +25,24 @@ changing non-Windows managed-settings precedence.
   registry hives unconditionally outranking the managed file.
 - On Windows (`#[cfg(windows)]`), read the documented JSON `Settings` value from
   `HKLM\SOFTWARE\Policies\ClaudeCode` and `HKCU\SOFTWARE\Policies\ClaudeCode`
-  via `reg query` during discovery (`src/discovery.rs`), resolving the winning
-  managed source once for both `lockedEffortLevel` and `availableModels`.
-  Distinguish an absent registry key/value (no policy) from a `reg query`
-  execution failure or unreadable/malformed JSON document: when the winning
-  source cannot be determined, leave the effective control unresolved and do not
-  offer an edit, preserving #424's handling of an invalid lock.
-- Exercise synthetic fixtures covering HKLM vs. managed file, managed file vs.
-  HKCU, HKLM vs. HKCU, policy containing unrelated keys, unreadable/malformed
-  registry JSON, and absent keys, and verify on a Windows host over SSH. Update
-  `docs/semantics.md` and `docs/reference.md` to remove the documented Windows
-  registry gap, and run `just check`.
+  via `reg query` during discovery (`src/discovery.rs`). Resolve the effective
+  managed policy once in discovery for every managed-settings reader (not only
+  `lockedEffortLevel` and `availableModels`, so other managed-file checks never
+  report a conflicting managed-file owner that HKLM overrode in first-wins
+  mode), and track the owning source per setting when merge mode applies (so an
+  HKLM `lockedEffortLevel` combined with a managed-file `availableModels` keeps
+  both effective controls and their owners). Distinguish an absent registry
+  key/value (no policy) from a `reg query` execution failure or
+  unreadable/malformed JSON document: when the winning source cannot be
+  determined, leave the effective control unresolved and do not offer an edit,
+  preserving #424's handling of an invalid lock.
+- Exercise synthetic fixtures covering HKLM vs. managed file (both first-wins
+  and merge mode, including per-setting ownership across HKLM and managed file),
+  managed file vs. HKCU, HKLM vs. HKCU, policy containing unrelated keys,
+  unreadable/malformed registry JSON, and absent keys, and verify on a Windows
+  host over SSH or directly on a Windows host. Update `docs/semantics.md` and
+  `docs/reference.md` to remove the documented Windows registry gap, and run
+  `just check`.
 
 ## Hosts
 

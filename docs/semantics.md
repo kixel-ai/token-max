@@ -1273,12 +1273,31 @@ running or one that failed before its first token, is no request. OpenCode's
 input count leaves out cache reads and writes and its output count leaves out
 reasoning, so both are added back to match the other harnesses' usage.
 
+OpenCode 2.4.4 and later store a step's input and cache counts at the size of
+the final attempt's context, which the provider reports apart from what it
+billed, rather than as billed; its output and reasoning stay billed
+([anomalyco/opencode#67833](https://github.com/anomalyco/opencode/pull/67833)).
+Two routes report such a size: Anthropic Messages, where a refusal fallback
+bills the declined attempt too, and Google Interactions, where server-side
+continuation bills the prompt again. A step records neither its route nor
+whether either happened, and no billed breakdown survives, so a step started
+from 2026-12-02T19:49:12Z, when that change merged, on a Claude model, on
+`anthropic` or `google-vertex-anthropic`, or on `google`, `google-vertex` or
+`google-ai-plan`, which can route to Interactions, keeps its counts only as how
+much of the window it filled. Its input, cache reads and cache writes are left
+unpriced, so it prices only its output, and lines that price it extrapolate
+over it. A session records only the version that created it, and a later one
+may resume it, so the step's own start decides, whichever version created its
+session; one started earlier came from a version that recorded billed counts.
+OpenCode 1's steps are always billed. The window a step filled still bounds
+the system prompt below.
+
 OpenCode keeps only each session's latest instructions, skill listing and Code
 Mode catalog (`instruction_state`), not what each request carried, so every
 request of a session is taken to have carried them, at the start of its
 messages, after the system prompt. They are sized at a quarter token per
 character, as Codex's are. The system prompt's length is not recorded, but it
-and those pieces fit in the session's smallest input, so a piece is priced only
+and those pieces fit in the smallest window the session's requests filled, so a piece is priced only
 when every start that bound allows pays one rate, and is otherwise unpriced
 and extrapolated over. A session OpenCode 1 wrote, or one OpenCode 2 recorded no
 instruction state for, prices no pieces; its requests still count. A Code

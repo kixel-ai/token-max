@@ -735,6 +735,7 @@ fn summary_part(
         write1h: Some(0),
         write30m: Some(0),
         write12h: Some(0),
+        context: None,
     };
     if cold {
         u.write = Some(input);

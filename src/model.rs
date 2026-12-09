@@ -418,12 +418,21 @@ pub struct Usage {
     pub write30m: Option<i64>,
     pub write12h: Option<i64>,
     pub reasoning: Option<i64>,
+    /// How much of the model's window the prompt filled, where a harness records that instead
+    /// of the billed prompt, which `input`, `read` and `write` then leave unknown; None where
+    /// `input` is both.
+    pub context: Option<i64>,
 }
 
 impl Usage {
     /// The cached prefix: cache reads plus writes, unknown if either is.
     pub fn cached_prefix(&self) -> Option<i64> {
         Some(self.read? + self.write?)
+    }
+
+    /// How much of the model's window the prompt filled.
+    pub fn window(&self) -> Option<i64> {
+        self.context.or(self.input)
     }
 }
 

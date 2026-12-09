@@ -1748,7 +1748,7 @@ impl Trigger<'_> {
             })
             && (!AUTO_400K.met(version)
                 || native_million(model) != Some(true)
-                || session == SessionWindow::of(self.start, run.client, settings))
+                || session == SessionWindow::of(self.start, run, settings))
     }
 }
 
@@ -1905,15 +1905,12 @@ enum SessionWindow {
 }
 
 impl SessionWindow {
-    fn of(
-        request: Option<&crate::model::Request>,
-        client: Option<&str>,
-        settings: &AutoWindow,
-    ) -> Self {
-        match client {
+    fn of(request: Option<&crate::model::Request>, run: &Run, settings: &AutoWindow) -> Self {
+        match run.client {
             Some("scheduled-task" | "self-hosted-runner") => return Self::ScheduledOrSelfHosted,
             _ if settings.hosted => return Self::PossiblyHosted,
             Some("cli" | "claude-vscode" | "ssh-remote" | "sdk-cli") => {}
+            Some("t3-code") if run.profile.t3.is_some() => {}
             _ => return Self::PossiblyHosted,
         }
         let input = request
@@ -2068,12 +2065,11 @@ impl Observation<'_> {
             .started
             .get(&(&*run.request.session, run.request.version.as_deref()))
             .copied();
-        let session = SessionWindow::of(start, run.client, settings);
+        let session = SessionWindow::of(start, run, settings);
         if matches!(
             session,
             SessionWindow::Ordinary | SessionWindow::PossibleLargePrefix
-        ) && SessionWindow::of(Some(run.request), run.client, settings)
-            == SessionWindow::LongStart
+        ) && SessionWindow::of(Some(run.request), run, settings) == SessionWindow::LongStart
         {
             // A same-version resume is indistinguishable from growth within one launch.
             return SessionWindow::PossibleLongResume;

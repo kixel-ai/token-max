@@ -2310,6 +2310,9 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let (owned, models) = groups
                 .entry(control.owner.clone())
                 .or_insert_with(|| (control.clone(), vec![]));
+            if owned.comparison_unknown.is_none() && control.comparison_unknown.is_some() {
+                *owned = control;
+            }
             if split && owned.comparison_unknown.is_none() {
                 *owned = WindowControl {
                     value: None,
@@ -3697,6 +3700,27 @@ mod tests {
     }
 
     #[test]
+    fn the_400k_rollout_applies_to_a_local_t3_client() {
+        let mut scan = data(1);
+        scan.requests.remove(0);
+        scan.events.clear();
+        scan.requests[0].version = Some("2.1.334".into());
+        scan.requests[0].client = Some("t3-code".into());
+        scan.profiles[0].t3 = crate::test_support::make_t3_profile("profile", "synthetic").t3;
+        for (hosted, expected) in [("0", Some(367_000)), ("1", None)] {
+            scan.profiles[0].compaction = controls(
+                Harness::Claude,
+                json!({"env": {"DISABLE_TELEMETRY": "1", "CLAUDE_CODE_REMOTE": hosted}}),
+                &Env::default(),
+                "settings.json",
+            );
+            crate::controls::tune_windows(&mut scan);
+            let control = window_control(&scan.profiles[0].compaction, Some("claude-opus-5-5"));
+            assert_eq!(control.value, expected);
+        }
+    }
+
+    #[test]
     fn a_shared_explicit_window_requires_install_caps_to_agree() {
         let model = "claude-sonnet-latest";
         let request = |client: &str, version: &str, time| {
@@ -3713,6 +3737,11 @@ mod tests {
             request("cli", "2.1.324", HOUR),
             request("sdk-ts", "2.1.323", 2 * HOUR),
         ];
+        let mut recognized = at("recognized", "recognized", HOUR / 2);
+        recognized.client = Some("cli".into());
+        recognized.version = Some("2.1.324".into());
+        recognized.parts[0].usage = writes(1000);
+        scan.requests.insert(0, recognized);
         scan.profiles[0].compaction = controls(
             Harness::Claude,
             json!({"autoCompactWindow": 600000, "env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}}),
@@ -3724,6 +3753,9 @@ mod tests {
         let shared = window(&scan);
         assert_eq!((shared.value, shared.setting), (None, Some(600_000)));
         assert!(!shared.applicable);
+        let checks = checks(&scan);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].base.current, None);
         scan.requests.pop();
         crate::controls::tune_windows(&mut scan);
         assert_eq!(window(&scan).value, Some(300_000));

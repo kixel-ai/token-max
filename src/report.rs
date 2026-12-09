@@ -8238,12 +8238,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     }
                 };
                 let off = match r.upgrade {
-                    // The switch waits on an upgrade, which comes first.
+                    // The switch is already set and waits only on an upgrade.
                     Some(upgrade) => format!(
-                        "{official}{}: {}, then {}",
+                        "{official}{}: {}",
                         capitalize(&upgrade.why("turning it off")),
-                        upgrade.step(),
-                        background_off(b, out).replacen("Set", "set", 1)
+                        upgrade.step()
                     ),
                     None => format!("{official}{}", background_off(b, out)),
                 };
@@ -15396,14 +15395,26 @@ pub(crate) mod tests {
             lost_warming: cost(None, 0.0),
             lost_estimate: None,
         }));
-        let text = text(&report, None, true);
+        let shown = text(&report, None, true);
         assert!(
-            text.contains(
+            shown.contains(
                 "a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.300"
             ),
-            "{text}"
+            "{shown}"
         );
-        assert!(!text.contains("to turn it off"), "{text}");
+        assert!(!shown.contains("to turn it off"), "{shown}");
+        // The switch is already set, so an upgrade it waits on is the only step.
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        let upgrade = b.held.as_mut().unwrap();
+        (upgrade.pinned, upgrade.command) = (false, Some("claude update"));
+        b.base.upgrade = b.held.clone();
+        let shown = text(&report, None, true);
+        assert!(
+            shown.contains("its latest session ran 2.1.300: upgrade Claude Code with `claude update` to turn it off."),
+            "{shown}"
+        );
     }
 
     #[test]

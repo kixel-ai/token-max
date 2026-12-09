@@ -29,7 +29,7 @@ Notes for a README or site section, if the maintainer wants one:
   as the cache-miss dollars by cause.
 
 The installed skill runs `token-max skill audit` and `token-max audit slice`,
-which ship in [Release 0.1.2](/quest/m2/release-0.1.2.md).
+which ship in [v0.1.2](https://github.com/kixel-ai/token-max/releases/tag/v0.1.2).
 
 Decided 2026-11-27 (maintainer, /quest-run): ✅ keep this follow-up and
 promote the skill in the README and on max.kixel.me (rejected: README only;
@@ -38,7 +38,3 @@ not yet; drop).
 ## Waiting
 
 - Maintainer (action): after token-max 0.1.2 (shipping `token-max audit slice`) is released, install or upgrade to 0.1.2, run `token-max skill install`, ask Claude Code for `/token-audit` (or Codex for `$token-audit`) in a repository you work in, then promote it in the README and on max.kixel.me with your own copy. Report anything to change as a new quest. Only the maintainer can judge the findings and post as themselves.
-
-## Required
-
-- [Release 0.1.2](/quest/m2/release-0.1.2.md) - publishes a `token-max` release containing `token-max skill` and native `token-max audit slice` (no `jq`)

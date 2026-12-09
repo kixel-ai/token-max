@@ -1044,11 +1044,19 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
         .as_ref()
         .filter(|_| profile.harness == Harness::Claude)
     {
-        return Some(How::Manual {
-            step: format!(
+        let step = if why.starts_with(crate::effort::LOCK_UNKNOWN) {
+            format!(
+                "check whether a managed policy sets {}, then set the default to {model} at {effort}",
+                crate::effort::LOCK_KEY
+            )
+        } else {
+            format!(
                 "fix {}, then set the default to {model} at {effort}",
                 target.owner
-            ),
+            )
+        };
+        return Some(How::Manual {
+            step,
             reason: why.clone(),
         });
     }

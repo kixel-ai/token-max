@@ -223,6 +223,8 @@ pub(crate) const LOCKED_EFFORT: crate::version::Needs = crate::version::Needs::c
 
 /// The key a managed policy locks the effort level with.
 pub(crate) const LOCK_KEY: &str = "lockedEffortLevel";
+/// How an unresolved level whose managed lock can't be ruled out begins.
+pub(crate) const LOCK_UNKNOWN: &str = "whether a managed policy locks the level is unknown:";
 
 /// A managed `lockedEffortLevel` that discovery established applies: its value and the
 /// managed file that sets it.

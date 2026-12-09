@@ -1810,7 +1810,9 @@ lock (it may be stale), delivers any policy beside a lock in the managed file,
 or can't be read; when a `managed-settings.d` JSON file or a macOS
 `com.anthropic.claudecode` managed preferences file exists, since token-max
 reads neither; or when a lock may apply and the version isn't recorded. A
-recorded version before 2.1.340 keeps the precedence above. The Windows
+model that takes no level, such as Haiku 4.5, keeps its line, but the card's
+switch to the pick becomes a step by hand, since the pick's level may be
+locked. A recorded version before 2.1.340 keeps the precedence above. The Windows
 registry is not read, so an HKLM or HKCU lock there goes unseen: the line shows
 the level the lock replaces, and the card still offers an edit the lock
 overrides, as the model-allowlist cards do for a registry list.

@@ -1506,14 +1506,18 @@ pub fn discover_latest_claude_controls(
             };
         let mut effort = claude_effort(&scopes, &profile.settings_file, local_env, model, lock)?;
         note_unsettled_model(&mut effort, profile, requests);
-        // A model that takes no level has nothing a lock could set.
-        if effort.unresolved.is_none()
-            && effort.level.is_some()
-            && let Some(why) = lock_unknown
-        {
-            effort.unresolved = Some(format!(
-                "whether a managed policy locks the level is unknown: {why}"
-            ));
+        // A model that takes no level has nothing a lock could set, but the pick a card
+        // would switch it to may take one.
+        if let Some(why) = lock_unknown {
+            let lock_unknown = |control: &mut crate::model::EffortControl| {
+                if control.unresolved.is_none() && control.level.is_some() {
+                    control.unresolved = Some(format!("{} {why}", crate::effort::LOCK_UNKNOWN));
+                }
+            };
+            if let Some(picked) = effort.picked.as_deref_mut() {
+                lock_unknown(picked);
+            }
+            lock_unknown(&mut effort);
         }
         if let Some(why) = &unresolved {
             memory.unresolved = Some(why.clone());
@@ -5833,6 +5837,20 @@ mod tests {
                 .as_ref()
                 .is_some_and(|w| w.contains("managed-settings.d")),
             "{e:?}"
+        );
+        // A model that takes no level stays known, but the pick a card would switch it to
+        // may be locked.
+        let mut haiku = requests.clone();
+        haiku[0].model = Some("claude-haiku-4-5".into());
+        let e = effort(&haiku);
+        assert_eq!((e.level.as_deref(), e.unresolved.as_deref()), (None, None));
+        let picked = e.picked.expect("Haiku is off the pick");
+        assert!(
+            picked
+                .unresolved
+                .as_ref()
+                .is_some_and(|w| w.contains("managed-settings.d")),
+            "{picked:?}"
         );
         fs::remove_file(&drop_in).unwrap();
         write(&plist, "");

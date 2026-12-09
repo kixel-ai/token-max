@@ -14504,6 +14504,21 @@ pub(crate) mod tests {
         let line = report_line(&text(&unknown, None, true), "Main-session effort");
         assert!(line.evidence.contains("managed-settings.d"), "{line:?}");
         assert!(named(&unknown, "Main-session default").is_none());
+        // A model that takes no level is known, but the pick it would switch to may be locked,
+        // so the switch is by hand.
+        let haiku = std::fs::read_to_string(w.claude.join("projects/project/main.jsonl"))
+            .unwrap()
+            .replace("claude-opus-5-5", "claude-haiku-4-5");
+        std::fs::write(w.claude.join("projects/project/main.jsonl"), haiku).unwrap();
+        let card = named(&report(), "Main-session default").unwrap();
+        let Some(How::Manual { step, reason }) = card.how else {
+            panic!("the pick's level may be locked: {:?}", card.how)
+        };
+        assert!(
+            step.starts_with("check whether a managed policy sets lockedEffortLevel"),
+            "{step}"
+        );
+        assert!(reason.contains("managed-settings.d"), "{reason}");
     }
 
     /// The synthetic report with `settings`, the profile's billing answered as `billing`.

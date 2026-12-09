@@ -3,13 +3,13 @@
 ## Goal
 
 Codex requests routed through custom OpenAI-compatible `[model_providers.<id>]`
-proxies are priced at labelled public OpenAI API equivalents across `doctor`,
-`sessions`, and every shared pricing consumer, including on historical sessions
-whose current `config.toml` no longer defines that provider. Providers
-models.dev knows (such as `azure` and `openrouter`) keep their own catalog
-prices. Each `models` entry in `token-max sessions` reports an additive,
-deduplicated `unpricedReasons` string list when incomplete (omitted when empty),
-with `costUsd` and `complete` keeping their existing meaning.
+proxies are priced at labelled public OpenAI API equivalents across `doctor`
+and `sessions`, including on historical sessions whose current `config.toml` no
+longer defines that provider. Providers models.dev knows (such as `azure` and
+`openrouter`) keep their own catalog prices. Each `models` entry in
+`token-max sessions` reports an additive, deduplicated `unpricedReasons` string
+list when incomplete (omitted when empty), with `costUsd` and `complete`
+keeping their existing meaning.
 
 ## Plan
 
@@ -48,35 +48,43 @@ Implementation guidance:
 - **Custom Codex provider resolution (`src/prices.rs` and callers)**:
   - Add a shared catalog/pricing provider resolution helper for Codex requests:
     when `harness == Harness::Codex` and a non-empty `provider` is absent from
-    the catalog's provider table (never when the provider exists in models.dev
-    and merely lacks that model), resolve to `"openai"` for pricing lookup and
-    OpenAI-specific rules (`catalog.model`, `threshold`, `service_tier`,
-    premium multipliers) and record an explicit assumption in
+    both the active `Catalog` and the bundled models.dev provider set (so a
+    trimmed `--prices-file` never reclassifies a known provider like `azure` as
+    `openai`, and a provider that exists in models.dev and merely lacks a model
+    never falls back), resolve to `"openai"` in the active `Catalog` for
+    pricing lookup and OpenAI-specific rules (`catalog.model`, `threshold`,
+    `service_tier`, premium multipliers) and record an explicit assumption in
     `Selected.assumptions` naming the custom provider ID and stating that it is
     priced as the public OpenAI API equivalent.
   - Keep `conditional_tier`, `TIER_SENSITIVITY`, and `tier_sensitivity`
     behaving identically for custom Codex providers as for `openai` so missing
     or conflicting effective service tiers remain conditionally labelled per
     [#34](https://github.com/kixel-ai/token-max/pull/34).
-  - Route the remaining catalog/tier callers that inspect `provider` through
-    the same Codex resolution so `doctor` replays agree with `price_part`:
+  - Route the remaining replay/tier callers that inspect `provider` through the
+    same Codex resolution so `doctor` replays agree with `price_part`:
     `assumed_tier` (`src/prices.rs:200`, called from `src/compaction.rs:219`,
     `src/replay.rs:1354`, `src/fast.rs:29`), `tier_scale` (`src/prices.rs:78`,
     called from `src/compaction.rs:1162,1831`, `src/keepalive.rs:593`),
     `Catalog::tier_sizes` (`src/compaction.rs:2410`, `src/turn_end.rs:199`),
-    `Catalog::untiered` (`src/compaction.rs:2449`), and `Catalog::cheapest`
-    (`src/subagents.rs:1590`).
+    and `Catalog::untiered` (`src/compaction.rs:2449`). Keep
+    `src/subagents.rs:1590` (`Catalog::cheapest`) on the recorded provider so
+    `doctor` does not assume a custom proxy offers OpenAI's cheapest model
+    (recorded subagent usage still prices through `price_request`).
   - Leave `src/controls.rs:1921` unchanged so custom-provider speed support and
     ownership stay unresolved.
 - **`unpricedReasons` in `token-max sessions` (`src/sessions.rs`)**:
   - Add `#[serde(default, skip_serializing_if = "Vec::is_empty")] pub unpriced_reasons: Vec<String>`
     (`unpricedReasons` under `camelCase`) to `ModelUsage`
     (`src/sessions.rs:309-321`).
-  - Collect deduplicated reasons (preserving first-seen order) from each part's
-    `cost.unknown`, `server.unknown` (on `index == 0`), and `request_evidence`
-    unknowns whenever `complete` becomes `false`, so every incomplete model row
-    explains why it could not be fully priced while retaining its known
-    `costUsd` subtotal.
+  - Compute `evidence = request_evidence(r, add_costs(costs.iter().chain([&server])))`
+    (`src/sessions.rs:487`) once per request and, whenever
+    `evidence.total_usd.is_none()`, extend every `ModelUsage` row `r` touches
+    with deduplicated reasons from `evidence.unknown` (preserving first-seen
+    order) while retaining each row's own `cost.known_usd` (plus
+    `server.known_usd` on `index == 0`). That covers part, server-fee, and
+    request-level missing-usage reasons on every row a request marks
+    `complete: false`, including multi-model requests where only one part or
+    the server fee is unpriced.
 - **Docs and CLI help**:
   - Document custom Codex provider pricing in `docs/semantics.md` (beside the
     `ANTHROPIC_BASE_URL` rule at lines 136-138) and `docs/reference.md`
@@ -88,13 +96,15 @@ Implementation guidance:
     `sessions` (`complete: true`, `unpricedReasons` omitted), without a current
     `[model_providers.cliproxy]` entry, carrying both the OpenAI-equivalent
     assumption and PR #34 conditional tier labelling when `service_tier` is
-    omitted, while `controls` still leaves speed unresolved; (2) an unknown
-    Codex provider with a model absent from `openai` staying unpriced with
+    omitted, while `controls` still leaves speed unresolved and `subagents`
+    does not pick an OpenAI cheapest model for the proxy; (2) an unknown Codex
+    provider with a model absent from `openai` staying unpriced with
     `unpricedReasons`; (3) a known models.dev provider (`azure`, `openrouter`)
-    keeping its own catalog and never falling back to `openai`; and (4) mixed
-    priced and unpriced requests on one `ModelUsage` row keeping the known
-    `costUsd` subtotal, `complete: false`, and deduplicated `unpricedReasons`
-    (covering part, server, and request-level missing-usage reasons).
+    keeping its own catalog and never falling back to `openai`, including under
+    an OpenAI-only `--prices-file`; and (4) mixed priced and unpriced requests
+    on one `ModelUsage` row, plus a multi-model request with one unpriced part
+    or missing server fee, keeping each row's known `costUsd` subtotal,
+    `complete: false`, and deduplicated `unpricedReasons`.
 
 ## Closes
 

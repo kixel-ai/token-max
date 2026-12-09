@@ -218,15 +218,36 @@ fn model_entry<'a>(
         .map(|(key, entry)| (key.as_str(), members(Some(entry))))
 }
 
+/// The first Claude Code that honors a managed `lockedEffortLevel`.
+pub(crate) const LOCKED_EFFORT: crate::version::Needs = crate::version::Needs::claude(1, 340);
+
+/// The key a managed policy locks the effort level with.
+pub(crate) const LOCK_KEY: &str = "lockedEffortLevel";
+
+/// A managed `lockedEffortLevel` that discovery established applies: its value and the
+/// managed file that sets it.
+#[derive(Clone, Copy, Debug)]
+pub struct Lock<'a> {
+    pub value: &'a Value,
+    pub file: &'a str,
+}
+
 /// Resolve a Claude profile's default effort as Claude Code's model configuration docs give
 /// it: `CLAUDE_CODE_EFFORT_LEVEL`, then the settings files, then the model's own default,
 /// lowered to a supported level and the lowest `maxEffortLevel`. Scopes are lowest first.
+/// A managed `lock` replaces that level, and only its own file's caps lower it, as Claude
+/// Code 2.1.340 sends it.
 pub fn claude_effort(
     scopes: &[SettingsScope],
     user_file: &str,
     env: &Env,
     recorded: Option<&str>,
+    lock: Option<Lock<'_>>,
 ) -> Result<EffortControl, ScanError> {
+    // Claude Code accepts `low` to `xhigh` here and ignores anything else with a warning.
+    let lock = lock
+        .map(|l| claude_level(l.value, LOCK_KEY, l.file, false).map(|level| (level, l.file)))
+        .transpose()?;
     let environment = scoped_environment(scopes, env);
     // The model: ANTHROPIC_MODEL, then the highest settings file's `model`, then the session.
     let (named, model_owner) = match environment.values.get("ANTHROPIC_MODEL") {
@@ -258,6 +279,7 @@ pub fn claude_effort(
         scopes,
         user_file,
         &environment,
+        lock,
         model,
         named,
         model_owner.clone(),
@@ -270,6 +292,7 @@ pub fn claude_effort(
             scopes,
             user_file,
             &environment,
+            lock,
             Some(pick.0.into()),
             Some(pick.0),
             model_owner.clone(),
@@ -312,11 +335,13 @@ pub fn claude_effort(
 }
 
 /// A Claude profile's default effort on `model`, which `named` names in the settings or
-/// `model_owner` records; `unresolved` says why when it cannot be resolved.
+/// `model_owner` records, under a managed `lock` level set in its file; `unresolved` says
+/// why when it cannot be resolved.
 fn claude_on(
     scopes: &[SettingsScope],
     user_file: &str,
     environment: &ScopedEnvironment,
+    lock: Option<(&str, &str)>,
     model: Option<String>,
     named: Option<&str>,
     model_owner: String,
@@ -380,10 +405,11 @@ fn claude_on(
             )
         });
     };
-    // The level: the environment variable, then the highest file that sets one for this
-    // model, then the model's default.
-    let (level, owner) = match pinned {
-        Some(value) => match value.as_str() {
+    // The level: a managed lock, then the environment variable, then the highest file that
+    // sets one for this model, then the model's default.
+    let (level, owner) = match (lock, pinned) {
+        (Some((level, file)), _) => (level, format!("{file}:{LOCK_KEY}")),
+        (None, Some(value)) => match value.as_str() {
             Some("auto" | "unset") => ("auto", pinned_owner),
             Some(level) if rank(level).is_some() => (level, pinned_owner),
             _ => {
@@ -393,7 +419,7 @@ fn claude_on(
                 });
             }
         },
-        None => {
+        (None, None) => {
             let mut found = None;
             for scope in scopes.iter().rev() {
                 if let Some((key, entry)) = model_entry(scope.config, &model)
@@ -420,10 +446,13 @@ fn claude_on(
         }
     };
     // Every cap a scope sets for this model, where a model's own entry replaces its file's;
-    // the lowest applies.
+    // the lowest applies. Under a lock only the managed file's caps still lower it.
     let mut caps: Vec<Owned> = vec![];
     let mut cap: Option<(&str, String)> = None;
-    for scope in scopes {
+    for scope in scopes
+        .iter()
+        .filter(|s| lock.is_none_or(|(_, file)| s.file == file))
+    {
         let entry = model_entry(scope.config, &model);
         let (value, key) =
             match entry.and_then(|(key, e)| e.get("maxEffortLevel").map(|v| (v, key))) {
@@ -786,7 +815,7 @@ mod tests {
                 file: MANAGED,
             },
         ];
-        claude_effort(&scopes, USER, &env(vars), recorded)
+        claude_effort(&scopes, USER, &env(vars), recorded, None)
     }
 
     fn level(c: &EffortControl) -> (Option<&str>, Option<&str>, &str) {
@@ -1042,6 +1071,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!((c.level.as_deref(), c.unresolved.as_deref()), (None, None));
+    }
+
+    /// As Claude Code 2.1.340 sent them to a stub API with the lock in a managed file.
+    #[test]
+    fn a_managed_lock_outranks_every_level_and_only_managed_caps_lower_it() {
+        let locked = |user: Value, managed: Value, vars: &[(&str, &str)], model: &str| {
+            let (user, managed) = (config(user), config(managed));
+            let scopes = [
+                SettingsScope {
+                    config: &user,
+                    file: USER,
+                },
+                SettingsScope {
+                    config: &managed,
+                    file: MANAGED,
+                },
+            ];
+            let lock = Lock {
+                value: managed.get(LOCK_KEY).expect("a lock"),
+                file: MANAGED,
+            };
+            claude_effort(&scopes, USER, &env(vars), Some(model), Some(lock))
+        };
+        let opus = "claude-opus-5-5";
+        let owner = format!("{MANAGED}:lockedEffortLevel");
+        // It outranks the variable and a per-model level, and its owner is the managed file.
+        let c = locked(
+            json!({"modelSettings": {opus: {"effortLevel": "high"}}}),
+            json!({"lockedEffortLevel": "low"}),
+            &[("CLAUDE_CODE_EFFORT_LEVEL", "high")],
+            opus,
+        )
+        .unwrap();
+        assert_eq!(level(&c), (Some("low"), Some("low"), owner.as_str()));
+        // The pick reads the same lock, so the card's edit could not move the level.
+        assert_eq!(level(c.picked.as_deref().unwrap_or(&c)).2, owner);
+        // A user cap does not lower it, and is not one to raise.
+        let c = locked(
+            json!({"maxEffortLevel": "low", "modelSettings": {opus: {"maxEffortLevel": "low"}}}),
+            json!({"lockedEffortLevel": "high"}),
+            &[],
+            opus,
+        )
+        .unwrap();
+        assert_eq!((level(&c).1, c.caps.len()), (Some("high"), 0));
+        // A managed cap, top-level or the model's own, does.
+        for managed in [
+            json!({"lockedEffortLevel": "high", "maxEffortLevel": "low"}),
+            json!({"lockedEffortLevel": "high", "modelSettings": {opus: {"maxEffortLevel": "low"}}}),
+        ] {
+            let c = locked(json!({}), managed, &[], opus).unwrap();
+            assert_eq!(level(&c).1, Some("low"));
+            assert_eq!(c.caps.len(), 1);
+        }
+        // A model without the level runs the highest one below it.
+        let c = locked(
+            json!({}),
+            json!({"lockedEffortLevel": "xhigh"}),
+            &[],
+            "claude-opus-4-6",
+        )
+        .unwrap();
+        assert_eq!(level(&c).1, Some("high"));
+        // Claude Code ignores `max`, `auto` and anything else, which token-max reports.
+        for bad in ["max", "auto", "bogus"] {
+            let error =
+                locked(json!({}), json!({"lockedEffortLevel": bad}), &[], opus).unwrap_err();
+            assert_eq!(error.message, "invalid lockedEffortLevel");
+        }
     }
 
     #[test]

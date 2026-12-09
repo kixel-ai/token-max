@@ -7645,7 +7645,7 @@ mod tests {
         .into_iter()
         .collect();
         match harness {
-            Harness::Claude => crate::effort::claude_effort(&scopes, file, &env, None),
+            Harness::Claude => crate::effort::claude_effort(&scopes, file, &env, None, None),
             Harness::Codex => crate::effort::codex_effort(&scopes, file, Some(&catalog), None),
             Harness::OpenCode | Harness::Antigravity => {
                 unreachable!("OpenCode and Antigravity have no effort control")
@@ -7803,6 +7803,7 @@ mod tests {
             &file,
             &Default::default(),
             Some("claude-fable-5-2"),
+            None,
         )
         .unwrap();
         let Some(How::Manual { step, reason }) = default_how(&control, &claude) else {

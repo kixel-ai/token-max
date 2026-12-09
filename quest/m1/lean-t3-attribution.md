@@ -34,8 +34,10 @@ and keepalive replay
   `VALUE_BOUND`, never exporting raw prompt, reply, or tool text out of SQLite):
   - Deduplicate or batch `ITEM_THREAD` lookups (currently `src/t3.rs` issues one
     range query per native turn of every unmatched Claude request, including
-    non-T3 native sessions) and skip lookups that cannot exist before
-    `items_since` or outside T3's recorded item range.
+    non-T3 native sessions), restricting any skip to provably exact primary-key
+    range bounds so no existing turn item row can be dropped (never using
+    `items_since` / `FIRST_ITEM`'s `updated_at` as a timestamp cutoff, since
+    `updated_at` can advance after insertion and miss valid `/clear` ownership).
   - Reduce repeated `orchestration_events` scans and payload parsing across
     `SELECTIONS`, `OWNER_EVENT`, `TURN` (which currently runs four `json_each`
     subqueries per turn on `e.payload_json` after a separate `ATTEMPT` query),
@@ -47,10 +49,12 @@ and keepalive replay
 - Verify identical attribution, unresolved/ambiguous counts, idle guards, and
   `doctor` output across all synthetic `t3` tests (including `/clear` item
   ownership, pruned event boundaries, WAL snapshots, oversized payloads, and
-  legacy nullable owners) and against a frozen real corpus using
-  `assets/bench/doctor.sh` (from
-  [kixel-ai/token-max#419](https://github.com/kixel-ai/token-max/pull/419)) on
-  both warm and evicted page caches, plus `just check`.
+  legacy nullable owners) and against an existing private, read-only frozen
+  corpus with a checkpointed `statev2.sqlite` pinned to one core type
+  (`taskset -c 0-7`, `perf stat -e cpu_core/instructions/u`, clock frozen via
+  `libfaketime` with `NO_FAKE_STAT=1`) on both warm and evicted page caches,
+  retaining only aggregate measurements and no transcript excerpts, plus
+  `just check`.
 
 ## Related
 

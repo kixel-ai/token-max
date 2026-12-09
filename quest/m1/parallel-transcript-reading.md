@@ -37,12 +37,15 @@ and caching whole reports.
   [kixel-ai/token-max#313](https://github.com/kixel-ai/token-max/pull/313) showed
   cross-thread `Value` frees regressed `mi_free` overhead).
 - Deliver worker outputs to the main thread in deterministic discovery order.
-  Validate each speculative result with `reader.holds(&lookups)` before applying
-  its effects; whenever cross-transcript lookups (`exposure` or
-  `lookups.replies`) disagree with state built by earlier transcripts, discard
-  the speculative result and re-normalize that transcript once on the main
-  thread against live `Reader` state, preserving exact sequential semantics and
-  error locations.
+  Speculative workers must always record cross-transcript lookups
+  (`exposure.lookups.replies` in `Normalizer::reply`, removing the `self.keep`
+  gate at `src/reader.rs:1766`, alongside `exposure` lookups) so `--no-cache`
+  and unsettled transcripts are checked the same way as cached ones. Validate
+  each speculative result with `reader.holds(&lookups)` before applying its
+  effects; whenever cross-transcript lookups disagree with state built by
+  earlier transcripts, discard the speculative result and re-normalize that
+  transcript once on the main thread against live `Reader` state, preserving
+  exact sequential semantics and error locations.
 - Keep the existing scan-cache file format unchanged and preserve `Cache::store`
   validation (checking `Key::of` before and after reading so a transcript
   changed mid-scan is never cached). Bound worker concurrency and channel depth
@@ -50,19 +53,22 @@ and caching whole reports.
   keep live `Reading` progress updates working smoothly.
 - On Linux (`#[cfg(target_os = "linux")]`), call
   `libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED)` after finishing a
-  transcript read during cache-backed scans (skipping when caching is disabled
-  so back-to-back `--no-cache` scans retain warm pages). Measure whether it
-  reduces evicted-cache T3 attribution latency without regressing cold scan wall
-  time, and keep it only if the measurement justifies it.
+  transcript read only for settled transcripts that the scan stores in the scan
+  cache (skipping `--no-cache` runs and unsettled active transcripts so repeat
+  runs keep their pages warm). Measure cold scan wall time, evicted-cache T3
+  attribution latency, and repeat runs (unchanged history and a small update to
+  an active session), and keep the hint only if the measurements justify it.
 - Verify with synthetic tests covering cross-transcript lookup invalidation
-  (exercising the main-thread re-normalization fallback), deterministic error
-  reporting on malformed or shrinking transcripts, byte-identical reports and
-  cache entries against sequential scanning, and clean worker shutdown on early
-  errors. Measure before and after on a large frozen corpus using
-  `assets/bench/doctor.sh` (from
-  [kixel-ai/token-max#419](https://github.com/kixel-ai/token-max/pull/419)) or
-  the pinned P-core procedure, reporting wall time, user/system CPU, pinned
-  instructions, peak RSS, and evicted-cache T3 impact, plus `just check`.
+  (including a non-kept `--no-cache` or unsettled transcript whose reply id was
+  already applied by an earlier transcript, exercising the main-thread
+  re-normalization fallback), deterministic error reporting on malformed or
+  shrinking transcripts, byte-identical reports and cache entries against
+  sequential scanning, and clean worker shutdown on early errors. Measure before
+  and after on an existing private, read-only frozen corpus pinned to one core
+  type (`taskset -c 0-7`, `perf stat -e cpu_core/instructions/u`, clock frozen
+  via `libfaketime` with `NO_FAKE_STAT=1`), reporting only aggregate wall time,
+  user/system CPU, pinned instructions, peak RSS, and repeat/evicted-cache T3
+  impact without retaining transcript excerpts, plus `just check`.
 
 ## Related
 

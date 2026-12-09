@@ -38,8 +38,11 @@ about 8 s with its 10 GB database in the page cache and 23 to 185 s once
 evicted. Decided 2026-12-06 (maintainer, on that PR): ✅ stop at the
 read-ahead (rejected: caching each T3 thread's facts; planning a quest for a
 leaner fresh T3 attribution now), because T3 writes its database on every
-agent turn, so reuse would rarely hit. No quest owns a leaner fresh T3
-attribution.
+agent turn, so reuse would rarely hit. Fresh T3 attribution is now owned by
+[Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md)
+and cold native transcript reading by
+[Parallelize cold native transcript reading and drop finished pages on Linux](/quest/m1/parallel-transcript-reading.md);
+this quest's combined-release measurement does not wait on them.
 
 Measure the combined release with an empty token-max scan cache, an unchanged
 history and a small update to an active session.

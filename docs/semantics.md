@@ -1188,12 +1188,15 @@ subagent's changed transcript every 30 seconds or so; since 2.1.327 they are
 written from short notes, on the small fast model for the Anthropic API from
 2.1.328, so neither their count nor their size follows from what transcripts
 record. A line whose window holds no subagent or unattributed request in its
-directories wrote none, so it is measured at nothing and kept. Any such request
+directories, nor a subagent launched from one of its sessions (such as one in an
+isolated worktree), wrote none, so it is measured at nothing and kept. Any such request
 leaves the cost unknown and the line advisory, whichever client ran it: forks
 are summarized in every mode, and other subagents in interactive terminals.
-Claude Code honors the switch from 2.1.318; when an install that reads the
-profile is older, or its version is unrecorded, the line counts summaries as on
-whatever the switch says and names the upgrade. The `Subagent models` line
+Claude Code honors the switch from 2.1.318; when the switch is set and an
+install that reads the profile is older, or its version is unrecorded, the line
+counts summaries as on and names the upgrade, or, when an upgrade can't reach
+that install (such as a client that pins its own Claude Code), names that client
+and suggests no switch. The `Subagent models` line
 prices recorded subagent requests only, so it never includes summaries.
 Sources: [the 2.1.323 notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323)
 and [the upstream report](https://github.com/anthropics/claude-code/issues/86879),

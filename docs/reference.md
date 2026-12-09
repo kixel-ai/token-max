@@ -2291,9 +2291,8 @@ cannot be told apart in transcripts, so their cost is shown as unknown.
 
 Claude Code records no subagent progress summary either, so that line's cost is
 unknown wherever a subagent ran, and nothing, kept, where none did. Claude Code
-2.1.318 is the first to honor its switch; on an older install the line counts
-summaries as on whatever the switch says, and names the upgrade before the
-switch. `doctor` never offers the switch, since no cost backs it.
+2.1.318 is the first to honor its switch; when the switch is set on an older
+install, the line counts summaries as on and names the upgrade. `doctor` never offers the switch, since no cost backs it.
 
 ## Vibes
 

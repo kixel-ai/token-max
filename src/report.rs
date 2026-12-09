@@ -8247,6 +8247,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     None => format!("{official}{}", background_off(b, out)),
                 };
+                let ignored = b
+                    .held
+                    .as_ref()
+                    .filter(|_| r.upgrade.is_none())
+                    .map(|held| capitalize(&held.why("turning it off")));
                 text += &match mark {
                     Mark::Change => format!(
                         "Estimated where it would have run{}; its uses are not recorded. {off}.",
@@ -8272,6 +8277,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         "Estimated where it would have run{}; its whole cost is under {}, so it costs no more than that per use. {off} to turn it off.",
                         coverage_note(r, MEASURED),
                         about(report.max_cost_per_use_usd)
+                    ),
+                    // No switch applies until a client this tool cannot upgrade is newer.
+                    _ if ignored.is_some() => format!(
+                        "{} {}.",
+                        not_enough(background_unknown(b)),
+                        ignored.as_deref().unwrap_or_default()
                     ),
                     _ if r.current.is_none() => format!(
                         "{} {} Candidate owner: {}. {official}Verify ownership before using: {}.",
@@ -11691,6 +11702,7 @@ pub(crate) mod tests {
             base.profiles = vec![profile.into()];
             base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature,
                 directories: vec![],
@@ -15327,6 +15339,7 @@ pub(crate) mod tests {
             base.savings_usd = usd;
             base.monthly_savings_usd = usd;
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature: BackgroundFeature::PromptSuggestions,
                 directories: vec![Some(directory.into())],
@@ -15351,12 +15364,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_progress_summary_switch_a_pinned_client_ignores_is_not_suggested() {
+        let mut report = synthetic_report();
+        report
+            .checks
+            .retain(|c| !matches!(c, CheckResult::Background(_)));
+        let mut base = check_base(Action::Advisory, Some(true), None);
+        base.owner =
+            format!("{ROOT}/settings.json:env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES");
+        base.evidence = Evidence::Guidance;
+        base.savings_usd = None;
+        base.monthly_savings_usd = None;
+        report.checks.push(CheckResult::Background(BackgroundCheck {
+            held: Some(crate::version::Upgrade {
+                needs: crate::version::Needs::claude(1, 318),
+                ran: Some("2.1.300".into()),
+                command: None,
+                several: false,
+                pinned: true,
+            }),
+            base,
+            feature: BackgroundFeature::AgentProgressSummaries,
+            directories: vec![],
+            reason: "synthetic".into(),
+            scope: None,
+            off: "\"env\": {\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"}".into(),
+            off_file: Some(format!("{ROOT}/settings.json")),
+            generations: None,
+            cost: cost(None, 0.0),
+            cost_estimate: None,
+            lost_warming: cost(None, 0.0),
+            lost_estimate: None,
+        }));
+        let text = text(&report, None, true);
+        assert!(
+            text.contains(
+                "a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.300"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("to turn it off"), "{text}");
+    }
+
+    #[test]
     fn one_setting_resolved_apart_for_groups_of_directories_gets_a_line_that_names_each() {
         let mut report = synthetic_report();
         let group = |scope: Option<&str>, directories: &[Option<&str>]| {
             let mut base = check_base(Action::Advisory, None, None);
             base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature: BackgroundFeature::PromptSuggestions,
                 directories: directories.iter().map(|d| d.map(Into::into)).collect(),

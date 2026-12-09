@@ -2201,6 +2201,8 @@ pub struct EffortCheck {
 pub struct BackgroundCheck {
     /// Current and recommended values: true is on.
     pub base: CheckBase<bool>,
+    /// Why the switch that turns it off does not apply yet; None when it does.
+    pub held: Option<crate::version::Upgrade>,
     /// The background feature this result is for.
     pub feature: BackgroundFeature,
     /// Recorded directories whose requests this control applies to; None means absent.

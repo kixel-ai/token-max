@@ -474,8 +474,8 @@ fn check(
     );
     let summaries = feature == BackgroundFeature::AgentProgressSummaries;
     // An install older than the switch writes summaries whatever it says; a profile that
-    // ran none has no install to hold it back.
-    let installs = if summaries {
+    // ran none has no install to hold it back, and one left on needs no upgrade.
+    let installs = if summaries && control.value == Some(false) {
         crate::version::installs(
             &line.members,
             crate::version::history(input.scan),
@@ -496,15 +496,27 @@ fn check(
     };
     let enabled = value == Some(true);
     let resolved = value.is_some();
-    // Summaries follow running subagents, so a window without any wrote none.
-    let idle = summaries
-        && enabled
-        && !input.scan.requests.iter().any(|r| {
+    // Summaries follow running subagents, so a window without any wrote none. A subagent
+    // belongs to the session that launched it, whose directory may differ from its own,
+    // such as an isolated worktree.
+    let idle = summaries && enabled && {
+        let sessions: IndexSet<&str> = requests.iter().map(|r| &*r.session).collect();
+        let parents: crate::collections::IndexMap<&str, &str> = input
+            .scan
+            .subagents
+            .iter()
+            .filter_map(|s| Some((&*s.session, &**s.parent.as_ref()?)))
+            .collect();
+        !input.scan.requests.iter().any(|r| {
             r.agent != crate::model::Agent::Main
                 && line.covers(&r.profiles)
                 && input.since.is_none_or(|s| r.time >= s)
-                && controls(line.recorder(&r.profiles), r).contains(control)
-        });
+                && (parents
+                    .get(&*r.session)
+                    .is_some_and(|p| sessions.contains(p))
+                    || controls(line.recorder(&r.profiles), r).contains(control))
+        })
+    };
     let Generations {
         pairs,
         on,
@@ -681,6 +693,7 @@ fn check(
             sources: SOURCES.map(String::from).into(),
             upgrade: gate.advice,
         },
+        held,
         feature,
         directories,
         reason: control.reason.clone(),
@@ -1110,8 +1123,10 @@ mod tests {
             }
             run(&s, 1.0).remove(0)
         };
-        // No subagent ran, so none were written: measured at nothing and kept.
-        let c = summaries(true, false, "2.1.318");
+        // No subagent ran, so none were written: measured at nothing and kept, and an
+        // install older than the switch needs no upgrade while it stays on.
+        let c = summaries(true, false, "2.1.317");
+        assert_eq!((c.base.upgrade, &c.held), (None, &None));
         assert_eq!(
             (c.base.action, c.base.evidence, c.base.current),
             (Action::Keep, Evidence::Measured, Some(true))
@@ -1134,8 +1149,51 @@ mod tests {
             (c.base.action, c.base.current, c.cost.total_usd),
             (Action::Advisory, Some(true), None)
         );
+        assert!(c.base.upgrade.is_some() && c.held.is_some());
         assert!(c.base.uncertainty.iter().any(|u| u
             == "turning summaries off needs Claude Code 2.1.318 or later, but its latest session ran 2.1.317"));
+    }
+
+    #[test]
+    fn progress_summaries_count_a_subagent_toward_its_launching_session() {
+        let mut s = turns(&[(BackgroundFeature::AgentProgressSummaries, true)]);
+        let project = control(BackgroundFeature::AgentProgressSummaries, true);
+        let mut worktree = project.clone();
+        worktree.owner = "/synthetic/worktree".into();
+        s.profiles[0].background_directories.extend([
+            ("/synthetic/a".into(), vec![project]),
+            ("/synthetic/worktree".into(), vec![worktree]),
+        ]);
+        for r in &mut s.requests {
+            r.cwd = Some("/synthetic/a".into());
+        }
+        // An isolated subagent runs in a worktree that resolves to another control.
+        let mut child = response(3, 100_000);
+        child.id = "subagent".into();
+        child.agent = crate::model::Agent::Subagent;
+        child.session = "child".into();
+        child.cwd = Some("/synthetic/worktree".into());
+        s.requests.push(child);
+        s.subagents.push(crate::model::Subagent {
+            harness: crate::model::Harness::Claude,
+            session: "child".into(),
+            parent: Some(s.requests[0].session.clone()),
+            kind: "general-purpose".into(),
+            built_in: Some(true),
+            fork: false,
+            native: false,
+            model: None,
+            effort: None,
+        });
+        let checks = run(&s, 1.0);
+        let project = checks
+            .iter()
+            .find(|c| c.directories == [Some("/synthetic/a".into())])
+            .unwrap();
+        assert_eq!(
+            (project.base.action, project.cost.total_usd),
+            (Action::Advisory, None)
+        );
     }
 
     #[test]

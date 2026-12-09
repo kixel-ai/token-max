@@ -28,3 +28,4 @@ disable setting when the observed cost justifies losing those summaries.
   confirmation flow for the setting. Cover priced, unpriced and already
   disabled profiles with synthetic histories. Update the reference, replay
   semantics and both doctor demos.
+- Decided 2026-12-09 (maintainer, /quest-run): ✅ keep (rejected: drop)

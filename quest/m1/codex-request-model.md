@@ -22,3 +22,4 @@ on its recorded model, including after a model change within a turn.
   turn-start model, and a legacy record with no model. Use distinct synthetic
   rates so swapped attribution fails independently of the usage totals.
   Describe the fallback in `docs/semantics.md`.
+- Decided 2026-12-09 (maintainer, /quest-run): ✅ keep (rejected: drop)

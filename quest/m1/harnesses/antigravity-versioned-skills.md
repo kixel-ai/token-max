@@ -21,3 +21,4 @@ skill version without counting inactive versions as offered.
 - Exercise the inventory and skill usage with a direct skill, a `stable`
   directory, numeric SemVer ordering and excluded versions, without changing
   plugin discovery. Update `docs/semantics.md`.
+- Decided 2026-12-09 (maintainer, /quest-run): ✅ keep (rejected: drop)

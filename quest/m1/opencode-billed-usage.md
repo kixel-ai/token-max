@@ -27,6 +27,7 @@ results. Where the billed counts cannot be recovered, it says so.
 - Exercise the normal `sessions` and `doctor` paths with a known billed
   request, a rewritten request, and mixed histories. Update replay semantics
   and carry context-sized evidence into any later compaction replay.
+- Decided 2026-12-09 (maintainer, /quest-run): ✅ keep (rejected: drop)
 
 ## Related
 

@@ -23,3 +23,4 @@ edit that the lock would override.
 - Exercise both surfaces on synthetic profiles with a lock, a cap, an older
   install and no managed policy. Document the managed owner and when the card
   can offer an edit.
+- Decided 2026-12-09 (maintainer, /quest-run): ✅ keep (rejected: drop)

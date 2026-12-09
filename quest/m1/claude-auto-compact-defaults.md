@@ -34,3 +34,4 @@ documented exception leaves the estimate uncertain and names the reason.
   replay semantics, including the existing Auto-compact window card when the
   proposed 400K is already the applicable default. Rerun the demos if the
   confirmation changes.
+- Decided 2026-12-09 (maintainer, /quest-run): ✅ keep (rejected: drop)

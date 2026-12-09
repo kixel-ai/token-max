@@ -345,11 +345,13 @@ impl Catalog {
 
     /// Whether `provider` is a Codex provider models.dev doesn't know, which Codex can only
     /// reach as an OpenAI-compatible endpoint. Checking the bundled list too keeps a trimmed
-    /// `--prices-file` from recasting a known provider, such as `azure`, as OpenAI.
+    /// `--prices-file` from recasting a known provider, such as `azure`, as OpenAI. Codex's
+    /// built-in `ollama` provider runs open models locally, which no API bills.
     fn custom(&self, harness: Harness, provider: &str) -> bool {
         harness == Harness::Codex
+            && provider != "ollama"
             && !self.models.contains_key(provider)
-            && !(self.bundled || bundled_providers().contains(provider))
+            && (self.bundled || !bundled_providers().contains(provider))
     }
 
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
@@ -1821,15 +1823,20 @@ pub(crate) fn request_evidence(r: &Request, mut result: Cost) -> Cost {
         }
     }
     result.assumptions = assumptions.into_iter().collect();
-    if r.issues.iter().any(|issue| {
+    let unpriced = |issue: &&Text| {
         issue.contains("no verified request delta")
             || issue.contains("usage is absent")
             || issue.contains("no linked assistant usage")
-    }) {
+    };
+    if r.issues.iter().any(|issue| unpriced(&issue)) {
         result.total_usd = None;
-        result
-            .unknown
-            .extend(r.issues.iter().map(|issue| issue.to_string()));
+        // Other issues, such as a pricing assumption, stay in `assumptions` only.
+        result.unknown.extend(
+            r.issues
+                .iter()
+                .filter(unpriced)
+                .map(|issue| issue.to_string()),
+        );
     }
     result
 }
@@ -2145,6 +2152,16 @@ mod tests {
                 .iter()
                 .any(|a| a.contains("Codex provider custom"))
         );
+        // The bundled catalog, which lists every models.dev provider, resolves alike.
+        let bundled = load_prices(None).unwrap();
+        r.provider = Some("custom".into());
+        assert_eq!(bundled.billing_provider(&r), Some("openai"));
+        for listed in ["azure", "openrouter", "ollama"] {
+            r.provider = Some(listed.into());
+            assert_eq!(bundled.billing_provider(&r), Some(listed));
+            assert_eq!(c.billing_provider(&r), Some(listed));
+        }
+        r.provider = Some("openai".into());
         r.parts[0].model = Some("unknown".into());
         assert_eq!(price_request(&c, &r).total_usd, None);
         r.parts[0].model = Some("gpt-6.1-sol".into());

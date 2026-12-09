@@ -83,6 +83,9 @@ pub fn check(result: &CheckResult) -> &'static str {
             BackgroundFeature::GoalCheckIns => {
                 "While background work keeps an active goal waiting, Claude Code starts turns that check on it, even when the session sits idle."
             }
+            BackgroundFeature::AgentProgressSummaries => {
+                "While a subagent runs, Claude Code sends extra requests to write its short progress line."
+            }
             BackgroundFeature::AutoRecaps => {
                 "While its terminal is unfocused, Codex sends an extra request to recap the session."
             }

@@ -6,6 +6,9 @@
 //! estimated at each recorded turn where Claude Code would have sent one: the conversation
 //! prefix at its cache-read or expired-input rate, the last response and instruction as new
 //! input, and a short reply.
+//!
+//! Subagent progress summaries are forks with `skipTranscript` too, written from short notes
+//! since 2.1.327, so their cost is known only when no subagent ran.
 
 use crate::collections::IndexSet;
 
@@ -20,8 +23,9 @@ use crate::prices::{
     zero_cost,
 };
 use crate::rows::Group;
+use crate::version::Needs;
 
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 9] = [
     "https://code.claude.com/docs/en/costs#background-token-usage (2026-11-08)",
     "https://code.claude.com/docs/en/interactive-mode#prompt-suggestions (2026-11-08)",
     "https://code.claude.com/docs/en/interactive-mode#session-recap (2026-11-08)",
@@ -30,7 +34,11 @@ const SOURCES: [&str; 8] = [
     "https://code.claude.com/docs/en/settings (2026-11-08)",
     "https://code.claude.com/docs/en/settings-reference#env (2026-11-08)",
     "https://learn.chatgpt.com/docs/config-file/config-advanced (2026-11-08)",
+    "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323 (2026-12-08)",
 ];
+
+/// The first Claude Code that honors `CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES`.
+const PROGRESS_SUMMARIES_OFF: Needs = Needs::claude(1, 318);
 
 const MINUTE: Millis = 60_000;
 /// A recap starts once the terminal has been unfocused this long after a completed turn.
@@ -430,7 +438,9 @@ fn generations(
         let runs = match feature {
             BackgroundFeature::PromptSuggestions => end.suggestion,
             BackgroundFeature::SessionRecaps => end.recap,
-            BackgroundFeature::GoalCheckIns | BackgroundFeature::AutoRecaps => false,
+            BackgroundFeature::GoalCheckIns
+            | BackgroundFeature::AgentProgressSummaries
+            | BackgroundFeature::AutoRecaps => false,
         };
         if !runs {
             continue;
@@ -462,8 +472,39 @@ fn check(
         feature,
         BackgroundFeature::PromptSuggestions | BackgroundFeature::SessionRecaps
     );
-    let enabled = control.value == Some(true);
-    let resolved = control.value.is_some();
+    let summaries = feature == BackgroundFeature::AgentProgressSummaries;
+    // An install older than the switch writes summaries whatever it says; a profile that
+    // ran none has no install to hold it back.
+    let installs = if summaries {
+        crate::version::installs(
+            &line.members,
+            crate::version::history(input.scan),
+            &input.scan.sessions,
+        )
+    } else {
+        vec![]
+    };
+    let gate = if installs.is_empty() {
+        crate::version::Gate::default()
+    } else {
+        PROGRESS_SUMMARIES_OFF.gate(&installs)
+    };
+    let held = gate.held;
+    let value = match (control.value, &held) {
+        (Some(false), Some(_)) => Some(true),
+        (value, _) => value,
+    };
+    let enabled = value == Some(true);
+    let resolved = value.is_some();
+    // Summaries follow running subagents, so a window without any wrote none.
+    let idle = summaries
+        && enabled
+        && !input.scan.requests.iter().any(|r| {
+            r.agent != crate::model::Agent::Main
+                && line.covers(&r.profiles)
+                && input.since.is_none_or(|s| r.time >= s)
+                && controls(line.recorder(&r.profiles), r).contains(control)
+        });
     let Generations {
         pairs,
         on,
@@ -487,8 +528,9 @@ fn check(
     let month = |v: Option<f64>| v.map(|v| crate::report::monthly(v, start, Some(input.now)));
     // A suggestion or recap use is not recorded, so nonuse is never proven: a whole
     // cost above the per-use limit may still be under it per use, and stays advisory.
-    let action = match (control.value, measurable, estimate) {
+    let action = match (value, measurable, estimate) {
         (None, _, _) => Action::Advisory,
+        (Some(true), false, _) if idle => Action::Keep,
         (Some(false), _, _) => Action::Keep,
         (Some(true), false, _) | (Some(true), true, None) => Action::Advisory,
         (Some(true), true, Some(usd)) if usd > input.max_cost_per_use_usd => Action::Advisory,
@@ -509,11 +551,17 @@ fn check(
         BackgroundFeature::GoalCheckIns => uncertainty.push(
             "check-in turns are recorded as ordinary task notifications and cannot be told apart".into(),
         ),
+        BackgroundFeature::AgentProgressSummaries => uncertainty.push(
+            "Claude Code does not record progress summary requests in transcripts".into(),
+        ),
         BackgroundFeature::AutoRecaps => uncertainty.push(
             "Codex does not record automatic recap requests in its session files".into(),
         ),
     }
-    let (cost, lost) = if !resolved || (enabled && !measurable) {
+    if let Some(upgrade) = &held {
+        uncertainty.push(upgrade.why("turning summaries off"));
+    }
+    let (cost, lost) = if !resolved || (enabled && !measurable && !idle) {
         let unknown = unknown_cost(if resolved {
             "these requests are not recorded"
         } else {
@@ -573,14 +621,16 @@ fn check(
             profile: profile.id.clone(),
             profiles: line.ids.clone(),
             history_profiles: history_profiles.into_iter().cloned().collect(),
-            evidence: if measurable && resolved {
+            evidence: if idle {
+                Evidence::Measured
+            } else if measurable && resolved {
                 Evidence::Estimated
             } else {
                 Evidence::Guidance
             },
             action,
-            current: control.value,
-            recommended: (action == Action::Keep).then_some(control.value).flatten(),
+            current: value,
+            recommended: (action == Action::Keep).then_some(value).flatten(),
             owner: control.owner.clone(),
             since: start,
             until: Some(input.now),
@@ -602,9 +652,17 @@ fn check(
                 left_out,
                 stand_ins: stand_ins.filter(|_| left_out > 0),
             }),
-            savings_usd: if measurable && enabled { estimate } else { None },
+            savings_usd: if idle {
+                Some(0.0)
+            } else if measurable && enabled {
+                estimate
+            } else {
+                None
+            },
             margin: margin.filter(|_| measurable && enabled),
-            monthly_savings_usd: if measurable && enabled {
+            monthly_savings_usd: if idle {
+                Some(0.0)
+            } else if measurable && enabled {
                 month(estimate)
             } else {
                 None
@@ -621,7 +679,7 @@ fn check(
             .into(),
             uncertainty,
             sources: SOURCES.map(String::from).into(),
-            upgrade: None,
+            upgrade: gate.advice,
         },
         feature,
         directories,
@@ -629,7 +687,7 @@ fn check(
         scope: control.scope.clone(),
         off: control.off.clone(),
         off_file: control.off_file.clone(),
-        generations: (measurable && resolved).then_some(paired.total),
+        generations: (idle || (measurable && resolved)).then_some(paired.total),
         cost,
         cost_estimate: whole(paired.baseline),
         lost_warming: lost,
@@ -1034,6 +1092,50 @@ mod tests {
         assert_eq!(checks[1].base.evidence, Evidence::Guidance);
         assert_eq!(checks[1].generations, None);
         assert_eq!(checks[1].cost.total_usd, None);
+    }
+
+    #[test]
+    fn progress_summaries_cost_nothing_only_without_subagents() {
+        let summaries = |value: bool, subagent: bool, version: &str| {
+            let mut s = turns(&[(BackgroundFeature::AgentProgressSummaries, value)]);
+            for r in &mut s.requests {
+                r.version = Some(version.into());
+            }
+            if subagent {
+                let mut r = response(3, 100_000);
+                r.id = "subagent".into();
+                r.agent = crate::model::Agent::Subagent;
+                r.version = Some(version.into());
+                s.requests.push(r);
+            }
+            run(&s, 1.0).remove(0)
+        };
+        // No subagent ran, so none were written: measured at nothing and kept.
+        let c = summaries(true, false, "2.1.318");
+        assert_eq!(
+            (c.base.action, c.base.evidence, c.base.current),
+            (Action::Keep, Evidence::Measured, Some(true))
+        );
+        assert_eq!((c.base.savings_usd, c.generations), (Some(0.0), Some(0)));
+        assert_eq!(c.cost.total_usd.map(Usd::to_f64), Some(0.0));
+        // Claude Code records no summary request, so a subagent leaves the cost unknown.
+        let c = summaries(true, true, "2.1.318");
+        assert_eq!(
+            (c.base.action, c.base.evidence, c.base.savings_usd),
+            (Action::Advisory, Evidence::Guidance, None)
+        );
+        assert_eq!((c.cost.total_usd, c.generations), (None, None));
+        // Turned off on an install that honors the switch.
+        let c = summaries(false, true, "2.1.318");
+        assert_eq!((c.base.action, c.base.current), (Action::Keep, Some(false)));
+        // An older install ignores the switch and still writes them.
+        let c = summaries(false, true, "2.1.317");
+        assert_eq!(
+            (c.base.action, c.base.current, c.cost.total_usd),
+            (Action::Advisory, Some(true), None)
+        );
+        assert!(c.base.uncertainty.iter().any(|u| u
+            == "turning summaries off needs Claude Code 2.1.318 or later, but its latest session ran 2.1.317"));
     }
 
     #[test]

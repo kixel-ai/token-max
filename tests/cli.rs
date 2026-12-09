@@ -2800,7 +2800,7 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
         std::fs::create_dir_all(directory.join(".claude")).unwrap();
         std::fs::create_dir_all(directory.join(".git")).unwrap();
     }
-    std::fs::write(off.join(".claude/settings.local.json"), r#"{"promptSuggestionEnabled":false,"awaySummaryEnabled":false,"env":{"CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0"}}"#).unwrap();
+    std::fs::write(off.join(".claude/settings.local.json"), r#"{"promptSuggestionEnabled":false,"awaySummaryEnabled":false,"env":{"CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0","CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES":"0"}}"#).unwrap();
     std::fs::write(on.join(".claude/settings.local.json"), r#"{"env":{"CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION":"1","CLAUDE_CODE_ENABLE_AWAY_SUMMARY":"1","CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0","SECRET":"SYNTHETIC_PRIVATE_SETTINGS"}}"#).unwrap();
     let template = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
     for (index, cwd) in [
@@ -2830,6 +2830,13 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
                 row["message"]["id"] = format!("{value}-{index}").into();
             }
             lines += &format!("{row}\n");
+            // A subagent's response in the project whose summaries are on by default.
+            if index == 1 && row["message"]["id"] == "message-b-1" {
+                row["isSidechain"] = true.into();
+                row["uuid"] = "sidechain-1".into();
+                row["message"]["id"] = "sidechain-message-1".into();
+                lines += &format!("{row}\n");
+            }
         }
         std::fs::write(
             w.claude
@@ -2897,6 +2904,12 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
     let (mark, _, evidence) = report_line(&stdout, "Prompt suggestions");
     assert_eq!(mark, "consider");
     assert!(evidence.contains("its uses are not recorded"));
+    // Summaries are never recorded: kept only where no subagent ran, and named with the
+    // upgrade the switch needs on 2.1.314.
+    assert!(stdout.contains("No subagent ran, so no progress summaries did. Turning it off needs Claude Code 2.1.318 or later, but its latest session ran 2.1.314: upgrade Claude Code, then set \"env\": {\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"} in ~/off/.claude/settings.local.json to turn it off."), "{stdout}");
+    assert!(
+        stdout.contains("Cost unknown: Claude Code does not record progress summary requests.")
+    );
 }
 
 #[test]

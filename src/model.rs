@@ -1466,6 +1466,8 @@ pub enum BackgroundFeature {
     SessionRecaps,
     /// Claude's turns that check on background work an active goal waits for.
     GoalCheckIns,
+    /// Claude's short status line for each running subagent.
+    AgentProgressSummaries,
     /// Codex's recap while the terminal is unfocused.
     AutoRecaps,
 }

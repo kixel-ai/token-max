@@ -984,6 +984,7 @@ fn feature_label(feature: BackgroundFeature) -> &'static str {
         BackgroundFeature::PromptSuggestions => "prompt-suggestions",
         BackgroundFeature::SessionRecaps => "session-recaps",
         BackgroundFeature::GoalCheckIns => "goal-check-ins",
+        BackgroundFeature::AgentProgressSummaries => "agent-progress-summaries",
         BackgroundFeature::AutoRecaps => "auto-recaps",
     }
 }
@@ -3853,6 +3854,9 @@ fn reason(result: &CheckResult, r: &Common<'_>) -> String {
                 }
                 Action::Advisory => format!("{} {}", background_unknown(b), b.reason),
                 _ if r.current == Some(Setting::Toggle(false)) => "Off; it costs nothing.".into(),
+                _ if b.feature == BackgroundFeature::AgentProgressSummaries => {
+                    "No subagent ran, so no progress summaries did.".into()
+                }
                 _ => "Its whole cost is within --max-cost-per-use, so it costs no more than that per use.".into(),
             };
         }
@@ -3941,6 +3945,7 @@ fn setting_name(result: &CheckResult) -> String {
             BackgroundFeature::PromptSuggestions => "Prompt suggestions".into(),
             BackgroundFeature::SessionRecaps => "Session recaps".into(),
             BackgroundFeature::GoalCheckIns => "Goal check-ins".into(),
+            BackgroundFeature::AgentProgressSummaries => "Subagent progress summaries".into(),
             BackgroundFeature::AutoRecaps => "Codex automatic recaps".into(),
         },
     }
@@ -3977,6 +3982,9 @@ fn background_unknown(b: &BackgroundCheck) -> &'static str {
     match b.feature {
         BackgroundFeature::GoalCheckIns => {
             "Cost unknown: check-in turns are not marked in transcripts."
+        }
+        BackgroundFeature::AgentProgressSummaries => {
+            "Cost unknown: Claude Code does not record progress summary requests."
         }
         BackgroundFeature::AutoRecaps => "Cost unknown: Codex does not record recap requests.",
         _ => "Cost unknown: none of the turns where it would have run have recorded usage.",
@@ -8229,7 +8237,16 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         }
                     }
                 };
-                let off = format!("{official}{}", background_off(b, out));
+                let off = match r.upgrade {
+                    // The switch waits on an upgrade, which comes first.
+                    Some(upgrade) => format!(
+                        "{official}{}: {}, then {}",
+                        capitalize(&upgrade.why("turning it off")),
+                        upgrade.step(),
+                        background_off(b, out).replacen("Set", "set", 1)
+                    ),
+                    None => format!("{official}{}", background_off(b, out)),
+                };
                 text += &match mark {
                     Mark::Change => format!(
                         "Estimated where it would have run{}; its uses are not recorded. {off}.",
@@ -8242,6 +8259,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     Mark::Keep if r.current != Some(Setting::Toggle(true)) => {
                         format!("Costs nothing. {set_in}")
+                    }
+                    Mark::Keep if b.feature == BackgroundFeature::AgentProgressSummaries => {
+                        format!(
+                            "No subagent ran, so no progress summaries did. {off} to turn it off."
+                        )
                     }
                     Mark::Keep if b.generations == Some(0) => format!(
                         "No recorded interactive terminal turn would have run it, so it cost nothing. {off} to turn it off."

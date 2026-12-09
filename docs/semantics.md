@@ -1098,7 +1098,8 @@ enabled Codex memories, so its tests use synthetic records derived from the
 ## Background generation
 
 `background-generation` checks one feature each: Claude `prompt-suggestions`,
-`session-recaps` and `goal-check-ins`, and Codex `auto-recaps`. Controls come
+`session-recaps`, `goal-check-ins` and `agent-progress-summaries`, and Codex
+`auto-recaps`. Controls come
 from user, shared project, local and managed Claude settings, in ascending
 precedence, and the active profile's inherited environment. Shared settings are
 read at the recorded session directory. On user-owned Unix git repositories,
@@ -1120,6 +1121,8 @@ variable that turns off their fetch, read as the advisor card reads them (see
 the [reference](reference.md#advisor-model)); a provider variable selects its
 provider with any true value, and an empty one selects none. `CLAUDE_CODE_GOAL_CHECKIN_MINUTES` accepts plain whole minutes up
 to 10,080; `0` turns check-ins off and anything else means the 30-minute default.
+`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES` turns progress summaries off when
+it holds a true boolean form; a false or other value leaves them on.
 Codex reads `tui.auto_recap`, default true, from system and user config, then
 trusted project `.codex/config.toml` layers from root down to the recorded cwd.
 Root discovery honors `project_root_markers`, including an empty list. Current
@@ -1178,7 +1181,23 @@ proven and the check never recommends a change: a feature that cost more than
 exit 0), and one that cost less is kept, since it cannot have cost
 more than that per use. Goal check-ins start ordinary-looking task
 notification turns and Codex does not record automatic recaps, so both report an
-unknown cost and stay advisory. Each line names where to turn the feature off:
+unknown cost and stay advisory.
+
+Subagent progress summaries are forks with `skipTranscript` too, one per running
+subagent's changed transcript every 30 seconds or so; since 2.1.327 they are
+written from short notes, on the small fast model for the Anthropic API from
+2.1.328, so neither their count nor their size follows from what transcripts
+record. A line whose window holds no subagent or unattributed request in its
+directories wrote none, so it is measured at nothing and kept. Any such request
+leaves the cost unknown and the line advisory, whichever client ran it: forks
+are summarized in every mode, and other subagents in interactive terminals.
+Claude Code honors the switch from 2.1.318; when an install that reads the
+profile is older, or its version is unrecorded, the line counts summaries as on
+whatever the switch says and names the upgrade. The `Subagent models` line
+prices recorded subagent requests only, so it never includes summaries.
+Sources: [the 2.1.323 notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323)
+and [the upstream report](https://github.com/anthropics/claude-code/issues/86879),
+checked 2026-12-08. Each line names where to turn the feature off:
 the settings file that owns the effective value, managed settings included, or
 the environment variable that forces it. Every other check's recorded baseline omits
 these unlogged requests and their cache refreshes. Sources:

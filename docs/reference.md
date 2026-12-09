@@ -2281,10 +2281,11 @@ default, fast and ultrafast rates, and no bound over the multipliers is shown.
 ## Background generation
 
 The `background-generation` check prints one line per feature: Claude prompt
-suggestions, session recaps and goal check-ins, and Codex automatic recaps. Each
-names its current value and the setting that turns it off:
-`promptSuggestionEnabled`, `awaySummaryEnabled`,
-`CLAUDE_CODE_GOAL_CHECKIN_MINUTES=0` or `tui.auto_recap = false`.
+suggestions, session recaps, goal check-ins and subagent progress summaries, and
+Codex automatic recaps. Each names its current value and the setting that turns
+it off: `promptSuggestionEnabled`, `awaySummaryEnabled`,
+`CLAUDE_CODE_GOAL_CHECKIN_MINUTES=0`,
+`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1` or `tui.auto_recap = false`.
 
 Separate lines retain distinct owners across recorded projects and charge only
 their requests. Claude project/local settings and their `env` blocks participate;
@@ -2304,6 +2305,12 @@ are not recorded either, so one never counts as unused: a whole cost above
 `--max-cost-per-use` is worth considering off, an advisory, and one below it is
 kept. Goal check-ins and Codex recaps
 cannot be told apart in transcripts, so their cost is shown as unknown.
+
+Claude Code records no subagent progress summary either, so that line's cost is
+unknown wherever a subagent ran, and nothing, kept, where none did. Claude Code
+2.1.318 is the first to honor its switch; when the switch is set on an older
+install, the line counts summaries as on and names the upgrade as the only
+step. `doctor` never offers the switch, since no cost backs it.
 
 ## Vibes
 

@@ -984,6 +984,7 @@ fn feature_label(feature: BackgroundFeature) -> &'static str {
         BackgroundFeature::PromptSuggestions => "prompt-suggestions",
         BackgroundFeature::SessionRecaps => "session-recaps",
         BackgroundFeature::GoalCheckIns => "goal-check-ins",
+        BackgroundFeature::AgentProgressSummaries => "agent-progress-summaries",
         BackgroundFeature::AutoRecaps => "auto-recaps",
     }
 }
@@ -3853,6 +3854,9 @@ fn reason(result: &CheckResult, r: &Common<'_>) -> String {
                 }
                 Action::Advisory => format!("{} {}", background_unknown(b), b.reason),
                 _ if r.current == Some(Setting::Toggle(false)) => "Off; it costs nothing.".into(),
+                _ if b.feature == BackgroundFeature::AgentProgressSummaries => {
+                    "No subagent ran, so no progress summaries did.".into()
+                }
                 _ => "Its whole cost is within --max-cost-per-use, so it costs no more than that per use.".into(),
             };
         }
@@ -3941,6 +3945,7 @@ fn setting_name(result: &CheckResult) -> String {
             BackgroundFeature::PromptSuggestions => "Prompt suggestions".into(),
             BackgroundFeature::SessionRecaps => "Session recaps".into(),
             BackgroundFeature::GoalCheckIns => "Goal check-ins".into(),
+            BackgroundFeature::AgentProgressSummaries => "Subagent progress summaries".into(),
             BackgroundFeature::AutoRecaps => "Codex automatic recaps".into(),
         },
     }
@@ -3977,6 +3982,9 @@ fn background_unknown(b: &BackgroundCheck) -> &'static str {
     match b.feature {
         BackgroundFeature::GoalCheckIns => {
             "Cost unknown: check-in turns are not marked in transcripts."
+        }
+        BackgroundFeature::AgentProgressSummaries => {
+            "Cost unknown: Claude Code does not record progress summary requests."
         }
         BackgroundFeature::AutoRecaps => "Cost unknown: Codex does not record recap requests.",
         _ => "Cost unknown: none of the turns where it would have run have recorded usage.",
@@ -8244,7 +8252,20 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         }
                     }
                 };
-                let off = format!("{official}{}", background_off(b, out));
+                let off = match r.upgrade {
+                    // The switch is already set and waits only on an upgrade.
+                    Some(upgrade) => format!(
+                        "{official}{}: {}",
+                        capitalize(&upgrade.why("turning it off")),
+                        upgrade.step()
+                    ),
+                    None => format!("{official}{}", background_off(b, out)),
+                };
+                let ignored = b
+                    .held
+                    .as_ref()
+                    .filter(|_| r.upgrade.is_none())
+                    .map(|held| capitalize(&held.why("turning it off")));
                 text += &match mark {
                     Mark::Change => format!(
                         "Estimated where it would have run{}; its uses are not recorded. {off}.",
@@ -8258,6 +8279,13 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     Mark::Keep if r.current != Some(Setting::Toggle(true)) => {
                         format!("Costs nothing. {set_in}")
                     }
+                    Mark::Keep if b.feature == BackgroundFeature::AgentProgressSummaries => {
+                        let step = match &ignored {
+                            Some(ignored) => format!("{ignored}."),
+                            None => format!("{off} to turn it off."),
+                        };
+                        format!("No subagent ran, so no progress summaries did. {step}")
+                    }
                     Mark::Keep if b.generations == Some(0) => format!(
                         "No recorded interactive terminal turn would have run it, so it cost nothing. {off} to turn it off."
                     ),
@@ -8265,6 +8293,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         "Estimated where it would have run{}; its whole cost is under {}, so it costs no more than that per use. {off} to turn it off.",
                         coverage_note(r, MEASURED),
                         about(report.max_cost_per_use_usd)
+                    ),
+                    // No switch applies until a client this tool cannot upgrade is newer.
+                    _ if ignored.is_some() => format!(
+                        "{} {}.",
+                        not_enough(background_unknown(b)),
+                        ignored.as_deref().unwrap_or_default()
                     ),
                     _ if r.current.is_none() => format!(
                         "{} {} Candidate owner: {}. {official}Verify ownership before using: {}.",
@@ -11694,6 +11728,7 @@ pub(crate) mod tests {
             base.profiles = vec![profile.into()];
             base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature,
                 directories: vec![],
@@ -15330,6 +15365,7 @@ pub(crate) mod tests {
             base.savings_usd = usd;
             base.monthly_savings_usd = usd;
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature: BackgroundFeature::PromptSuggestions,
                 directories: vec![Some(directory.into())],
@@ -15354,12 +15390,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_progress_summary_switch_a_pinned_client_ignores_is_not_suggested() {
+        let mut report = synthetic_report();
+        report
+            .checks
+            .retain(|c| !matches!(c, CheckResult::Background(_)));
+        let mut base = check_base(Action::Advisory, Some(true), None);
+        base.owner =
+            format!("{ROOT}/settings.json:env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES");
+        base.evidence = Evidence::Guidance;
+        base.savings_usd = None;
+        base.monthly_savings_usd = None;
+        report.checks.push(CheckResult::Background(BackgroundCheck {
+            held: Some(crate::version::Upgrade {
+                needs: crate::version::Needs::claude(1, 318),
+                ran: Some("2.1.300".into()),
+                command: None,
+                several: false,
+                pinned: true,
+            }),
+            base,
+            feature: BackgroundFeature::AgentProgressSummaries,
+            directories: vec![],
+            reason: "synthetic".into(),
+            scope: None,
+            off: "\"env\": {\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"}".into(),
+            off_file: Some(format!("{ROOT}/settings.json")),
+            generations: None,
+            cost: cost(None, 0.0),
+            cost_estimate: None,
+            lost_warming: cost(None, 0.0),
+            lost_estimate: None,
+        }));
+        let shown = text(&report, None, true);
+        assert!(
+            shown.contains(
+                "a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.300"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("to turn it off"), "{shown}");
+        // With no subagent in the window it costs nothing, and the switch is still not offered.
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        b.base.action = Action::Keep;
+        b.cost = cost(Some(0.0), 0.0);
+        let shown = text(&report, None, true);
+        assert!(shown.contains("No subagent ran, so no progress summaries did. Turning it off needs Claude Code 2.1.318 or later, but a client that pins"), "{shown}");
+        assert!(!shown.contains("to turn it off"), "{shown}");
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        b.base.action = Action::Advisory;
+        b.cost = cost(None, 0.0);
+        // The switch is already set, so an upgrade it waits on is the only step.
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        let upgrade = b.held.as_mut().unwrap();
+        (upgrade.pinned, upgrade.command) = (false, Some("claude update"));
+        b.base.upgrade = b.held.clone();
+        let shown = text(&report, None, true);
+        assert!(
+            shown.contains("its latest session ran 2.1.300: upgrade Claude Code with `claude update` to turn it off."),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn one_setting_resolved_apart_for_groups_of_directories_gets_a_line_that_names_each() {
         let mut report = synthetic_report();
         let group = |scope: Option<&str>, directories: &[Option<&str>]| {
             let mut base = check_base(Action::Advisory, None, None);
             base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature: BackgroundFeature::PromptSuggestions,
                 directories: directories.iter().map(|d| d.map(Into::into)).collect(),

@@ -106,6 +106,7 @@ pub(crate) const VARIABLES: &[&str] = &[
     "ANTHROPIC_MODEL",
     "BASH_DEFAULT_TIMEOUT_MS",
     "BASH_MAX_TIMEOUT_MS",
+    "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
     "CLAUDE_CODE_DISABLE_FAST_MODE",
     "CLAUDE_CODE_ENABLE_AWAY_SUMMARY",
@@ -400,12 +401,16 @@ pub(crate) fn claude_flags_off(environment: &ScopedEnvironment) -> Option<&'stat
         .or_else(|| claude_provider(environment).map(|p| p.variable))
 }
 
+/// Turns off subagent progress summaries when true, from Claude Code 2.1.318.
+pub(crate) const PROGRESS_SUMMARIES_OFF: &str = "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES";
+
 /// Environment variables that can change background generation or its feature-flag gate.
 pub(crate) fn claude_background_env() -> impl Iterator<Item = &'static str> {
     [
         "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
         "CLAUDE_CODE_ENABLE_AWAY_SUMMARY",
         "CLAUDE_CODE_GOAL_CHECKIN_MINUTES",
+        PROGRESS_SUMMARIES_OFF,
     ]
     .into_iter()
     .chain(CLAUDE_FLAGS_OFF.iter().map(|(key, _)| *key))
@@ -501,7 +506,25 @@ pub fn claude_background(
         off: environment_off(variable, "0").0,
         off_file: environment_off(variable, "0").1,
     };
-    Ok(vec![suggestions, recaps, goal])
+    let variable = PROGRESS_SUMMARIES_OFF;
+    let disabled = environment.values.get(variable).and_then(env_flag);
+    let (off, off_file) = environment_off(variable, "1");
+    let summaries = BackgroundControl {
+        feature: BackgroundFeature::AgentProgressSummaries,
+        value: Some(disabled != Some(true)),
+        reason: reason.into(),
+        scope: None,
+        owner: match disabled {
+            Some(_) => environment.owners[variable].clone(),
+            None if environment.values.contains_key(variable) => {
+                format!("{} (invalid; default)", environment.owners[variable])
+            }
+            None => format!("{variable} (default)"),
+        },
+        off,
+        off_file,
+    };
+    Ok(vec![suggestions, recaps, goal, summaries])
 }
 
 /// Resolve Codex's automatic recaps, lowest-precedence scope first; on by default.
@@ -2790,6 +2813,51 @@ mod tests {
         assert_eq!(c[0].off_file, None);
         assert_eq!(c[1].owner, "managed.json:awaySummaryEnabled");
         assert_eq!(c[2].value, Some(false));
+    }
+
+    #[test]
+    fn progress_summaries_turn_off_only_with_a_true_switch() {
+        let user =
+            map(json!({ "env": { "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES": "true" } }));
+        let summaries = |scopes: &[SettingsScope<'_>], shell: &[(&str, &str)]| {
+            claude_background(scopes, &env(shell)).unwrap().remove(3)
+        };
+        let c = summaries(&[scope(&user, "user.json")], &[]);
+        assert_eq!(c.feature, BackgroundFeature::AgentProgressSummaries);
+        assert_eq!(
+            (c.value, c.owner.as_str(), c.off_file.as_deref()),
+            (
+                Some(false),
+                "user.json:env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES",
+                Some("user.json")
+            )
+        );
+        let empty = Map::new();
+        let scopes = [scope(&empty, "user.json")];
+        let c = summaries(&scopes, &[]);
+        assert_eq!(
+            (c.value, c.owner.as_str(), c.off.as_str()),
+            (
+                Some(true),
+                "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES (default)",
+                "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1"
+            )
+        );
+        for (value, on, owner) in [
+            ("0", true, "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES"),
+            ("YES", false, "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES"),
+            (
+                "2",
+                true,
+                "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES (invalid; default)",
+            ),
+        ] {
+            let c = summaries(
+                &scopes,
+                &[("CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES", value)],
+            );
+            assert_eq!((c.value, c.owner.as_str()), (Some(on), owner), "{value}");
+        }
     }
 
     #[test]

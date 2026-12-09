@@ -129,7 +129,7 @@ token-max doctor --help
 | Fast mode | What the premium cost |
 | Main-session effort | What each model and effort cost |
 | Auto memory | What loading, reading and writing it cost, and how often it was read or written |
-| Prompt suggestions, recaps, check-ins | What each background feature cost, where it can be estimated |
+| Prompt suggestions, recaps, check-ins, subagent progress summaries | What each background feature cost, where it can be estimated |
 | Keepalive pings | Whether pinging idle sessions would beat the cache misses |
 | Subagent types | What each cost, which model and effort it ran on, and the same tokens on the cheapest current model |
 | Fable weekly use | Each week's Fable spend |

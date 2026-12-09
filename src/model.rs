@@ -1468,6 +1468,8 @@ pub enum BackgroundFeature {
     SessionRecaps,
     /// Claude's turns that check on background work an active goal waits for.
     GoalCheckIns,
+    /// Claude's short status line for each running subagent.
+    AgentProgressSummaries,
     /// Codex's recap while the terminal is unfocused.
     AutoRecaps,
 }
@@ -2201,6 +2203,8 @@ pub struct EffortCheck {
 pub struct BackgroundCheck {
     /// Current and recommended values: true is on.
     pub base: CheckBase<bool>,
+    /// Why the switch that turns it off does not apply yet; None when it does.
+    pub held: Option<crate::version::Upgrade>,
     /// The background feature this result is for.
     pub feature: BackgroundFeature,
     /// Recorded directories whose requests this control applies to; None means absent.

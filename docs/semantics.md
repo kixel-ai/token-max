@@ -115,7 +115,12 @@ unpriced when it is not. Any other disagreement between a total and its subsets
 still fails the scan.
 
 Codex `token_usage_record.usage` is individual response usage, deduplicated by
-`response_id`. `turn_token_usage` and `thread_token_usage` are cumulative.
+`response_id`. Each record is priced on the `model` it names (Codex 0.174.0 and
+later): the sampling model, or the turn-start model for a compaction, so a mid-turn
+model switch is priced on the model that served each response. A record without a
+model, like every older `token_count` record, takes the current model from
+`turn_context` or applied thread settings. Only the model follows the record; its
+effort and requested tier stay the turn's. `turn_token_usage` and `thread_token_usage` are cumulative.
 Overlapping `event_msg.token_count` records are removed by matching cumulative
 thread usage, not added again. Older records use `last_token_usage` where present;
 otherwise only verified differences between successive cumulative counters are

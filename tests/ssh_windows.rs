@@ -17,7 +17,9 @@ fn main() {
 
 #[cfg(windows)]
 mod windows {
+    use std::fs::File;
     use std::io::{BufRead, BufReader};
+    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -25,7 +27,7 @@ mod windows {
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
-    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Console::{
         CTRL_C_EVENT, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler,
     };
@@ -40,6 +42,7 @@ mod windows {
 
     const BIN: &str = env!("CARGO_BIN_EXE_token-max");
     const VERSION: &str = env!("CARGO_PKG_VERSION");
+    const CANCEL_WAIT: Duration = Duration::from_secs(5);
 
     pub fn main() {
         let exe = std::env::current_exe().unwrap();
@@ -80,13 +83,19 @@ mod windows {
     /// connection.
     fn ssh() -> i32 {
         let args: Vec<String> = std::env::args().skip(1).collect();
+        let root = PathBuf::from(std::env::var_os("TEST_ROOT").unwrap());
+        if let [mode, header] = args.as_slice()
+            && mode == "--test-slow-scan"
+        {
+            slow_scan(&root, header);
+            return 0;
+        }
         let at = args.iter().position(|a| a == "--").unwrap();
         let (host, command) = (&args[at + 1], &args[at + 2]);
         eprintln!("login noise from {host}");
         if host == "unreachable" {
             return 255;
         }
-        let root = PathBuf::from(std::env::var_os("TEST_ROOT").unwrap());
         std::fs::write(
             root.join(format!("{host}.ssh")),
             std::process::id().to_string(),
@@ -111,6 +120,15 @@ mod windows {
             .status()
             .unwrap();
         status.code().unwrap_or(1)
+    }
+
+    /// Publish the Windows PID of the scan itself, after Git's shell has launched it.
+    fn slow_scan(root: &Path, header: &str) {
+        println!("{header}");
+        let pending = root.join("ready.tmp");
+        std::fs::write(&pending, std::process::id().to_string()).unwrap();
+        std::fs::rename(pending, root.join("ready")).unwrap();
+        std::thread::sleep(Duration::from_secs(600));
     }
 
     /// Create `file` on any Ctrl-C or Ctrl-Break that reaches this process, before it dies of it
@@ -155,17 +173,33 @@ mod windows {
         path.to_str().unwrap().replace('\\', "/")
     }
 
-    /// Whether process `pid` exits within a minute; killing one is asynchronous on Windows.
-    fn exits(pid: u32) -> bool {
-        // SAFETY: the handle is checked, waited on and closed here.
-        unsafe {
-            let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if process.is_null() {
-                return true;
-            }
-            let waited = WaitForSingleObject(process, 60_000);
-            CloseHandle(process);
-            waited == WAIT_OBJECT_0
+    /// Keep the identity of a running process from its PID file across cancellation.
+    fn process(pid_file: &Path) -> OwnedHandle {
+        let pid = std::fs::read_to_string(pid_file).unwrap();
+        let pid: u32 = pid.trim().parse().unwrap();
+        // SAFETY: `OpenProcess` returns an owned handle on success.
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(
+            !process.is_null(),
+            "cannot watch {pid} from {}: {}",
+            pid_file.display(),
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the handle is valid, and this is its only owner.
+        unsafe { OwnedHandle::from_raw_handle(process) }
+    }
+
+    /// Whether `process` exits within the cancellation deadline.
+    fn exits(process: BorrowedHandle<'_>) -> bool {
+        let millis = u32::try_from(CANCEL_WAIT.as_millis()).unwrap();
+        // SAFETY: the handle stays open for the wait and has synchronize access.
+        match unsafe { WaitForSingleObject(process.as_raw_handle(), millis) } {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            _ => panic!(
+                "could not wait for process: {}",
+                std::io::Error::last_os_error()
+            ),
         }
     }
 
@@ -391,12 +425,9 @@ mod windows {
     fn cancelling_stops_every_destination() {
         let hosts = Hosts::new();
         let header = hosts.header();
-        // Mid-scan once it names the Windows process running it, which the test then watches.
         hosts.fake(
             "slow",
-            &format!(
-                "echo '{header}'; cat /proc/$$/winpid > \"$TEST_ROOT/ready.tmp\" && mv \"$TEST_ROOT/ready.tmp\" \"$TEST_ROOT/ready\"; exec sleep 600"
-            ),
+            &format!("exec \"$TEST_ROOT/bin/ssh.exe\" --test-slow-scan '{header}'"),
         );
         // A Ctrl-C goes to every process on the console, so it is sent on a console of its own,
         // by a copy of this binary, rather than to cargo's.
@@ -421,10 +452,20 @@ mod windows {
             root,
             tools: tools(),
         };
-        let child = hosts
+        // If the event is lost, this helper's exit must still kill the whole test tree.
+        kill_with_this_process();
+        // Git Bash can leave Ctrl-C ignored. The coordinator inherits this flag, so clear it
+        // before spawning, then restore it for the helper alone before sending the event.
+        // SAFETY: a null handler only sets this process's own flag.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(None, 0) }, 0);
+        // Files allow the deadline to cover the coordinator even if a descendant keeps
+        // its output handles open.
+        let stdout = hosts.root.join("cancel.stdout");
+        let stderr = hosts.root.join("cancel.stderr");
+        let mut child = hosts
             .invoke("doctor", &["--ssh", "slow"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(File::create(&stdout).unwrap())
+            .stderr(File::create(&stderr).unwrap())
             .spawn()
             .unwrap();
         // Only now, since children inherit it: this process ignores the Ctrl-C it sends.
@@ -436,6 +477,8 @@ mod windows {
             assert!(Instant::now() < deadline, "the destination never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        let ssh = process(&hosts.root.join("slow.ssh"));
+        let scan = process(&ready);
         // SAFETY: group 0 is every process on this console, which only this test uses.
         assert_ne!(
             unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) },
@@ -443,17 +486,17 @@ mod windows {
             "{}",
             std::io::Error::last_os_error()
         );
-        let output = child.wait_with_output().unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(2), "{stderr}");
-        assert_eq!(output.stdout, b"");
+        assert!(
+            exits(child.as_handle()),
+            "coordinator did not stop after Ctrl-C"
+        );
+        let stderr = std::fs::read_to_string(stderr).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(2), "{stderr}");
+        assert_eq!(std::fs::read(stdout).unwrap(), b"");
         assert!(stderr.contains("cancelled"), "{stderr}");
         // As on Unix, only token-max hears the terminal, and it stops each `ssh` itself.
         assert!(!hosts.root.join("slow.interrupted").exists());
-        for file in ["slow.ssh", "ready"] {
-            let pid = std::fs::read_to_string(hosts.root.join(file)).unwrap();
-            let pid: u32 = pid.trim().parse().unwrap();
-            assert!(exits(pid), "{file}: {pid} still running");
-        }
+        assert!(exits(ssh.as_handle()), "SSH client still running");
+        assert!(exits(scan.as_handle()), "destination scan still running");
     }
 }

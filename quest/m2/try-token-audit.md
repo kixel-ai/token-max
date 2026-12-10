@@ -37,4 +37,4 @@ not yet; drop).
 
 ## Waiting
 
-- Maintainer (action): after token-max 0.1.2 (shipping `token-max audit slice`) is released, install or upgrade to 0.1.2, run `token-max skill install`, ask Claude Code for `/token-audit` (or Codex for `$token-audit`) in a repository you work in, then promote it in the README and on max.kixel.me with your own copy. Report anything to change as a new quest. Only the maintainer can judge the findings and post as themselves.
+- Maintainer (action): token-max 0.1.2 (shipping `token-max audit slice`) is released; install or upgrade to 0.1.2, run `token-max skill install`, ask Claude Code for `/token-audit` (or Codex for `$token-audit`) in a repository you work in, then promote it in the README and on max.kixel.me with your own copy. Report anything to change as a new quest. Only the maintainer can judge the findings and post as themselves.

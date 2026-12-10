@@ -44,8 +44,8 @@ What OpenCode v2.4.1's source and this host's database show:
   are Effect duration strings such as `"30 minutes"`.
 - Compaction triggers at the model's input window minus `buffer` (a token count
   or a percentage; default the larger of 15% and 16,000 tokens), read from
-  models.dev `limit.input`/`limit.context`, which token-max's catalog does not
-  load yet. Background summaries that are never used are recorded only as
+  models.dev `limit.input`/`limit.context` (`src/prices.rs` already loads
+  `limit.context`; `limit.input` still needs to be loaded). Background summaries that are never used are recorded only as
   usage events, so `background` cannot be priced; `keep.tokens` changes the
   resumed prefix, which recorded counts do not split; `auto: false` cannot be
   replayed.

@@ -27,8 +27,8 @@ The m2 code audit found these copies, each landed with its harness's support
 - `opencode.rs` and `antigravity.rs` each write out the same ~65-line
   `Profile` literal: the `unset` TTL closure, the "compaction is not
   replayed" controls, and about 35 identical empty fields. Write one
-  constructor, so each module sets only what differs. The OpenCode replays
-  quest changes what OpenCode's literal sets, so this waits for it.
+  constructor, so each module sets only what differs (easy to extend later if
+  OpenCode compaction/warming replays unpark).
 - `t3.rs`'s `opencode_instance` and `antigravity_instance` repeat the
   native-root `realpath` handling and the `T3Instance` literal, and their
   caller arms repeat each other. `Excluded.missing` and `.unsupported` are
@@ -55,6 +55,7 @@ The m2 code audit found these copies, each landed with its harness's support
   parses, and doesn't count blank lines as skipped. Keep it unless
   `read_lines` can take both rules without a flag only Antigravity sets.
 
-## Required
+## Related
 
-- [OpenCode replays](/quest/m1/harnesses/opencode-replays.md) - edits the OpenCode profile and pricing this refactor shares
+- [Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md) - also updates `t3::enrich`'s SQLite connection setup and pragmas
+- [OpenCode replays](/quest/parked/opencode-replays.md) - will reuse the shared OpenCode profile constructor once unparked

@@ -45,6 +45,11 @@ text or raw identifiers on disk.
   transcript paths on disk), private (`0o700` / `0o600` on Unix), safe to
   delete, and resilient to corrupt or truncated cache files by falling back to
   parsing.
+- Coordinate with [Support targeted `--session` selection](/quest/m0/sessions-targeted-selection.md),
+  which also edits `src/window.rs`: matching Claude `agent-*.jsonl` fallback IDs
+  when records omit `agentId` must work against cached summaries without storing
+  raw filenames on disk (either by matching discovered filenames in memory or by
+  storing the deterministic hash of the fallback ID in `joins`).
 - Verify with synthetic tests covering moving `--since` windows (narrow and
   wide), transcript appends, truncation/replacement, unsettled files, corrupt
   cache entries, untimed priced records, and cross-cutoff parent/subagent joins

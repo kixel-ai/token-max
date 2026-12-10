@@ -31,4 +31,4 @@ results. Where the billed counts cannot be recovered, it says so.
 
 ## Related
 
-- [OpenCode compaction and warming](/quest/m1/harnesses/opencode-replays.md) - depends on accurate OpenCode usage evidence
+- [OpenCode compaction and warming](/quest/parked/opencode-replays.md) - depends on accurate OpenCode usage evidence

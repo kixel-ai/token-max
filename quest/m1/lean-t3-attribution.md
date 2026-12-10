@@ -59,3 +59,4 @@ and keepalive replay
 ## Related
 
 - [Parallelize cold native transcript reading and drop finished pages on Linux](/quest/m1/parallel-transcript-reading.md) - avoids evicting `statev2.sqlite` during cold transcript scans
+- [Share the OpenCode, Antigravity and T3 readers' plumbing](/quest/m2/harness-plumbing.md) - extracts the shared SQLite snapshot helper used by `t3::enrich`

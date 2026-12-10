@@ -103,8 +103,8 @@ Survey, 2026-12-08:
   startup for cached optional stdio MCP servers does not remove their
   recorded tool definitions. Skip cost advice for those changes and for
   disabling incremental tool updates on legacy Vertex, whose release
-  recommends the default behavior. Custom provider pricing is tracked by
-  [token-max#416](https://github.com/kixel-ai/token-max/issues/416).
+  recommends the default behavior. Custom provider pricing landed in
+  [token-max#427](https://github.com/kixel-ai/token-max/pull/427).
 - OpenCode 2.4.5's pinned-only Code Mode catalog still records namespace
   counts and visible tool lines in the shape `token-max` reads. The title
   model picker exposes the existing `agents.title.model` key, whose side
@@ -116,7 +116,7 @@ Survey, 2026-12-08:
   overrides are client launch metadata, outside the on-disk MCP settings
   this tool reads, so skip a card. A synthetic 1.1.0 plugin still got each
   custom extension field ignored in `agy plugin validate` on 1.5.26. Keep
-  the [extension quest](/quest/m1/harnesses/antigravity-plugin-extensions.md)
+  the [extension quest](/quest/parked/antigravity-plugin-extensions.md)
   parked. The 1.5.21 direct Gemini continuation fix describes context
   reporting, with no separately documented change to transcript billing
   fields.

@@ -1485,19 +1485,22 @@ history before the window too.
 
 What that first scan finds in each Claude Code and Codex transcript holds for
 any `--since`, so `sessions`, `audit` and the scans on `--ssh` destinations keep
-it in `token-max/window/summaries` under `$XDG_CACHE_HOME` or `~/.cache`, and a
-later run, with the same window or another, rescans only the transcripts that
-changed. The file holds, for each transcript, a digest of its path, its file
-identity, length and modification and change times, its latest record time,
-whether it has an untimed request, and 64-bit hashes of the identifiers it
-shares; never a path, an identifier or a record's text. It is readable only by
-you on Linux and macOS. A transcript is scanned again when its identity, length,
-modification time or change time changed, or the token-max build differs; one
-written in the 2 seconds before the run began is scanned but not kept, as in the
-[scan cache](#repeat-runs). The file is replaced whole, so an interrupted or
-concurrent run leaves the old file or the new one, a damaged file is read as
-empty, and a transcript no run has used for 7 days is dropped. Deleting it is
-always safe, and it changes only how long a run takes, never what it prints.
+it in `token-max/window` under `$XDG_CACHE_HOME` or `~/.cache`, one file per
+token-max build, and a later run, with the same window or another, rescans only
+the transcripts that changed. The file holds, for each transcript, a digest of
+its path, its file identity, length and modification and change times, its
+latest record time, whether it has an untimed request, and 64-bit hashes of the
+identifiers it shares; never a path, an identifier or a record's text. It is
+readable only by you on Linux and macOS. A transcript is scanned again when its
+identity, length, modification time or change time changed; Windows reports no
+change time, so there a same-length rewrite that restores the modification time
+goes unnoticed, as in the [scan cache](#repeat-runs). One written in the 2
+seconds before the run began is scanned but not kept. The file is replaced
+whole, so an interrupted or concurrent run leaves the old file or the new one,
+and a damaged file is read as empty. A transcript no run has used for about a
+week is dropped, and so is a build's file no run has written for a week.
+Deleting the directory is always safe, and it changes only how long a run
+takes, never what it prints.
 
 Each line names its `host`: the `--ssh` destination as given, or null for this
 host. Lines from every host are ordered together by first request; a session

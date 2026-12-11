@@ -33,7 +33,7 @@ const THREADS: usize = 8;
 const HASHER: foldhash::fast::FixedState = foldhash::fast::FixedState::with_seed(0);
 
 /// What one transcript holds that decides whether a window reads it, whatever the window.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Summary {
     /// The latest time among its records.
     max_time: Option<Millis>,
@@ -70,16 +70,42 @@ fn select(
     cache: Option<&Path>,
     started: SystemTime,
 ) -> Result<(Vec<bool>, usize), ScanError> {
-    let store = cache.map(|dir| Store::load(dir, started));
+    let mut store = cache.map(|dir| Store::load(dir, started));
     let summarized = summarize(snapshots, store.as_ref())?;
     let hits = summarized
         .iter()
-        .filter(|s| matches!(s.keep, Keep::Used(_)))
+        .filter(|s| matches!(s, Summarized::Cached(_)))
         .count();
-    if let Some(store) = store {
-        store.save(snapshots, &summarized);
+    // Each summary the store keeps moves into it, and is read from there.
+    let mut loose = vec![];
+    let held: Vec<Result<Name, usize>> = summarized
+        .into_iter()
+        .map(|s| match (s, &mut store) {
+            (Summarized::Cached(name), Some(store)) => {
+                store.used(&name);
+                Ok(name)
+            }
+            (Summarized::Read(summary, Some((name, stat))), Some(store)) => {
+                store.keep(name, stat, summary);
+                Ok(name)
+            }
+            (Summarized::Read(summary, _), _) => {
+                loose.push(summary);
+                Err(loose.len() - 1)
+            }
+            (Summarized::Cached(_), None) => unreachable!("only a cache has cached summaries"),
+        })
+        .collect();
+    if let Some(store) = &mut store {
+        store.save();
     }
-    let summaries: Vec<Summary> = summarized.into_iter().map(|s| s.summary).collect();
+    let summaries: Vec<&Summary> = held
+        .iter()
+        .map(|held| match held {
+            Ok(name) => &store.as_ref().expect("a kept summary has a cache").entries[name].summary,
+            Err(index) => &loose[*index],
+        })
+        .collect();
     let mut read: Vec<bool> = summaries.iter().map(|s| s.reaches(since)).collect();
     let mut joined: HashSet<u64> = HashSet::default();
     for (s, _) in summaries.iter().zip(&read).filter(|(_, read)| **read) {
@@ -102,20 +128,13 @@ fn select(
     }
 }
 
-/// A transcript's summary, and what the cache keeps of it.
-struct Summarized {
-    summary: Summary,
-    keep: Keep,
-}
-
-/// What the cache keeps of one transcript's summary, under its entry name.
-enum Keep {
-    /// Nothing: the transcript changed too recently, or as it was read.
-    Nothing,
-    /// The cached summary it used.
-    Used(Name),
-    /// The summary it read, of the transcript as this stat found it.
-    New(Name, Stat),
+/// One transcript's summary, from the cache or read.
+enum Summarized {
+    /// The cache's entry of this name holds it.
+    Cached(Name),
+    /// Read now, with the entry name and stat to keep it under once settled and unchanged
+    /// by the read.
+    Read(Summary, Option<(Name, Stat)>),
 }
 
 /// Summarize every snapshot, one transcript per thread at a time.
@@ -145,10 +164,7 @@ fn summarize(snapshots: &[Snapshot], store: Option<&Store>) -> Result<Vec<Summar
                         Some(store) => store.summary(snapshot, &mut reader),
                         None => reader
                             .summary(snapshot, false)
-                            .map(|(summary, _)| Summarized {
-                                summary,
-                                keep: Keep::Nothing,
-                            }),
+                            .map(|(summary, _)| Summarized::Read(summary, None)),
                     };
                     *done[index].lock().expect("no summary panics") = Some(summary);
                 }
@@ -220,52 +236,60 @@ impl Summarizer {
     }
 }
 
-/// The first bytes of the cache file, naming its format.
+/// The first bytes of a cache file, naming its format.
 const MAGIC: &[u8] = b"token-max window summaries 1\n";
 
-/// The cache file's name in its directory.
-const FILE: &str = "summaries";
+/// The start of every cache file's name, which goes on with its build's analyzer
+/// fingerprint, so builds run in turn keep their own files rather than replace each other's.
+const PREFIX: &str = "summaries-";
 
-/// How long an entry no scan used stays.
+/// How long an entry no scan used stays, and a file no scan wrote.
 const UNUSED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How stale an entry's last use may grow before a scan that uses it records the use, so
 /// an unchanged cache is not rewritten on every scan.
 const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// An identifier whose hash a cache file records, so a file whose joins this build would
+/// hash differently, as one built against another hasher release would, reads as empty.
+const PROBE: &str = "token-max window probe";
+
 /// An entry's name: a digest of its transcript's path and harness, so the cache holds no
 /// path or session identifier.
 type Name = [u8; 32];
 
-/// One transcript's cached summary, with everything it depended on besides the path.
-#[derive(Clone, Serialize, Deserialize)]
+/// One transcript's cached summary, with the stat it held for.
+#[derive(Serialize, Deserialize)]
 struct Entry {
-    harness: Harness,
     stat: Stat,
     /// When a scan last used it, in seconds since 1970.
     used: u64,
-    max_time: Option<Millis>,
-    untimed_matters: bool,
-    joins: Vec<u64>,
+    summary: Summary,
 }
 
-/// The window's cache: every settled transcript's summary in one file, read whole and
-/// replaced whole, since one file costs far less to write and read than one per transcript.
-/// Removing it is always safe; the next scan reads every transcript again.
+/// The window's cache: every settled transcript's summary in one file per build, read whole
+/// and replaced whole, since one file costs far less to write and read than one per
+/// transcript. Removing it is always safe; the next scan reads every transcript again.
 struct Store {
     dir: PathBuf,
     /// When the scan began, which a transcript must have last changed well before to be kept.
     started: SystemTime,
-    /// The entries the cache held for this build, by name.
+    /// The entries the cache held, by name.
     entries: crate::collections::HashMap<Name, Entry>,
-    /// Whether the file holds what `entries` does.
-    current: bool,
+    /// Whether the file differs from `entries`.
+    changed: bool,
 }
 
 impl Store {
+    /// This build's cache file.
+    fn file() -> String {
+        let analyzer = crate::build_info::ANALYZER;
+        format!("{PREFIX}{}", &analyzer[..analyzer.len().min(16)])
+    }
+
     /// The cache in `dir`; empty when it is missing, damaged, or another build's.
     fn load(dir: &Path, started: SystemTime) -> Self {
-        let entries = crate::safe::open_regular(dir.join(FILE))
+        let entries = crate::safe::open_regular(dir.join(Self::file()))
             .and_then(|mut file| {
                 let mut bytes = vec![];
                 std::io::Read::read_to_end(&mut file, &mut bytes).map(|_| bytes)
@@ -276,20 +300,21 @@ impl Store {
                 if crate::evidence::checksum(body) != u64::from_le_bytes(*sum) {
                     return None;
                 }
-                let (analyzer, entries): (String, Vec<(Name, Entry)>) =
+                let (analyzer, probe, entries): (String, u64, Vec<(Name, Entry)>) =
                     postcard::from_bytes(body.strip_prefix(MAGIC)?).ok()?;
-                (analyzer == crate::build_info::ANALYZER).then_some(entries)
+                (analyzer == crate::build_info::ANALYZER && probe == HASHER.hash_one(PROBE))
+                    .then_some(entries)
             });
         Self {
             dir: dir.to_path_buf(),
             started,
-            current: entries.is_some(),
+            changed: entries.is_none(),
             entries: entries.unwrap_or_default().into_iter().collect(),
         }
     }
 
     /// The summary of `snapshot`, from its entry when the transcript is unchanged since the
-    /// entry was written, else read, and kept once settled.
+    /// entry was written, else read, to keep once settled.
     fn summary(
         &self,
         snapshot: &Snapshot,
@@ -300,94 +325,85 @@ impl Store {
         let name: Name = sha2::Sha256::digest(&named).into();
         let stat = Stat::of(snapshot);
         if let (Some(entry), Some(stat)) = (self.entries.get(&name), &stat)
-            && entry.harness == snapshot.harness
             && entry.stat == *stat
         {
-            return Ok(Summarized {
-                summary: Summary {
-                    max_time: entry.max_time,
-                    untimed_matters: entry.untimed_matters,
-                    joins: entry.joins.clone(),
-                },
-                keep: Keep::Used(name),
-            });
+            return Ok(Summarized::Cached(name));
         }
         let (summary, read) = reader.summary(snapshot, true)?;
         // Kept only when the transcript was the same file, unchanged, before and after reading.
-        let keep = match stat {
-            Some(stat) if stat.settled(self.started) && read.as_ref() == Some(&stat) => {
-                Keep::New(name, stat)
-            }
-            _ => Keep::Nothing,
-        };
-        Ok(Summarized { summary, keep })
+        let keep = stat
+            .filter(|stat| stat.settled(self.started) && read.as_ref() == Some(stat))
+            .map(|stat| (name, stat));
+        Ok(Summarized::Read(summary, keep))
     }
 
-    /// Record this scan's summaries and uses, drop the entries no scan used for [`UNUSED`],
-    /// and replace the file when that changed it. A failure leaves the old file or none.
-    fn save(mut self, snapshots: &[Snapshot], summarized: &[Summarized]) {
-        let now = self
-            .started
+    fn now(&self) -> u64 {
+        self.started
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut changed = !self.current;
-        for (snapshot, s) in snapshots.iter().zip(summarized) {
-            match &s.keep {
-                Keep::Nothing => {}
-                Keep::Used(name) => {
-                    let entry = self.entries.get_mut(name).expect("a used entry is held");
-                    if now.saturating_sub(entry.used) > REFRESH.as_secs() {
-                        entry.used = now;
-                        changed = true;
-                    }
-                }
-                Keep::New(name, stat) => {
-                    self.entries.insert(
-                        *name,
-                        Entry {
-                            harness: snapshot.harness,
-                            stat: stat.clone(),
-                            used: now,
-                            max_time: s.summary.max_time,
-                            untimed_matters: s.summary.untimed_matters,
-                            joins: s.summary.joins.clone(),
-                        },
-                    );
-                    changed = true;
-                }
-            }
+            .map_or(0, |d| d.as_secs())
+    }
+
+    /// Record a use of the entry `name`, when its last one is stale.
+    fn used(&mut self, name: &Name) {
+        let now = self.now();
+        let entry = self.entries.get_mut(name).expect("a used entry is held");
+        if now.saturating_sub(entry.used) > REFRESH.as_secs() {
+            entry.used = now;
+            self.changed = true;
         }
+    }
+
+    /// Keep `summary`, of the transcript `name` as `stat` found it.
+    fn keep(&mut self, name: Name, stat: Stat, summary: Summary) {
+        let used = self.now();
+        self.entries.insert(
+            name,
+            Entry {
+                stat,
+                used,
+                summary,
+            },
+        );
+        self.changed = true;
+    }
+
+    /// Drop the entries no scan used for [`UNUSED`], replace the file when it differs, and
+    /// remove other builds' files no scan wrote for [`UNUSED`]. A failure leaves the old
+    /// file or none.
+    fn save(&mut self) {
+        let now = self.now();
         let held = self.entries.len();
         self.entries
             .retain(|_, entry| now.saturating_sub(entry.used) <= UNUSED.as_secs());
-        changed |= self.entries.len() != held;
-        if changed {
+        if self.changed || self.entries.len() != held {
             let entries: Vec<(&Name, &Entry)> = self.entries.iter().collect();
-            let mut bytes = MAGIC.to_vec();
-            if let Ok(mut bytes) = postcard::to_extend(
-                &(crate::build_info::ANALYZER, entries),
-                std::mem::take(&mut bytes),
-            ) {
+            let header = (crate::build_info::ANALYZER, HASHER.hash_one(PROBE), entries);
+            if let Ok(mut bytes) = postcard::to_extend(&header, MAGIC.to_vec()) {
                 let sum = crate::evidence::checksum(&bytes);
                 bytes.extend_from_slice(&sum.to_le_bytes());
-                crate::evidence::replace(&self.dir, FILE, &bytes);
+                crate::evidence::replace(&self.dir, &Self::file(), &bytes);
             }
         }
-        self.collect();
-    }
-
-    /// Remove this process's unfinished writes and any an interrupted one left a day ago;
-    /// no other file is touched.
-    fn collect(&self) {
         let Ok(files) = std::fs::read_dir(&self.dir) else {
             return;
         };
-        for file in files.flatten() {
-            let Some(name) = file.file_name().to_str().map(str::to_string) else {
+        let file = Self::file();
+        for found in files.flatten() {
+            let Some(name) = found.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if crate::evidence::leftover(&name, &file, |base| base == FILE) {
-                let _ = std::fs::remove_file(file.path());
+            let stale = || {
+                found
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| self.started.duration_since(t).is_ok_and(|age| age > UNUSED))
+            };
+            let gone = match name.strip_prefix(PREFIX) {
+                Some(build) if !build.contains('.') => name != file && stale(),
+                _ => crate::evidence::leftover(&name, &found, |base| base.starts_with(PREFIX)),
+            };
+            if gone {
+                let _ = std::fs::remove_file(found.path());
             }
         }
     }
@@ -933,7 +949,7 @@ mod tests {
         // The cache holds no path or identifier, only digests and numbers, in one private file.
         let files: Vec<_> = std::fs::read_dir(&cache).unwrap().flatten().collect();
         assert_eq!(files.len(), 1);
-        let file = cache.join(FILE);
+        let file = cache.join(Store::file());
         let bytes = std::fs::read(&file).unwrap();
         for secret in [&b"synthetic"[..], b"untimed", b"jsonl", b"project"] {
             assert!(!bytes.windows(secret.len()).any(|w| w == secret));
@@ -987,10 +1003,12 @@ mod tests {
         let fresh = project.join("fresh.jsonl");
         let record = claude("fresh", "user", Some("2026-11-20T00:00:00Z"), "f1");
         std::fs::write(&fresh, format!("{record}\n")).unwrap();
-        assert_eq!(check(&w, &cache).1, total);
-        assert_eq!(check(&w, &cache).1, total);
+        let written = std::fs::metadata(&fresh).unwrap().modified().unwrap();
+        let soon = written + Duration::from_secs(1);
+        assert_eq!(check_at(&w, &cache, soon).1, total);
+        assert_eq!(check_at(&w, &cache, soon).1, total);
         settle(&fresh);
-        assert_eq!(check(&w, &cache).1, total);
+        assert_eq!(check_at(&w, &cache, soon).1, total);
         let total = total + 1;
         assert_eq!(check(&w, &cache).1, total);
 
@@ -1025,21 +1043,26 @@ mod tests {
         let held = || Store::load(&cache, now).entries.len();
         assert_eq!(check_at(&w, &cache, now).1, 0);
         std::fs::remove_file(&gone).unwrap();
-        // Every leftover write but this cache's own interrupted ones stays.
+        // This cache's interrupted writes and the files of builds no scan ran for a week go;
+        // every other file stays.
         let pid = std::process::id();
+        let file = Store::file();
         let leftovers = [
-            (format!("{FILE}.{pid}.7.tmp"), false),
-            (format!("{FILE}.1.0.tmp"), false),
-            (format!("{}.1.0.tmp", "0".repeat(64)), true),
-            ("notes.txt".to_string(), true),
+            (format!("{file}.{pid}.7.tmp"), 0, false),
+            (format!("{file}.1.0.tmp"), 2, false),
+            (format!("{PREFIX}other.1.0.tmp"), 2, false),
+            (format!("{PREFIX}old"), 11, false),
+            (format!("{PREFIX}recent"), 2, true),
+            (format!("{}.1.0.tmp", "0".repeat(64)), 2, true),
+            ("notes.txt".to_string(), 11, true),
         ];
-        for (name, _) in &leftovers {
+        for (name, age, _) in &leftovers {
             let file = std::fs::File::create(cache.join(name)).unwrap();
-            file.set_modified(now - 2 * day).unwrap();
+            file.set_modified(now - *age * day).unwrap();
         }
         assert_eq!(check_at(&w, &cache, now + 3 * day).1, 1);
         assert_eq!(held(), 2);
-        for (name, stays) in &leftovers {
+        for (name, _, stays) in &leftovers {
             assert_eq!(cache.join(name).exists(), *stays, "{name}");
         }
         // The kept transcript's use three days on renewed its entry.

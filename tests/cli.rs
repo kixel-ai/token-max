@@ -4109,5 +4109,12 @@ fn sessions_print_the_same_from_cached_window_summaries() {
     lines.sort();
     lines.dedup();
     assert_eq!(lines.len(), 3);
-    assert!(shared.join("token-max/window/summaries").is_file());
+    let files: Vec<_> = std::fs::read_dir(shared.join("token-max/window"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        files.len() == 1 && files[0].starts_with("summaries-"),
+        "{files:?}"
+    );
 }

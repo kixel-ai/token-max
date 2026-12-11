@@ -823,7 +823,7 @@ impl Writer {
 }
 
 /// Write `bytes` as the entry `name` in `dir`, replacing any entry of that name whole so no
-/// reader sees part of it. A failure leaves no entry.
+/// reader sees part of it. A failure leaves any earlier entry as it was.
 pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

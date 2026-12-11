@@ -1861,6 +1861,34 @@ With `auto` and a cap below `max`, Claude Code sends the model's default
 lowered to the cap. A Claude Enterprise per-role cap is recorded in no local
 file, so first-party lines say it could lower the level further.
 
+From Claude Code 2.1.340, a managed `lockedEffortLevel` replaces every level
+above, including `CLAUDE_CODE_EFFORT_LEVEL`, and owns the line; only
+`maxEffortLevel` caps in managed settings still lower it, and user, project
+and local caps don't apply. It takes `low` to `xhigh`, which a model without
+`xhigh` runs as `high`; any other value is an error here, which Claude Code
+ignores with a warning, and a lock outside managed settings is ignored. This
+was checked by running 2.1.340 against a stub API with the lock in a managed
+file; 2.1.339 ignores it.
+
+Claude Code takes the key from the first managed source that delivers any
+policy: the admin console's settings (or a gateway's), then an MDM profile or
+HKLM registry value, then the managed file merged with `managed-settings.d`. A
+missing managed file doesn't prove no lock applies, so the lock decides the
+line only when the latest settled main-session request recorded 2.1.340 or
+later, the managed file sets it, and the admin console's cache,
+`remote-settings.json` in the profile's root, delivers no policy. The level is
+unknown, and the `Main-session default` card withheld, when the cache sets the
+lock (it may be stale), delivers any policy beside a lock in the managed file,
+or can't be read; when a `managed-settings.d` JSON file or a macOS
+`com.anthropic.claudecode` managed preferences file exists, since token-max
+reads neither; or when a lock may apply and the version isn't recorded. A
+model that takes no level, such as Haiku 4.5, keeps its line, but the card's
+switch to the pick becomes a step by hand, since the pick's level may be
+locked. A recorded version before 2.1.340 keeps the precedence above. The Windows
+registry is not read, so an HKLM or HKCU lock there goes unseen: the line shows
+the level the lock replaces, and the card still offers an edit the lock
+overrides, as the model-allowlist cards do for a registry list.
+
 Codex takes `model_reasoning_effort` from the highest config layer Codex reads
 (system, user, then trusted project layers), else the model's
 `default_reasoning_level` in its cached model catalog, `models_cache.json` in

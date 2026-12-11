@@ -64,6 +64,9 @@ pub struct DiscoveryOptions {
     pub harnesses: Harnesses,
     /// The system managed Claude settings file; overridable for host adapters and synthetic tests.
     pub managed_settings_file: String,
+    /// Where an MDM profile delivers Claude Code's managed settings, which token-max only
+    /// checks for: macOS's managed preferences, and none elsewhere.
+    pub managed_preferences: Vec<String>,
     /// The system Codex config file.
     pub codex_system_config_file: String,
     /// The managed Codex requirements file.
@@ -104,6 +107,7 @@ impl DiscoveryOptions {
             harnesses: Harnesses::ALL,
             t3_dirs: vec![],
             managed_settings_file: managed_settings_path(std::env::consts::OS).into(),
+            managed_preferences: managed_preferences_paths(std::env::consts::OS),
             codex_system_config_file: "/etc/codex/config.toml".into(),
             codex_requirements_file: "/etc/codex/requirements.toml".into(),
             skills: false,
@@ -605,6 +609,93 @@ pub fn managed_settings_path(os: &str) -> &'static str {
         "windows" => "C:\\Program Files\\ClaudeCode\\managed-settings.json",
         _ => "/etc/claude-code/managed-settings.json",
     }
+}
+
+/// Where an MDM profile puts Claude Code's `com.anthropic.claudecode` managed preferences on
+/// an `std::env::consts::OS`, for the machine and for this user. Windows' HKLM registry
+/// policy is not a file, so none is listed there.
+fn managed_preferences_paths(os: &str) -> Vec<String> {
+    const PLIST: &str = "com.anthropic.claudecode.plist";
+    if os != "macos" {
+        return vec![];
+    }
+    let mut paths = vec![format!("/Library/Managed Preferences/{PLIST}")];
+    if let Ok(user) = std::env::var("USER") {
+        paths.push(format!("/Library/Managed Preferences/{user}/{PLIST}"));
+    }
+    paths
+}
+
+/// Settle whether Claude Code's managed `lockedEffortLevel` decides a profile's effort:
+/// None when no managed source in force sets it or the latest session's Claude Code
+/// predates it, the managed file's lock when that file is the source in force, and why it
+/// is unknown when a source token-max can't read, or a cache that may be stale, may set it.
+///
+/// Claude Code takes most managed keys from the first source that delivers any policy:
+/// the admin console's settings, cached in `remote-settings.json`, then an MDM profile,
+/// then the managed file merged with `managed-settings.d`.
+fn effort_lock<'a>(
+    options: &'a DiscoveryOptions,
+    managed: &'a Map<String, Value>,
+    remote: &Result<Map<String, Value>, ScanError>,
+    remote_file: &str,
+    version: Option<&str>,
+) -> Result<Option<crate::effort::Lock<'a>>, String> {
+    use crate::effort::{LOCK_KEY, LOCKED_EFFORT};
+    let managed_file = options.managed_settings_file.as_str();
+    let mut unread: Vec<String> = vec![];
+    match remote {
+        Err(_) => unread.push(format!(
+            "the admin console's settings, cached in {remote_file}, can't be read"
+        )),
+        Ok(remote) if remote.contains_key(LOCK_KEY) => unread.push(format!(
+            "the admin console's settings, cached in {remote_file}, set {LOCK_KEY}, and the cache may be stale"
+        )),
+        Ok(remote) if !remote.is_empty() && managed.contains_key(LOCK_KEY) => unread.push(format!(
+            "the admin console's settings, cached in {remote_file}, outrank {managed_file}:{LOCK_KEY} while they apply, and the cache may be stale"
+        )),
+        Ok(_) => {}
+    }
+    let drop_ins = std::path::Path::new(managed_file).with_file_name("managed-settings.d");
+    let has_drop_in = match fs::read_dir(&drop_ins) {
+        Ok(entries) => entries
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "json")),
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    };
+    if has_drop_in {
+        unread.push(format!(
+            "{}, which token-max doesn't read, may set {LOCK_KEY}",
+            drop_ins.display()
+        ));
+    }
+    for plist in &options.managed_preferences {
+        if !matches!(fs::metadata(plist), Err(e) if e.kind() == ErrorKind::NotFound) {
+            unread.push(format!(
+                "the MDM profile {plist}, which token-max doesn't read, may set {LOCK_KEY}"
+            ));
+        }
+    }
+    let lock = managed.get(LOCK_KEY);
+    if unread.is_empty() && lock.is_none() {
+        return Ok(None);
+    }
+    match version.filter(|v| crate::version::plain(v).is_some()) {
+        // An older Claude Code ignores the key wherever it is set.
+        Some(v) if !LOCKED_EFFORT.met(Some(v)) => return Ok(None),
+        Some(_) => {}
+        None => unread.push(format!(
+            "the latest main session recorded no Claude Code version, and only {} and later honor {LOCK_KEY}",
+            LOCKED_EFFORT.number()
+        )),
+    }
+    if !unread.is_empty() {
+        return Err(unread.join("; "));
+    }
+    Ok(lock.map(|value| crate::effort::Lock {
+        value,
+        file: managed_file,
+    }))
 }
 
 /// The settings that own a profile's TTL controls.
@@ -1269,6 +1360,8 @@ struct Latest<'a> {
     directory: Option<&'a str>,
     /// The model the latest settled main session ran most.
     model: Option<&'a str>,
+    /// The Claude Code version the latest settled request recorded.
+    version: Option<&'a str>,
 }
 
 /// Find where `profile`'s own latest main-session request ran, among those T3 settled to it:
@@ -1283,8 +1376,10 @@ fn latest_settled<'a>(
         .iter()
         .filter(|r| r.agent == Agent::Main && owned_by(r, profile, t3))
         .collect();
-    let latest = crate::memory::deciding_request(&mine).and_then(|r| r.cwd.as_deref());
+    let deciding = crate::memory::deciding_request(&mine);
+    let latest = deciding.and_then(|r| r.cwd.as_deref());
     Ok(Latest {
+        version: deciding.and_then(|r| r.version.as_deref()),
         directory: match latest {
             Some(cwd) if existing_directory(cwd)? => Some(cwd),
             _ => None,
@@ -1374,7 +1469,11 @@ pub fn discover_latest_claude_controls(
     for profile in native {
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
         let local_env = if active == profile.root { env } else { &empty };
-        let Latest { directory, model } = latest_settled(requests, profile, &t3)?;
+        let Latest {
+            directory,
+            model,
+            version,
+        } = latest_settled(requests, profile, &t3)?;
         let (project, unresolved) = match directory {
             Some(cwd) => match claude_project_configs(options, profile, cwd)? {
                 Ok(configs) => (configs, None),
@@ -1400,8 +1499,30 @@ pub fn discover_latest_claude_controls(
             directory: directory.map(Into::into),
             ..claude_memory(&scopes, local_env)?
         };
-        let mut effort = claude_effort(&scopes, &profile.settings_file, local_env, model)?;
+        // Claude Code's own cache, which may be mid-write, decides only the lock and the
+        // allowlist, so one that can't be read leaves them unknown rather than failing the scan.
+        let remote_file = join(&[&profile.root, "remote-settings.json"]);
+        let remote = settings(&remote_file, Harness::Claude);
+        let (lock, lock_unknown) =
+            match effort_lock(options, &managed, &remote, &remote_file, version) {
+                Ok(lock) => (lock, None),
+                Err(why) => (None, Some(why)),
+            };
+        let mut effort = claude_effort(&scopes, &profile.settings_file, local_env, model, lock)?;
         note_unsettled_model(&mut effort, profile, requests);
+        // A model that takes no level has nothing a lock could set, but the pick a card
+        // would switch it to may take one.
+        if let Some(why) = lock_unknown {
+            let lock_unknown = |control: &mut crate::model::EffortControl| {
+                if control.unresolved.is_none() && control.level.is_some() {
+                    control.unresolved = Some(format!("{} {why}", crate::effort::LOCK_UNKNOWN));
+                }
+            };
+            if let Some(picked) = effort.picked.as_deref_mut() {
+                lock_unknown(picked);
+            }
+            lock_unknown(&mut effort);
+        }
         if let Some(why) = &unresolved {
             memory.unresolved = Some(why.clone());
             effort.unresolved = Some(why.clone());
@@ -1410,13 +1531,10 @@ pub fn discover_latest_claude_controls(
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
-        // Claude Code's own cache, which may be mid-write, decides only these cards, so one
-        // that can't be read leaves the allowlist unknown rather than failing the scan.
-        let remote_file = join(&[&profile.root, "remote-settings.json"]);
-        profile.allowlist = match settings(&remote_file, Harness::Claude) {
+        profile.allowlist = match &remote {
             Ok(remote) => {
                 let remote = SettingsScope {
-                    config: &remote,
+                    config: remote,
                     file: &remote_file,
                 };
                 crate::allowlist::control(&scopes, managed_file, remote)
@@ -2257,7 +2375,9 @@ pub fn discover_latest_codex_controls(
         .iter_mut()
         .filter(|p| p.harness == Harness::Codex && p.t3.is_none())
     {
-        let Latest { directory, model } = latest_settled(requests, profile, &t3)?;
+        let Latest {
+            directory, model, ..
+        } = latest_settled(requests, profile, &t3)?;
         let user = options.settings(&profile.settings_file, Harness::Codex)?;
         let system = options.settings(&options.codex_system_config_file, Harness::Codex)?;
         let base_scopes = [
@@ -3745,6 +3865,7 @@ mod tests {
             harnesses: Harnesses::ALL,
             t3_dirs: vec![],
             managed_settings_file: native_path(w.managed_settings_file()),
+            managed_preferences: vec![],
             codex_system_config_file: native_path(w.home.join("system.toml")),
             codex_requirements_file: native_path(w.home.join("requirements.toml")),
             skills: true,
@@ -5645,6 +5766,122 @@ mod tests {
             &path(&link),
             &native_path(real.join("other.json"))
         ));
+    }
+
+    #[test]
+    fn a_managed_effort_lock_applies_only_where_its_source_is_known_to_be_in_force() {
+        let w = Workspace::new();
+        let managed = native_path(w.managed_settings_file());
+        let plist = native_path(w.home.join("com.anthropic.claudecode.plist"));
+        let o = DiscoveryOptions {
+            managed_preferences: vec![plist.clone()],
+            ..options(&w)
+        };
+        let mut data = discover(&o).unwrap();
+        let root = claude(&data).root.clone();
+        let remote = join(&[&root, "remote-settings.json"]);
+        let user = claude(&data).settings_file.clone();
+        let mut requests = [request(claude(&data), None)];
+        requests[0].version = Some("2.1.340".into());
+        let mut effort = |requests: &[Request]| {
+            discover_latest_claude_controls(&o, &mut data.profiles, requests).unwrap();
+            claude(&data).effort.clone().unwrap()
+        };
+        let lock = format!("{managed}:lockedEffortLevel");
+        let owned = |e: &crate::model::EffortControl| {
+            (e.effective.clone(), e.owner.clone(), e.unresolved.clone())
+        };
+        let default =
+            format!("{user}:modelSettings.claude-opus-5-5.effortLevel (the model's default)");
+        // No managed policy anywhere keeps the existing precedence.
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        // The managed file's lock owns the level once it is the managed source in force.
+        write(&managed, r#"{"lockedEffortLevel":"low"}"#);
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("low".into()), lock.clone(), None)
+        );
+        // A Claude Code before 2.1.340 ignores it.
+        requests[0].version = Some("2.1.339".into());
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        // An unrecorded version can't tell.
+        requests[0].version = None;
+        let e = effort(&requests);
+        assert!(
+            e.unresolved
+                .as_ref()
+                .is_some_and(|w| w.contains("no Claude Code version")),
+            "{e:?}"
+        );
+        requests[0].version = Some("2.1.340".into());
+        // The admin console's cached settings outrank the file, but may be stale; one that
+        // locks it, with no managed file, is unknown too, as is one that can't be read.
+        for (file, cache) in [
+            (
+                r#"{"lockedEffortLevel":"low"}"#,
+                r#"{"cleanupPeriodDays":30}"#,
+            ),
+            ("{}", r#"{"lockedEffortLevel":"low"}"#),
+            ("{}", ""),
+        ] {
+            write(&managed, file);
+            write(&remote, cache);
+            let e = effort(&requests);
+            assert!(
+                e.unresolved.as_ref().is_some_and(|w| w.contains(&remote)),
+                "{cache}: {e:?}"
+            );
+        }
+        // A cache that sets other keys, with no lock in the file, keeps the precedence.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        fs::remove_file(&remote).unwrap();
+        // Drop-ins and an MDM profile, which token-max doesn't read, may set one.
+        let drop_in = w.home.join("managed-settings.d/10-policy.json");
+        write(&drop_in, "{}");
+        let e = effort(&requests);
+        assert!(
+            e.unresolved
+                .as_ref()
+                .is_some_and(|w| w.contains("managed-settings.d")),
+            "{e:?}"
+        );
+        // A model that takes no level stays known, but the pick a card would switch it to
+        // may be locked.
+        let mut haiku = requests.clone();
+        haiku[0].model = Some("claude-haiku-4-5".into());
+        let e = effort(&haiku);
+        assert_eq!((e.level.as_deref(), e.unresolved.as_deref()), (None, None));
+        let picked = e.picked.expect("Haiku is off the pick");
+        assert!(
+            picked
+                .unresolved
+                .as_ref()
+                .is_some_and(|w| w.contains("managed-settings.d")),
+            "{picked:?}"
+        );
+        fs::remove_file(&drop_in).unwrap();
+        write(&plist, "");
+        let e = effort(&requests);
+        assert!(
+            e.unresolved.as_ref().is_some_and(|w| w.contains(&plist)),
+            "{e:?}"
+        );
+        // ...unless the install predates the lock.
+        requests[0].version = Some("2.1.339".into());
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default, None)
+        );
     }
 
     #[test]

@@ -2545,7 +2545,8 @@ Codex, `xhigh` and `max` cite OpenAI's
 (`xhigh` only where evals show a benefit; `max` for the most complex tasks,
 evaluated against `xhigh`). A default Kixel accepts gets no caution,
 so Sol 6.2 at `xhigh` is not warned against. An unresolved default, such as a
-T3 thread's, has no card.
+T3 thread's or one a managed policy token-max can't read may lock (see
+[Replay semantics](semantics.md)), has no card.
 
 The change writes the settings that decide the default, model and effort
 together in one edit to the profile's own settings file: Claude's `model` (or
@@ -2557,10 +2558,13 @@ model: moving from Fable to Opus 5.5 with no level set for Opus needs only the
 model, since Opus 5.5 defaults to `medium`. When no setting names the model,
 the edit sets it in the profile's file, and a `[1m]` the current model names
 carries over to the pick. When another file or a shell variable decides
-either setting, or a `maxEffortLevel` below the pick's level would lower it,
+either setting, a managed `lockedEffortLevel` owns the level, or a
+`maxEffortLevel` below the pick's level would lower it,
 the whole change is a step by hand naming each setting; so is a new model on
 a cloud provider, such as Bedrock, which spells model IDs its own way, whether
-the profile's or the project's settings turn it on. A Codex level with no model set or recorded has no card.
+the profile's or the project's settings turn it on. The Windows registry is
+not read, so a `lockedEffortLevel` set there goes unseen and the card still
+offers its edit. A Codex level with no model set or recorded has no card.
 
 A Claude pick that the [`availableModels` allowlist](#model-allowlist) blocks,
 for any profile on the card or any other whose model the edit would change,

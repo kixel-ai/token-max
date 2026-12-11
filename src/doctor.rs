@@ -1044,11 +1044,19 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
         .as_ref()
         .filter(|_| profile.harness == Harness::Claude)
     {
-        return Some(How::Manual {
-            step: format!(
+        let step = if why.starts_with(crate::effort::LOCK_UNKNOWN) {
+            format!(
+                "check whether a managed policy sets {}, then set the default to {model} at {effort}",
+                crate::effort::LOCK_KEY
+            )
+        } else {
+            format!(
                 "fix {}, then set the default to {model} at {effort}",
                 target.owner
-            ),
+            )
+        };
+        return Some(How::Manual {
+            step,
             reason: why.clone(),
         });
     }
@@ -7648,7 +7656,7 @@ mod tests {
         .into_iter()
         .collect();
         match harness {
-            Harness::Claude => crate::effort::claude_effort(&scopes, file, &env, None),
+            Harness::Claude => crate::effort::claude_effort(&scopes, file, &env, None, None),
             Harness::Codex => crate::effort::codex_effort(&scopes, file, Some(&catalog), None),
             Harness::OpenCode | Harness::Antigravity => {
                 unreachable!("OpenCode and Antigravity have no effort control")
@@ -7806,6 +7814,7 @@ mod tests {
             &file,
             &Default::default(),
             Some("claude-fable-5-2"),
+            None,
         )
         .unwrap();
         let Some(How::Manual { step, reason }) = default_how(&control, &claude) else {

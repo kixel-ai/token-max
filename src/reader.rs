@@ -51,6 +51,10 @@ pub struct ScanOptions {
     /// The directory where the scan keeps what it read from each transcript, to reuse while
     /// the transcript is unchanged; None reads every transcript.
     pub cache: Option<std::path::PathBuf>,
+    /// The directory where a window keeps which records and identifiers each transcript
+    /// holds, to choose the transcripts it reads without reading the unchanged ones again;
+    /// None reads every transcript to choose.
+    pub summaries: Option<std::path::PathBuf>,
 }
 
 /// Which transcripts a scan reads.
@@ -734,6 +738,11 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
 }
 
 impl<P> Records<'_, P> {
+    /// The open transcript, which is the snapshot's file.
+    pub(crate) fn handle(&self) -> &std::fs::File {
+        &self.handle
+    }
+
     /// The read buffer, to reuse for another snapshot.
     pub(crate) fn into_buffer(self) -> Vec<u8> {
         self.buffer
@@ -2882,7 +2891,8 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     } = discover(&options.discovery)?;
     let snapshot_finished_at = iso(now());
     if let (Reach::Window | Reach::Replay, Some(since)) = (options.reach, since) {
-        let mut reads = crate::window::reads(&snapshots, since)?.into_iter();
+        let mut reads =
+            crate::window::reads(&snapshots, since, options.summaries.as_deref())?.into_iter();
         snapshots.retain(|_| reads.next().expect("one per snapshot"));
     }
     // Counted after the window drops transcripts, so the total is what this pass reads.

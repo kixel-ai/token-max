@@ -245,6 +245,7 @@ fn analysis(
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
             cache: None,
+            summaries: None,
             discovery,
             since: None,
             reach: Reach::History,
@@ -1853,6 +1854,7 @@ fn explicit_windows_match_the_library_replay() {
         let since = 18 * MIN;
         let selected = scan(&ScanOptions {
             cache: None,
+            summaries: None,
             discovery: DiscoveryOptions {
                 home: native_path(&w.home),
                 env: Env::default(),
@@ -4054,6 +4056,69 @@ fn custom_codex_providers_price_as_openai_equivalents() {
             json!(["exact model/provider has no public catalog price"])
         );
     }
+}
+
+/// `sessions` prints the same lines for every `--since` whether its window summaries come
+/// from a cache an earlier window filled or are read fresh.
+#[test]
+fn sessions_print_the_same_from_cached_window_summaries() {
+    let w = Workspace::new();
+    let claude = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    let later = claude
+        .replace("session-a", "session-b")
+        .replace("2026-11-01", "2026-11-02");
+    let transcripts = [
+        (w.transcript(), claude),
+        (w.claude.join("projects/project/later.jsonl"), later),
+        (
+            w.codex.join("sessions/main.jsonl"),
+            std::fs::read_to_string(fixture("codex.jsonl")).unwrap(),
+        ),
+    ];
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for (path, text) in &transcripts {
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(past).unwrap();
+    }
+    let shared = w.home.join("shared-cache");
+    let sessions = |cache: &Path, since: &str| {
+        let mut args = vec!["sessions", "--since", since, "--codex-dir"];
+        let codex = native_path(&w.codex);
+        args.push(&codex);
+        let base = prices_args(&w);
+        args.extend(base.iter().map(String::as_str));
+        let (status, stdout, stderr) =
+            run(command(&w, &args).env("XDG_CACHE_HOME", native_path(cache)));
+        assert_eq!(status, 0, "{stderr}");
+        stdout
+    };
+    let mut lines = vec![];
+    for (i, since) in [
+        "2026-12-01",
+        "2026-11-02",
+        "2026-11-01T00:05:00Z",
+        "2026-10-01",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fresh = sessions(&w.home.join(format!("fresh-{i}")), since);
+        assert_eq!(sessions(&shared, since), fresh, "since {since}");
+        lines.push(fresh);
+    }
+    // The windows print three different exports, so the comparison covers what each reads.
+    lines.sort();
+    lines.dedup();
+    assert_eq!(lines.len(), 3);
+    let files: Vec<_> = std::fs::read_dir(shared.join("token-max/window"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        files.len() == 1 && files[0].starts_with("summaries-"),
+        "{files:?}"
+    );
 }
 
 /// `sessions --harness`, repeated, discovers and reads only the harnesses it names: an

@@ -1592,6 +1592,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         let reach = scope.reach();
         let scan = scan(&ScanOptions {
             cache: None,
+            summaries: Some(crate::cli::cache_dir()?.join("window")),
             discovery,
             since,
             reach,

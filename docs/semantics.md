@@ -1288,11 +1288,10 @@ and GPT-5.5 at 2.5x and GPT-5.4 at 2x, each only at or below 272K input; ultrafa
 is 6x across context tiers on the models it lists for it. `premium_multiplier` in `src/prices.rs` lists the
 verified models. For `gpt-6.2-sol` and `gpt-6.2-astra`, checked 2026-11-27, fast is 2x at
 every context size and ultrafast is 3x through 2027-02-28 and 6x from 2027-03-01
-(Pacific time), so the ultrafast multiplier follows the time priced: a request's own for its recorded premium and a replayed compaction summary's, and the report's date for the current-setting estimate. Older or
-unsupported combinations remain unknown. These API rates differ from
-a ChatGPT plan's multipliers, Fast at 2.5x and Ultrafast at 8x standard against
-included usage and 2x and 6x on credits
-([Codex pricing](https://learn.chatgpt.com/docs/pricing), checked 2026-11-14),
+(Pacific time), so the ultrafast multiplier follows the time priced: a request's own for its recorded premium and a replayed compaction summary's, and the report's date for the current-setting estimate. For `gpt-6.3-astra`, checked 2026-12-11, fast is 2x at every context size and ultrafast is unsupported. Older or
+unsupported combinations remain unknown. These API rates can differ from
+a ChatGPT plan's multipliers, Fast at 2x on GPT-6.2 and GPT-6.3 Astra or 2.5x on GPT-6 and GPT-6.1 against included usage (2x on credits), and Ultrafast at 6x on GPT-6.2 or 8x on GPT-6 and GPT-6.1 against included usage (3x through 2027-02-28 then 6x on credits for GPT-6.2, and 6x for earlier models)
+([Codex pricing](https://learn.chatgpt.com/docs/pricing), checked 2026-12-11),
 which the report states beside the priced API premium. The existing same-model
 pricing path preserves
 reads, writes, write lifetimes, context tiers and Claude geography, with unchanged

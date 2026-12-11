@@ -116,19 +116,24 @@ pub fn window_cap(harness: Harness) -> Option<i64> {
 }
 
 /// The OpenCode release that, by a user's report, sends its system prompt as a leading
-/// developer message, which gpt-6.2 caches, rather than as top-level instructions.
+/// developer message, which GPT-6.2 and later cache, rather than as top-level instructions.
 const OPENCODE_PROMPT_CACHE: Needs = Needs::opencode(3, 2);
 
-/// The open OpenAI issue on gpt-6.2 never caching a Responses request's instructions.
+/// OpenAI's prompt caching guide documenting that GPT-6.2 and later do not cache top-level
+/// Responses `instructions`.
+const OPENAI_PROMPT_CACHING: &str = "https://developers.openai.com/api/docs/guides/prompt-caching";
+
+/// The open OpenAI issue on GPT-6.2 never caching a Responses request's instructions.
 const GPT_6_2_INSTRUCTIONS: &str = "https://github.com/openai/codex/issues/62312";
 
 /// The user's report that OpenCode 2.3.2 moved its system prompt into a developer message.
 const OPENCODE_PROMPT_REPORT: &str = "https://x.com/TekonBurns/status/2123525121168314876";
 
 /// A card advising an OpenCode upgrade when `profile`'s latest session ran a release before
-/// 2.3.2 and sent any request to gpt-6.2-sol or gpt-6.2-astra. None for any other profile,
-/// and for a version that is unrecorded or not plain digits, which may already send the
-/// prompt where it caches. `arrow` joins the version ran and the one advised.
+/// 2.3.2 and sent any request to GPT-6.2 or later (such as `gpt-6.2-sol`, `gpt-6.2-astra` or
+/// `gpt-6.3-astra`). None for any other profile, and for a version that is unrecorded or not
+/// plain digits, which may already send the prompt where it caches. `arrow` joins the version
+/// ran and the one advised.
 pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<Item> {
     if profile.harness != Harness::OpenCode || profile.t3.as_ref().is_some_and(|t| !t.enabled) {
         return None;
@@ -151,17 +156,18 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
     let model = mine()
         .filter(|r| r.session == latest.session)
         .filter_map(|r| r.model.as_deref())
-        .find(|m| crate::prices::dated(m, &["gpt-6.2-sol", "gpt-6.2-astra"]))?;
+        .find(|m| crate::prices::uncached_instructions(m))?;
     let ran = upgrade.ran.as_deref()?;
     Some(Item {
         name: "OpenCode upgrade".into(),
         value: format!("{ran} {arrow} {}", OPENCODE_PROMPT_CACHE.number()),
         what: String::new(),
         text: format!(
-            "gpt-6.2-sol and gpt-6.2-astra never cache a Responses request's top-level instructions, but they do cache the same text sent as a leading developer message, so a session that sends OpenCode's system prompt as instructions pays full input price for it on every request. A user's report says OpenCode 2.3.2 moved the prompt into that message. Caching it on {model} needs {OPENCODE_PROMPT_CACHE} or later, but OpenCode {ran} created the latest session: {}. What the uncached prompt cost is not measured.",
+            "GPT-6.2 and later models never cache a Responses request's top-level instructions, but they do cache the same text sent as a leading developer message, so a session that sends OpenCode's system prompt as instructions pays full input price for it on every request. A user's report says OpenCode 2.3.2 moved the prompt into that message. Caching it on {model} needs {OPENCODE_PROMPT_CACHE} or later, but OpenCode {ran} created the latest session: {}. What the uncached prompt cost is not measured.",
             upgrade.step()
         ),
         sources: vec![
+            format!("OpenAI's prompt caching guide: {OPENAI_PROMPT_CACHING}"),
             format!("OpenAI's open issue: {GPT_6_2_INSTRUCTIONS}"),
             format!("The user's report: {OPENCODE_PROMPT_REPORT}"),
         ],

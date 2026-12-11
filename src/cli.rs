@@ -20,7 +20,7 @@ use crate::doctor::{
     BillingQuestions, Confirm, Event, Failed, Fix, Found, Landed, Offers, Owner, Selection, Style,
     Total, Walking, ask, confirm, finish, opening, preview, write, wrote,
 };
-use crate::model::{Billing, Harness, Location, Millis, Scan, Verdict};
+use crate::model::{Billing, Harness, Harnesses, Location, Millis, Scan, Verdict};
 use crate::prices::{Catalog, load_prices};
 use crate::reader::{Reading, ScanOptions, scan};
 use crate::replay::{AnalyzeOptions, analyze};
@@ -194,7 +194,7 @@ const SESSIONS_HELP: &str =
 Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
-  --harness NAME          Select claude, codex, opencode or antigravity
+  --harness NAME          Select claude, codex, opencode or antigravity (repeatable)
   --repo DIR              Select sessions for the Git checkout at DIR
   --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
@@ -1125,7 +1125,7 @@ struct Values {
     max_cost_per_use: Option<String>,
     repo: Option<String>,
     limit: Option<String>,
-    harness: Option<String>,
+    harnesses: Vec<String>,
     all: bool,
     plain: bool,
     details: bool,
@@ -1162,7 +1162,7 @@ impl Values {
             "max-cost-per-use" => One(&mut self.max_cost_per_use),
             "repo" => One(&mut self.repo),
             "limit" => One(&mut self.limit),
-            "harness" => One(&mut self.harness),
+            "harness" => Repeat(&mut self.harnesses),
             "claude-dir" => Repeat(&mut self.claude_dirs),
             "codex-dir" => Repeat(&mut self.codex_dirs),
             "opencode-dir" => Repeat(&mut self.opencode_dirs),
@@ -1348,7 +1348,11 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
                     return Err(options.error(format_args!("--{name} does not take a value")));
                 }
             }
-            if !matches!(name, "ssh-scan" | "since" | "defaults" | "help" | "version") {
+            // A destination discovers only the harnesses selected, before its job arrives.
+            if !matches!(
+                name,
+                "ssh-scan" | "since" | "defaults" | "harness" | "help" | "version"
+            ) {
                 ssh_conflict.get_or_insert(name);
             }
         } else if let Some(shorts) = arg.strip_prefix('-')
@@ -1882,7 +1886,7 @@ fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
 }
 
 /// token-max's cache directory, under `XDG_CACHE_HOME` or `~/.cache`.
-fn cache_dir() -> Result<PathBuf, ScanError> {
+pub(crate) fn cache_dir() -> Result<PathBuf, ScanError> {
     // The XDG spec ignores an empty or relative base, which would put the cache under
     // whatever directory the command ran in.
     let base = std::env::var_os("XDG_CACHE_HOME")
@@ -1912,34 +1916,36 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         return Ok(output);
     }
     let since = window(&values)?;
+    let harnesses = match values.harnesses.is_empty() {
+        true => Harnesses::ALL,
+        false => values
+            .harnesses
+            .iter()
+            .map(|name| {
+                Harness::ALL
+                    .into_iter()
+                    .find(|harness| harness.as_str() == name)
+                    .ok_or_else(|| {
+                        ScanError::new("--harness requires claude, codex, opencode or antigravity")
+                    })
+            })
+            .collect::<Result<_, _>>()?,
+    };
     if values.ssh_scan {
-        return Ok((Output::Written, ssh::serve(since, Scope::Sessions)));
+        return Ok((
+            Output::Written,
+            ssh::serve(since, Scope::Sessions { harnesses }),
+        ));
     }
     let limit = positive_limit(values.limit.as_deref())?;
-    let harness = values
-        .harness
-        .as_deref()
-        .map(|name| {
-            [
-                Harness::Claude,
-                Harness::Codex,
-                Harness::OpenCode,
-                Harness::Antigravity,
-            ]
-            .into_iter()
-            .find(|harness| harness.as_str() == name)
-            .ok_or_else(|| {
-                ScanError::new("--harness requires claude, codex, opencode or antigravity")
-            })
-        })
-        .transpose()?;
     let checkout = values
         .repo
         .take()
         .map(|dir| repo_checkout(Some(dir), &values.ssh, "omit --repo"))
         .transpose()?;
     let remotes = checkout.as_ref().map(|found| found.plain().to_vec());
-    let (discovery, destinations) = hosts(&mut values)?;
+    let (mut discovery, destinations) = hosts(&mut values)?;
+    discovery.harnesses = harnesses;
     let replies = gather(Gather {
         since,
         cache: false,
@@ -1949,7 +1955,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
         prices: price_file(values.prices_file),
         checkout: checkout.as_ref(),
         job: Job::Sessions {
-            harness,
+            harnesses,
             limit,
             remotes,
         },
@@ -2622,7 +2628,7 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
     });
     let scope = match job {
         Job::Report { vibes, .. } => Scope::Report { defaults, vibes },
-        Job::Sessions { .. } => Scope::Sessions,
+        Job::Sessions { harnesses, .. } => Scope::Sessions { harnesses },
         Job::Audit { .. } => Scope::Audit,
     };
     // Only a report's card asks whether the token-audit skill is installed.
@@ -2753,6 +2759,9 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                 true => Some(cache_dir()?.join("scan")),
                 false => None,
             },
+            // Every run that scans a window keeps its summaries, whether or not it keeps what
+            // it read, since they hold for any later window.
+            summaries: Some(cache_dir()?.join("window")),
             discovery,
             since,
             reach: scope.reach(),
@@ -2885,10 +2894,12 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                                 },
                             )?))
                         }
-                        Job::Sessions { harness, limit, .. } => {
+                        Job::Sessions {
+                            harnesses, limit, ..
+                        } => {
                             let options = SessionOptions {
                                 filter,
-                                harness: *harness,
+                                harnesses: *harnesses,
                                 limit: *limit,
                             };
                             Reply::Sessions(export(&scan, catalog, &options)?)

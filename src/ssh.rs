@@ -34,7 +34,7 @@ use crate::discovery::{DiscoveryOptions, discover};
 use crate::doctor::{
     Event, Failed, Offers, Owner, Plan, Style, Written, diffs, preview, write as write_plan,
 };
-use crate::model::{Location, Millis};
+use crate::model::{Harnesses, Location, Millis};
 use crate::reader::{Reach, ScanOptions, scan};
 use crate::repository::Filter;
 use crate::safe::{FailureKind, ScanError, iso, terminal_text};
@@ -289,8 +289,8 @@ fn copy_command(name: &str, sha256: &str) -> String {
 pub enum Scope {
     /// A report or advice, with every settings file pretended away for `--defaults`.
     Report { defaults: bool, vibes: bool },
-    /// Session lines.
-    Sessions,
+    /// Session lines of these harnesses, which the destination discovers alone.
+    Sessions { harnesses: Harnesses },
     /// An audit's findings.
     Audit,
     /// One transcript's lines, which scans nothing.
@@ -302,7 +302,7 @@ impl Scope {
         match self {
             Scope::Report { vibes: false, .. } => "doctor",
             Scope::Report { vibes: true, .. } => "vibes",
-            Scope::Sessions => "sessions",
+            Scope::Sessions { .. } => "sessions",
             Scope::Audit => "audit",
             Scope::Slice => "audit slice",
         }
@@ -312,7 +312,7 @@ impl Scope {
     pub fn reach(self) -> Reach {
         match self {
             Scope::Report { .. } => Reach::History,
-            Scope::Sessions => Reach::Window,
+            Scope::Sessions { .. } => Reach::Window,
             Scope::Audit => Reach::Replay,
             Scope::Slice => unreachable!("a slice scans nothing"),
         }
@@ -333,7 +333,7 @@ impl Scope {
                 Limit::WROTE,
                 Limit::END,
             ]),
-            Scope::Sessions => Limit::stream(&[Limit::HEADER, Limit::SESSIONS, Limit::END]),
+            Scope::Sessions { .. } => Limit::stream(&[Limit::HEADER, Limit::SESSIONS, Limit::END]),
             Scope::Audit => Limit::stream(&[Limit::HEADER, Limit::AUDIT, Limit::END]),
             Scope::Slice => Limit::stream(&[Limit::HEADER, Limit::SLICE, Limit::END]),
         }
@@ -344,7 +344,7 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     let since = since.map(iso);
     let command: &[&str] = match scope {
         Scope::Report { .. } => &["doctor"],
-        Scope::Sessions => &["sessions"],
+        Scope::Sessions { .. } => &["sessions"],
         Scope::Audit => &["audit"],
         Scope::Slice => &["audit", "slice"],
     };
@@ -362,6 +362,13 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     }
     if matches!(scope, Scope::Report { defaults: true, .. }) {
         args.push("--defaults");
+    }
+    if let Scope::Sessions { harnesses } = scope
+        && harnesses != Harnesses::ALL
+    {
+        for harness in Vec::from(harnesses) {
+            args.extend(["--harness", harness.as_str()]);
+        }
     }
     remote(RUN, &args)
 }
@@ -923,7 +930,7 @@ pub fn connect(
                 }));
             }
         },
-        Scope::Sessions | Scope::Audit | Scope::Slice => None,
+        Scope::Sessions { .. } | Scope::Audit | Scope::Slice => None,
     };
     Ok(Connected {
         session,
@@ -970,7 +977,7 @@ impl Connected {
         });
         let limit = match scope {
             Scope::Report { .. } => Limit::REPORT,
-            Scope::Sessions => Limit::SESSIONS,
+            Scope::Sessions { .. } => Limit::SESSIONS,
             Scope::Audit => Limit::AUDIT,
             Scope::Slice => unreachable!("a slice is read by slice()"),
         };
@@ -1093,10 +1100,15 @@ impl Connected {
                     _ => unreachable!("matched a report or advice"),
                 });
             }
-            (Some(Job::Sessions { limit, harness, .. }), Reply::Sessions(sessions), None) => {
+            (
+                Some(Job::Sessions {
+                    limit, harnesses, ..
+                }),
+                Reply::Sessions(sessions),
+                None,
+            ) => {
                 if limit.is_some_and(|limit| sessions.len() > limit)
-                    || harness
-                        .is_some_and(|harness| sessions.iter().any(|row| row.harness != harness))
+                    || sessions.iter().any(|row| !harnesses.has(row.harness))
                 {
                     return Err(session.fail(true, |_| {
                         "token-max there sent sessions outside the requested selection".into()
@@ -1542,6 +1554,9 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         }
         // The transcript audit reads Claude Code and Codex alone.
         discovery.unreplayed = scope != Scope::Audit;
+        if let Scope::Sessions { harnesses } = scope {
+            discovery.harnesses = harnesses;
+        }
         // Only a report's card asks whether the token-audit skill is installed.
         discovery.skills = matches!(
             scope,
@@ -1577,6 +1592,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         let reach = scope.reach();
         let scan = scan(&ScanOptions {
             cache: None,
+            summaries: Some(crate::cli::cache_dir()?.join("window")),
             discovery,
             since,
             reach,
@@ -1589,7 +1605,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         };
         let asked = match request.job {
             Job::Report { .. } => matches!(scope, Scope::Report { .. }),
-            Job::Sessions { .. } => scope == Scope::Sessions,
+            Job::Sessions { harnesses, .. } => scope == Scope::Sessions { harnesses },
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
@@ -1603,13 +1619,13 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 vibes,
             } => (*max_cost_per_use_usd, format, *walk, *vibes),
             Job::Sessions {
-                harness,
+                harnesses,
                 limit,
                 remotes,
             } => {
                 let options = sessions::Options {
                     filter: remotes.as_deref().map_or(Filter::All, Filter::Plain),
-                    harness: *harness,
+                    harnesses: *harnesses,
                     limit: *limit,
                 };
                 let sessions = export(&scan, &request.catalog, &options)

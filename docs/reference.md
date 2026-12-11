@@ -93,7 +93,8 @@ Settings, prices, T3 Code's database, OpenCode and Antigravity are read on every
 run, and the analysis always runs again, so the cache changes only how long a
 run takes, never its report. Deleting the directory is always safe: the next
 run reads every transcript. `sessions`, `audit` and the scans on `--ssh`
-destinations keep none.
+destinations keep none, though they keep the [window summaries](#session-export) that choose which
+transcripts a `--since` window reads.
 
 ## Applying changes
 
@@ -1429,7 +1430,13 @@ token-max sessions --repo ~/src/project --ssh devbox
 token-max sessions --since 7d --harness codex --limit 20
 ```
 
-`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
+`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`, and repeats
+to select several. Each host, this one and every `--ssh` destination, then
+discovers and reads only the selected harnesses: the others' directories, T3
+Code provider instances, OpenCode database and Antigravity transcripts are never
+opened, so a missing or unreadable one cannot fail the run. Directory flags
+still bound the scan, so `--claude-dir DIR --harness codex` reads nothing rather
+than the default Codex home. Without `--harness` every harness is read.
 `--repo DIR` selects sessions for the Git checkout containing `DIR`, with the
 same [repository matching](#transcript-audit) as `audit`. If a session matches
 through its checkout, the export still shows the recorded repository when it has
@@ -1481,6 +1488,26 @@ are not used, since a clock change or a copy can leave a transcript's earlier
 than the records inside. A malformed record in a transcript left unread does not
 fail the export. `doctor` reads every transcript, since its checks use the
 history before the window too.
+
+What that first scan finds in each Claude Code and Codex transcript holds for
+any `--since`, so `sessions`, `audit` and the scans on `--ssh` destinations keep
+it in `token-max/window` under `$XDG_CACHE_HOME` or `~/.cache`, one file per
+token-max build, and a later run, with the same window or another, rescans only
+the transcripts that changed. The file holds, for each transcript, a digest of
+its path, its file identity, length and modification and change times, its
+latest record time, whether it has an untimed request, and 64-bit hashes of the
+identifiers it shares; never a path, an identifier or a record's text. It is
+readable only by you on Linux and macOS. A transcript is scanned again when its
+identity, length, modification time or change time changed; Windows reports no
+change time, so there a same-length rewrite that restores the modification time
+goes unnoticed, as in the [scan cache](#repeat-runs). One written in the 2
+seconds before the run began is scanned but not kept. The file is replaced
+whole, so an interrupted or concurrent run leaves the old file or the new one,
+and a damaged file is read as empty. A transcript no run has used for about a
+week is dropped, and so is a build's file no run has written for a week; no
+other file in the directory is touched.
+Deleting the directory is always safe, and it changes only how long a run
+takes, never what it prints.
 
 Each line names its `host`: the `--ssh` destination as given, or null for this
 host. Lines from every host are ordered together by first request; a session

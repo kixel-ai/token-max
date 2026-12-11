@@ -1100,8 +1100,8 @@ pub(crate) fn dated(model: &str, names: &[&str]) -> bool {
     })
 }
 
-/// Whether the documented GPT generation bills cache writes separately from ordinary input.
-pub fn write_billing(model: &str) -> Option<bool> {
+/// The major and minor numbers of a `gpt-<major>[.<minor>]` model name, or None.
+fn gpt_version(model: &str) -> Option<(u64, u64)> {
     let (major, rest) = digits(model.strip_prefix("gpt-")?)?;
     let (minor, rest) = match rest.strip_prefix('.').and_then(digits) {
         Some((minor, rest)) => (Some(minor), rest),
@@ -1110,9 +1110,21 @@ pub fn write_billing(model: &str) -> Option<bool> {
     if !ends_or_hyphen(rest) {
         return None;
     }
-    let major: f64 = major.parse().ok()?;
-    let minor: f64 = minor.map_or(Some(0.0), |m| m.parse().ok())?;
-    Some(major >= 6.0 || (major == 5.0 && minor >= 6.0))
+    let major: u64 = major.parse().ok()?;
+    let minor: u64 = minor.map_or(Some(0), |m| m.parse().ok())?;
+    Some((major, minor))
+}
+
+/// Whether the documented GPT generation bills cache writes separately from ordinary input.
+pub fn write_billing(model: &str) -> Option<bool> {
+    let (major, minor) = gpt_version(model)?;
+    Some(major >= 6 || (major == 5 && minor >= 6))
+}
+
+/// Whether the documented GPT generation appends top-level Responses `instructions` after
+/// `input`, beyond eligible cache breakpoints (GPT-6.2 and later).
+pub(crate) fn uncached_instructions(model: &str) -> bool {
+    gpt_version(model).is_some_and(|(major, minor)| major > 6 || (major == 6 && minor >= 2))
 }
 
 fn threshold(provider: &str, model: &str) -> Option<i64> {
@@ -1194,6 +1206,7 @@ const FAST_2X: &[&str] = &[
     "gpt-6.1-terra",
     "gpt-6.2-sol",
     "gpt-6.2-astra",
+    "gpt-6.3-astra",
     "gpt-5.6",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
@@ -2669,12 +2682,21 @@ mod tests {
         assert_eq!(write_billing("gpt-5.6"), Some(true));
         assert_eq!(write_billing("gpt-5.6-sol"), Some(true));
         assert_eq!(write_billing("gpt-6"), Some(true));
+        assert_eq!(write_billing("gpt-6.3-astra"), Some(true));
         assert_eq!(write_billing("gpt-5.5-2026-01-01"), Some(false));
         assert_eq!(write_billing("gpt-5"), Some(false));
         assert_eq!(write_billing("gpt-5.6.1"), None);
         assert_eq!(write_billing("gpt-5."), None);
         assert_eq!(write_billing("codex-auto-review"), None);
+        assert!(uncached_instructions("gpt-6.2-sol"));
+        assert!(uncached_instructions("gpt-6.2-astra-2026-10-01"));
+        assert!(uncached_instructions("gpt-6.3-astra"));
+        assert!(uncached_instructions("gpt-6.3-astra-2026-12-11"));
+        assert!(!uncached_instructions("gpt-6.1-sol"));
+        assert!(!uncached_instructions("gpt-6-astra"));
+        assert!(!uncached_instructions("gpt-6.2.1"));
         assert_eq!(threshold("openai", "gpt-6.1-sol"), Some(272_000));
+        assert_eq!(threshold("openai", "gpt-6.3-astra"), Some(272_000));
         assert_eq!(threshold("openai", "gpt-5.40"), None);
         assert_eq!(threshold("openai", "gpt-60"), None);
         assert_eq!(
@@ -3069,6 +3091,54 @@ mod tests {
                 .unwrap()
                 .as_millisecond(),
             ULTRAFAST_LIST_FROM
+        );
+    }
+
+    // GPT-6.3 Astra is in the bundled catalog, bills fast at 2x across context tiers, and does
+    // not support ultrafast.
+    #[test]
+    fn gpt_6_3_astra_prices_fast_at_2x_and_leaves_ultrafast_unpriced() {
+        let catalog = load_prices(None).unwrap();
+        let at = |input: i64, tier: &str| {
+            let r = codex_request();
+            let p = BillingPart {
+                model: Some("gpt-6.3-astra".into()),
+                tier: Some(tier.into()),
+                usage: codex(json!({
+                    "input_tokens": input,
+                    "output_tokens": 100,
+                    "cached_input_tokens": 1000,
+                    "cache_write_input_tokens": 100,
+                    "cache_creation_30m_input_tokens": 100,
+                })),
+                ..r.parts[0].clone()
+            };
+            price_part(&catalog, &r, &p)
+        };
+        for input in [272_000, 272_001] {
+            let standard = at(input, "default").total_usd.unwrap().to_f64();
+            for tier in ["fast", "priority"] {
+                let fast = at(input, tier);
+                let total = fast.total_usd.unwrap().to_f64();
+                assert!(
+                    (total - standard * 2.0).abs() < 1e-12,
+                    "{input} {tier}: {total} vs {standard}"
+                );
+            }
+            let ultra = at(input, "ultrafast");
+            assert!(ultra.total_usd.is_none());
+            assert!(
+                ultra
+                    .unknown
+                    .iter()
+                    .any(|u| u == "premium tier lacks verified model/context rates"),
+                "{:?}",
+                ultra.unknown
+            );
+        }
+        assert!(
+            at(272_001, "default").total_usd.unwrap().to_f64()
+                > at(272_000, "default").total_usd.unwrap().to_f64()
         );
     }
 

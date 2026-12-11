@@ -1882,7 +1882,7 @@ fn window(values: &Values) -> Result<Option<Millis>, ScanError> {
 }
 
 /// token-max's cache directory, under `XDG_CACHE_HOME` or `~/.cache`.
-fn cache_dir() -> Result<PathBuf, ScanError> {
+pub(crate) fn cache_dir() -> Result<PathBuf, ScanError> {
     // The XDG spec ignores an empty or relative base, which would put the cache under
     // whatever directory the command ran in.
     let base = std::env::var_os("XDG_CACHE_HOME")
@@ -2753,6 +2753,9 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                 true => Some(cache_dir()?.join("scan")),
                 false => None,
             },
+            // Every run that scans a window keeps its summaries, whether or not it keeps what
+            // it read, since they hold for any later window.
+            summaries: Some(cache_dir()?.join("window")),
             discovery,
             since,
             reach: scope.reach(),

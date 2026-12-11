@@ -316,12 +316,7 @@ pub(crate) struct Key {
     replay: bool,
     /// Whether native ids were read for T3.
     t3: bool,
-    device: u64,
-    inode: u64,
-    bytes: u64,
-    /// When it was last modified and, where the platform records it, last changed.
-    modified: (u64, u32),
-    changed: Option<(i64, i64)>,
+    stat: Stat,
     /// A digest of the subagent metadata beside a Claude subagent transcript.
     sidecar: Option<[u8; 32]>,
 }
@@ -335,15 +330,31 @@ pub(crate) struct Reading {
     pub roots: HashMap<String, Vec<String>>,
 }
 
-impl Key {
-    /// The key of `snapshot` as it is now; None when its file can't be inspected, or when it
+/// A transcript's identity, snapshotted length and modification times: any append,
+/// truncation or replacement changes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Stat {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    /// When it was last modified and, where the platform records it, last changed.
+    modified: (u64, u32),
+    changed: Option<(i64, i64)>,
+}
+
+impl Stat {
+    /// The stat of `snapshot` as it is now; None when its file can't be inspected, or when it
     /// is no longer the file the snapshot froze.
-    pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading) -> Option<Self> {
+    pub(crate) fn of(snapshot: &crate::model::Snapshot) -> Option<Self> {
+        Self::of_file(&crate::safe::open_regular(&snapshot.file).ok()?, snapshot)
+    }
+
+    /// [`Stat::of`] through `file`, open at the snapshot's path.
+    pub(crate) fn of_file(file: &std::fs::File, snapshot: &crate::model::Snapshot) -> Option<Self> {
         // Identity and times come from one handle, so a file swapped in between can't lend its
         // times to the snapshot's identity.
-        let file = crate::safe::open_regular(&snapshot.file).ok()?;
         let info = file.metadata().ok()?;
-        let (device, inode) = crate::reader::file_identity(&file).ok()?;
+        let (device, inode) = crate::reader::file_identity(file).ok()?;
         let modified = info
             .modified()
             .ok()?
@@ -359,6 +370,29 @@ impl Key {
         if (device, inode) != (snapshot.device, snapshot.inode) || info.len() < snapshot.bytes {
             return None;
         }
+        Some(Stat {
+            device,
+            inode,
+            bytes: snapshot.bytes,
+            modified: (modified.as_secs(), modified.subsec_nanos()),
+            changed,
+        })
+    }
+
+    /// Whether the transcript last changed long enough before `started` for a later change
+    /// to change its stat.
+    pub(crate) fn settled(&self, started: std::time::SystemTime) -> bool {
+        let modified =
+            std::time::UNIX_EPOCH + std::time::Duration::new(self.modified.0, self.modified.1);
+        modified + SETTLED <= started
+    }
+}
+
+impl Key {
+    /// The key of `snapshot` as it is now; None when its file can't be inspected, or when it
+    /// is no longer the file the snapshot froze.
+    pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading) -> Option<Self> {
+        let stat = Stat::of(snapshot)?;
         let subagent = snapshot.harness == crate::model::Harness::Claude
             && crate::exposure::is_subagent(&snapshot.file);
         let sidecar: Option<[u8; 32]> = subagent
@@ -382,11 +416,7 @@ impl Key {
             since: reading.since,
             replay: reading.replay,
             t3: reading.t3,
-            device,
-            inode,
-            bytes: snapshot.bytes,
-            modified: (modified.as_secs(), modified.subsec_nanos()),
-            changed,
+            stat,
             sidecar,
         })
     }
@@ -394,9 +424,7 @@ impl Key {
     /// Whether the transcript last changed long enough before `started` for a later change
     /// to change its key.
     pub(crate) fn settled(&self, started: std::time::SystemTime) -> bool {
-        let modified =
-            std::time::UNIX_EPOCH + std::time::Duration::new(self.modified.0, self.modified.1);
-        modified + SETTLED <= started
+        self.stat.settled(started)
     }
 
     /// The entry's file name: the same transcript under the same profiles always has the
@@ -661,25 +689,7 @@ impl Cache {
                         key.name() == name && !std::fs::exists(&key.file).unwrap_or(true)
                     })
             } else {
-                // A temporary file is `<name>.<process>.<write>.tmp`. Another running scan's
-                // is about to be renamed into place, and a write takes far less than a day.
-                const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-                let mut parts = name.split('.');
-                let process = parts
-                    .next()
-                    .filter(|n| is_name(n))
-                    .and_then(|_| parts.next()?.parse::<u32>().ok());
-                let temporary = process.is_some()
-                    && parts.next().is_some_and(|w| w.parse::<u64>().is_ok())
-                    && parts.next() == Some("tmp")
-                    && parts.next().is_none();
-                let abandoned = || {
-                    entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED))
-                };
-                temporary && (process == Some(std::process::id()) || abandoned())
+                leftover(&name, &entry, is_name)
             };
             if gone {
                 let _ = std::fs::remove_file(entry.path());
@@ -785,8 +795,7 @@ thread_local! {
 
 impl Writer {
     /// Write the entry `name`: the length of its key `header`, the key, then `body`
-    /// compressed, replacing any entry of that name whole so no reader sees part of it. A
-    /// failure leaves the transcript to be read next time.
+    /// compressed. A failure leaves the transcript to be read next time.
     fn write(&mut self, name: &str, header: &[u8], body: &[u8]) {
         let Ok(length) = u32::try_from(header.len()) else {
             return;
@@ -809,18 +818,47 @@ impl Writer {
         }
         let sum = checksum(bytes);
         bytes.extend_from_slice(&sum.to_le_bytes());
-        static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = &self.dir;
-        let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
-        let written = private_dir(dir)
-            .and_then(|()| private_file(&temporary))
-            .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
-            .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
+        replace(&self.dir, name, bytes);
     }
+}
+
+/// Write `bytes` as the entry `name` in `dir`, replacing any entry of that name whole so no
+/// reader sees part of it. A failure leaves no entry.
+pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
+    let written = private_dir(dir)
+        .and_then(|()| private_file(&temporary))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, bytes))
+        .and_then(|()| std::fs::rename(&temporary, dir.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+/// Whether `entry`, named `name`, is a temporary file [`replace`] left for an entry named as
+/// `base` accepts: this process's, or one an interrupted process left a day ago.
+pub(crate) fn leftover(name: &str, entry: &std::fs::DirEntry, base: impl Fn(&str) -> bool) -> bool {
+    // A temporary file is `<name>.<process>.<write>.tmp`. Another running process's is about
+    // to be renamed into place, and a write takes far less than a day.
+    const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let mut parts = name.split('.');
+    let process = parts
+        .next()
+        .filter(|n| base(n))
+        .and_then(|_| parts.next()?.parse::<u32>().ok());
+    let temporary = process.is_some()
+        && parts.next().is_some_and(|w| w.parse::<u64>().is_ok())
+        && parts.next() == Some("tmp")
+        && parts.next().is_none();
+    let abandoned = || {
+        entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > ABANDONED))
+    };
+    temporary && (process == Some(std::process::id()) || abandoned())
 }
 
 /// Create `dir` readable only by this user, as the transcripts an entry derives from are.
@@ -842,7 +880,7 @@ fn private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 }
 
 /// A checksum of an entry's bytes, which a build computes the same every time.
-fn checksum(bytes: &[u8]) -> u64 {
+pub(crate) fn checksum(bytes: &[u8]) -> u64 {
     use std::hash::BuildHasher;
     foldhash::fast::FixedState::with_seed(0).hash_one(bytes)
 }

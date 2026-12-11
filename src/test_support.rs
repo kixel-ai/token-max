@@ -230,6 +230,7 @@ impl Workspace {
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         ScanOptions {
             cache: None,
+            summaries: None,
             discovery: DiscoveryOptions {
                 home: text(self.home.clone()),
                 env: Env::default(),

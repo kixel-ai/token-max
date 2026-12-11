@@ -238,6 +238,7 @@ impl Workspace {
                 opencode_dirs: vec![],
                 antigravity_dirs: vec![],
                 unreplayed: true,
+                harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: text(self.managed_settings_file()),
                 codex_system_config_file: text(self.home.join("system.toml")),

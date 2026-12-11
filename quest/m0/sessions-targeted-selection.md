@@ -56,10 +56,6 @@ join-graph hash collision as a session match.
   result cleanly, and identical totals vs. an unfiltered scan. Update
   `docs/reference.md` and run `just check`.
 
-## Required
-
-- [Apply repeatable `--harness` filtering before scanning in `token-max sessions`](/quest/m0/sessions-prescan-harness.md) - establishes the repeatable harness set and `Job::Sessions` wire update
-
 ## Closes
 
 - [#433](https://github.com/kixel-ai/token-max/issues/433)

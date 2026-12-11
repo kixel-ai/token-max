@@ -749,6 +749,13 @@ pub(crate) fn discover(
         }
         for (id, instance) in instances {
             let enabled = instance.resolved_enabled();
+            let driven = Harness::ALL.into_iter().find(|harness| match harness {
+                Harness::Claude => instance.driver == "claudeAgent",
+                harness => instance.driver == harness.as_str(),
+            });
+            if driven.is_some_and(|harness| !options.harnesses.has(harness)) {
+                continue;
+            }
             let harness = match instance.driver.as_str() {
                 "claudeAgent" => Harness::Claude,
                 "codex" => Harness::Codex,
@@ -5351,6 +5358,28 @@ mod tests {
                 .iter()
                 .any(|e| e.starts_with("T3 instance remote connects to an OpenCode server"))
         );
+    }
+
+    #[test]
+    fn unselected_harnesses_t3_instances_are_never_read() {
+        use crate::test_support::opencode_database;
+        let w = Workspace::new();
+        // A database that fails any scan that opens it.
+        std::fs::write(opencode_database(&w.home), "not a database").unwrap();
+        state(
+            &w,
+            json!({"providerInstances": {
+                "opencode": {"driver": "opencode", "enabled": true},
+                "claude": {"driver": "claudeAgent", "enabled": true}
+            }}),
+        );
+        assert!(scan(&w.scan_options()).is_err());
+        let mut options = w.scan_options();
+        options.discovery.harnesses = [Harness::Codex].into_iter().collect();
+        let scan = scan(&options).unwrap();
+        // Native Codex and T3's built-in Codex instance alone.
+        let harnesses: Vec<Harness> = scan.profiles.iter().map(|p| p.harness).collect();
+        assert_eq!(harnesses, [Harness::Codex, Harness::Codex]);
     }
 
     #[test]

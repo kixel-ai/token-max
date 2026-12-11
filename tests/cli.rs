@@ -1656,14 +1656,14 @@ fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
 /// profile's latest session, which sent a request to GPT-6.2 or later, citing the docs and
 /// issue and pricing nothing.
 #[test]
-fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_before_2_3_2() {
+fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_or_later_before_2_3_2() {
     // Each request: its session's ID, the version that created the session and when, the
     // request's own time and model; the session created last decides.
     type Step = (&'static str, &'static str, i64, i64, &'static str);
     let cases: [(&[Step], bool); 9] = [
         (&[("ses_old", "2.3.1", 0, 1_000, "gpt-6.2-sol")], true),
         (&[("ses_old", "2.3.1", 0, 1_000, "gpt-6.3-astra")], true),
-        // An older session on gpt-6.2 is not the latest, which ran another model.
+        // An older session on GPT-6.2 is not the latest, which ran another model.
         (
             &[
                 ("ses_a", "2.2.0", 0, 1_000, "gpt-6.2-astra-2026-10-01"),

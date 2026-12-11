@@ -231,6 +231,7 @@ fn analysis(
         opencode_dirs: vec![],
         antigravity_dirs: vec![],
         unreplayed: true,
+        harnesses: Default::default(),
         t3_dirs: vec![],
         managed_settings_file: native_path(w.home.join("managed-settings.json")),
         codex_system_config_file: native_path(w.home.join("system.toml")),
@@ -1862,6 +1863,7 @@ fn explicit_windows_match_the_library_replay() {
                 opencode_dirs: vec![],
                 antigravity_dirs: vec![],
                 unreplayed: true,
+                harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: native_path(w.home.join("managed-settings.json")),
                 codex_system_config_file: native_path(w.home.join("system.toml")),
@@ -4116,5 +4118,92 @@ fn sessions_print_the_same_from_cached_window_summaries() {
     assert!(
         files.len() == 1 && files[0].starts_with("summaries-"),
         "{files:?}"
+    );
+}
+
+/// `sessions --harness`, repeated, discovers and reads only the harnesses it names: an
+/// unselected backend that would fail the scan is never opened, and the selected harnesses'
+/// lines are the ones an unfiltered export prints for them.
+#[test]
+fn sessions_read_only_the_selected_harnesses() {
+    let w = Workspace::new();
+    w.fixture();
+    std::fs::copy(fixture("codex.jsonl"), w.codex.join("sessions/main.jsonl")).unwrap();
+    let opencode = w.home.join("opencode");
+    std::fs::create_dir_all(&opencode).unwrap();
+    std::fs::write(opencode.join("opencode.db"), "not a database").unwrap();
+    // An Antigravity root that is a file fails discovery.
+    let antigravity = w.home.join("antigravity");
+    std::fs::write(&antigravity, "").unwrap();
+    let (claude, codex) = (native_path(&w.claude), native_path(&w.codex));
+    let (opencode, antigravity) = (native_path(&opencode), native_path(&antigravity));
+    let prices = native_path(fixture("prices.json"));
+    let sessions = |extra: &[&str]| {
+        let mut args = vec![
+            "sessions",
+            "--claude-dir",
+            &claude,
+            "--codex-dir",
+            &codex,
+            "--prices-file",
+            &prices,
+        ];
+        args.extend(extra);
+        run(&mut command(&w, &args))
+    };
+    let (status, all, stderr) = sessions(&[]);
+    assert_eq!(status, 0, "{stderr}");
+    let harnesses: Vec<String> = all
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["harness"].to_string())
+        .collect();
+    assert_eq!(harnesses, [r#""claude""#, r#""codex""#]);
+    for broken in [
+        ["--opencode-dir", &opencode],
+        ["--antigravity-dir", &antigravity],
+    ] {
+        let (status, _, stderr) = sessions(&broken);
+        assert_eq!(status, 2, "{broken:?} {stderr}");
+        for selected in [
+            &["claude", "codex"][..],
+            &["codex"],
+            &["claude"],
+            &["codex", "claude", "codex"],
+        ] {
+            let mut args = broken.to_vec();
+            for harness in selected {
+                args.extend(["--harness", harness]);
+            }
+            let (status, stdout, stderr) = sessions(&args);
+            assert_eq!((status, stderr.as_str()), (0, ""), "{args:?}");
+            let expected: String = all
+                .lines()
+                .zip(&harnesses)
+                .filter(|(_, h)| selected.iter().any(|s| h.trim_matches('"') == *s))
+                .map(|(line, _)| format!("{line}\n"))
+                .collect();
+            assert_eq!(stdout, expected, "{args:?}");
+        }
+    }
+    // Directory flags still bound the scan: a Claude directory with only Codex selected
+    // reads nothing, not the default Codex home.
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "sessions",
+            "--claude-dir",
+            &claude,
+            "--harness",
+            "codex",
+            "--prices-file",
+            &prices,
+        ],
+    ));
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "", ""));
+    let (status, _, stderr) = sessions(&["--harness", "claude", "--harness", "t3"]);
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("--harness requires claude, codex, opencode or antigravity"),
+        "{stderr}"
     );
 }

@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::audit::Audit;
 use crate::collections::IndexMap;
 use crate::doctor::{Event, Failed, Offers, Style, Written};
-use crate::model::{Billing, Harness, Millis};
+use crate::model::{Billing, Harnesses, Millis};
 use crate::prices::Catalog;
 use crate::report::{Host, Listing, ReportOptions};
 use crate::safe::{FailureKind, ScanError};
@@ -85,7 +85,7 @@ pub enum Job {
     /// `token-max sessions`' newest matching rows on the destination.
     #[serde(rename_all = "camelCase")]
     Sessions {
-        harness: Option<Harness>,
+        harnesses: Harnesses,
         limit: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         remotes: Option<Vec<String>>,

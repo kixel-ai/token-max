@@ -83,6 +83,6 @@ Recommendations:
 - Document replay assumptions and limits in `docs/reference.md` and
   `docs/semantics.md`.
 
-## Parked
+## Waiting
 
-- until a host records an OpenCode compaction or a request sent straight to Anthropic - both replays would otherwise rest on synthetic fixtures alone; resume when `sqlite3 ~/.local/share/opencode/opencode.db "SELECT count(*) FROM session_message WHERE type = 'compaction' OR json_extract(data, '$.model.providerID') = 'anthropic'"` prints more than 0 on a maintainer host (`every-host` runs it on each)
+- Maintainer (action): until a host records an OpenCode compaction or a request sent straight to Anthropic - both replays would otherwise rest on synthetic fixtures alone; resume when `sqlite3 ~/.local/share/opencode/opencode.db "SELECT count(*) FROM session_message WHERE type = 'compaction' OR json_extract(data, '$.model.providerID') = 'anthropic'"` prints more than 0 on a maintainer host (`every-host` runs it on each)

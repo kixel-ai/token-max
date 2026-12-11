@@ -283,8 +283,18 @@ struct Store {
 impl Store {
     /// This build's cache file.
     fn file() -> String {
-        let analyzer = crate::build_info::ANALYZER;
-        format!("{PREFIX}{}", &analyzer[..analyzer.len().min(16)])
+        format!("{PREFIX}{}", crate::build_info::ANALYZER)
+    }
+
+    /// Whether `name` is a cache file of some build: [`PREFIX`] and an analyzer fingerprint's
+    /// lowercase hex digits, so pruning touches no other file in the directory.
+    fn build_file(name: &str) -> bool {
+        name.strip_prefix(PREFIX).is_some_and(|build| {
+            build.len() == crate::build_info::ANALYZER.len()
+                && build
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
     }
 
     /// The cache in `dir`; empty when it is missing, damaged, or another build's.
@@ -398,9 +408,10 @@ impl Store {
                     .and_then(|m| m.modified())
                     .is_ok_and(|t| self.started.duration_since(t).is_ok_and(|age| age > UNUSED))
             };
-            let gone = match name.strip_prefix(PREFIX) {
-                Some(build) if !build.contains('.') => name != file && stale(),
-                _ => crate::evidence::leftover(&name, &found, |base| base.starts_with(PREFIX)),
+            let gone = if Self::build_file(&name) {
+                name != file && stale()
+            } else {
+                crate::evidence::leftover(&name, &found, Self::build_file)
             };
             if gone {
                 let _ = std::fs::remove_file(found.path());
@@ -1044,17 +1055,24 @@ mod tests {
         assert_eq!(check_at(&w, &cache, now).1, 0);
         std::fs::remove_file(&gone).unwrap();
         // This cache's interrupted writes and the files of builds no scan ran for a week go;
-        // every other file stays.
+        // every other file stays, including old ones whose names only resemble a build's.
         let pid = std::process::id();
         let file = Store::file();
+        let build = |digit: &str| format!("{PREFIX}{}", digit.repeat(file.len() - PREFIX.len()));
+        let (other, old, recent) = (build("0"), build("1"), build("2"));
         let leftovers = [
             (format!("{file}.{pid}.7.tmp"), 0, false),
             (format!("{file}.1.0.tmp"), 2, false),
-            (format!("{PREFIX}other.1.0.tmp"), 2, false),
-            (format!("{PREFIX}old"), 11, false),
-            (format!("{PREFIX}recent"), 2, true),
+            (format!("{other}.1.0.tmp"), 2, false),
+            (old.clone(), 11, false),
+            (recent, 2, true),
             (format!("{}.1.0.tmp", "0".repeat(64)), 2, true),
             ("notes.txt".to_string(), 11, true),
+            (format!("{PREFIX}notes"), 11, true),
+            (format!("{old}0"), 11, true),
+            (build("A"), 11, true),
+            (format!("{old}-backup"), 11, true),
+            (format!("{PREFIX}notes.1.0.tmp"), 2, true),
         ];
         for (name, age, _) in &leftovers {
             let file = std::fs::File::create(cache.join(name)).unwrap();

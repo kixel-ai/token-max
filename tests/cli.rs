@@ -1386,6 +1386,57 @@ fn sessions_exports_an_opencode_database_the_directory_flag_selects() {
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
+/// A step OpenCode 2.4.4 or later may have recorded at its context size rather than as billed
+/// prices only its output, and leaves its session incomplete, even in a session an earlier
+/// version created and priced in full.
+#[test]
+fn sessions_prices_only_the_output_of_a_step_recorded_at_its_context_size() {
+    let w = Workspace::new();
+    let dir = w.home.join("opencode-data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+           version TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+           data TEXT NOT NULL);
+         INSERT INTO session_v2 VALUES ('ses_one', NULL, '/work', '2.4.3', 1796000000000);",
+    )
+    .unwrap();
+    // One step before OpenCode began storing context sizes on 2026-12-02 at 19:49:12 UTC,
+    // and one after.
+    for (seq, created) in [(1, 1_796_240_951_999_i64), (2, 1_796_240_952_000)] {
+        let step = json!({
+            "model": {"id": "claude-opus-5-5", "providerID": "anthropic"},
+            "time": {"created": created, "completed": created + 1000},
+            "tokens": {"input": 1000, "output": 10, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}},
+        });
+        db.execute(
+            "INSERT INTO session_message VALUES (?1, 'ses_one', 'assistant', ?2, ?3, ?4)",
+            rusqlite::params![format!("msg_{seq}"), seq, created, step.to_string()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    w.fixture();
+    let prices = native_path(fixture("prices.json"));
+    let dir = native_path(&dir);
+    let args = ["sessions", "--opencode-dir", &dir, "--prices-file", &prices];
+    let (status, stdout, stderr) = run(&mut command(&w, &args));
+    assert_eq!((status, &*stderr), (0, ""));
+    let line: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(line["complete"], false);
+    let model = &line["models"][0];
+    assert_eq!(model["requests"], 2);
+    // Only the earlier step's input is known as billed.
+    assert_eq!(model["inputTokens"], 1000);
+    assert_eq!(model["outputTokens"], 20);
+    // 1,000 input at $4 per million, and each step's 10 output at $20 per million.
+    assert!((line["costUsd"].as_f64().unwrap() - 0.0044).abs() < 1e-12);
+}
+
 /// `--antigravity-dir` selects an Antigravity directory alone and exports each conversation
 /// with a recorded request, its effort split from the recorded model, and no text.
 #[test]

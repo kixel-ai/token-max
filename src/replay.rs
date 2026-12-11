@@ -106,6 +106,7 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
                 write30m: None,
                 write12h: None,
                 reasoning: None,
+                context: None,
             },
         }],
         meta: RequestMeta {

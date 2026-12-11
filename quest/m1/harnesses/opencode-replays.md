@@ -77,6 +77,10 @@ Recommendations:
   beside the summary. Read the deprecated `reserved`, `prune`, `tail_turns`
   and `preserve_recent_tokens` an older config may still set, and state plainly
   which cannot be priced.
+- Size each request's window from `Usage::window()`: a step OpenCode 2.4.4 or
+  later may have recorded at its context size keeps that size there, with its
+  billed input, cache reads and writes unknown (see `src/opencode.rs`
+  `Prompt`). Price only what was billed, and extrapolate over the rest.
 - `Harness::replayed()` in `src/model.rs` keeps OpenCode out of the
   compaction and keepalive replays (and the transcript audit) today; each
   replay this quest adds lifts that exclusion for its own check.

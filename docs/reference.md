@@ -500,7 +500,9 @@ confirm's diff. The `sessions` export, T3's `opencode` instances and
 
 Every assistant step OpenCode recorded usage for is one request, priced from
 its recorded `providerID` and model ID (see [Prices](#prices)); OpenCode's own
-`cost` field is never read. Its main session and each subagent session it
+`cost` field is never read. A step OpenCode 2.4.4 or later may have recorded at
+its context size instead of as billed, on a Claude or Gemini model or a Google
+provider, prices only its output, and nothing on a model priced by context tier (see [Replay semantics](semantics.md#opencode)). Its main session and each subagent session it
 spawned, such as `explore`, are split as Claude Code's are. Skills, MCP
 servers and instruction files are sized from the instructions, skill listing
 and Code Mode catalog OpenCode 2 recorded for each session, and judged by their

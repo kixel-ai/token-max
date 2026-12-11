@@ -233,6 +233,14 @@ pub enum Harness {
 }
 
 impl Harness {
+    /// Every harness.
+    pub const ALL: [Harness; 4] = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::OpenCode,
+        Harness::Antigravity,
+    ];
+
     /// The lowercase name it serializes as.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -278,6 +286,49 @@ impl Harness {
             Harness::Claude | Harness::Codex => false,
             Harness::OpenCode | Harness::Antigravity => true,
         }
+    }
+}
+
+/// A set of harnesses, such as the ones `token-max sessions --harness` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Vec<Harness>", into = "Vec<Harness>")]
+pub struct Harnesses(u8);
+
+impl Harnesses {
+    /// Every harness.
+    pub const ALL: Self = Self((1 << Harness::ALL.len()) - 1);
+
+    fn bit(harness: Harness) -> u8 {
+        1 << harness as u8
+    }
+
+    /// Whether `harness` is in the set.
+    pub fn has(self, harness: Harness) -> bool {
+        self.0 & Self::bit(harness) != 0
+    }
+}
+
+impl Default for Harnesses {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl FromIterator<Harness> for Harnesses {
+    fn from_iter<I: IntoIterator<Item = Harness>>(harnesses: I) -> Self {
+        Self(harnesses.into_iter().fold(0, |bits, h| bits | Self::bit(h)))
+    }
+}
+
+impl From<Vec<Harness>> for Harnesses {
+    fn from(harnesses: Vec<Harness>) -> Self {
+        harnesses.into_iter().collect()
+    }
+}
+
+impl From<Harnesses> for Vec<Harness> {
+    fn from(set: Harnesses) -> Self {
+        Harness::ALL.into_iter().filter(|h| set.has(*h)).collect()
     }
 }
 

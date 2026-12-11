@@ -21,7 +21,7 @@ implement now; drop)
 - Then read them in `src/antigravity.rs`'s plugin reading, and record the
   release in `docs/semantics.md`.
 
-## Parked
+## Waiting
 
-- until `agy plugin validate` reads these fields - each agy release can be
+- Antigravity: until `agy plugin validate` reads these fields - each agy release can be
   checked with the synthetic plugin above

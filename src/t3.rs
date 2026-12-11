@@ -749,33 +749,32 @@ pub(crate) fn discover(
         }
         for (id, instance) in instances {
             let enabled = instance.resolved_enabled();
-            let driven = Harness::ALL.into_iter().find(|harness| match harness {
-                Harness::Claude => instance.driver == "claudeAgent",
-                harness => instance.driver == harness.as_str(),
-            });
+            let driven = match instance.driver.as_str() {
+                "claudeAgent" => Some(Harness::Claude),
+                "codex" => Some(Harness::Codex),
+                "opencode" => Some(Harness::OpenCode),
+                "antigravity" => Some(Harness::Antigravity),
+                _ => None,
+            };
+            // An unselected harness's instance is never looked at.
             if driven.is_some_and(|harness| !options.harnesses.has(harness)) {
                 continue;
             }
-            let harness = match instance.driver.as_str() {
-                "claudeAgent" => Harness::Claude,
-                "codex" => Harness::Codex,
+            let harness = match driven {
+                Some(harness @ (Harness::Claude | Harness::Codex)) => harness,
                 // The transcript audit reads no OpenCode or Antigravity history, and names
                 // what it skipped.
-                "opencode" | "antigravity" if !options.unreplayed => {
-                    let harness = match instance.driver.as_str() {
-                        "opencode" => Harness::OpenCode,
-                        _ => Harness::Antigravity,
-                    };
+                Some(harness) if !options.unreplayed => {
                     if enabled && !state.unaudited.contains(&harness) {
                         state.unaudited.push(harness);
                     }
                     continue;
                 }
-                "opencode" | "antigravity" => {
+                Some(harness) => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    let found = if instance.driver == "opencode" {
+                    let found = if harness == Harness::OpenCode {
                         opencode_instance(options, &state.path, &id, instance, &file)?
                     } else {
                         let threshold = antigravity_override(&id, &instance, &options.env, &file);
@@ -815,7 +814,7 @@ pub(crate) fn discover(
                     }
                     continue;
                 }
-                _ => {
+                None => {
                     state.unsupported += 1;
                     state.exclusions.push(if slug(&id) && slug(&instance.driver) {format!("T3 instance {id} ({}) is unsupported; its spend is excluded",instance.driver)} else {"T3 provider instance has an unsupported identity/driver; its spend is excluded".into()});
                     continue;

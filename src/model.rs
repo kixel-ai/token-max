@@ -296,7 +296,7 @@ pub struct Harnesses(u8);
 
 impl Harnesses {
     /// Every harness.
-    pub const ALL: Self = Self(0b1111);
+    pub const ALL: Self = Self((1 << Harness::ALL.len()) - 1);
 
     fn bit(harness: Harness) -> u8 {
         1 << harness as u8

@@ -1498,7 +1498,8 @@ goes unnoticed, as in the [scan cache](#repeat-runs). One written in the 2
 seconds before the run began is scanned but not kept. The file is replaced
 whole, so an interrupted or concurrent run leaves the old file or the new one,
 and a damaged file is read as empty. A transcript no run has used for about a
-week is dropped, and so is a build's file no run has written for a week.
+week is dropped, and so is a build's file no run has written for a week; no
+other file in the directory is touched.
 Deleting the directory is always safe, and it changes only how long a run
 takes, never what it prints.
 

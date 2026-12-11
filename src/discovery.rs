@@ -268,12 +268,10 @@ impl DiscoveryOptions {
 
     /// Whether directory flags chose the profiles, which limits the whole scan to them.
     pub(crate) fn explicit(&self) -> bool {
-        // A directory of a harness left out selects nothing, so it leaves the defaults in.
-        let selected = |harness, dirs: &[String]| self.harnesses.has(harness) && !dirs.is_empty();
-        selected(Harness::Claude, &self.claude_dirs)
-            || selected(Harness::Codex, &self.codex_dirs)
-            || selected(Harness::OpenCode, &self.opencode_dirs)
-            || selected(Harness::Antigravity, &self.antigravity_dirs)
+        !self.claude_dirs.is_empty()
+            || !self.codex_dirs.is_empty()
+            || !self.opencode_dirs.is_empty()
+            || !self.antigravity_dirs.is_empty()
             || !self.t3_dirs.is_empty()
     }
 

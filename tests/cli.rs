@@ -4120,21 +4120,21 @@ fn sessions_read_only_the_selected_harnesses() {
             assert_eq!(stdout, expected, "{args:?}");
         }
     }
-    // A directory flag of a harness left out selects nothing, so the defaults stay in.
+    // Directory flags still bound the scan: a Claude directory with only Codex selected
+    // reads nothing, not the default Codex home.
     let (status, stdout, stderr) = run(&mut command(
         &w,
         &[
             "sessions",
-            "--opencode-dir",
-            &opencode,
+            "--claude-dir",
+            &claude,
             "--harness",
-            "claude",
+            "codex",
             "--prices-file",
             &prices,
         ],
     ));
-    assert_eq!((status, stderr.as_str()), (0, ""));
-    assert_eq!(stdout, format!("{}\n", all.lines().next().unwrap()));
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "", ""));
     let (status, _, stderr) = sessions(&["--harness", "claude", "--harness", "t3"]);
     assert_eq!(status, 2);
     assert!(

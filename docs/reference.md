@@ -1433,8 +1433,9 @@ token-max sessions --since 7d --harness codex --limit 20
 to select several. Each host, this one and every `--ssh` destination, then
 discovers and reads only the selected harnesses: the others' directories, T3
 Code provider instances, OpenCode database and Antigravity transcripts are never
-opened, so a missing or unreadable one cannot fail the run. Without it every
-harness is read.
+opened, so a missing or unreadable one cannot fail the run. Directory flags
+still bound the scan, so `--claude-dir DIR --harness codex` reads nothing rather
+than the default Codex home. Without `--harness` every harness is read.
 `--repo DIR` selects sessions for the Git checkout containing `DIR`, with the
 same [repository matching](#transcript-audit) as `audit`. If a session matches
 through its checkout, the export still shows the recorded repository when it has

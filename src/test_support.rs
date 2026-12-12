@@ -55,6 +55,7 @@ pub fn claude_usage(options: ClaudeUsage) -> Usage {
         write30m: None,
         write12h: None,
         reasoning: None,
+        context: None,
     }
 }
 

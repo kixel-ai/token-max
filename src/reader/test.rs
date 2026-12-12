@@ -218,7 +218,11 @@ fn a_later_reply_merges_into_an_invalid_pre_window_records_fallback() {
     let streamed = timeless(scan_with_limit(&options, 0).unwrap());
     let fallback = format!("claude:{}", crate::safe::identity(&line));
     assert_eq!(
-        streamed.requests.iter().filter(|r| *r.id == *fallback).count(),
+        streamed
+            .requests
+            .iter()
+            .filter(|r| *r.id == *fallback)
+            .count(),
         1
     );
     let compaction = |scan: &Scan| {

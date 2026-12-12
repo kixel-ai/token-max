@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `cost` audit: `quest audit cost` prints what it checks, what each finding becomes, and how to plan its next run.
+Audit build, test, and CI cost across the repository, propose concrete reductions or plan follow-up quests for regressions, and update the baseline for the next run.
 
 ## Plan
 
@@ -81,9 +81,9 @@ adds a step to every rerun of the recording); making the platform jobs wait
 for Source so one compile error fails one job (adds Source's 146 s to the
 gate).
 
-## Audit
+## Role
 
-- cost
+- advice
 
 ## Required
 

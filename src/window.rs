@@ -66,24 +66,6 @@ pub enum Seed<'a> {
     Sessions(&'a [String]),
 }
 
-impl Seed<'_> {
-    /// Whether `snapshot`, summarized as `summary`, starts the selection; `targets` holds
-    /// the hashes of a session selection's IDs.
-    fn starts(self, snapshot: &Snapshot, summary: &Summary, targets: &HashSet<u64>) -> bool {
-        match self {
-            Seed::Since(since) => summary.reaches(since),
-            // A hash shared by another identifier only reads a transcript that need not be;
-            // the export matches IDs exactly.
-            Seed::Sessions(ids) => {
-                summary.joins.iter().any(|j| targets.contains(j))
-                    || (snapshot.harness == Harness::Claude
-                        && crate::sessions::subagent_file_id(&snapshot.file)
-                            .is_some_and(|id| ids.contains(&id)))
-            }
-        }
-    }
-}
-
 /// Whether each snapshot must be read for the requests `seed` selects. A transcript that
 /// cannot be read fails the scan, since its joins are unknown. With a `cache` directory, a
 /// transcript unchanged since an earlier scan summarized it is not read again.
@@ -138,21 +120,32 @@ fn select(
             Err(index) => &loose[*index],
         })
         .collect();
-    let targets: HashSet<u64> = match seed {
-        Seed::Sessions(ids) => ids.iter().map(|id| HASHER.hash_one(id.as_str())).collect(),
-        Seed::Since(_) => HashSet::default(),
+    let (read, joined) = match seed {
+        Seed::Since(since) => (
+            summaries.iter().map(|s| s.reaches(since)).collect(),
+            HashSet::default(),
+        ),
+        // The IDs join like a transcript already read, so every transcript naming one is
+        // read. A hash another identifier shares only reads a transcript that need not be;
+        // the export matches IDs exactly. A Claude subagent named for an ID is read too,
+        // since its records may name only its parent.
+        Seed::Sessions(ids) => (
+            snapshots
+                .iter()
+                .map(|s| {
+                    s.harness == Harness::Claude
+                        && crate::sessions::subagent_file_id(&s.file)
+                            .is_some_and(|id| ids.contains(&id))
+                })
+                .collect(),
+            ids.iter().map(|id| HASHER.hash_one(id.as_str())).collect(),
+        ),
     };
-    let seeded = snapshots
-        .iter()
-        .zip(&summaries)
-        .map(|(snapshot, summary)| seed.starts(snapshot, summary, &targets))
-        .collect();
-    Ok((close(&summaries, seeded), hits))
+    Ok((close(&summaries, read, joined), hits))
 }
 
-/// `read`, grown by every transcript joined to one it holds.
-fn close(summaries: &[&Summary], mut read: Vec<bool>) -> Vec<bool> {
-    let mut joined: HashSet<u64> = HashSet::default();
+/// `read`, grown by every transcript sharing an identifier with `joined` or with one read.
+fn close(summaries: &[&Summary], mut read: Vec<bool>, mut joined: HashSet<u64>) -> Vec<bool> {
     for (s, _) in summaries.iter().zip(&read).filter(|(_, read)| **read) {
         joined.extend(&s.joins);
     }
@@ -1204,15 +1197,10 @@ mod tests {
             .iter()
             .position(|s| s.file.ends_with("other.jsonl"))
             .unwrap();
-        let wanted = ids(&["missing"]);
         summaries[other].joins.push(HASHER.hash_one("missing"));
-        let targets = [HASHER.hash_one("missing")].into_iter().collect();
-        let seeded = snapshots
-            .iter()
-            .zip(&summaries)
-            .map(|(s, summary)| Seed::Sessions(&wanted).starts(s, summary, &targets))
-            .collect();
+        let joined = [HASHER.hash_one("missing")].into_iter().collect();
         let summaries: Vec<&Summary> = summaries.iter().collect();
-        assert_eq!(names(&close(&summaries, seeded)), ["other.jsonl"]);
+        let read = close(&summaries, vec![false; 3], joined);
+        assert_eq!(names(&read), ["other.jsonl"]);
     }
 }

@@ -1455,7 +1455,8 @@ without `agent-` when its records name none. A session found on several hosts is
 printed once for each, and `--harness` keeps only the selected harnesses'
 sessions. Each `--ssh` destination is sent the
 IDs and reads and sends only those sessions. An ID must be one a harness could
-have written: letters, digits and `_.:/@<>+-`, up to 160 bytes.
+have written: letters, digits and `_.:/@<>+-`, up to 160 bytes; give one that
+starts with `-` as `--session=ID`.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -1504,7 +1505,8 @@ history before the window too.
 Codex transcripts that name one of the IDs, or, for a Claude subagent, are
 named for it, and then reading whatever shares an identifier with those: its
 parent's transcript, its subagents', a fork's source, a resumed session's
-earlier transcript. With `--since` too, only the selected sessions' transcripts
+earlier transcript. A Claude subagent's records name its parent's session, so
+selecting one subagent also reads the parent's other subagents. With `--since` too, only the selected sessions' transcripts
 start the choice, so a wide window reads no unrelated session in it, and the
 window then bounds which of their requests count. Identifiers are compared by
 their 64-bit hashes, so another identifier sharing one can only make a

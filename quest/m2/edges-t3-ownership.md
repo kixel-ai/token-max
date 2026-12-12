@@ -17,7 +17,7 @@ originating PRs under `## Caused by`.
   `src/memory.rs:88-92, 175-192, 369-382` checks `line.covers(&r.profiles)`
   without filtering `t3::UNSETTLED` or splitting via `t3::Split`, so unsettled
   T3 requests can drive a native memory recommendation. Exclude unsettled
-  requests or add `Memory` to `t3::Control` (`src/t3.rs:2935-2988`).
+  requests or add `Memory` to `t3::Control` (`src/t3.rs:2998-3065`).
 - **Missing advisor toggle in `t3::ENVIRONMENT`** ([#217](https://github.com/kixel-ai/token-max/pull/217)):
   add `"CLAUDE_CODE_DISABLE_ADVISOR_TOOL"` to `t3::ENVIRONMENT`
   (`src/t3.rs:46-74`).
@@ -33,17 +33,17 @@ originating PRs under `## Caused by`.
   `src/version.rs:67-121` matches `r.profiles.contains(&p.id)` without excluding
   `t3::UNSETTLED` requests.
 - **`--codex-dir` attributing `T3 Code` requests as native** ([#259](https://github.com/kixel-ai/token-max/pull/259)):
-  `owned_by` (`src/discovery.rs:1249-1260`) checks only T3 profile IDs and
+  `owned_by` (`src/discovery.rs:1253-1264`) checks only T3 profile IDs and
   `t3::UNSETTLED`, ignoring `r.client == Some("T3 Code")` when `--codex-dir`
-  skips T3 discovery (`src/discovery.rs:266-272`).
+  skips T3 discovery (`src/discovery.rs:270-276`).
 - **Skill card reading T3's injected `CODEX_HOME`** ([#278](https://github.com/kixel-ai/token-max/pull/278)):
-  `src/t3.rs:919-925` injects `CODEX_HOME` for the instance, which
-  `src/discovery.rs:3117-3129` passes as `homes.active` to `skill::found`
+  `src/t3.rs:936-942` injects `CODEX_HOME` for the instance, which
+  `src/discovery.rs:3121-3133` passes as `homes.active` to `skill::found`
   (`src/skill.rs:281-285, 321-328`). Keep T3 instance roots distinct from the
   user's active installer home.
 - **Symlinked `antigravity-acp` Gemini directory** ([#298](https://github.com/kixel-ai/token-max/pull/298)):
-  `antigravity_instance` (`src/t3.rs:1248-1261`) passes canonicalized `root` as
-  an alias alongside `native`, so `src/reader.rs:1636-1640` reads the symlink
+  `antigravity_instance` (`src/t3.rs:1260-1278`) passes canonicalized `root` as
+  an alias alongside `native`, so `src/reader.rs:1646-1650` reads the symlink
   target's parent as a Gemini directory. Pass only the pre-symlink `native`
   alias.
 - Verify with synthetic unit/CLI tests and `just check`.

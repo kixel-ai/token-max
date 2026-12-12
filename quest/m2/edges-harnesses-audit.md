@@ -16,13 +16,13 @@ originating PRs under `## Caused by`.
 
 - **OpenCode config layering and DB resilience** ([#283](https://github.com/kixel-ai/token-max/pull/283)):
   - Appending a skill deny rule to `opencode.json`'s `permissions` array
-    (`src/opencode.rs:204-212, 987-991`) replaces any `permissions` list in
+    (`src/opencode.rs:206-212, 997-1010`) replaces any `permissions` list in
     legacy `config.json` instead of preserving it (or leaving it by hand when
     `config.json` defines `permissions`).
-  - `outranking_files` (`src/opencode.rs:959-965`) and `skills_reallowed`
-    (`src/opencode.rs:451-455`) use `skip_while(|l| l.file != settings_file)`,
+  - `outranking_files` (`src/opencode.rs:971-977`) and `skills_reallowed`
+    (`src/opencode.rs:461-469`) use `skip_while(|l| l.file != settings_file)`,
     which skips `OPENCODE_CONFIG` whenever no global file exists yet.
-  - One out-of-range integer in `opencode.db` (`src/opencode.rs:1125-1141`)
+  - One out-of-range integer in `opencode.db` (`src/opencode.rs:1137-1153`)
     aborts the whole scan instead of marking that step unpriced/unreadable.
 - **Antigravity skills, MCP attribution, and step parsing** ([#294](https://github.com/kixel-ai/token-max/pull/294),
   [#298](https://github.com/kixel-ai/token-max/pull/298)):
@@ -41,8 +41,8 @@ originating PRs under `## Caused by`.
     cache read alone does not claim a model-less step ran on the conversation's
     model.
 - **Project-level `CLAUDE_CODE_USE_*` price catalog** ([#260](https://github.com/kixel-ai/token-max/pull/260)):
-  `src/discovery.rs:2914-2925` resolves `profile.provider` from user/managed/env
-  only, and `src/reader.rs:3168-3191` ignores project-level `CLAUDE_CODE_USE_*`
+  `src/discovery.rs:2918-2931` resolves `profile.provider` from user/managed/env
+  only, and `src/reader.rs:3180-3203` ignores project-level `CLAUDE_CODE_USE_*`
   overrides when selecting the price catalog. Propagate per-directory provider
   overrides into request pricing.
 - **Audit forks and `skill install` partial conflict** ([#275](https://github.com/kixel-ai/token-max/pull/275),

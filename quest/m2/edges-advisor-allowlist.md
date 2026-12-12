@@ -19,7 +19,7 @@ originating PRs under `## Caused by`.
   advisor card stale when another profile writes the same settings file and
   model key. Match cards to edits by resolved settings file and model key.
 - **Conflict recheck in `vibes::fixes`** ([#257](https://github.com/kixel-ai/token-max/pull/257),
-  [#265](https://github.com/kixel-ai/token-max/pull/265)): `src/vibes.rs:354-356`
+  [#265](https://github.com/kixel-ai/token-max/pull/265)): `src/vibes.rs:360-362`
   skips non-rebuilt cards (`if walked.is_empty() { continue; }`), so a card
   previously blocked by a now-replaced card stays non-editable. Recheck
   conflicts on all remaining cards when a walked edit changes.

@@ -32,9 +32,9 @@ clears.
      compile dependencies twice.
 - **Required code prerequisite for `panic = "abort"`**: `token-max` currently
   has 11 `should_panic`/`catch_unwind` sites, 8 of which are **production**
-  privacy and SSH wire-error boundaries (`src/cli.rs:2662, 2709, 2763, 4078,
-  4107` and `src/ssh.rs:1216, 1537, 1735`), plus 3 unit tests
-  (`src/prices.rs:2519-2520`, `src/controls.rs:2552`). Before enabling
+  privacy and SSH wire-error boundaries (`src/cli.rs:2668, 2715, 2772, 4089,
+  4118` and `src/ssh.rs:1228, 1549, 1751`), plus 3 unit tests
+  (`src/prices.rs:2532-2533`, `src/controls.rs:2552`). Before enabling
   `panic = "abort"`, replace the production `catch_unwind` guards with a custom
   panic hook (restoring TUI state, writing the sanitized `ScanError` or SSH
   `Outcome::Error` frame, and exiting 2) and convert the 3 unit tests to

@@ -56,6 +56,14 @@ and keepalive replay
   retaining only aggregate measurements and no transcript excerpts, plus
   `just check`.
 
+## Waiting
+
+- Maintainer (PC): Make the private frozen benchmark home available on the
+  Intel Linux host and share its location privately. Verify it contains the
+  matching native histories and a checkpointed 10–21 GB `statev2.sqlite`
+  readable without a live WAL. The earlier benchmark's scratch copy could
+  not be located, and the live databases change between trials.
+
 ## Related
 
 - [Parallelize cold native transcript reading and drop finished pages on Linux](/quest/m1/parallel-transcript-reading.md) - avoids evicting `statev2.sqlite` during cold transcript scans

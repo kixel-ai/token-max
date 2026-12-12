@@ -337,19 +337,23 @@ pub(crate) struct Stat {
     device: u64,
     inode: u64,
     bytes: u64,
-    /// When it was last modified and, where the platform records it, last changed.
-    modified: (u64, u32),
-    changed: Option<(i64, i64)>,
+    times: crate::model::FileTimes,
 }
 
 impl Stat {
-    /// The stat of `snapshot` as it is now; None when its file can't be inspected, or when it
-    /// is no longer the file the snapshot froze.
+    /// The stat of `snapshot` as discovery found it, without reopening the transcript; None
+    /// where discovery couldn't record its times.
     pub(crate) fn of(snapshot: &crate::model::Snapshot) -> Option<Self> {
-        Self::of_file(&crate::safe::open_regular(&snapshot.file).ok()?, snapshot)
+        Some(Stat {
+            device: snapshot.device,
+            inode: snapshot.inode,
+            bytes: snapshot.bytes,
+            times: snapshot.times?,
+        })
     }
 
-    /// [`Stat::of`] through `file`, open at the snapshot's path.
+    /// The stat of `file`, open at the snapshot's path, as it is now; None when it can't be
+    /// inspected or is no longer the file the snapshot froze.
     pub(crate) fn of_file(file: &std::fs::File, snapshot: &crate::model::Snapshot) -> Option<Self> {
         let mut stat = Self::current(file)?;
         if (stat.device, stat.inode) != (snapshot.device, snapshot.inode)
@@ -367,41 +371,26 @@ impl Stat {
         // times to the snapshot's identity.
         let info = file.metadata().ok()?;
         let (device, inode) = crate::reader::file_identity(file).ok()?;
-        let modified = info
-            .modified()
-            .ok()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        #[cfg(unix)]
-        let changed = {
-            use std::os::unix::fs::MetadataExt;
-            Some((info.ctime(), info.ctime_nsec()))
-        };
-        #[cfg(not(unix))]
-        let changed = None;
         Some(Stat {
             device,
             inode,
             bytes: info.len(),
-            modified: (modified.as_secs(), modified.subsec_nanos()),
-            changed,
+            times: crate::model::FileTimes::of(&info)?,
         })
     }
 
     /// Whether the transcript last changed long enough before `started` for a later change
     /// to change its stat.
     pub(crate) fn settled(&self, started: std::time::SystemTime) -> bool {
-        let modified =
-            std::time::UNIX_EPOCH + std::time::Duration::new(self.modified.0, self.modified.1);
+        let (secs, nanos) = self.times.modified;
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
         modified + SETTLED <= started
     }
 }
 
 impl Key {
-    /// The key of `snapshot` as it is now; None when its file can't be inspected, or when it
-    /// is no longer the file the snapshot froze.
-    pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading) -> Option<Self> {
-        let stat = Stat::of(snapshot)?;
+    /// The key of `snapshot` with its transcript's `stat` and the subagent metadata as it is now.
+    pub(crate) fn of(snapshot: &crate::model::Snapshot, reading: &Reading, stat: Stat) -> Self {
         let subagent = snapshot.harness == crate::model::Harness::Claude
             && crate::exposure::is_subagent(&snapshot.file);
         let sidecar: Option<[u8; 32]> = subagent
@@ -412,7 +401,7 @@ impl Key {
                 crate::safe::read_regular_capped(path, crate::safe::MAX_CONFIG_BYTES).ok()
             })
             .map(|bytes| sha2::Sha256::digest(&bytes).into());
-        Some(Key {
+        Key {
             analyzer: crate::build_info::ANALYZER.to_string(),
             file: snapshot.file.clone(),
             harness: snapshot.harness,
@@ -427,7 +416,7 @@ impl Key {
             t3: reading.t3,
             stat,
             sidecar,
-        })
+        }
     }
 
     /// Whether the transcript last changed long enough before `started` for a later change

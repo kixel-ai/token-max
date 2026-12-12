@@ -3094,7 +3094,8 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         move |snapshot| {
             let key = loader
                 .as_ref()
-                .and_then(|_| evidence::Key::of(snapshot, &keyed));
+                .and_then(|_| evidence::Stat::of(snapshot))
+                .map(|stat| evidence::Key::of(snapshot, &keyed, stat));
             let hit = key.as_ref().and_then(|key| loader.as_mut()?.load(key));
             let source = match hit {
                 Some(entry) => Source::Cached(entry),
@@ -3147,9 +3148,12 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
                 Some((std::mem::take(&mut normalizer.exposure.lookups), handle))
             }
         };
+        // Kept only when the reading handle shows the same file, unchanged, from discovery
+        // through reading, so a replacement since discovery can't stand in.
         if let (Some(cache), Some(key), Some(kept), Some((lookups, handle))) =
             (&mut cache, &key, kept, fresh)
-            && evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
+            && evidence::Stat::of_file(&handle, snapshot)
+                .is_some_and(|read| evidence::Key::of(snapshot, &keyed, read) == *key)
         {
             let counts = evidence::Counts::of(snapshot);
             cache.store(key, &counts, &lookups, kept, handle);

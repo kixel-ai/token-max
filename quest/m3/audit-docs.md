@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `docs` audit: `quest audit docs` prints what it checks, what each finding becomes, and how to plan its next run.
+Audit repository documentation, site figures, and demo scripts against the code, plan follow-up fixes, and update the baseline for the next run.
 
 ## Plan
 
@@ -14,9 +14,9 @@ Run the `docs` audit: `quest audit docs` prints what it checks, what each findin
 - `#![warn(missing_docs)]` with clippy's `-D warnings` already gates undocumented exports.
 - GitHub blob links answer a GET sweep with 429; confirm those through the contents API.
 
-## Audit
+## Role
 
-- docs
+- advice
 
 ## Required
 

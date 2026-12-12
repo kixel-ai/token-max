@@ -2,7 +2,8 @@
 
     python3 assets/bench/keepalive.py .tmp/history --turns 512 --caps 16 --max-pings 691
     HOME=$PWD/.tmp/history FAKETIME="2026-12-12 22:00:00" TZ=UTC NO_FAKE_STAT=1 \
-      LD_PRELOAD=/path/to/libfaketimeMT.so.1 token-max doctor --plain --no-interactive --details
+      LD_PRELOAD=/path/to/libfaketimeMT.so.1 token-max doctor --plain --no-interactive --details \
+      --claude-dir "$PWD/.tmp/history/.claude"
 
 Compare release builds on the same home with separate absolute XDG_CACHE_HOME
 directories. Check the reports for the number of priced caps: a change to the

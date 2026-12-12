@@ -1973,7 +1973,14 @@ impl Normalizer {
             r.evidence = RequestEvidence::Unknown;
             r.issues
                 .push("pre-window record is invalid; cache predecessor remains unknown".into());
-            self.add(r);
+            // A later reply in this transcript can share the id and merges into this copy.
+            if self.keep {
+                self.strings.request(&mut r);
+            }
+            if let Destination::Buffer(_, replies) = dest {
+                add(replies, &mut self.strings, r.clone());
+            }
+            self.effects.push(Effect::Request(r));
         }
         self.effects.push(Effect::Session(Record {
             session: file.context.session.clone(),

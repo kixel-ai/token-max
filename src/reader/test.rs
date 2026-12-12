@@ -181,3 +181,50 @@ fn a_shrunk_snapshot_fails_at_the_same_location_on_a_worker() {
     assert_eq!(error.location, expected.location);
     assert_eq!(error.message, expected.message);
 }
+
+#[test]
+fn a_later_reply_merges_into_an_invalid_pre_window_records_fallback() {
+    let w = Workspace::new();
+    let file = w.claude.join("projects/project/a.jsonl");
+    put(&file, "", 0);
+    let fixture = lines("claude.jsonl");
+    // A reply recording the invalid line 2's location as its id shares that line's fallback
+    // id, whose model is the one line 1 set.
+    let line = format!("{}:2", std::fs::canonicalize(&file).unwrap().display());
+    let earlier = fixture
+        .lines()
+        .nth(3)
+        .unwrap()
+        .replace("2026-11-01T00:10:00Z", "2026-10-31T00:00:00Z");
+    let reply = fixture
+        .lines()
+        .nth(3)
+        .unwrap()
+        .replace("message-b", &line)
+        .replace("claude-opus-5-5", "claude-sonnet-5-5");
+    let boundary = fixture.lines().nth(4).unwrap();
+    let invalid = serde_json::json!({
+        "type": "assistant", "sessionId": "session-a", "timestamp": "2026-10-31T00:00:00Z",
+        "message": {"model": "claude-opus-5-5"},
+    });
+    put(
+        &file,
+        &format!("{earlier}\n{invalid}\n{reply}\n{boundary}\n"),
+        0,
+    );
+    let mut options = w.scan_options();
+    options.reach = Reach::Replay;
+    options.since = timestamp(&serde_json::json!("2026-11-01T00:00:00Z"));
+    let streamed = timeless(scan_with_limit(&options, 0).unwrap());
+    let fallback = format!("claude:{}", crate::safe::identity(&line));
+    assert_eq!(
+        streamed.requests.iter().filter(|r| *r.id == *fallback).count(),
+        1
+    );
+    let compaction = |scan: &Scan| {
+        let event = scan.events.iter().find(|e| e.kind == EventKind::Compaction);
+        event.unwrap().pricing.as_ref().unwrap().model.clone()
+    };
+    assert_eq!(compaction(&streamed).as_deref(), Some("claude-opus-5-5"));
+    assert!(timeless(scan(&options).unwrap()) == streamed);
+}

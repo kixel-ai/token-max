@@ -420,8 +420,9 @@ pub fn tokens(r: &Request) -> u64 {
         .iter()
         .map(|p| {
             let u = &p.usage;
-            // Input counts cache reads and writes; output counts reasoning.
-            u.input.unwrap_or(0).max(0) as u64 + u.output.unwrap_or(0).max(0) as u64
+            // The window counts cache reads and writes, and a prompt recorded only at its
+            // context size; output counts reasoning.
+            u.window().unwrap_or(0).max(0) as u64 + u.output.unwrap_or(0).max(0) as u64
         })
         .sum()
 }

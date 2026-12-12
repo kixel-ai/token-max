@@ -372,6 +372,7 @@ fn usage_of(u: &Map<String, Value>, harness: Harness) -> Result<Usage, ScanError
         write30m,
         write12h,
         reasoning,
+        context: None,
     })
 }
 
@@ -2521,6 +2522,7 @@ impl Normalizer {
                     write30m: delta(total.write30m, previous.write30m),
                     write12h: delta(total.write12h, previous.write12h),
                     reasoning: delta(total.reasoning, previous.reasoning),
+                    context: None,
                 };
                 let fields = [
                     difference.input,
@@ -3053,10 +3055,16 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 }
             }
         }
+        // Stat the reading handle itself, so a replacement since discovery can't stand in.
+        let read = kept
+            .as_ref()
+            .and_then(|_| crate::evidence::Stat::of_file(records.handle(), &view));
+        drop(records);
         snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
-        // Kept only when the transcript was the same file, unchanged, before and after reading.
-        if let (Some(cache), Some(key), Some(kept)) = (&mut cache, &key, kept)
-            && crate::evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
+        // Kept only when the transcript was the same file, unchanged, from discovery through
+        // reading.
+        if let (Some(cache), Some(key), Some(kept), Some(read)) = (&mut cache, &key, kept, read)
+            && crate::evidence::Key::of(snapshot, &keyed, read) == *key
         {
             let counts = crate::evidence::Counts::of(snapshot);
             cache.store(key, &counts, &normalizer.exposure.lookups, kept);
@@ -3395,7 +3403,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             .filter(|r| {
                 r.parts
                     .iter()
-                    .any(|p| p.usage.input.is_none() || p.usage.output.is_none())
+                    .any(|p| p.usage.window().is_none() || p.usage.output.is_none())
             })
             .count() as u64,
         deferred_files: snapshots.iter().filter(|s| s.deferred_bytes > 0).count() as u64,

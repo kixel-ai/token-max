@@ -1062,6 +1062,28 @@ mod tests {
         let total = total + 1;
         assert_eq!(check(&w, &cache).1, total);
 
+        // A same-length rewrite between discovery and reading is read but not kept, and the
+        // next scan reads the transcript as it is.
+        let late = project.join("late.jsonl");
+        let record = |time| claude("late", "user", Some(time), "l1");
+        put(&late, &[record("2026-11-20T00:00:00Z")]);
+        let discovered = crate::discovery::discover(&w.scan_options().discovery)
+            .unwrap()
+            .snapshots;
+        put(&late, &[record("2026-11-21T00:00:00Z")]);
+        // A distinct modification time, since Windows records no change time.
+        let handle = std::fs::File::options().write(true).open(&late).unwrap();
+        handle
+            .set_modified(SystemTime::UNIX_EPOCH + PAST + Duration::from_secs(1))
+            .unwrap();
+        drop(handle);
+        let since = at(WINDOWS[0]);
+        let (_, hits) = select(&discovered, since, Some(&cache), SystemTime::now()).unwrap();
+        assert_eq!(hits, total);
+        assert_eq!(check(&w, &cache).1, total);
+        let total = total + 1;
+        assert_eq!(check(&w, &cache).1, total);
+
         // A damaged or cut file is read as none, and replaced.
         let mut bytes = std::fs::read(&file).unwrap();
         let middle = bytes.len() / 2;

@@ -106,6 +106,7 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
                 write30m: None,
                 write12h: None,
                 reasoning: None,
+                context: None,
             },
         }],
         meta: RequestMeta {
@@ -1653,6 +1654,7 @@ mod tests {
             bytes: 0,
             device: 0,
             inode: 0,
+            times: None,
             deferred_bytes: 0,
             skipped_lines: 10000,
             unreadable: Default::default(),

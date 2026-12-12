@@ -469,12 +469,21 @@ pub struct Usage {
     pub write30m: Option<i64>,
     pub write12h: Option<i64>,
     pub reasoning: Option<i64>,
+    /// How much of the model's window the prompt filled, where a harness records that instead
+    /// of the billed prompt, which `input`, `read` and `write` then leave unknown; None where
+    /// `input` is both.
+    pub context: Option<i64>,
 }
 
 impl Usage {
     /// The cached prefix: cache reads plus writes, unknown if either is.
     pub fn cached_prefix(&self) -> Option<i64> {
         Some(self.read? + self.write?)
+    }
+
+    /// How much of the model's window the prompt filled.
+    pub fn window(&self) -> Option<i64> {
+        self.context.or(self.input)
     }
 }
 
@@ -1634,6 +1643,37 @@ pub struct RootStatus {
     pub origin: RootOrigin,
 }
 
+/// When a file was last modified and, where the platform records it, last changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTimes {
+    /// Seconds and nanoseconds since the Unix epoch.
+    pub modified: (u64, u32),
+    /// Unix `ctime` seconds and nanoseconds, which no timestamp-setting call can rewind.
+    pub changed: Option<(i64, i64)>,
+}
+
+impl FileTimes {
+    /// The times `info` reports; None when it reports no modification time after the epoch.
+    pub fn of(info: &std::fs::Metadata) -> Option<Self> {
+        let modified = info
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            Some((info.ctime(), info.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let changed = None;
+        Some(FileTimes {
+            modified: (modified.as_secs(), modified.subsec_nanos()),
+            changed,
+        })
+    }
+}
+
 /// File identity and byte boundary frozen before any transcript is parsed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
@@ -1643,6 +1683,8 @@ pub struct Snapshot {
     pub bytes: u64,
     pub device: u64,
     pub inode: u64,
+    /// The file's times from the stat that found it; None where the platform can't report them.
+    pub times: Option<FileTimes>,
     pub deferred_bytes: u64,
     /// Complete lines that were not valid JSON objects, such as truncated or interleaved writes.
     pub skipped_lines: u64,

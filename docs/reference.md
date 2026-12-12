@@ -77,7 +77,9 @@ transcript. It reads a transcript again when the file's identity, length,
 modification time or change time changed, or the subagent metadata beside it,
 and when its
 profiles, their roots, `--since`, whether T3 Code is configured, or the
-token-max build differ. Each transcript keeps one entry, so a run with another
+token-max build differ. It compares the file as the run found it, without
+opening it again, and keeps a new entry only when the file it read still
+matched. Each transcript keeps one entry, so a run with another
 `--since` replaces it. A relative `--since`, such as `7d`, moves its bound on
 every run, so it neither uses nor keeps entries. Windows reports no change
 time, so there a same-length rewrite that restores the modification time goes
@@ -500,7 +502,9 @@ confirm's diff. The `sessions` export, T3's `opencode` instances and
 
 Every assistant step OpenCode recorded usage for is one request, priced from
 its recorded `providerID` and model ID (see [Prices](#prices)); OpenCode's own
-`cost` field is never read. Its main session and each subagent session it
+`cost` field is never read. A step OpenCode 2.4.4 or later may have recorded at
+its context size instead of as billed, on a Claude or Gemini model or a Google
+provider, prices only its output, and nothing on a model priced by context tier (see [Replay semantics](semantics.md#opencode)). Its main session and each subagent session it
 spawned, such as `explore`, are split as Claude Code's are. Skills, MCP
 servers and instruction files are sized from the instructions, skill listing
 and Code Mode catalog OpenCode 2 recorded for each session, and judged by their
@@ -2570,7 +2574,8 @@ Codex, `xhigh` and `max` cite OpenAI's
 (`xhigh` only where evals show a benefit; `max` for the most complex tasks,
 evaluated against `xhigh`). A default Kixel accepts gets no caution,
 so Sol 6.2 at `xhigh` is not warned against. An unresolved default, such as a
-T3 thread's, has no card.
+T3 thread's or one a managed policy token-max can't read may lock (see
+[Replay semantics](semantics.md)), has no card.
 
 The change writes the settings that decide the default, model and effort
 together in one edit to the profile's own settings file: Claude's `model` (or
@@ -2582,10 +2587,13 @@ model: moving from Fable to Opus 5.5 with no level set for Opus needs only the
 model, since Opus 5.5 defaults to `medium`. When no setting names the model,
 the edit sets it in the profile's file, and a `[1m]` the current model names
 carries over to the pick. When another file or a shell variable decides
-either setting, or a `maxEffortLevel` below the pick's level would lower it,
+either setting, a managed `lockedEffortLevel` owns the level, or a
+`maxEffortLevel` below the pick's level would lower it,
 the whole change is a step by hand naming each setting; so is a new model on
 a cloud provider, such as Bedrock, which spells model IDs its own way, whether
-the profile's or the project's settings turn it on. A Codex level with no model set or recorded has no card.
+the profile's or the project's settings turn it on. The Windows registry is
+not read, so a `lockedEffortLevel` set there goes unseen and the card still
+offers its edit. A Codex level with no model set or recorded has no card.
 
 A Claude pick that the [`availableModels` allowlist](#model-allowlist) blocks,
 for any profile on the card or any other whose model the edit would change,

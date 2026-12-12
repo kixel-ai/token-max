@@ -62,6 +62,18 @@ const STANDARD_TIER: &str =
     "OpenCode records no service tier; priced at the provider's standard catalog rate";
 pub(crate) const WRITE_LIFETIME: &str = "OpenCode records one cache-write count without its lifetime; priced at the catalog's cache-write rate, Anthropic's 5-minute writes";
 
+/// Why a step's prompt is left unpriced: OpenCode 2.4.4 and later store its prompt counts at
+/// the final attempt's context size, which a route that can bill more than that leaves apart
+/// from what was billed.
+pub(crate) const CONTEXT_SIZED: &str = "OpenCode 2.4.4 and later may record this route's prompt at the final attempt's context size rather than as billed, so its input, cache reads and cache writes are unpriced";
+
+/// When OpenCode began storing prompt counts at the context size
+/// (<https://github.com/anomalyco/opencode/pull/67833>, merged 2026-12-02T19:49:12Z and
+/// released in 2.4.4). No build before it did, so a step started earlier records them as
+/// billed; a later one may come from any version, since a session records only the version
+/// that created it.
+const CONTEXT_SIZED_SINCE: Millis = 1_796_240_952_000;
+
 /// The largest single value read from the database. An assistant row holds its whole reply
 /// and tool output, which `json_extract` must load to pick out its counts; real ones reach a
 /// few megabytes.
@@ -1170,20 +1182,65 @@ struct Step {
     summary: bool,
     /// Input, output, reasoning, cache reads and cache writes, as OpenCode counts them.
     tokens: [Option<i64>; 5],
+    prompt: Prompt,
+}
+
+/// What a step's recorded prompt counts measure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prompt {
+    /// What the provider billed, which also filled the window.
+    Billed,
+    /// How much of the window the final attempt filled; what was billed is not recorded.
+    ContextSized,
+}
+
+impl Prompt {
+    /// What the counts of a step started at `time` on `provider`'s `model` measure. OpenCode
+    /// 2.4.4 stores a context size the provider reports in place of the billed prompt, and only
+    /// two routes report one: Anthropic Messages, larger when Anthropic answered through its
+    /// refusal fallback, and Google Interactions, whose server-side continuation rebills the
+    /// prompt. Nothing a step records says which route sent it or whether either happened, so
+    /// a Claude or Gemini model, which a gateway such as OpenCode's own can route to either,
+    /// or a provider that can route to either, may have been rewritten.
+    fn of(time: Millis, provider: Option<&str>, model: Option<&str>) -> Self {
+        let anthropic = matches!(provider, Some("anthropic" | "google-vertex-anthropic"))
+            || model.is_some_and(|m| m.contains("claude"));
+        let google = matches!(
+            provider,
+            Some("google" | "google-vertex" | "google-ai-plan")
+        ) || model.is_some_and(|m| m.contains("gemini"));
+        if time >= CONTEXT_SIZED_SINCE && (anthropic || google) {
+            Self::ContextSized
+        } else {
+            Self::Billed
+        }
+    }
 }
 
 /// The usage OpenCode records, normalized: its input excludes cache reads and writes, and its
-/// output excludes reasoning, so both are added back.
-fn usage(tokens: [Option<i64>; 5]) -> Usage {
+/// output excludes reasoning, so both are added back. A context-sized prompt fills the window
+/// but leaves the billed input, cache reads and writes unknown; output and reasoning are
+/// billed either way.
+fn usage(tokens: [Option<i64>; 5], prompt: Prompt) -> Usage {
     let [input, output, reasoning, read, write] = tokens;
     let sum = |a: Option<i64>, b: Option<i64>| Some(a? + b?);
-    Usage {
-        input: sum(sum(input, read), write),
-        output: sum(output, reasoning),
-        read,
-        write,
-        reasoning,
-        ..Usage::default()
+    let total = sum(sum(input, read), write);
+    let output = sum(output, reasoning);
+    match prompt {
+        Prompt::Billed => Usage {
+            input: total,
+            output,
+            read,
+            write,
+            reasoning,
+            ..Usage::default()
+        },
+        Prompt::ContextSized => Usage {
+            output,
+            reasoning,
+            context: total,
+            ..Usage::default()
+        },
     }
 }
 
@@ -1221,8 +1278,9 @@ const V1_STEPS: &str = "SELECT p.rowid, p.id, p.session_id, p.time_created,
 const V1_LINES: u64 = 1 << 40;
 
 /// One step row; None for a step OpenCode recorded no usage for, which failed before the
-/// provider answered or is still running, so is no billed request yet.
-fn step(row: &Row, offset: u64) -> rusqlite::Result<Option<Step>> {
+/// provider answered or is still running, so is no billed request yet. `v2` is whether
+/// OpenCode 2 wrote it, the only version that can record a context-sized prompt.
+fn step(row: &Row, offset: u64, v2: bool) -> rusqlite::Result<Option<Step>> {
     if row.get::<_, Option<String>>(10)?.as_deref() != Some("object") {
         return Ok(None);
     }
@@ -1231,14 +1289,22 @@ fn step(row: &Row, offset: u64) -> rusqlite::Result<Option<Step>> {
         Some(time) => time,
         None => number(row, 3)?.unwrap_or(0),
     };
+    let provider = name(row, 4)?;
+    let model = name(row, 5)?;
+    let prompt = if v2 {
+        Prompt::of(time, provider.as_deref(), model.as_deref())
+    } else {
+        Prompt::Billed
+    };
     Ok(Some(Step {
         line: offset + rowid as u64,
         id: row.get(1)?,
         session: row.get(2)?,
         time,
         end: number(row, 9)?.unwrap_or(time).max(time),
-        provider: name(row, 4)?,
-        model: name(row, 5)?,
+        provider,
+        model,
+        prompt,
         variant: name(row, 6)?,
         agent: name(row, 7)?,
         summary: row.get(16)?,
@@ -1430,7 +1496,7 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
         let mut statement = tx.prepare(V2_STEPS)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            steps.extend(step(row, 0)?);
+            steps.extend(step(row, 0, true)?);
         }
     }
     // OpenCode 2 imports OpenCode 1's sessions into its own table, so a session holding
@@ -1446,7 +1512,7 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
         let mut statement = tx.prepare(V1_STEPS)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            if let Some(step) = step(row, V1_LINES)?
+            if let Some(step) = step(row, V1_LINES, false)?
                 && !imported.contains(&step.session)
             {
                 steps.push(step);
@@ -1483,7 +1549,7 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
                     PartKind::Message
                 },
                 model: model.clone(),
-                usage: usage(step.tokens),
+                usage: usage(step.tokens, step.prompt),
                 tier: Some("standard".into()),
                 speed: None,
                 geo: None,
@@ -1517,7 +1583,16 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
                 attempt: None,
                 reply_tier: None,
                 requested_speed: None,
-                issues: vec![STANDARD_TIER.into(), WRITE_LIFETIME.into()],
+                issues: match step.prompt {
+                    Prompt::Billed => vec![STANDARD_TIER.into(), WRITE_LIFETIME.into()],
+                    Prompt::ContextSized => {
+                        vec![
+                            STANDARD_TIER.into(),
+                            WRITE_LIFETIME.into(),
+                            CONTEXT_SIZED.into(),
+                        ]
+                    }
+                },
             }),
         });
     }
@@ -2231,7 +2306,10 @@ mod tests {
         r.provider = Some("opencode".into());
         let part = |read| crate::model::BillingPart {
             model: Some("zen-plain".into()),
-            usage: usage([Some(1000), Some(10), Some(0), Some(read), Some(0)]),
+            usage: usage(
+                [Some(1000), Some(10), Some(0), Some(read), Some(0)],
+                Prompt::Billed,
+            ),
             ..r.parts[0].clone()
         };
         assert_eq!(
@@ -2342,6 +2420,185 @@ mod tests {
             parse_config(&edited).unwrap(),
             json!({"providers": {"anthropic": {"settings": {"cache": {"ttl": "1h"}}}}})
         );
+    }
+
+    /// A session OpenCode 2.4.3 created before OpenCode began storing context sizes, with
+    /// steps from `(id, time, provider, model)`, each recording 100 input, 1,000 cache reads,
+    /// 200 cache writes, 40 output and 10 reasoning.
+    fn resumed_session(file: &std::path::Path, steps: &[(&str, Millis, &str, &str)]) {
+        let db = Connection::open(file).unwrap();
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_resumed', NULL, '/work/repo', '2.4.3', ?1)",
+            [CONTEXT_SIZED_SINCE - 86_400_000],
+        )
+        .unwrap();
+        for (seq, &(id, time, provider, model)) in steps.iter().enumerate() {
+            let step = json!({"model": {"id": model, "providerID": provider}, "agent": "build",
+                "time": {"created": time, "completed": time + 1_000},
+                "tokens": {"input": 100, "output": 40, "reasoning": 10,
+                    "cache": {"read": 1000, "write": 200}}});
+            db.execute(
+                "INSERT INTO session_message VALUES (?1, 'ses_resumed', 'assistant', ?2, ?3, ?4)",
+                rusqlite::params![id, seq as i64, time, step.to_string()],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_route_that_can_rebill_leaves_a_later_steps_prompt_unpriced_but_its_window_known() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        // When OpenCode's change merged: 2026-12-02T19:49:12Z.
+        let after = 1_796_240_952_000;
+        resumed_session(
+            &file,
+            &[
+                ("msg_before", after - 1, "anthropic", "claude-opus-5-5"),
+                ("msg_after", after, "anthropic", "claude-opus-5-5"),
+                ("msg_zen_claude", after, "opencode", "claude-opus-5-5"),
+                ("msg_gemini", after, "google", "gemini-4-neon"),
+                ("msg_zen_gemini", after, "opencode", "gemini-4-neon"),
+                ("msg_zen", after, "opencode", "zen-flash"),
+            ],
+        );
+        let history = read(&text(&file), &["profile".into()]).unwrap();
+        let request = |id: &str| {
+            let id = format!("opencode:{}", identity(id));
+            history
+                .requests
+                .iter()
+                .find(|r| *r.id == *id)
+                .unwrap_or_else(|| panic!("no {id}"))
+        };
+        let billed = Usage {
+            input: Some(1300),
+            output: Some(50),
+            read: Some(1000),
+            write: Some(200),
+            reasoning: Some(10),
+            ..Usage::default()
+        };
+        let context_sized = Usage {
+            output: Some(50),
+            reasoning: Some(10),
+            context: Some(1300),
+            ..Usage::default()
+        };
+        for (id, usage) in [
+            // Started before any OpenCode stored context sizes, so billed.
+            ("msg_before", billed),
+            ("msg_after", context_sized),
+            // OpenCode's own gateway sends Claude through Anthropic Messages too.
+            ("msg_zen_claude", context_sized),
+            ("msg_gemini", context_sized),
+            // And Gemini through Google Interactions.
+            ("msg_zen_gemini", context_sized),
+            // No other route reports a context size, so its counts stay billed.
+            ("msg_zen", billed),
+        ] {
+            let r = request(id);
+            assert_eq!(r.parts[0].usage, usage, "{id}");
+            assert_eq!(r.parts[0].usage.window(), Some(1300), "{id}");
+            assert_eq!(
+                r.issues.iter().any(|i| &**i == CONTEXT_SIZED),
+                usage == context_sized,
+                "{id}"
+            );
+        }
+        let catalog = prices();
+        let before = crate::prices::price_request(&catalog, request("msg_before"));
+        // 100 input at $4/M, 1,000 reads at $0.20/M, 200 writes at $5/M and 50 output at $20/M.
+        let output = 50.0 * 20.0 / 1e6;
+        let whole = (100.0 * 4.0 + 1000.0 * 0.2 + 200.0 * 5.0) / 1e6 + output;
+        assert!((before.total_usd.unwrap().to_f64() - whole).abs() < 1e-12);
+        // Only the output was billed as recorded, so only it is priced.
+        let after = crate::prices::price_request(&catalog, request("msg_after"));
+        assert_eq!(after.total_usd, None);
+        assert!((after.known_usd.to_f64() - output).abs() < 1e-12);
+        assert!(after.assumptions.iter().any(|a| a == CONTEXT_SIZED));
+    }
+
+    #[test]
+    fn the_cache_ttl_replay_extrapolates_over_steps_whose_billed_prompt_is_unknown() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        let since = 1_796_240_952_000;
+        let minutes = |m: i64| since + m * 60_000;
+        resumed_session(
+            &file,
+            &[
+                ("msg_r1", minutes(-40), "anthropic", "claude-opus-5-5"),
+                ("msg_r2", minutes(-20), "anthropic", "claude-opus-5-5"),
+                ("msg_r3", minutes(0), "anthropic", "claude-opus-5-5"),
+                ("msg_r4", minutes(20), "anthropic", "claude-opus-5-5"),
+            ],
+        );
+        let catalog = prices();
+        let scan = crate::reader::scan(&w.scan_options()).unwrap();
+        // Their output and window are recorded, so they are not requests with no usage.
+        assert_eq!(scan.coverage.missing_usage, 0);
+        let report = crate::replay::analyze(crate::replay::AnalyzeOptions {
+            scan,
+            catalog: &catalog,
+            since: None,
+            now: minutes(60),
+            max_cost_per_use_usd: 1.0,
+            reading: None,
+        })
+        .unwrap();
+        let check = report
+            .checks
+            .iter()
+            .find_map(|c| match c {
+                crate::model::CheckResult::Ttl(t) if t.harness == Harness::OpenCode => Some(t),
+                _ => None,
+            })
+            .expect("an Anthropic TTL line");
+        // The two later steps are counted but not priced, so the line extrapolates over them
+        // from the two it priced, with a margin of error.
+        assert_eq!(check.base.requests, 4);
+        let coverage = check.base.coverage.as_ref().unwrap();
+        assert_eq!((coverage.priced, coverage.total), (2, 4));
+        assert_eq!(check.base.evidence, crate::model::Evidence::Estimated);
+        assert!(check.base.margin.is_some());
+        assert_eq!(check.base.recommended, Some(Ttl::OneHour));
+    }
+
+    #[test]
+    fn opencode_1_steps_stay_billed_whenever_they_ran() {
+        let w = Workspace::new();
+        let file = w.home.join("opencode.db");
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+               version TEXT NOT NULL, time_created INTEGER NOT NULL);
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+               time_created INTEGER, time_updated INTEGER, data TEXT NOT NULL);
+             CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
+               session_id TEXT NOT NULL, time_created INTEGER, time_updated INTEGER,
+               data TEXT NOT NULL);
+             INSERT INTO session VALUES ('ses_a', NULL, '/work', '1.14.0', 1);",
+        )
+        .unwrap();
+        let assistant = json!({"role": "assistant", "providerID": "anthropic",
+            "modelID": "claude-opus-5-5", "mode": "build"});
+        db.execute(
+            "INSERT INTO message VALUES ('msg_a', 'ses_a', 1, 1, ?1)",
+            [assistant.to_string()],
+        )
+        .unwrap();
+        let finish = json!({"type": "step-finish", "tokens":
+            {"input": 10, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}});
+        db.execute(
+            "INSERT INTO part VALUES ('prt_a', 'msg_a', 'ses_a', ?1, ?1, ?2)",
+            rusqlite::params![CONTEXT_SIZED_SINCE + 1, finish.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let history = read(&text(&file), &["profile".into()]).unwrap();
+        assert_eq!(history.requests[0].parts[0].usage.input, Some(10));
+        assert_eq!(history.requests[0].parts[0].usage.context, None);
     }
 
     #[test]

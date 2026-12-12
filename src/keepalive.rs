@@ -1,9 +1,10 @@
 //! Keepalive check: price pinging idle sessions just under the cache lifetime, for each cap
 //! on how long to keep pinging, against leaving them idle and idle compaction.
 
-use crate::collections::{HashMap, IndexMap};
+use crate::collections::{HashMap, HashSet, IndexMap};
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::cache::{
     CODEX_CACHE_MILLISECONDS, CacheBoundaries, CacheChain, Touch, observed_ttl, ttl_milliseconds,
@@ -14,15 +15,14 @@ use crate::compaction::{
 };
 use crate::idle::{Scopes, recommended_windows, ttls_after};
 use crate::model::{
-    Action, Agent, BillingPart, Bucket, CheckBase, CompactionCharge, CompactionCheck, Coverage,
-    Estimate, EventKind, Evidence, Harness, IdleAttribution, IdleCheck, KeepaliveCheck,
-    KeepaliveMargins, KeepaliveScenario, Margin, Millis, PartKind, PerBucket, Profile, Request,
-    Scan, ScenarioWindow, StructuralEvent, Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd,
+    Action, Agent, BillingPart, Bucket, CheckBase, CompactionCharge, CompactionCheck, Cost,
+    Coverage, Estimate, EventKind, Evidence, Harness, Id, IdleAttribution, IdleCheck,
+    KeepaliveCheck, KeepaliveMargins, KeepaliveScenario, Margin, Millis, PartKind, PerBucket,
+    Profile, Request, Scan, StructuralEvent, Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, STANDARD_ASSUMED, Sample, Signs, TIER_SENSITIVITY, TIER_SIGNS,
-    TierSavings, TierScale, price_part, standard_assumed, tier_scale, tier_sensitive,
-    write_billing,
+    TierScale, price_part, standard_assumed, tier_scale, tier_sensitive, write_billing,
 };
 
 const MINUTE: Millis = 60_000;
@@ -124,6 +124,7 @@ impl Cache {
             write30m,
             write12h,
             reasoning: None,
+            context: None,
         }
     }
 }
@@ -177,6 +178,13 @@ fn claude_lifetime(
 /// setting schedules pings, so profiles share a line when one file sets the TTLs and windows
 /// the replay applies.
 pub fn keepalive_checks(options: &KeepaliveOptions) -> Vec<KeepaliveCheck> {
+    // analyze_scoped can still be pricing context on another core.
+    let workers =
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
+    checks(options, workers)
+}
+
+fn checks(options: &KeepaliveOptions, workers: usize) -> Vec<KeepaliveCheck> {
     let native = options
         .scan
         .profiles
@@ -192,7 +200,7 @@ pub fn keepalive_checks(options: &KeepaliveOptions) -> Vec<KeepaliveCheck> {
     };
     crate::rows::groups(native, owner)
         .iter()
-        .filter_map(|line| check(options, line))
+        .filter_map(|line| check(options, line, workers))
         .collect()
 }
 
@@ -200,22 +208,65 @@ pub fn keepalive_checks(options: &KeepaliveOptions) -> Vec<KeepaliveCheck> {
 /// every cap, so alternatives and sensitivities always compare the same recorded work.
 #[derive(Default)]
 struct Run {
-    conditional: bool,
-    /// Whether a charge records no service tier and is priced at standard.
-    assumed: bool,
     recorded: Usd,
     pings: Vec<Usd>,
     finals: Vec<Usd>,
     reads: HashMap<Text, i64>,
-    /// Every charge above by what scales it with the billed tier, None at a recorded tier.
+    charges: Charges,
+    /// Charges at shorter caps that stop in the same final period.
+    prefixes: Vec<Charges>,
+}
+
+#[derive(Clone, Default)]
+struct Charges {
+    conditional: bool,
+    assumed: bool,
     tiers: HashMap<Option<TierScale>, Usd>,
+}
+
+impl Charges {
+    fn add(&mut self, charge: &Cost, scale: Option<TierScale>) -> Option<Usd> {
+        self.conditional |= tier_sensitive(charge);
+        self.assumed |= standard_assumed(charge);
+        let usd = charge.total_usd?;
+        *self.tiers.entry(scale).or_default() += usd;
+        Some(usd)
+    }
 }
 
 struct Session<'a> {
     requests: Vec<&'a Request>,
+    main: Vec<&'a Request>,
     events: Vec<&'a StructuralEvent>,
-    windows: Vec<ScenarioWindow>,
+    windows: Vec<WindowSetting<'a>>,
     ttls: PerBucket<Option<Ttl>>,
+}
+
+#[derive(Clone, Copy)]
+enum Tick<'a> {
+    Request(&'a Request),
+    Boundary(Option<i64>),
+    UndoIdle { pre: i64, full: i64 },
+    Ping(&'a Request, u64, bool),
+}
+
+/// Recorded geometry and measured warmth, independent of the ping policy.
+struct Timeline<'a> {
+    ticks: Vec<(Millis, Tick<'a>)>,
+    idle_summaries: HashSet<&'a str>,
+    active_events: Vec<&'a StructuralEvent>,
+    original: HashMap<&'a str, &'a Request>,
+    observed_reads: HashMap<(&'a str, usize), Option<i64>>,
+}
+
+struct Contribution {
+    avoided: Usd,
+    ping: Usd,
+    closed: Usd,
+    pings: u64,
+    rescued: u64,
+    finals: Arc<[Usd]>,
+    charges: Charges,
 }
 
 struct Replayer<'a> {
@@ -230,83 +281,141 @@ struct Replayer<'a> {
 }
 
 impl Replayer<'_> {
-    /// Add ping turns to the recorded geometry before running the shared window replay.
-    /// Its modeled summaries then remove that context from subsequent pings and requests.
-    fn expand(&self, session: &Session, cap: u64) -> Option<(Vec<Request>, HashMap<Text, bool>)> {
-        enum Tick<'a> {
-            Request(&'a Request),
-            Boundary(&'a StructuralEvent),
-            Ping(&'a Request, u64, bool),
+    fn prepare<'a>(
+        &'a self,
+        session: &Session<'a>,
+        summaries: &HashMap<&Id, &'a CompactionCharge>,
+    ) -> Option<Timeline<'a>> {
+        let mut ticks = Vec::with_capacity(session.requests.len() + session.events.len());
+        let mut idle_summaries = HashSet::default();
+        let mut active_events = vec![];
+        for &r in &session.requests {
+            ticks.push((r.time, Tick::Request(r)));
         }
-        let main: Vec<_> = session
-            .requests
-            .iter()
-            .copied()
-            .filter(|r| message(r).next().is_some())
-            .collect();
-        let mut ticks = vec![];
-        let idle_summaries: Vec<_> = session
-            .events
-            .iter()
-            .filter(|e| e.idle_attribution == IdleAttribution::Notice && e.time >= self.since)
-            .filter_map(|e| {
-                self.options
-                    .summaries
-                    .iter()
-                    .find(|s| s.event == e.id)
+        for &e in &session.events {
+            if e.idle_attribution == IdleAttribution::Notice && e.time >= self.since {
+                // Both pinging and leaving the client idle disable idle compaction.
+                let pre = e.pre_tokens?;
+                let next = session.main.partition_point(|r| r.time < e.time);
+                let full = match session.main.get(next) {
+                    Some(r) => message(r).next()?.usage.cached_prefix()?,
+                    None => pre,
+                };
+                ticks.push((e.time, Tick::UndoIdle { pre, full }));
+                if let Some(id) = summaries
+                    .get(&e.id)
                     .and_then(|s| s.request.as_deref())
                     .or(e.request.as_deref())
-            })
-            .collect();
-        for &r in &session.requests {
-            let order = if message(r).next().is_some() { 2 } else { 0 };
-            ticks.push((r.time, order, Tick::Request(r)));
+                {
+                    idle_summaries.insert(id);
+                }
+            } else {
+                ticks.push((e.time, Tick::Boundary(e.post_tokens)));
+                active_events.push(e);
+            }
         }
-        ticks.extend(
-            session
-                .events
-                .iter()
-                .map(|&e| (e.time, 1, Tick::Boundary(e))),
-        );
-        for (i, &r) in main
+        ticks.sort_by_key(|(time, tick)| {
+            (
+                *time,
+                match tick {
+                    Tick::Request(r) if message(r).next().is_none() => 0,
+                    Tick::Boundary(_) | Tick::UndoIdle { .. } => 1,
+                    Tick::Request(_) => 2,
+                    Tick::Ping(..) => unreachable!(),
+                },
+            )
+        });
+        let original: HashMap<_, _> = session
+            .requests
+            .iter()
+            .filter(|r| r.evidence == crate::model::RequestEvidence::Measured)
+            .map(|r| (&*r.id, *r))
+            .collect();
+        // Only the shared TTL replay decides whether recorded Claude reads survive
+        // the chosen policy. The ping simulation separately establishes added warmth.
+        let mut observed_reads = HashMap::default();
+        if let Cache::Claude(ttl) = self.lifetime.cache {
+            let boundaries = CacheBoundaries::new(session.events.iter().copied());
+            let mut chain = CacheChain::new([&boundaries]);
+            for &r in &session.requests {
+                let estimate = self
+                    .options
+                    .estimates
+                    .get(&r.id)
+                    .and_then(|e| e.part.as_ref());
+                let parts = estimate.map_or(r.parts.as_slice(), std::slice::from_ref);
+                let mut message = 0;
+                for (part, p) in parts.iter().enumerate() {
+                    let replayed = chain.replay(&Touch {
+                        request: r,
+                        p,
+                        part,
+                        estimated: estimate.is_some()
+                            || r.evidence != crate::model::RequestEvidence::Measured,
+                        ttl,
+                        cold: false,
+                        selected: p.kind == PartKind::Message,
+                    });
+                    if p.kind == PartKind::Message {
+                        observed_reads.insert(
+                            (&*r.id, message),
+                            replayed.filter(|r| !r.unknown).and_then(|r| r.p.usage.read),
+                        );
+                        message += 1;
+                    }
+                }
+            }
+        }
+        Some(Timeline {
+            ticks,
+            idle_summaries,
+            active_events,
+            original,
+            observed_reads,
+        })
+    }
+
+    /// Ping ranges are disjoint and end strictly before the next main request.
+    /// Merge them into recorded order, after all other ticks at the same time.
+    fn expand(
+        &self,
+        session: &Session,
+        timeline: &Timeline,
+        cap: u64,
+    ) -> Option<(Vec<Request>, HashMap<Text, bool>)> {
+        let main = &session.main;
+        let mut recorded = timeline.ticks.iter().copied().peekable();
+        let mut pings = main
             .iter()
             .enumerate()
             .filter(|(_, r)| r.time >= self.since)
-        {
-            let next = main.get(i + 1).copied();
-            for n in 1..=cap {
-                let time = r.end_time + n as Millis * self.interval;
-                if next.is_some_and(|b| time >= b.time) {
-                    break;
-                }
-                ticks.push((time, 3, Tick::Ping(r, n, next.is_none())));
-            }
-        }
-        ticks.sort_by_key(|(time, order, _)| (*time, *order));
-        let mut requests = vec![];
+            .flat_map(|(i, &r)| {
+                let next = main.get(i + 1);
+                (1..=cap).map_while(move |n| {
+                    let time = r.end_time + n as Millis * self.interval;
+                    next.is_none_or(|b| time < b.time)
+                        .then_some((time, Tick::Ping(r, n, next.is_none())))
+                })
+            })
+            .peekable();
+        let ticks = std::iter::from_fn(|| match (recorded.peek(), pings.peek()) {
+            (Some((t, _)), Some((p, _))) if p < t => pings.next(),
+            (Some(_), _) => recorded.next(),
+            _ => pings.next(),
+        });
+        let mut requests = Vec::with_capacity(session.requests.len() + cap as usize);
         let mut ping_ids = HashMap::default();
         let mut offset = 0;
         let mut context = None;
-        for (time, _, tick) in ticks {
+        for (time, tick) in ticks {
             match tick {
-                Tick::Boundary(e) => {
-                    if e.idle_attribution == IdleAttribution::Notice && e.time >= self.since {
-                        // Both pinging and leaving the client idle disable idle compaction.
-                        // Undo the recorded replacement before the shared window simulation.
-                        let pre = e.pre_tokens?;
-                        let next = main.iter().find(|r| r.time >= e.time);
-                        if let Some(next) = next {
-                            let p = message(next).next()?;
-                            let full = p.usage.cached_prefix()?;
-                            offset += pre - full;
-                            context = Some((full, 0));
-                        } else {
-                            context = Some((pre, 0));
-                        }
-                    } else {
-                        offset = 0;
-                        context = e.post_tokens.map(|n| (n, 0));
-                    }
+                Tick::UndoIdle { pre, full } => {
+                    offset += pre - full;
+                    context = Some((full, 0));
+                }
+                Tick::Boundary(post) => {
+                    offset = 0;
+                    context = post.map(|n| (n, 0));
                 }
                 Tick::Ping(r, n, final_period) => {
                     let part = message(r).next_back()?;
@@ -339,7 +448,7 @@ impl Replayer<'_> {
                                 ..r.clone()
                             },
                         );
-                    if idle_summaries.contains(&&*r.id) {
+                    if timeline.idle_summaries.contains(&*r.id) {
                         adjusted.parts.retain(|p| !p.kind.is_compaction());
                     }
                     crate::prices::keep_tier_evidence(r, &mut adjusted.parts);
@@ -408,25 +517,11 @@ impl Replayer<'_> {
         Some((requests, ping_ids))
     }
 
-    fn run(&self, session: &Session, cap: u64) -> Option<Run> {
-        let (requests, ping_ids) = self.expand(session, cap)?;
-        let active_events: Vec<_> = session
-            .events
-            .iter()
-            .copied()
-            .filter(|e| e.idle_attribution != IdleAttribution::Notice || e.time < self.since)
-            .collect();
-        let settings: Vec<_> = session
-            .windows
-            .iter()
-            .map(|w| WindowSetting {
-                value: w.value,
-                models: &w.models,
-            })
-            .collect();
+    fn run(&self, session: &Session, timeline: &Timeline, caps: &[u64]) -> Option<Run> {
+        let (requests, ping_ids) = self.expand(session, timeline, *caps.last()?)?;
         let simulation = replay_windows(
             &requests,
-            &settings,
+            &session.windows,
             &WindowOptions {
                 events: self.events,
                 estimates: &IndexMap::default(),
@@ -440,7 +535,8 @@ impl Replayer<'_> {
         if !simulation.errors.is_empty() {
             return None;
         }
-        let mut events: Vec<_> = active_events
+        let mut events: Vec<_> = timeline
+            .active_events
             .iter()
             .copied()
             .chain(&simulation.events)
@@ -450,47 +546,9 @@ impl Replayer<'_> {
         // Cache entries survive a temporary switch back to another pricing cohort.
         let mut cache: HashMap<_, [Option<(Millis, i64)>; 2]> = HashMap::default();
         let mut run = Run::default();
-        let mut positions = HashMap::default();
-        let original: HashMap<_, _> = session
-            .requests
-            .iter()
-            .filter(|r| r.evidence == crate::model::RequestEvidence::Measured)
-            .map(|r| (&*r.id, *r))
-            .collect();
-        // Only the shared TTL replay decides whether recorded Claude reads survive
-        // the chosen policy. The ping simulation separately establishes added warmth.
-        let mut observed_reads = HashMap::default();
-        if let Cache::Claude(ttl) = self.lifetime.cache {
-            let boundaries = CacheBoundaries::new(session.events.iter().copied());
-            let mut chain = CacheChain::new([&boundaries]);
-            for &r in &session.requests {
-                let estimate = self
-                    .options
-                    .estimates
-                    .get(&r.id)
-                    .and_then(|e| e.part.as_ref());
-                let parts = estimate.map_or(r.parts.as_slice(), std::slice::from_ref);
-                let mut message = 0;
-                for (part, p) in parts.iter().enumerate() {
-                    let replayed = chain.replay(&Touch {
-                        request: r,
-                        p,
-                        part,
-                        estimated: estimate.is_some()
-                            || r.evidence != crate::model::RequestEvidence::Measured,
-                        ttl,
-                        cold: false,
-                        selected: p.kind == PartKind::Message,
-                    });
-                    if p.kind == PartKind::Message {
-                        observed_reads.insert(
-                            (&*r.id, message),
-                            replayed.filter(|r| !r.unknown).and_then(|r| r.p.usage.read),
-                        );
-                        message += 1;
-                    }
-                }
-            }
+        let mut summaries: HashMap<&str, Vec<_>> = HashMap::default();
+        for added in &simulation.added {
+            summaries.entry(&added.request).or_default().push(added);
         }
         for r in simulation.requests.iter().map(AsRef::as_ref) {
             if boundaries.peek().is_some_and(|e| e.time <= r.time) {
@@ -500,7 +558,9 @@ impl Replayer<'_> {
                 }
             }
             let mut cost = Usd::ZERO;
-            let mut recorded = original
+            let ping = ping_ids.get(&r.id);
+            let mut recorded = timeline
+                .original
                 .get(&*r.id)
                 .into_iter()
                 .flat_map(|r| message(r))
@@ -546,9 +606,11 @@ impl Replayer<'_> {
                     // expires. They prove warmth only for the unchanged recorded context.
                     let measured = match observed {
                         Some((part, source)) => match billing {
-                            Cache::Claude(_) => {
-                                observed_reads.get(&(&*r.id, part)).copied().flatten()?
-                            }
+                            Cache::Claude(_) => timeline
+                                .observed_reads
+                                .get(&(&*r.id, part))
+                                .copied()
+                                .flatten()?,
                             _ => source.usage.read?,
                         },
                         None => 0,
@@ -558,7 +620,9 @@ impl Replayer<'_> {
                         usage: billing.usage(reads, cacheable - reads, ordinary, output),
                         ..p.clone()
                     });
-                    run.reads.insert(r.id.clone(), reads);
+                    if ping.is_none() {
+                        run.reads.insert(r.id.clone(), reads);
+                    }
                     entries[usize::from(long)] = Some((
                         r.end_time
                             + if long {
@@ -587,42 +651,135 @@ impl Replayer<'_> {
                 }
                 if r.time >= self.since {
                     let priced = price_part(self.options.catalog, r, &billed);
-                    run.conditional |= tier_sensitive(&priced);
-                    run.assumed |= standard_assumed(&priced);
-                    cost += priced.total_usd?;
-                    *run.tiers
-                        .entry(tier_scale(self.options.catalog, r, &billed))
-                        .or_default() += priced.total_usd?;
+                    cost += run
+                        .charges
+                        .add(&priced, tier_scale(self.options.catalog, r, &billed))?;
                 }
             }
             if r.time < self.since {
                 continue;
             }
-            match ping_ids.get(&r.id) {
-                Some(true) => {
-                    positions.insert(&*r.id, (true, run.finals.len()));
-                    run.finals.push(cost);
+            // Charge summaries at their triggering request so a shorter cap takes
+            // exactly the summaries and tier evidence its own simulation would see.
+            if let Some(added) = summaries.remove(&*r.id) {
+                for a in added {
+                    cost += run.charges.add(&a.summary_cost, a.summary_scale.clone())?;
                 }
-                Some(false) => {
-                    positions.insert(&*r.id, (false, run.pings.len()));
-                    run.pings.push(cost);
-                }
-                None => run.recorded += cost,
             }
-        }
-        for added in simulation.added {
-            run.conditional |= tier_sensitive(&added.summary_cost);
-            run.assumed |= standard_assumed(&added.summary_cost);
-            let cost = added.summary_cost.total_usd?;
-            *run.tiers.entry(added.summary_scale.clone()).or_default() += cost;
-            match positions.get(&*added.request) {
-                Some(&(true, i)) => run.finals[i] += cost,
-                Some(&(false, i)) => run.pings[i] += cost,
+            match ping {
+                Some(true) => {
+                    run.finals.push(cost);
+                    if run.prefixes.len() + 1 < caps.len()
+                        && run.finals.len() as u64 == caps[run.prefixes.len()]
+                    {
+                        run.prefixes.push(run.charges.clone());
+                    }
+                }
+                Some(false) => run.pings.push(cost),
                 None => run.recorded += cost,
             }
         }
         Some(run)
     }
+
+    fn compare(
+        &self,
+        session: &Session,
+        summaries: &HashMap<&Id, &CompactionCharge>,
+        caps: &[u64],
+    ) -> Option<Vec<Contribution>> {
+        let timeline = self.prepare(session, summaries)?;
+        let baseline = self.run(session, &timeline, &[0])?;
+        // Once no returning gap can fit another ping, all larger caps just
+        // extend the final period. The window passes and cache are causal.
+        // A trailing recorded summary must also precede the shared suffix.
+        let mut full = session
+            .main
+            .windows(2)
+            .filter(|pair| pair[0].time >= self.since)
+            .map(|pair| (pair[1].time - pair[0].end_time - 1).max(0) / self.interval)
+            .max()
+            .unwrap_or(0);
+        let last = session.main.last()?;
+        let trailing = (session.requests.last()?.time - last.end_time).max(0);
+        full = full.max((trailing + self.interval - 1) / self.interval);
+        let mut results = Vec::with_capacity(caps.len());
+        let mut rest = caps;
+        while let Some(&cap) = rest.first() {
+            let count = if cap >= full as u64 { rest.len() } else { 1 };
+            let group = &rest[..count];
+            let run = self.run(session, &timeline, group)?;
+            let rescued = run
+                .reads
+                .iter()
+                .filter(|(id, read)| baseline.reads.get(*id) == Some(&0) && **read > 0)
+                .count() as u64;
+            let avoided = baseline.recorded - run.recorded;
+            let mut ping = run.pings.iter().copied().sum::<Usd>();
+            let closed = avoided - ping;
+            let finals: Arc<[Usd]> = run.finals.into();
+            let mut start = 0;
+            for (&cap, mut charges) in group
+                .iter()
+                .zip(run.prefixes.into_iter().chain([run.charges]))
+            {
+                charges.conditional |= baseline.charges.conditional;
+                charges.assumed |= baseline.charges.assumed;
+                for usd in charges.tiers.values_mut() {
+                    *usd = -*usd;
+                }
+                for (scale, usd) in &baseline.charges.tiers {
+                    *charges.tiers.entry(scale.clone()).or_default() += *usd;
+                }
+                ping += finals[start..cap as usize].iter().copied().sum();
+                start = cap as usize;
+                results.push(Contribution {
+                    avoided,
+                    ping,
+                    closed,
+                    pings: run.pings.len() as u64,
+                    rescued,
+                    finals: finals.clone(),
+                    charges,
+                });
+            }
+            rest = &rest[count..];
+        }
+        Some(results)
+    }
+}
+
+/// The caller runs the first lane and folds each batch in input order so
+/// floating-point moments match a serial pass. Rendezvous channels bound
+/// each other lane to one outstanding session, even behind a slow one.
+fn ordered<T: Sync, U: Send>(
+    jobs: &[T],
+    workers: usize,
+    replay: impl Fn(&T) -> U + Sync,
+    mut fold: impl FnMut(U),
+) {
+    let lanes = workers.min(jobs.len()).max(1);
+    let replay = &replay;
+    std::thread::scope(|scope| {
+        let mut receivers = vec![];
+        for lane in 1..lanes {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            receivers.push(rx);
+            scope.spawn(move || {
+                for job in jobs.iter().skip(lane).step_by(lanes) {
+                    if tx.send(replay(job)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        for batch in jobs.chunks(lanes) {
+            fold(replay(&batch[0]));
+            for rx in receivers.iter().take(batch.len() - 1) {
+                fold(rx.recv().expect("keepalive worker panicked"));
+            }
+        }
+    });
 }
 
 /// New prompt input from consecutive un-compacted turns, excluding the preceding reply.
@@ -687,7 +844,11 @@ fn ping_input(requests: &[&Request], scan: &Scan) -> Option<i64> {
     median(growth)
 }
 
-fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<KeepaliveCheck> {
+fn check(
+    options: &KeepaliveOptions,
+    line: &crate::rows::Group<'_>,
+    workers: usize,
+) -> Option<KeepaliveCheck> {
     let profile = line.lead;
     let history = History::new(options.scan, line);
     let requests: Vec<_> = history
@@ -759,16 +920,17 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
         groups.entry(&r.session).or_default().push(r);
     }
     let mut events: HashMap<&str, Vec<&StructuralEvent>> = HashMap::default();
+    let mut seen = HashSet::default();
     for &e in &all_events {
         for session in
             std::iter::once(e.session.as_ref()).chain(e.origins.iter().map(|o| o.session.as_ref()))
         {
-            let list = events.entry(session).or_default();
-            if !list.iter().any(|old| old.id == e.id) {
-                list.push(e);
+            if seen.insert((session, &e.id)) {
+                events.entry(session).or_default().push(e);
             }
         }
     }
+    drop(seen);
     for list in events.values_mut() {
         list.sort_by_key(|e| e.time);
     }
@@ -825,7 +987,8 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
     let mut final_costs: Vec<Vec<Usd>> = vec![vec![]; caps.len()];
     // Each cap's savings per priced session, weighted by its periods, to extrapolate from.
     let mut extrapolations = vec![[Sample::default(); 4]; caps.len()];
-    let mut savings = vec![TierSavings::default(); caps.len()];
+    let mut signs = vec![Signs::default(); caps.len()];
+    let mut recorded = vec![Usd::ZERO; caps.len()];
     let mut sessions = 0;
     let mut uncertainty = vec![
         "current ping state is unknown: scheduled-task metadata does not establish a task's purpose; recorded turns remain activity, with hypothetical pings added on top".into(),
@@ -844,6 +1007,11 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
             output,
             since,
         };
+        let mut summaries = HashMap::default();
+        for charge in options.summaries {
+            summaries.entry(&charge.event).or_insert(charge);
+        }
+        let mut jobs = vec![];
         for (session, list) in groups {
             if !list
                 .iter()
@@ -869,7 +1037,6 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
                         .iter()
                         .any(|m| scopes.has_window(scope, w, m.as_deref()))
                 })
-                .cloned()
                 .collect();
             let changes = matches!(l.cache, Cache::Claude(ttl) if policy.main != Some(ttl))
                 || main_list.iter().any(|r| {
@@ -881,77 +1048,74 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
                                 .any(|m| !scopes.has_window(s, w, m.as_deref()))
                         })
                 });
-            let prepared = Session {
+            let job = (!changes).then(|| Session {
                 requests: list,
+                main: main_list,
                 events: events.remove(session).unwrap_or_default(),
-                windows: owned,
+                windows: owned
+                    .into_iter()
+                    .map(|w| WindowSetting {
+                        value: w.value,
+                        models: &w.models,
+                    })
+                    .collect(),
                 ttls: policy,
-            };
-            let runs = (!changes)
-                .then(|| {
-                    let baseline = replayer.run(&prepared, 0)?;
-                    let candidates: Vec<_> = caps
-                        .iter()
-                        .map(|&cap| replayer.run(&prepared, cap))
-                        .collect::<Option<_>>()?;
-                    Some((baseline, candidates))
-                })
-                .flatten();
+            });
+            jobs.push((periods, job));
+        }
+        let replay = |(periods, job): &(u64, Option<Session>)| {
+            (
+                *periods,
+                job.as_ref()
+                    .and_then(|s| replayer.compare(s, &summaries, &caps)),
+            )
+        };
+        ordered(&jobs, workers, replay, |(periods, results)| {
             sessions += 1;
-            let Some((baseline, runs)) = runs else {
+            let Some(results) = results else {
                 unpriced += periods;
-                continue;
+                return;
             };
             priced += periods;
-            conditional |= baseline.conditional || runs.iter().any(|run| run.conditional);
-            for (i, run) in runs.into_iter().enumerate() {
-                assumed[i] |= baseline.assumed || run.assumed;
+            for (i, c) in results.into_iter().enumerate() {
+                conditional |= c.charges.conditional;
+                assumed[i] |= c.charges.assumed;
                 let s = &mut scenarios[i];
-                s.pings += run.pings.len() as u64;
-                s.final_pings += run.finals.len() as u64;
-                s.rescued += run
-                    .reads
-                    .iter()
-                    .filter(|(id, read)| {
-                        baseline
-                            .reads
-                            .get(*id)
-                            .is_some_and(|b| *b == 0 && **read > 0)
-                    })
-                    .count() as u64;
+                s.pings += c.pings;
+                s.final_pings += caps[i];
+                s.rescued += c.rescued;
                 let [avoided, ping, closed] = &mut totals[i];
-                let session_avoided = baseline.recorded - run.recorded;
-                let session_ping = run.pings.iter().chain(&run.finals).copied().sum::<Usd>();
-                let session_closed =
-                    baseline.recorded - run.recorded - run.pings.iter().copied().sum::<Usd>();
                 let weight = periods as f64;
                 let [ping_sample, avoided_sample, savings_sample, closed_sample] =
                     &mut extrapolations[i];
-                ping_sample.add_weighted(session_ping, weight);
-                avoided_sample.add_weighted(session_avoided, weight);
-                savings_sample.add_weighted(session_avoided - session_ping, weight);
-                let session = Text::from(session);
-                for (scale, &usd) in &baseline.tiers {
-                    savings[i].add(&session, scale.as_ref(), usd);
+                ping_sample.add_weighted(c.ping, weight);
+                avoided_sample.add_weighted(c.avoided, weight);
+                savings_sample.add_weighted(c.avoided - c.ping, weight);
+                closed_sample.add_weighted(c.closed, weight);
+                // Each session is complete. Only recorded tiers still need
+                // combining across sessions before taking the sign.
+                for (scale, usd) in c.charges.tiers {
+                    if scale.is_some() {
+                        signs[i].add(usd);
+                    } else {
+                        recorded[i] += usd;
+                    }
                 }
-                for (scale, &usd) in &run.tiers {
-                    savings[i].add(&session, scale.as_ref(), -usd);
-                }
-                closed_sample.add_weighted(session_closed, weight);
-                *avoided += session_avoided;
-                *ping += session_ping;
-                *closed += session_closed;
-                let size = run.finals.len().max(final_costs[i].len());
-                final_costs[i].resize(size, Usd::ZERO);
-                for (n, cost) in run.finals.into_iter().enumerate() {
-                    final_costs[i][n] += cost;
+                *avoided += c.avoided;
+                *ping += c.ping;
+                *closed += c.closed;
+                final_costs[i].resize(caps[i] as usize, Usd::ZERO);
+                for (total, &cost) in final_costs[i].iter_mut().zip(c.finals.iter()) {
+                    *total += cost;
                 }
             }
-        }
+        });
     } else {
         unpriced = returns + finals;
     }
-    let signs: Vec<Signs> = savings.iter().map(TierSavings::signs).collect();
+    for (sign, total) in signs.iter_mut().zip(recorded) {
+        sign.add(total);
+    }
     // Unpriced periods are extrapolated over from the priced ones, as their share of all.
     let scale = if priced > 0 {
         (priced + unpriced) as f64 / priced as f64
@@ -1120,956 +1284,4 @@ fn check(options: &KeepaliveOptions, line: &crate::rows::Group<'_>) -> Option<Ke
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::CacheContext;
-    use crate::test_support::{
-        ClaudeUsage, claude_usage, make_event, make_profile, make_request, make_ttl_check, prices,
-    };
-
-    const HOUR: Millis = 60 * MINUTE;
-
-    fn scan(profile: Profile, requests: Vec<Request>) -> Scan {
-        let cache_context = requests
-            .iter()
-            .find(|r| message(r).next().is_some())
-            .map(|source| {
-                let mut before = source.clone();
-                before.id = "ping-size-before".into();
-                before.session = "ping-size".into();
-                before.time = -2 * MINUTE;
-                before.end_time = before.time;
-                let cache = match source.harness {
-                    Harness::Claude => Cache::Claude(Ttl::OneHour),
-                    Harness::Codex => Cache::Codex,
-                    Harness::OpenCode | Harness::Antigravity => {
-                        unreachable!("tests replay no OpenCode or Antigravity request")
-                    }
-                };
-                before.parts = vec![BillingPart {
-                    usage: cache.usage(19_000, 1000, 0, 500),
-                    ..source.parts[0].clone()
-                }];
-                let mut after = before.clone();
-                after.id = "ping-size-after".into();
-                after.time = -MINUTE;
-                after.end_time = after.time;
-                after.parts[0].usage = cache.usage(20_000, 1500, 0, 500);
-                CacheContext {
-                    requests: vec![before, after],
-                    ..CacheContext::default()
-                }
-            })
-            .unwrap_or_default();
-        Scan {
-            since: Some(0),
-            profiles: vec![profile],
-            requests,
-            cache_context,
-            ..Default::default()
-        }
-    }
-
-    fn one_hour() -> Profile {
-        let mut profile = make_profile("profile", "root");
-        profile.ttl.main.value = Some(Ttl::OneHour);
-        profile
-    }
-
-    /// A main request with a large cold prefix; replay may warm it with an earlier turn.
-    fn turn(session: &str, time: Millis) -> Request {
-        let mut r = make_request();
-        r.id = format!("{session}:{time}").into();
-        r.session = session.into();
-        r.time = time;
-        r.end_time = time;
-        r.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 0,
-            write: 101_000,
-            output: 500,
-            ttl: Ttl::OneHour,
-            input: 0,
-        });
-        r
-    }
-
-    fn warm_turn(session: &str, time: Millis) -> Request {
-        let mut r = turn(session, time);
-        r.parts[0].usage = Cache::Claude(Ttl::OneHour).usage(100_000, 1000, 0, 500);
-        r
-    }
-
-    fn run(scan: &Scan, now: Millis) -> KeepaliveCheck {
-        run_with(scan, &[], now)
-    }
-
-    /// The only check, with `idle` as the idle-compaction alternative.
-    fn run_with(scan: &Scan, idle: &[IdleCheck], now: Millis) -> KeepaliveCheck {
-        let idle: Vec<_> = idle.iter().collect();
-        let mut checks = keepalive_checks(&KeepaliveOptions {
-            scan,
-            catalog: &prices(),
-            ttls: &[],
-            idle: &idle,
-            windows: &[],
-            summaries: &[],
-            estimates: &IndexMap::default(),
-            since: scan.since,
-            now,
-        });
-        assert_eq!(checks.len(), 1);
-        checks.remove(0)
-    }
-
-    /// `scan`'s idle-compaction checks until `now`, with no other recommendation applied.
-    fn idle_for(scan: &Scan, now: Millis) -> Vec<IdleCheck> {
-        crate::idle::idle_checks(&crate::idle::IdleOptions {
-            scan,
-            catalog: &prices(),
-            summaries: &[],
-            estimates: &IndexMap::default(),
-            ttls: &[],
-            windows: &[],
-            since: scan.since,
-            now,
-        })
-    }
-
-    #[test]
-    fn a_rescued_return_beats_leaving_the_session_idle() {
-        let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        let check = run(&scan, 3 * HOUR);
-        assert_eq!(check.interval_ms, Some(50 * MINUTE));
-        assert_eq!((check.returns, check.finals, check.unpriced), (1, 1, 0));
-        // Two pings at 50m and 1h40m keep the cache warm until 2h40m.
-        assert_eq!(check.scenarios.len(), 2);
-        let s = &check.scenarios[1];
-        assert_eq!(
-            (s.cap_ms, s.pings, s.final_pings, s.rescued),
-            (100 * MINUTE, 2, 2, 1)
-        );
-        assert!(s.savings_usd > 0.0 && s.closed_savings_usd > s.savings_usd);
-        assert_eq!(check.base.action, Action::Advisory);
-        assert_eq!(
-            check.base.recommended.as_deref(),
-            Some("every 50m for up to 1h 40m")
-        );
-        assert_eq!(check.base.savings_usd, Some(s.savings_usd));
-    }
-
-    #[test]
-    fn sessions_that_never_return_make_pings_lose() {
-        let mut requests = vec![turn("a", 0), turn("a", 2 * HOUR)];
-        requests.extend((0..20).map(|i| turn(&format!("gone{i}"), i * MINUTE)));
-        let check = run(&scan(one_hour(), requests), 3 * HOUR);
-        assert_eq!(check.finals, 21);
-        assert!(check.margin_usd.unwrap() < 0.0);
-        assert_eq!(check.base.action, Action::Advisory);
-        assert_eq!(check.base.current, None);
-        assert_eq!(check.base.recommended.as_deref(), Some("off"));
-        assert!(check.base.break_even.unwrap().contains("close within"));
-    }
-
-    #[test]
-    fn gaps_inside_the_lifetime_have_nothing_to_rescue() {
-        let requests = vec![turn("a", 0), turn("a", 55 * MINUTE), turn("a", 70 * MINUTE)];
-        let check = run(&scan(one_hour(), requests), 2 * HOUR);
-        // The 55m gap still pays one unneeded ping; no cap rescues anything.
-        assert_eq!((check.returns, check.finals), (1, 1));
-        assert_eq!(check.scenarios.len(), 1);
-        assert!(check.margin_usd.unwrap() < 0.0);
-        assert_eq!(check.scenarios[0].rescued, 0);
-        assert_eq!(check.base.action, Action::Advisory);
-        assert_eq!(check.base.current, None);
-    }
-
-    #[test]
-    fn an_unknown_lifetime_is_not_priced() {
-        let mut profile = one_hour();
-        profile.ttl.main.value = None;
-        let mut request = turn("a", 0);
-        request.parts[0].usage.write1h = None;
-        let check = run(&scan(profile, vec![request]), HOUR);
-        assert_eq!(check.lifetime_ms, None);
-        assert_eq!(check.base.action, Action::Advisory);
-        assert_eq!(check.base.recommended, None);
-    }
-
-    #[test]
-    fn an_unknown_lifetime_applies_only_a_change_recommendation() {
-        let mut profile = one_hour();
-        profile.ttl.main.value = None;
-        let request = turn("a", 0);
-        let lifetime = |action| {
-            let check = make_ttl_check(&profile.id, Bucket::Main, action, Ttl::FiveMinutes);
-            claude_lifetime(&profile, &[&check], &[&request]).unwrap()
-        };
-        assert_eq!(
-            lifetime(Action::Change).ms,
-            ttl_milliseconds(Ttl::FiveMinutes)
-        );
-        // An unsupported client's Advisory recommendation falls back to the recorded 1h write.
-        let advisory = lifetime(Action::Advisory);
-        assert_eq!(advisory.ms, ttl_milliseconds(Ttl::OneHour));
-        assert!(advisory.reason.contains("latest recorded cache write"));
-    }
-
-    #[test]
-    fn codex_tiers_price_only_documented_lifetimes() {
-        let mut profile = make_profile("profile", "root");
-        profile.harness = Harness::Codex;
-        let codex = |model: &str, session: &str, time: Millis| {
-            let mut r = turn(session, time);
-            r.harness = Harness::Codex;
-            r.api = crate::model::Api::Responses;
-            r.provider = Some("openai".into());
-            r.model = Some(model.into());
-            let part = &mut r.parts[0];
-            part.model = Some(model.into());
-            part.speed = None;
-            part.geo = None;
-            part.usage.write5m = None;
-            part.usage.write1h = None;
-            part.usage.write30m = part.usage.write;
-            part.usage.write12h = Some(0);
-            r
-        };
-        let requests = vec![
-            codex("gpt-6.1-sol", "a", 0),
-            codex("gpt-6.1-sol", "a", HOUR),
-            codex("gpt-5.4", "b", 0),
-        ];
-        let mut conditional = requests[..2].to_vec();
-        conditional[0].parts[0].tier = None;
-        conditional[1].parts[0].tier = Some("priority".into());
-        let conditional = run(&scan(profile.clone(), conditional), 2 * HOUR);
-        assert_eq!(conditional.unpriced, 0);
-        assert!(!conditional.scenarios.is_empty());
-        assert_eq!(conditional.base.recommended, None);
-        assert_eq!(conditional.base.savings_usd, None);
-        assert_eq!(conditional.margin_usd, None);
-        assert_eq!(conditional.base.break_even, None);
-        assert!(
-            conditional
-                .base
-                .uncertainty
-                .iter()
-                .any(|s| s == crate::prices::TIER_SENSITIVITY)
-        );
-        // A Claude session that records no tier is priced at standard and says so.
-        let mut tierless = vec![turn("d", 0), turn("d", HOUR)];
-        for r in &mut tierless {
-            r.parts[0].tier = None;
-        }
-        let tierless = run(&scan(make_profile("profile", "root"), tierless), 2 * HOUR);
-        assert!(tierless.base.recommended.is_some());
-        assert!(
-            tierless
-                .base
-                .assumptions
-                .iter()
-                .any(|s| s == STANDARD_ASSUMED)
-        );
-        assert!(
-            tierless
-                .base
-                .uncertainty
-                .iter()
-                .any(|s| s == crate::prices::STANDARD_ASSUMED)
-        );
-        assert!(
-            !conditional
-                .base
-                .uncertainty
-                .iter()
-                .any(|s| s == crate::prices::STANDARD_ASSUMED)
-        );
-        // A session that never comes back only pays for its pings, at any tier.
-        let mut lone = codex("gpt-6.1-sol", "c", 0);
-        lone.parts[0].tier = None;
-        let lone = run(&scan(profile.clone(), vec![lone]), 2 * HOUR);
-        assert_eq!(lone.base.recommended.as_deref(), Some("off"));
-        assert!(
-            lone.base
-                .assumptions
-                .iter()
-                .any(|s| s == crate::prices::TIER_SIGNS)
-        );
-        let check = run(&scan(profile, requests), 2 * HOUR);
-        assert_eq!(check.lifetime_ms, Some(30 * MINUTE));
-        assert_eq!(check.interval_ms, Some(25 * MINUTE));
-        assert_eq!((check.returns, check.finals, check.unpriced), (1, 2, 1));
-        assert_eq!(check.idle_compaction_savings, None);
-        // Pings at 25m and 50m keep the cache warm past the 1h return.
-        assert_eq!(check.scenarios[1].cap_ms, 50 * MINUTE);
-
-        // A measured 12h write remains warm for a two-hour return. Pings use 30m,
-        // preserve that long coverage, and cannot claim a rewrite rescue.
-        let long = |time| {
-            let mut r = codex("gpt-6.1-sol", "long", time);
-            r.parts[0].usage.write30m = Some(0);
-            r.parts[0].usage.write12h = r.parts[0].usage.write;
-            r
-        };
-        let mut profile = make_profile("profile", "root");
-        profile.harness = Harness::Codex;
-        let long = run(&scan(profile, vec![long(0), long(2 * HOUR)]), 3 * HOUR);
-        assert_eq!(long.unpriced, 0);
-        assert!(
-            long.scenarios
-                .iter()
-                .all(|s| s.rescued == 0 && s.avoided_usd < 0.0)
-        );
-    }
-
-    /// The keepalive line and its evidence, which only details show.
-    fn line(scan: Scan, now: Millis) -> String {
-        let report = crate::replay::analyze(crate::replay::AnalyzeOptions {
-            scan,
-            catalog: &prices(),
-            since: None,
-            now,
-            max_cost_per_use_usd: 1.0,
-            reading: None,
-        })
-        .unwrap();
-        let text = crate::report::rendered(
-            &report,
-            crate::report::ReportOptions {
-                width: None,
-                color: false,
-                unicode: false,
-                details: true,
-                host: None,
-            },
-        );
-        let line = crate::test_support::report_line(&text, "Keepalive pings");
-        format!("{}: {}", line.head, line.evidence)
-    }
-
-    #[test]
-    fn the_report_prices_each_verdict_in_one_line() {
-        // A return after 30m makes the TTL check keep 1h, which the pings then follow.
-        let session = || {
-            vec![
-                warm_turn("a", 0),
-                warm_turn("a", 30 * MINUTE),
-                turn("a", 150 * MINUTE),
-            ]
-        };
-        let win = line(scan(one_hour(), session()), 30 * DAY);
-        assert!(
-            win.starts_with("Keepalive pings unknown: Pinging idle sessions every 50m for up to 1h 40m would save $"),
-            "{win}"
-        );
-        assert!(win.ends_with("but a /loop task pings on a fixed schedule with no idle cap, and stops only when cancelled or after seven days."), "{win}");
-        let mut requests = session();
-        requests.extend((0..20).map(|i| warm_turn(&format!("gone{i}"), i * MINUTE)));
-        let lose = line(scan(one_hour(), requests), 30 * DAY);
-        assert!(
-            lose.starts_with(
-                "Keepalive pings unknown: Pinging idle sessions every 50m would cost $"
-            ),
-            "{lose}"
-        );
-        assert!(lose.ends_with("more than leaving them idle."), "{lose}");
-        // With 5m recommended, pings must come every 4m 10s.
-        let short = line(
-            scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]),
-            30 * DAY,
-        );
-        assert!(short.contains("every 4m 10s"), "{short}");
-    }
-
-    #[test]
-    fn no_ping_rescues_a_return_after_a_model_switch() {
-        let mut switched = turn("a", 2 * HOUR);
-        switched.parts[0].model = Some("claude-haiku-5-5".into());
-        let check = run(&scan(one_hour(), vec![turn("a", 0), switched]), 3 * HOUR);
-        assert_eq!((check.returns, check.unpriced), (1, 0));
-        assert!(check.scenarios.iter().all(|s| s.rescued == 0));
-    }
-
-    #[test]
-    fn ping_turns_cost_every_later_read_and_unrescued_returns() {
-        let rescued = |extra: Vec<Request>| {
-            let mut requests = vec![turn("a", 0), turn("a", 2 * HOUR)];
-            requests.extend(extra);
-            run(&scan(one_hour(), requests), 3 * HOUR).scenarios[1].avoided_usd
-        };
-        let alone = rescued(vec![]);
-        // Two later requests read the two pings' turns again.
-        let later = rescued(vec![
-            turn("a", 2 * HOUR + MINUTE),
-            turn("a", 2 * HOUR + 2 * MINUTE),
-        ]);
-        // A 55m gap sends one ping but was warm anyway, so it only reads that ping's turn.
-        let warm = rescued(vec![turn("b", 0), turn("b", 55 * MINUTE)]);
-        assert!(later < alone && warm < alone, "{alone} {later} {warm}");
-    }
-
-    #[test]
-    fn an_unpriced_return_past_the_cache_keeps_the_verdict_open() {
-        let mut unpriced = turn("a", 2 * HOUR);
-        unpriced.parts[0].usage.input = None;
-        let check = run(&scan(one_hour(), vec![turn("a", 0), unpriced]), 3 * HOUR);
-        // Its own final period cannot be priced either.
-        assert_eq!(check.unpriced, 2);
-        assert!(check.scenarios.is_empty());
-        assert_eq!(check.base.action, Action::Advisory);
-        assert_eq!(check.base.recommended, None);
-    }
-
-    fn boundary(session: &str, time: Millis, post: Option<i64>) -> StructuralEvent {
-        let id = format!("boundary:{session}:{time}");
-        let mut e = make_event(&id, session, time, EventKind::Compaction);
-        e.session = "other-alias".into();
-        e.post_tokens = post;
-        e
-    }
-
-    /// Run a complete session with an explicit window and cap, using public fixture prices.
-    fn replay(requests: Vec<Request>, events: Vec<StructuralEvent>, cap: u64) -> (Run, Run) {
-        let profile = one_hour();
-        let scan = scan(profile.clone(), requests);
-        let catalog = prices();
-        let estimates = IndexMap::default();
-        let options = KeepaliveOptions {
-            scan: &scan,
-            catalog: &catalog,
-            ttls: &[],
-            windows: &[],
-            summaries: &[],
-            estimates: &estimates,
-            idle: &[],
-            since: None,
-            now: 30 * DAY,
-        };
-        let requests: Vec<_> = scan.requests.iter().collect();
-        let events: Vec<_> = events.iter().collect();
-        let samples = compaction_samples(&catalog, &requests, &events, &[]);
-        let mut window_events = WindowEvents::new(events.iter().copied());
-        window_events.suppress_idle(0);
-        let lifetime = Lifetime {
-            ms: HOUR,
-            cache: Cache::Claude(Ttl::OneHour),
-            reason: "test".into(),
-        };
-        let replayer = Replayer {
-            options: &options,
-            samples: &samples,
-            events: &window_events,
-            lifetime: &lifetime,
-            interval: 50 * MINUTE,
-            new: 1000,
-            output: 500,
-            since: 0,
-        };
-        let session = Session {
-            requests,
-            events,
-            windows: vec![],
-            ttls: PerBucket {
-                main: Some(Ttl::OneHour),
-                subagent: Some(Ttl::FiveMinutes),
-            },
-        };
-        (
-            replayer.run(&session, 0).unwrap(),
-            replayer.run(&session, cap).unwrap(),
-        )
-    }
-
-    fn near(actual: Usd, expected: f64) {
-        let actual = actual.to_f64();
-        assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
-    }
-
-    #[test]
-    fn observed_cache_hits_do_not_become_hypothetical_ping_rescues() {
-        let requests = vec![turn("a", 0), warm_turn("a", 2 * HOUR)];
-        let (baseline, _) = replay(requests.clone(), vec![], 2);
-        assert_eq!(baseline.reads["a:7200000"], 100_000);
-        let expected: f64 = requests
-            .iter()
-            .flat_map(|r| {
-                r.parts
-                    .iter()
-                    .map(|p| price_part(&prices(), r, p).total_usd.unwrap().to_f64())
-            })
-            .sum();
-        near(baseline.recorded, expected);
-        let check = run(&scan(one_hour(), requests), 3 * HOUR);
-        assert_eq!(check.unpriced, 0);
-        assert!(check.scenarios.iter().all(|s| s.rescued == 0));
-    }
-
-    #[test]
-    fn all_read_returns_do_not_inherit_long_warmth_under_a_short_policy() {
-        let mut profile = one_hour();
-        profile.ttl.main.value = Some(Ttl::FiveMinutes);
-        let mut returned = warm_turn("a", 30 * MINUTE);
-        returned.parts[0].usage = Cache::Claude(Ttl::OneHour).usage(101_000, 0, 0, 500);
-        let check = run(&scan(profile, vec![turn("a", 0), returned]), HOUR);
-        assert_eq!(check.lifetime_ms, Some(5 * MINUTE));
-        assert_eq!(check.unpriced, 0);
-        assert!(check.scenarios.iter().any(|s| s.rescued == 1));
-    }
-
-    #[test]
-    fn removing_an_idle_summary_keeps_its_message_and_advisor_work() {
-        let mut mixed = turn("a", 55 * MINUTE);
-        let mut summary = mixed.parts[0].clone();
-        summary.kind = PartKind::Compaction;
-        let mut advisor = mixed.parts[0].clone();
-        advisor.kind = PartKind::Advisor;
-        mixed.parts.extend([summary, advisor.clone()]);
-        let mut idle = boundary("a", HOUR, Some(20_000));
-        idle.idle_attribution = IdleAttribution::Notice;
-        idle.pre_tokens = Some(101_000);
-        idle.request = Some(mixed.id.clone());
-        let mut returned = turn("a", 2 * HOUR);
-        returned.parts[0].usage = Cache::Claude(Ttl::OneHour).usage(0, 21_000, 0, 500);
-        let (base, pinged) = replay(
-            vec![turn("a", 0), mixed.clone(), returned.clone()],
-            vec![idle.clone()],
-            2,
-        );
-        assert!(base.reads.contains_key(&mixed.id));
-        assert!(pinged.reads.contains_key(&mixed.id));
-        mixed.parts.pop();
-        let advisor_cost = price_part(&prices(), &mixed, &advisor)
-            .total_usd
-            .unwrap()
-            .to_f64();
-        let (without_base, without_pinged) =
-            replay(vec![turn("a", 0), mixed, returned], vec![idle], 2);
-        near(base.recorded - without_base.recorded, advisor_cost);
-        near(pinged.recorded - without_pinged.recorded, advisor_cost);
-    }
-
-    #[test]
-    fn later_periods_read_the_accumulated_ping_context() {
-        let (_, run) = replay(
-            vec![turn("a", 0), turn("a", 2 * HOUR), turn("a", 4 * HOUR)],
-            vec![],
-            2,
-        );
-        assert_eq!(run.pings.len(), 4);
-        // The second gap's two pings read the preceding gap's 2,000 added tokens.
-        near(run.pings[2] - run.pings[0], 3000.0 * 0.2 / 1e6);
-        near(run.pings[3] - run.pings[1], 3000.0 * 0.2 / 1e6);
-        assert_eq!(run.reads["a:14400000"], 107_000);
-    }
-
-    #[test]
-    fn each_later_request_uses_its_actual_model_speed_geography_and_tier() {
-        for (model, speed) in [
-            ("claude-haiku-5-5", "standard"),
-            ("claude-opus-5-5", "fast"),
-        ] {
-            let mut later = turn("a", 2 * HOUR + MINUTE);
-            later.parts[0].model = Some(model.into());
-            later.parts[0].speed = Some(speed.into());
-            later.parts[0].geo = Some("us".into());
-            let original = later.clone();
-            let (base, pinged) = replay(vec![turn("a", 0), turn("a", 2 * HOUR), later], vec![], 2);
-            let (short_base, short_pinged) =
-                replay(vec![turn("a", 0), turn("a", 2 * HOUR)], vec![], 2);
-            let mut expected = original.parts[0].clone();
-            expected.usage = Cache::Claude(Ttl::OneHour).usage(0, 104_000, 0, 500);
-            let mut before = original.parts[0].clone();
-            before.usage = Cache::Claude(Ttl::OneHour).usage(0, 101_000, 0, 500);
-            let cost = |p: &BillingPart| {
-                price_part(&prices(), &original, p)
-                    .total_usd
-                    .unwrap()
-                    .to_f64()
-            };
-            near(
-                (pinged.recorded - base.recorded) - (short_pinged.recorded - short_base.recorded),
-                cost(&expected) - cost(&before),
-            );
-            assert_eq!(pinged.reads[&original.id], 0);
-        }
-    }
-
-    #[test]
-    fn only_pre_boundary_pings_are_replaced_and_post_boundary_pings_warm_the_return() {
-        let mut returned = turn("a", 2 * HOUR);
-        returned.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 20_000,
-            ..ClaudeUsage::default()
-        });
-        let (baseline, pinged) = replay(
-            vec![turn("a", 0), returned],
-            vec![boundary("a", HOUR, Some(20_000))],
-            2,
-        );
-        // The 50m ping is replaced at 1h. The 1h40m ping writes the new 20k prefix,
-        // and its 1k turn remains present at 2h and in the final period.
-        assert_eq!(baseline.reads["a:7200000"], 20_000);
-        assert_eq!(pinged.reads["a:7200000"], 21_000);
-        let mut r = turn("a", 100 * MINUTE);
-        r.parts[0].usage = Cache::Claude(Ttl::OneHour).usage(0, 21_000, 0, 500);
-        near(
-            pinged.pings[1],
-            price_part(&prices(), &r, &r.parts[0])
-                .total_usd
-                .unwrap()
-                .to_f64(),
-        );
-        let mut compacted = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        compacted.events = vec![boundary("a", HOUR, None)];
-        let check = run(&compacted, 3 * HOUR);
-        assert_eq!(check.unpriced, 2);
-        assert!(check.scenarios.is_empty());
-    }
-
-    #[test]
-    fn added_context_reprices_the_whole_later_request_at_its_context_tier() {
-        let mut a = turn("a", 0);
-        a.parts[0].model = Some("claude-haiku-5-5".into());
-        a.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 98_000,
-            write: 1000,
-            output: 500,
-            ttl: Ttl::OneHour,
-            input: 0,
-        });
-        let mut b = a.clone();
-        b.id = "return".into();
-        b.time = 2 * HOUR;
-        b.end_time = b.time;
-        b.parts[0].usage = Cache::Claude(Ttl::OneHour).usage(0, 99_000, 0, 500);
-        let (base, pinged) = replay(vec![a, b.clone()], vec![], 2);
-        let mut expected = b.parts[0].clone();
-        expected.usage = Cache::Claude(Ttl::OneHour).usage(102_000, 0, 0, 500);
-        let mut before = b.parts[0].clone();
-        before.usage = Cache::Claude(Ttl::OneHour).usage(0, 99_000, 0, 500);
-        near(
-            pinged.recorded - base.recorded,
-            price_part(&prices(), &b, &expected)
-                .total_usd
-                .unwrap()
-                .to_f64()
-                - price_part(&prices(), &b, &before)
-                    .total_usd
-                    .unwrap()
-                    .to_f64(),
-        );
-    }
-
-    #[test]
-    fn recorded_idle_compaction_is_removed_from_both_no_ping_and_ping_paths() {
-        let mut returned = turn("a", 2 * HOUR);
-        returned.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 20_000,
-            write: 1000,
-            ttl: Ttl::OneHour,
-            output: 500,
-            input: 0,
-        });
-        let mut idle = boundary("a", HOUR, Some(20_000));
-        idle.idle_attribution = IdleAttribution::Notice;
-        idle.pre_tokens = Some(101_000);
-        let (base, pinged) = replay(vec![turn("a", 0), returned], vec![idle], 2);
-        assert_eq!(base.reads["a:7200000"], 0);
-        assert_eq!(pinged.reads["a:7200000"], 103_500);
-        assert!(base.recorded > pinged.recorded);
-    }
-
-    #[test]
-    fn ping_and_idle_alternatives_apply_the_same_recommended_window_and_samples() {
-        let mut profile = one_hour();
-        profile.compaction =
-            crate::controls::compaction_controls(&crate::controls::CompactionSources {
-                harness: Harness::Claude,
-                user: &serde_json::from_value(serde_json::json!({"autoCompactWindow": 400_000}))
-                    .unwrap(),
-                managed: &serde_json::Map::new(),
-                env: &crate::controls::Env::default(),
-                file: "settings.json",
-                managed_file: "managed.json",
-                scopes: None,
-            })
-            .unwrap();
-        let mut summary = turn("sample", MINUTE);
-        summary.id = "summary".into();
-        summary.agent = Agent::Subagent;
-        summary.parts[0].kind = PartKind::Compaction;
-        summary.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 300_000,
-            write: 0,
-            output: 2000,
-            ttl: Ttl::FiveMinutes,
-            input: 0,
-        });
-        let mut sample = turn("sample", 3 * MINUTE);
-        sample.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 0,
-            write: 20_000,
-            output: 500,
-            ttl: Ttl::OneHour,
-            input: 0,
-        });
-        let mut event = boundary("sample", 2 * MINUTE, Some(2000));
-        event.model = Some("claude-opus-5-5".into());
-        event.request = Some("summary".into());
-        event.pre_tokens = Some(300_000);
-        let target = |time: Millis, prefix: i64| {
-            let mut r = turn("target", time);
-            r.parts[0].usage = claude_usage(ClaudeUsage {
-                read: if time == 220 * MINUTE {
-                    0
-                } else {
-                    prefix - 1000
-                },
-                write: if time == 220 * MINUTE { prefix } else { 1000 },
-                output: 500,
-                ttl: Ttl::OneHour,
-                input: 0,
-            });
-            r
-        };
-        let mut scan = scan(
-            profile,
-            vec![
-                summary,
-                sample,
-                target(100 * MINUTE, 150_000),
-                target(220 * MINUTE, 151_000),
-                target(221 * MINUTE, 152_000),
-            ],
-        );
-        scan.events = vec![event];
-        let catalog = prices();
-        let summaries = crate::replay::compaction_charges(&mut scan, &catalog);
-        let estimates = IndexMap::default();
-        let since = Some(100 * MINUTE);
-        let windows = crate::compaction::compaction_checks(&crate::compaction::CompactionOptions {
-            scan: &scan,
-            catalog: &catalog,
-            summaries: &summaries,
-            estimates: &estimates,
-            ttls: &[],
-            since,
-            now: 30 * DAY,
-        });
-        let recommended = windows[0].base.recommended.unwrap();
-        assert!(recommended < 400_000);
-        assert_eq!(windows[0].base.action, Action::Change);
-        let refs: Vec<_> = windows.iter().collect();
-        let idle = crate::idle::idle_checks(&crate::idle::IdleOptions {
-            scan: &scan,
-            catalog: &catalog,
-            summaries: &summaries,
-            estimates: &estimates,
-            ttls: &[],
-            windows: &refs,
-            since,
-            now: 30 * DAY,
-        });
-        let idle_refs: Vec<_> = idle.iter().collect();
-        assert!(idle.iter().all(|c| {
-            c.after_recommendations
-                .windows
-                .iter()
-                .all(|w| w.value == Some(recommended))
-        }));
-        let options = KeepaliveOptions {
-            scan: &scan,
-            catalog: &catalog,
-            ttls: &[],
-            windows: &refs,
-            summaries: &summaries,
-            estimates: &estimates,
-            idle: &idle_refs,
-            since,
-            now: 30 * DAY,
-        };
-        let smaller = keepalive_checks(&options).remove(0);
-        assert_eq!(smaller.unpriced, 0);
-        let original = keepalive_checks(&KeepaliveOptions {
-            windows: &[],
-            ..options
-        })
-        .remove(0);
-        assert_eq!(original.unpriced, 0);
-        assert!(smaller.scenarios[1].avoided_usd < original.scenarios[1].avoided_usd);
-    }
-
-    #[test]
-    fn a_temporary_model_switch_preserves_the_earlier_cohorts_warm_cache() {
-        let mut other = turn("a", 110 * MINUTE);
-        other.parts[0].model = Some("claude-haiku-5-5".into());
-        let (base, pinged) = replay(
-            vec![turn("a", 0), other, turn("a", 159 * MINUTE)],
-            vec![],
-            2,
-        );
-        assert_eq!(base.reads["a:9540000"], 0);
-        assert_eq!(pinged.reads["a:9540000"], 104_000);
-    }
-
-    #[test]
-    fn cold_cache_rewrites_are_not_new_ping_input() {
-        let requests = (0..4)
-            .map(|i| {
-                let mut r = turn("a", i * 2 * HOUR);
-                r.parts[0].usage = claude_usage(ClaudeUsage {
-                    read: 0,
-                    write: 100_000 + i * 1500,
-                    output: 500,
-                    ttl: Ttl::OneHour,
-                    input: 0,
-                });
-                r
-            })
-            .collect();
-        let mut scan = scan(one_hour(), requests);
-        scan.cache_context.requests.clear();
-        assert_eq!(run(&scan, 8 * HOUR).ping_input_tokens, Some(1000));
-        scan.requests.truncate(1);
-        let check = run(&scan, 8 * HOUR);
-        assert_eq!(check.ping_input_tokens, None);
-        assert_eq!(check.base.recommended, None);
-    }
-
-    #[test]
-    fn a_main_ttl_projects_set_differently_leaves_the_lifetime_unknown() {
-        let mut profile = one_hour();
-        profile.ttl.main.varies = true;
-        // The latest write is 1h, but it is one project's TTL, not the profile's.
-        let check = run(&scan(profile, vec![turn("a", 0)]), HOUR);
-        assert_eq!(check.lifetime_ms, None);
-        assert_eq!(check.base.recommended, None);
-        assert!(check.base.assumptions[0].contains("projects set the main TTL differently"));
-    }
-
-    #[test]
-    fn an_idle_saving_priced_at_an_assumed_standard_tier_says_so() {
-        let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        let mut idle = idle_for(&scan, 3 * HOUR);
-        let scenario = &mut idle[0].after_recommendations;
-        scenario.applicable = true;
-        scenario.coverage.left_out = 0;
-        scenario.delta = Some(Estimate {
-            usd: -1.0,
-            margin: None,
-        });
-        let assumed = |idle: &[IdleCheck]| {
-            run_with(&scan, idle, 3 * HOUR)
-                .base
-                .uncertainty
-                .iter()
-                .any(|s| s == crate::prices::STANDARD_ASSUMED)
-        };
-        assert!(!assumed(&idle));
-        idle[0]
-            .after_recommendations
-            .adjustment
-            .on
-            .assumptions
-            .push(crate::prices::STANDARD_ITERATION.into());
-        assert!(assumed(&idle));
-        // A saving that does not count toward the verdict brings no assumption.
-        idle[0].after_recommendations.delta = Some(Estimate {
-            usd: 1.0,
-            margin: None,
-        });
-        assert!(!assumed(&idle));
-    }
-
-    #[test]
-    fn an_idle_alternative_with_left_out_sessions_leaves_the_winner_open() {
-        let scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        let mut idle = idle_for(&scan, 3 * HOUR);
-        idle[0].after_recommendations.coverage.left_out = 1;
-        let check = run_with(&scan, &idle, 3 * HOUR);
-        assert_eq!(check.idle_compaction_savings, None);
-        assert_eq!(check.base.recommended, None);
-        assert!(check.base.uncertainty.iter().any(|s| s == KEEPALIVE_SPLIT));
-        // An idle policy that does not apply offers no alternative to split.
-        idle[0].after_recommendations.applicable = false;
-        let check = run_with(&scan, &idle, 3 * HOUR);
-        assert!(check.base.uncertainty.iter().all(|s| s != KEEPALIVE_SPLIT));
-        assert_eq!(check.idle_compaction_savings.map(|e| e.usd), Some(0.0));
-    }
-
-    #[test]
-    fn an_unpriced_applicable_idle_policy_remains_an_unknown_alternative() {
-        let mut scan = scan(one_hour(), vec![turn("a", 0), turn("a", 2 * HOUR)]);
-        for r in &mut scan.requests {
-            r.client = Some("cli".into());
-            r.source = Some("repl_main_thread".into());
-            r.parts[0].usage.read = Some(300_000);
-            r.parts[0].usage.input = Some(301_000);
-            r.parts[0].usage.write = Some(1000);
-            r.parts[0].usage.write1h = Some(1000);
-        }
-        let idle = idle_for(&scan, 3 * HOUR);
-        assert!(idle[0].after_recommendations.applicable);
-        assert_eq!(idle[0].after_recommendations.delta, None);
-        let check = run_with(&scan, &idle, 3 * HOUR);
-        assert_eq!(check.unpriced, 0);
-        assert!(!check.scenarios.is_empty());
-        assert_eq!(check.idle_compaction_savings, None);
-        assert_eq!(check.margin_usd, None);
-        assert_eq!(check.base.recommended, None);
-        assert!(
-            check
-                .base
-                .uncertainty
-                .iter()
-                .any(|s| s.contains("idle-compaction alternative is unpriced"))
-        );
-    }
-
-    #[test]
-    fn carried_context_uses_the_recorded_compactions_ordinary_input_rate() {
-        let first = turn("a", 0);
-        let mut summary = turn("a", 80 * MINUTE);
-        summary.agent = Agent::Subagent;
-        summary.parts[0].kind = PartKind::Compaction;
-        summary.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 0,
-            write: 0,
-            input: 101_500,
-            output: 500,
-            ttl: Ttl::FiveMinutes,
-        });
-        let mut returned = turn("a", 2 * HOUR);
-        returned.parts[0].usage = claude_usage(ClaudeUsage {
-            read: 20_000,
-            write: 1000,
-            input: 0,
-            output: 500,
-            ttl: Ttl::OneHour,
-        });
-        let (_, pinged) = replay(
-            vec![first.clone(), summary.clone(), returned.clone()],
-            vec![boundary("a", 81 * MINUTE, Some(20_000))],
-            2,
-        );
-        summary.parts[0].usage.input = Some(103_000);
-        returned.parts[0].usage = Cache::Claude(Ttl::OneHour).usage(21_000, 1500, 0, 500);
-        let expected: f64 = [&first, &summary, &returned]
-            .into_iter()
-            .map(|r| {
-                price_part(&prices(), r, &r.parts[0])
-                    .total_usd
-                    .unwrap()
-                    .to_f64()
-            })
-            .sum();
-        near(pinged.recorded, expected);
-    }
-
-    #[test]
-    fn durations_read_plainly() {
-        assert_eq!(duration(50 * MINUTE), "50m");
-        assert_eq!(duration(4 * MINUTE + 10_000), "4m 10s");
-        assert_eq!(duration(2 * DAY + 3 * HOUR), "2d 3h");
-    }
-}
+mod test;

@@ -22,7 +22,7 @@ warming and compaction until a host records OpenCode compactions or Anthropic
 requests (rejected: keep the rest a ready quest; hold the PR until both are
 built).
 
-Settled decisions (from [the epic](/quest/m1/harnesses/README.md)):
+Settled decisions (from the OpenCode/Antigravity harness epic, in git history):
 
 - Cover every measurable replay check OpenCode's transcripts and settings
   support, priced via `models.dev` by `providerID`/`model.id`.
@@ -44,8 +44,8 @@ What OpenCode v2.4.1's source and this host's database show:
   are Effect duration strings such as `"30 minutes"`.
 - Compaction triggers at the model's input window minus `buffer` (a token count
   or a percentage; default the larger of 15% and 16,000 tokens), read from
-  models.dev `limit.input`/`limit.context`, which token-max's catalog does not
-  load yet. Background summaries that are never used are recorded only as
+  models.dev `limit.input`/`limit.context` (`src/prices.rs` already loads
+  `limit.context`; `limit.input` still needs to be loaded). Background summaries that are never used are recorded only as
   usage events, so `background` cannot be priced; `keep.tokens` changes the
   resumed prefix, which recorded counts do not split; `auto: false` cannot be
   replayed.
@@ -77,6 +77,10 @@ Recommendations:
   beside the summary. Read the deprecated `reserved`, `prune`, `tail_turns`
   and `preserve_recent_tokens` an older config may still set, and state plainly
   which cannot be priced.
+- Size each request's window from `Usage::window()`: a step OpenCode 2.4.4 or
+  later may have recorded at its context size keeps that size there, with its
+  billed input, cache reads and writes unknown (see `src/opencode.rs`
+  `Prompt`). Price only what was billed, and extrapolate over the rest.
 - `Harness::replayed()` in `src/model.rs` keeps OpenCode out of the
   compaction and keepalive replays (and the transcript audit) today; each
   replay this quest adds lifts that exclusion for its own check.

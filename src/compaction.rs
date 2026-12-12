@@ -738,6 +738,7 @@ fn summary_part(
         write1h: Some(0),
         write30m: Some(0),
         write12h: Some(0),
+        context: None,
     };
     if cold {
         u.write = Some(input);
@@ -1091,6 +1092,7 @@ pub(crate) struct Simulator<'r, 'o> {
     estimates: Option<&'o IndexMap<Text, UsageEstimate>>,
     options: &'o WindowOptions<'o>,
     extra: SessionBoundaries,
+    collect_basis: bool,
     states: HashMap<Text, WindowState>,
     /// What the pass established so far; [`simulate`] alone fills its `requests`.
     result: Simulation<'r>,
@@ -1108,6 +1110,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
             estimates,
             options,
             extra: SessionBoundaries::new(extra),
+            collect_basis: true,
             states: HashMap::default(),
             result: Simulation {
                 applied: true,
@@ -1148,14 +1151,18 @@ impl<'r, 'o> Simulator<'r, 'o> {
             input_tokens: input,
             summary_tokens: output,
             prefix_tokens: resumed,
-            basis: matches
-                .samples
-                .iter()
-                .map(|s| CompactionBasis {
-                    event: s.event.id.clone(),
-                    request: s.request.id.clone(),
-                })
-                .collect(),
+            basis: if self.collect_basis {
+                matches
+                    .samples
+                    .iter()
+                    .map(|s| CompactionBasis {
+                        event: s.event.id.clone(),
+                        request: s.request.id.clone(),
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
             // No one sample's rate stands for samples that disagree.
             summary_cost: if matches.uniform {
                 price_part(self.options.catalog, &at_summary, &part)
@@ -1586,6 +1593,9 @@ fn simulate<'r>(
     options: &WindowOptions,
 ) -> Simulation<'r> {
     let mut simulator = Simulator::new(extra, estimates, pass, options);
+    // Idle and keepalive only price the selected windows. The window
+    // comparison itself retains the cohort supporting every modeled summary.
+    simulator.collect_basis = false;
     let mut changed = Vec::with_capacity(requests.len());
     for source in requests {
         // Only a turn-end pass acts on a session's last request, and none runs here.
@@ -3243,6 +3253,7 @@ mod tests {
                     bytes: 0,
                     device: 0,
                     inode: 0,
+                    times: None,
                     deferred_bytes: 0,
                     skipped_lines: 10000,
                     unreadable: Default::default(),

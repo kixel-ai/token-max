@@ -945,7 +945,8 @@ fn read_transcript(
         .map_err(|_| error("cannot read Antigravity transcript", file, 0))?;
     let unreadable = |_| error("cannot read Antigravity transcript", file, 0);
     let (device, inode) = crate::reader::file_identity(&handle).map_err(unreadable)?;
-    let bytes = handle.metadata().map_err(unreadable)?.len();
+    let info = handle.metadata().map_err(unreadable)?;
+    let bytes = info.len();
     // Read only the bytes the snapshot names, whatever Antigravity appends meanwhile.
     let mut reader = std::io::BufReader::new(handle).take(bytes);
     let mut snapshot = Snapshot {
@@ -955,6 +956,7 @@ fn read_transcript(
         bytes,
         device,
         inode,
+        times: crate::model::FileTimes::of(&info),
         deferred_bytes: 0,
         skipped_lines: 0,
         unreadable: Default::default(),

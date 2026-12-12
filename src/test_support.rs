@@ -55,6 +55,7 @@ pub fn claude_usage(options: ClaudeUsage) -> Usage {
         write30m: None,
         write12h: None,
         reasoning: None,
+        context: None,
     }
 }
 
@@ -243,6 +244,7 @@ impl Workspace {
                 harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: text(self.managed_settings_file()),
+                managed_preferences: vec![],
                 codex_system_config_file: text(self.home.join("system.toml")),
                 codex_requirements_file: text(self.home.join("requirements.toml")),
                 skills: true,
@@ -283,6 +285,7 @@ pub fn make_snapshot(profile: &str, lines: &[&str], unmatched: u64) -> Snapshot 
         bytes: 0,
         device: 0,
         inode: 0,
+        times: None,
         deferred_bytes: 0,
         skipped_lines: lines.len() as u64,
         unreadable,

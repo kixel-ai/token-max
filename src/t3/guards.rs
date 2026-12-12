@@ -252,93 +252,118 @@ pub(super) struct Candidate<'a> {
     pub(super) compactable: bool,
 }
 
-/// Rebuild the guards after each candidate turn's run, keyed by provider turn. Events after
-/// the native snapshot `bound` are not read into any state.
-pub(super) fn rebuild(
-    tx: &Transaction<'_>,
+/// Statements shared by all threads in this snapshot.
+pub(super) struct Reader<'a> {
+    events: rusqlite::Statement<'a>,
+    projection: rusqlite::Statement<'a>,
+    idle: rusqlite::Statement<'a>,
     boundary: Boundary,
-    candidates: &HashMap<&str, Candidate<'_>>,
     bound: Millis,
-) -> Result<HashMap<String, Arc<T3Guards>>, Unavailable> {
-    let mut threads: HashMap<&str, Vec<(&str, &Candidate<'_>)>> = HashMap::default();
-    for (turn, c) in candidates {
-        threads.entry(c.thread).or_default().push((turn, c));
+}
+
+impl<'a> Reader<'a> {
+    pub(super) fn new(
+        tx: &'a Transaction<'_>,
+        boundary: Boundary,
+        bound: Millis,
+    ) -> Result<Self, Unavailable> {
+        Ok(Self {
+            events: tx.prepare(&events_query())?,
+            projection: tx.prepare(&projection_query())?,
+            idle: tx.prepare(IDLE_RUNS)?,
+            boundary,
+            bound,
+        })
     }
-    let mut events = tx.prepare(&events_query())?;
-    let mut projection = tx.prepare(&projection_query())?;
-    let mut idle = tx.prepare(IDLE_RUNS)?;
-    let mut out = HashMap::default();
-    for (thread, list) in threads {
-        let mut log = Log::new(thread, boundary);
-        let mut rows = events.query(rusqlite::params![thread, boundary.sequence, VALUE_BOUND])?;
-        let mut read: Vec<Event> = Vec::new();
-        let mut last = None;
-        while let Some(row) = rows.next()? {
-            let sequence: i64 = row.get(0)?;
-            if last != Some(sequence) {
-                last = Some(sequence);
-                let event_type = text_column(row, 2).unwrap_or_default();
-                read.push(Event {
-                    at: instant(text_column(row, 1)),
-                    kind: classify(&event_type),
-                    snapshot: (integer_column(row, 3) == Some(1)).then(Snapshot::default),
-                });
-            }
-            if let (Some(snapshot), Some(key)) = (
-                read.last_mut().and_then(|e| e.snapshot.as_mut()),
-                text_column(row, 4),
-            ) {
-                snapshot.set(&key, row.get_ref(5)?);
-            }
+
+    /// Rebuild the guards after each candidate turn's run, keyed by provider turn.
+    pub(super) fn rebuild(
+        &mut self,
+        candidates: &HashMap<&str, Candidate<'_>>,
+    ) -> Result<HashMap<String, Arc<T3Guards>>, Unavailable> {
+        let boundary = self.boundary;
+        let bound = self.bound;
+        let mut threads: HashMap<&str, Vec<(&str, &Candidate<'_>)>> = HashMap::default();
+        for (turn, c) in candidates {
+            threads.entry(c.thread).or_default().push((turn, c));
         }
-        let mut rows = projection.query(rusqlite::params![thread, VALUE_BOUND])?;
-        let mut current: Vec<(Kind, String, Option<Snapshot>)> = Vec::new();
-        while let Some(row) = rows.next()? {
-            let (Some(kind), Some(id)) = (
-                integer_column(row, 0).and_then(Kind::from_code),
-                text_column(row, 1),
-            ) else {
-                continue;
+        let mut out = HashMap::default();
+        for (thread, list) in threads {
+            let mut log = Log::new(thread, boundary);
+            let mut rows =
+                self.events
+                    .query(rusqlite::params![thread, boundary.sequence, VALUE_BOUND])?;
+            let mut read: Vec<Event> = Vec::new();
+            let mut last = None;
+            while let Some(row) = rows.next()? {
+                let sequence: i64 = row.get(0)?;
+                if last != Some(sequence) {
+                    last = Some(sequence);
+                    let event_type = text_column(row, 2).unwrap_or_default();
+                    read.push(Event {
+                        at: instant(text_column(row, 1)),
+                        kind: classify(&event_type),
+                        snapshot: (integer_column(row, 3) == Some(1)).then(Snapshot::default),
+                    });
+                }
+                if let (Some(snapshot), Some(key)) = (
+                    read.last_mut().and_then(|e| e.snapshot.as_mut()),
+                    text_column(row, 4),
+                ) {
+                    snapshot.set(&key, row.get_ref(5)?);
+                }
+            }
+            let mut rows = self
+                .projection
+                .query(rusqlite::params![thread, VALUE_BOUND])?;
+            let mut current: Vec<(Kind, String, Option<Snapshot>)> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let (Some(kind), Some(id)) = (
+                    integer_column(row, 0).and_then(Kind::from_code),
+                    text_column(row, 1),
+                ) else {
+                    continue;
+                };
+                if current
+                    .last()
+                    .is_none_or(|(k, i, _)| (*k, i.as_str()) != (kind, &id))
+                {
+                    let readable = integer_column(row, 2) == Some(1);
+                    current.push((kind, id, readable.then(Snapshot::default)));
+                }
+                if let (Some(snapshot), Some(key)) = (
+                    current.last_mut().and_then(|c| c.2.as_mut()),
+                    text_column(row, 3),
+                ) {
+                    snapshot.set(&key, row.get_ref(4)?);
+                }
+            }
+            // Every scenario removes T3's recorded idle compactions, so their runs and turns
+            // neither hold nor re-arm the timer the scenarios replay.
+            let (mut runs, mut attempts) = (HashSet::default(), HashSet::default());
+            let mut rows = self.idle.query(rusqlite::params![thread, VALUE_BOUND])?;
+            while let Some(row) = rows.next()? {
+                runs.extend(text_column(row, 0));
+                attempts.extend(text_column(row, 1));
+            }
+            let removed = |kind: Kind, s: &Snapshot| match kind {
+                Kind::Run => s.id.as_ref().is_some_and(|id| runs.contains(id)),
+                Kind::Turn => s.attempt.as_ref().is_some_and(|a| attempts.contains(a)),
+                _ => false,
             };
-            if current
-                .last()
-                .is_none_or(|(k, i, _)| (*k, i.as_str()) != (kind, &id))
-            {
-                let readable = integer_column(row, 2) == Some(1);
-                current.push((kind, id, readable.then(Snapshot::default)));
+            for e in &mut read {
+                if let (Some(Some(kind)), Some(s)) = (e.kind, &e.snapshot)
+                    && removed(kind, s)
+                {
+                    e.kind = Some(None);
+                }
             }
-            if let (Some(snapshot), Some(key)) = (
-                current.last_mut().and_then(|c| c.2.as_mut()),
-                text_column(row, 3),
-            ) {
-                snapshot.set(&key, row.get_ref(4)?);
-            }
+            current.retain(|(kind, _, s)| !s.as_ref().is_some_and(|s| removed(*kind, s)));
+            log.load(&read, current);
+            out.extend(log.sweep(&read, &list, bound));
         }
-        // Every scenario removes T3's recorded idle compactions, so their runs and turns
-        // neither hold nor re-arm the timer the scenarios replay.
-        let (mut runs, mut attempts) = (HashSet::default(), HashSet::default());
-        let mut rows = idle.query(rusqlite::params![thread, VALUE_BOUND])?;
-        while let Some(row) = rows.next()? {
-            runs.extend(text_column(row, 0));
-            attempts.extend(text_column(row, 1));
-        }
-        let removed = |kind: Kind, s: &Snapshot| match kind {
-            Kind::Run => s.id.as_ref().is_some_and(|id| runs.contains(id)),
-            Kind::Turn => s.attempt.as_ref().is_some_and(|a| attempts.contains(a)),
-            _ => false,
-        };
-        for e in &mut read {
-            if let (Some(Some(kind)), Some(s)) = (e.kind, &e.snapshot)
-                && removed(kind, s)
-            {
-                e.kind = Some(None);
-            }
-        }
-        current.retain(|(kind, _, s)| !s.as_ref().is_some_and(|s| removed(*kind, s)));
-        log.load(&read, current);
-        out.extend(log.sweep(&read, &list, bound));
+        Ok(out)
     }
-    Ok(out)
 }
 
 /// The guard entities T3's idle predicate reads.
@@ -1350,7 +1375,10 @@ mod tests {
                     (*turn, c)
                 })
                 .collect();
-            let out = rebuild(&tx, boundary, &candidates, at(bound)).unwrap();
+            let out = Reader::new(&tx, boundary, at(bound))
+                .unwrap()
+                .rebuild(&candidates)
+                .unwrap();
             let debug = format!("{out:?}");
             assert!(!debug.contains("PRIVATE"), "{debug}");
             out.into_iter()

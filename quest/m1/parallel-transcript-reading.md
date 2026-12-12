@@ -69,7 +69,3 @@ and caching whole reports.
   via `libfaketime` with `NO_FAKE_STAT=1`), reporting only aggregate wall time,
   user/system CPU, pinned instructions, peak RSS, and repeat/evicted-cache T3
   impact without retaining transcript excerpts, plus `just check`.
-
-## Related
-
-- [Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md) - pairs with `POSIX_FADV_DONTNEED` to cut evicted-cache `doctor` disk wait

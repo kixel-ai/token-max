@@ -1171,12 +1171,20 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
     };
     let header = hosts.header();
     let profiles = r#"{"profiles":{"home":null,"roots":[]}}"#;
+    // Well under a MiB on the wire, but each empty root decodes to a whole string.
+    let roots = hosts.root.join("roots");
+    let empty = vec![r#""""#; 100_000].join(",");
+    std::fs::write(
+        &roots,
+        format!(r#"{{"profiles":{{"home":null,"roots":[{empty}]}}}}"#),
+    )
+    .unwrap();
     for (command, host, body, expected) in [
         (
             "doctor",
             "header",
             r#"printf '{"tokenMaxScan":"%01025d' 0; exec sleep 600"#.to_string(),
-            "header: token-max sent more than 1 KiB for its header, the most this host reads",
+            "header: token-max sent more than 1 KiB for its header, the most this host reads or decodes",
         ),
         (
             "doctor",
@@ -1186,6 +1194,12 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
                 pads(1)
             ),
             "profiles: token-max sent more than 1 MiB for its profiles",
+        ),
+        (
+            "doctor",
+            "decoded",
+            format!("echo '{header}'; cat '{}'; exec sleep 600", roots.display()),
+            "decoded: token-max sent more than 1 MiB for its profiles",
         ),
         (
             "doctor",

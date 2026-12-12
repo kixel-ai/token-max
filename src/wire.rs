@@ -37,6 +37,8 @@ use crate::sessions::Session;
 use crate::totals::Totals;
 use crate::vibes::Item;
 
+mod decoded;
+
 /// This build's identity: the package version and its analyzer fingerprint (see
 /// [`crate::build_info::ANALYZER`]), which covers every type a stream carries.
 ///
@@ -270,6 +272,7 @@ pub fn write(writer: &mut impl Write, value: &impl Serialize) -> std::io::Result
 }
 
 /// The most of a stream this host reads for one step, in bytes, and what that step reads.
+/// The same bytes bound what each value's collections decode into (see [`decoded`]).
 ///
 /// A destination may be hostile, so each value this host reads from it, and the whole
 /// stream, has one. Only a header and a newline have a size the protocol fixes; everything
@@ -333,7 +336,8 @@ impl std::fmt::Display for Limit {
 /// Why a stream's value could not be read.
 #[derive(Debug)]
 pub enum Error {
-    /// The sender passed this limit, for the value or the whole stream.
+    /// The sender passed this limit, for the value or the whole stream, or sent a value whose
+    /// collections decode to more than its limit.
     Exceeded(Limit),
     Json(serde_json::Error),
 }
@@ -420,7 +424,14 @@ impl<R: Read> Stream<R> {
     /// The next value, read within `limit`, where more may follow.
     pub fn value<T: for<'de> Deserialize<'de>>(&mut self, limit: Limit) -> Result<T, Error> {
         self.left.value.store(limit.bytes, Ordering::Relaxed);
-        T::deserialize(&mut self.json).map_err(|error| self.error(error, limit))
+        // The same limit bounds what the value's collections decode into.
+        let decoded = decoded::Budget::new(limit.bytes);
+        decoded
+            .deserialize(&mut self.json)
+            .map_err(|error| match decoded.exceeded() {
+                true => Error::Exceeded(limit),
+                false => self.error(error, limit),
+            })
     }
 
     /// Check that nothing but the last value's newline follows.

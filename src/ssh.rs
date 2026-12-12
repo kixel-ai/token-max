@@ -1423,7 +1423,7 @@ fn invalid_stream(error: &wire::Error, status: Option<i32>, doing: Option<&str>)
     let after = doing.map_or(String::new(), |doing| format!(" {doing}"));
     match error {
         wire::Error::Exceeded(limit) => format!(
-            "token-max sent more than {limit}, the most this host reads ({}){after}",
+            "token-max sent more than {limit}, the most this host reads or decodes ({}){after}",
             exit(status)
         ),
         wire::Error::Json(error) => format!(

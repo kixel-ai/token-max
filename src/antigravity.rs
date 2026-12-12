@@ -847,7 +847,7 @@ fn request_id(session: &str, step: u64) -> Text {
 }
 
 /// The conversation a transcript belongs to: the `brain/<id>` directory it is under.
-fn conversation(file: &str) -> Option<&str> {
+pub(crate) fn conversation(file: &str) -> Option<&str> {
     let mut parts = file.rsplit(['/', '\\']);
     let _ = (parts.next()?, parts.next()?, parts.next()?);
     parts.next().filter(|id| !id.is_empty())

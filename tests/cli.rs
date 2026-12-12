@@ -246,6 +246,7 @@ fn analysis(
         scan: scan(&ScanOptions {
             cache: None,
             summaries: None,
+            sessions: None,
             discovery,
             since: None,
             reach: Reach::History,
@@ -1274,6 +1275,11 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
             &["--limit", "0"],
             "--limit requires a whole number above zero",
         ),
+        (&["--session="], "--session requires a native session ID"),
+        (
+            &["--session", "session a"],
+            "--session requires a native session ID",
+        ),
     ] {
         let (status, stdout, stderr) = invoke(extra);
         assert_eq!((status, &*stdout), (2, ""), "{extra:?}");
@@ -1284,6 +1290,29 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
         );
     }
     assert_eq!(invoke(&["--harness", "claude", "--limit", "1"]).1, stdout);
+    // Only the sessions asked for, exactly; an ID no session has prints nothing.
+    assert_eq!(
+        invoke(&["--session", "missing", "--session=session-a"]),
+        (0, stdout.clone(), String::new())
+    );
+    for extra in [
+        &["--session", "missing"][..],
+        &["--session", "session"],
+        &["--session", "session-a", "--since", "2030-01-01"],
+        &["--session", "session-a", "--harness", "codex"],
+    ] {
+        assert_eq!(
+            invoke(extra),
+            (0, String::new(), String::new()),
+            "{extra:?}"
+        );
+    }
+    let (status, _, stderr) = run(&mut command(&w, &["doctor", "--session", "session-a"]));
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("--session goes after token-max sessions"),
+        "{stderr}"
+    );
     assert_eq!(
         invoke(&["--harness", "codex"]),
         (0, String::new(), String::new())
@@ -1861,6 +1890,7 @@ fn explicit_windows_match_the_library_replay() {
         let selected = scan(&ScanOptions {
             cache: None,
             summaries: None,
+            sessions: None,
             discovery: DiscoveryOptions {
                 home: native_path(&w.home),
                 env: Env::default(),

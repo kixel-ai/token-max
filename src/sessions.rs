@@ -157,6 +157,18 @@ fn branch(value: Option<&Value>) -> Option<&str> {
     })
 }
 
+/// The native ID of a Claude subagent transcript at `file` whose records name no `agentId`:
+/// its file name without `agent-` and `.jsonl`. None for a file outside a `subagents`
+/// directory.
+pub(crate) fn subagent_file_id(file: &str) -> Option<String> {
+    if !crate::exposure::is_subagent(file) {
+        return None;
+    }
+    let name = file.rsplit(['/', '\\']).next()?;
+    let stem = name.strip_suffix(".jsonl").unwrap_or(name);
+    native(Some(&stem.strip_prefix("agent-").unwrap_or(stem).into()))
+}
+
 impl Sessions {
     /// The directory a session's first record names, where it started.
     pub(crate) fn cwd(&self, session: &str) -> Option<&Text> {
@@ -242,13 +254,10 @@ impl Sessions {
                 if facts.id.is_none() || (record.subagent && facts.parent.is_none()) {
                     if record.subagent {
                         facts.parent = facts.parent.take().or(session);
-                        facts.id = facts.id.take().or_else(|| {
-                            agent.or_else(|| {
-                                let name = file.rsplit(['/', '\\']).next()?;
-                                let stem = name.strip_suffix(".jsonl").unwrap_or(name);
-                                native(Some(&stem.strip_prefix("agent-").unwrap_or(stem).into()))
-                            })
-                        });
+                        facts.id = facts
+                            .id
+                            .take()
+                            .or_else(|| agent.or_else(|| subagent_file_id(file)));
                     } else {
                         facts.id = session;
                     }
@@ -454,6 +463,8 @@ pub struct Options<'a> {
     pub harnesses: Harnesses,
     /// Return the newest matching rows up to this limit, ordered by first request.
     pub limit: Option<usize>,
+    /// Export only the sessions whose native ID is one of these, when set.
+    pub sessions: Option<&'a [String]>,
 }
 
 /// Export matching sessions on this host, ordered by first request.
@@ -477,6 +488,14 @@ pub fn export(
         .filter(|r| options.harnesses.has(r.harness))
     {
         let key = owners.of(r);
+        // Exactly, so a session joined to a selected one, or a hash collision that read its
+        // transcript, is never exported in its place.
+        if let Some(ids) = options.sessions {
+            let id = facts.get(key).and_then(|f| f.id.as_deref());
+            if !id.is_some_and(|id| ids.iter().any(|t| t == id)) {
+                continue;
+            }
+        }
         let totals = sessions.entry(key).or_insert_with(|| Totals {
             harness: r.harness,
             start: r.time,
@@ -1463,5 +1482,219 @@ mod tests {
             filtered.iter().collect::<Vec<_>>(),
             [&sessions[0], &sessions[2]]
         );
+    }
+
+    /// Export `ids` of `harnesses` from a scan reading only what they depend on, require what
+    /// an unselected scan of every transcript exports for them, and return the rows and the
+    /// names of the transcripts read.
+    fn targeted(
+        options: &crate::reader::ScanOptions,
+        ids: &[&str],
+        harnesses: Harnesses,
+    ) -> (Vec<Session>, Vec<String>) {
+        use crate::reader::{Reach, ScanOptions};
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        let mut options = options.clone();
+        options.discovery.harnesses = harnesses;
+        let every = scan(&ScanOptions {
+            reach: Reach::History,
+            ..options.clone()
+        })
+        .unwrap();
+        let unselected = Options {
+            harnesses,
+            ..Options::default()
+        };
+        let mut expected = export(&every, &prices(), &unselected).unwrap();
+        expected.retain(|row| row.session.as_ref().is_some_and(|id| ids.contains(id)));
+        let selected = Options {
+            sessions: Some(&ids),
+            ..unselected
+        };
+        // The export alone drops every session not asked for, however it was read.
+        assert_eq!(export(&every, &prices(), &selected).unwrap(), expected);
+        let read = scan(&ScanOptions {
+            reach: Reach::Window,
+            sessions: Some(ids.clone()),
+            ..options
+        })
+        .unwrap();
+        let rows = export(&read, &prices(), &selected).unwrap();
+        assert_eq!(rows, expected, "{ids:?}");
+        let mut names: Vec<String> = read
+            .snapshots
+            .iter()
+            .map(|s| {
+                let mut parts = s.file.rsplit(['/', '\\']);
+                let name = parts.next().unwrap().trim_end_matches(".jsonl");
+                // An Antigravity transcript is named by its conversation's directory.
+                match name {
+                    "transcript" => crate::antigravity::conversation(&s.file).unwrap().into(),
+                    name => name.to_string(),
+                }
+            })
+            .collect();
+        names.sort();
+        (rows, names)
+    }
+
+    #[test]
+    fn a_session_selection_reads_only_what_its_sessions_depend_on_and_exports_them_alone() {
+        let w = Workspace::new();
+        let project = w.claude.join("projects/project");
+        let claude = |name: &str, records: &[Value]| {
+            write(&project.join(format!("{name}.jsonl")), records, "");
+        };
+        claude(
+            "parent",
+            &[
+                reply("parent", "p0", "2026-10-20T00:00:00Z", "main", "high"),
+                reply("parent", "p1", "2026-11-01T00:01:00Z", "main", "high"),
+            ],
+        );
+        // A subagent whose records name no agentId takes its ID from its file name.
+        let mut sub = reply("parent", "s1", "2026-11-01T00:02:00Z", "quest/a", "high");
+        sub["isSidechain"] = json!(true);
+        claude("parent/subagents/agent-sub", &[sub]);
+        // Sessions in the same directory, inside the window, sharing nothing with the rest.
+        claude(
+            "sibling",
+            &[reply(
+                "sibling",
+                "b1",
+                "2026-11-01T00:03:00Z",
+                "main",
+                "high",
+            )],
+        );
+        claude(
+            "dup",
+            &[reply("dup", "d1", "2026-11-01T00:04:00Z", "main", "high")],
+        );
+        let codex = |name: &str, records: &[Value]| {
+            write(&w.codex.join(format!("sessions/{name}.jsonl")), records, "");
+        };
+        let meta = |id: &str, time: &str, source: Option<&str>| {
+            json!({"type": "session_meta", "timestamp": time,
+                "payload": {"id": id, "source": "exec", "model_provider": "openai",
+                    "forked_from_id": source}})
+        };
+        let turn = |turn: &str, response: &str, time: &str| {
+            [
+                json!({"type": "turn_context", "timestamp": time,
+                    "payload": {"turn_id": turn, "model": "gpt-6.1-sol"}}),
+                json!({"type": "token_usage_record", "timestamp": time,
+                    "payload": {"response_id": response, "turn_id": turn, "usage": {
+                        "input_tokens": 1000, "cached_input_tokens": 0,
+                        "cache_write_input_tokens": 0, "output_tokens": 100}}}),
+            ]
+        };
+        let copied = turn("turn-a", "response-a", "2026-11-01T00:05:00Z");
+        codex(
+            "source",
+            &[&[meta("source", "2026-11-01T00:05:00Z", None)][..], &copied].concat(),
+        );
+        // A fork copies its source's request, which stays the source's.
+        codex(
+            "fork",
+            &[
+                &[meta("fork", "2026-11-01T01:00:00Z", Some("source"))][..],
+                &copied,
+                &turn("turn-b", "response-b", "2026-11-01T01:00:01Z"),
+            ]
+            .concat(),
+        );
+        // A Codex thread whose ID a Claude session also has.
+        codex(
+            "dup-codex",
+            &[
+                &[meta("dup", "2026-11-01T00:06:00Z", None)][..],
+                &turn("turn-d", "response-d", "2026-11-01T00:06:00Z"),
+            ]
+            .concat(),
+        );
+        crate::test_support::antigravity_root(
+            &w.home.join(".gemini").join(crate::antigravity::CLI),
+        );
+        let claude_only: Harnesses = [Harness::Claude].into_iter().collect();
+        let codex_only: Harnesses = [Harness::Codex].into_iter().collect();
+        for since in [None, Some(1_793_491_200_000)] {
+            let options = crate::reader::ScanOptions {
+                since,
+                ..w.scan_options()
+            };
+            let pick = |ids: &[&str], harnesses| {
+                let (rows, read) = targeted(&options, ids, harnesses);
+                let rows: Vec<_> = rows
+                    .into_iter()
+                    .map(|r| (r.harness, r.session.unwrap(), r.parent))
+                    .collect();
+                (rows, read)
+            };
+            let row = |harness, id: &str, parent: Option<&str>| {
+                (harness, id.to_string(), parent.map(str::to_string))
+            };
+            // The parent's transcript, which the subagent's records name, is read for its
+            // attribution, but only the subagent is exported.
+            assert_eq!(
+                pick(&["sub"], Harnesses::ALL),
+                (
+                    vec![row(Harness::Claude, "sub", Some("parent"))],
+                    vec!["agent-sub".into(), "parent".into()]
+                ),
+                "{since:?}"
+            );
+            assert_eq!(
+                pick(&["parent"], Harnesses::ALL),
+                (
+                    vec![row(Harness::Claude, "parent", None)],
+                    vec!["agent-sub".into(), "parent".into()]
+                ),
+                "{since:?}"
+            );
+            let (rows, read) = pick(&["fork", "sibling"], Harnesses::ALL);
+            assert_eq!(
+                rows,
+                [
+                    row(Harness::Claude, "sibling", None),
+                    row(Harness::Codex, "fork", None),
+                ],
+                "{since:?}"
+            );
+            assert_eq!(read, ["fork", "sibling", "source"], "{since:?}");
+            // An ID two harnesses share reads both, as an unselected scan does, and a
+            // selected harness reads and exports its own alone.
+            assert_eq!(pick(&["dup"], Harnesses::ALL).1, ["dup", "dup-codex"]);
+            assert_eq!(
+                pick(&["dup"], claude_only),
+                (vec![row(Harness::Claude, "dup", None)], vec!["dup".into()]),
+                "{since:?}"
+            );
+            assert_eq!(
+                pick(&["dup"], codex_only),
+                (
+                    vec![row(Harness::Codex, "dup", None)],
+                    vec!["dup-codex".into()]
+                ),
+                "{since:?}"
+            );
+            // An Antigravity subagent's conversation is read alone; its requests are before
+            // the window.
+            let antigravity = match since {
+                None => vec![row(Harness::Antigravity, "sub-id", Some("main-id"))],
+                Some(_) => vec![],
+            };
+            assert_eq!(
+                pick(&["sub-id"], Harnesses::ALL),
+                (antigravity, vec!["sub-id".into()]),
+                "{since:?}"
+            );
+            // An ID no session has reads and prints nothing.
+            assert_eq!(
+                pick(&["missing"], Harnesses::ALL),
+                (vec![], vec![]),
+                "{since:?}"
+            );
+        }
     }
 }

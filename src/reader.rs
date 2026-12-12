@@ -55,6 +55,11 @@ pub struct ScanOptions {
     /// holds, to choose the transcripts it reads without reading the unchanged ones again;
     /// None reads every transcript to choose.
     pub summaries: Option<std::path::PathBuf>,
+    /// With a window reach, read only what these native session IDs depend on: the Claude
+    /// Code and Codex transcripts naming them or joined to those, and the Antigravity
+    /// conversations they name. Other sessions may then be partial or missing; None reads
+    /// every session.
+    pub sessions: Option<Vec<String>>,
 }
 
 /// Which transcripts a scan reads.
@@ -1630,6 +1635,7 @@ impl Reader {
         home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
+        conversations: Option<&[String]>,
     ) -> Result<(), ScanError> {
         // Each root's transcripts, every Gemini directory a path its profiles were selected by sits
         // in, and the profiles that read it.
@@ -1654,6 +1660,21 @@ impl Reader {
         let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
+            let selected: Vec<String>;
+            let files = match conversations {
+                Some(wanted) => {
+                    selected = files
+                        .iter()
+                        .filter(|file| {
+                            crate::antigravity::conversation(file)
+                                .is_some_and(|id| wanted.iter().any(|w| w == id))
+                        })
+                        .cloned()
+                        .collect();
+                    &selected[..]
+                }
+                None => files,
+            };
             let history = crate::antigravity::read(root, files, &ids, report.is_some())?;
             newest.push((root.to_string(), history.newest.clone()));
             // Only a report lists the features; a session export reads no settings.
@@ -2890,9 +2911,16 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         mut t3,
     } = discover(&options.discovery)?;
     let snapshot_finished_at = iso(now());
-    if let (Reach::Window | Reach::Replay, Some(since)) = (options.reach, since) {
+    // A session selection seeds alone, so a wide window adds no unrelated transcript; the
+    // window then bounds the requests read from the selected ones.
+    let seed = match (options.reach, &options.sessions, since) {
+        (Reach::History, ..) | (_, None, None) => None,
+        (_, Some(ids), _) => Some(crate::window::Seed::Sessions(ids)),
+        (_, None, Some(since)) => Some(crate::window::Seed::Since(since)),
+    };
+    if let Some(seed) = seed {
         let mut reads =
-            crate::window::reads(&snapshots, since, options.summaries.as_deref())?.into_iter();
+            crate::window::reads(&snapshots, seed, options.summaries.as_deref())?.into_iter();
         snapshots.retain(|_| reads.next().expect("one per snapshot"));
     }
     // Counted after the window drops transcripts, so the total is what this pass reads.
@@ -3069,11 +3097,17 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         }
         // A report reads every transcript; its features read `--defaults`.
         let report = (options.reach == Reach::History).then_some(options.discovery.defaults);
+        // Each conversation is its own transcript, which no other session's requests join.
+        let conversations = options
+            .sessions
+            .as_deref()
+            .filter(|_| options.reach != Reach::History);
         reader.antigravity(
             &mut profiles,
             &options.discovery.home,
             &mut snapshots,
             report,
+            conversations,
         )?;
     }
     if let Some(reading) = &options.reading {

@@ -195,6 +195,7 @@ Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --harness NAME          Select claude, codex, opencode or antigravity (repeatable)
+  --session ID            Select the session with this native ID (repeatable)
   --repo DIR              Select sessions for the Git checkout at DIR
   --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
@@ -229,6 +230,11 @@ not 0.
 
 With --repo, recorded repositories and current checkouts can both match, as in audit.
 SSH destinations can match only plain network remotes.
+
+With --session, only sessions whose native ID is exactly one given are printed, with the
+same totals as without it; an ID no session has prints nothing. Claude Code and Codex read
+only the transcripts those sessions name and those joined to them, and Antigravity only
+their conversations, whatever the window.
 
 This host is always included, and directory flags select its profiles only.
 Each SSH destination exports its own sessions with this host's prices, and only its session
@@ -1126,6 +1132,7 @@ struct Values {
     repo: Option<String>,
     limit: Option<String>,
     harnesses: Vec<String>,
+    sessions: Vec<String>,
     all: bool,
     plain: bool,
     details: bool,
@@ -1163,6 +1170,7 @@ impl Values {
             "repo" => One(&mut self.repo),
             "limit" => One(&mut self.limit),
             "harness" => Repeat(&mut self.harnesses),
+            "session" => Repeat(&mut self.sessions),
             "claude-dir" => Repeat(&mut self.claude_dirs),
             "codex-dir" => Repeat(&mut self.codex_dirs),
             "opencode-dir" => Repeat(&mut self.opencode_dirs),
@@ -1248,7 +1256,7 @@ impl Options {
             }
             "all" => (matches!(self, Audit), "audit"),
             "repo" => (matches!(self, Sessions | Audit), "sessions or audit"),
-            "harness" => (matches!(self, Sessions), "sessions"),
+            "harness" | "session" => (matches!(self, Sessions), "sessions"),
             "details" | "defaults" | "max-cost-per-use" | "diff" | "changes-only" | "check" => {
                 (matches!(self, Doctor), "doctor")
             }
@@ -1351,7 +1359,7 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
             // A destination discovers only the harnesses selected, before its job arrives.
             if !matches!(
                 name,
-                "ssh-scan" | "since" | "defaults" | "harness" | "help" | "version"
+                "ssh-scan" | "since" | "defaults" | "harness" | "session" | "help" | "version"
             ) {
                 ssh_conflict.get_or_insert(name);
             }
@@ -1931,10 +1939,31 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
             })
             .collect::<Result<_, _>>()?,
     };
+    let targets = match values.sessions.is_empty() {
+        true => None,
+        false => {
+            let mut ids = vec![];
+            for id in std::mem::take(&mut values.sessions) {
+                // Only a native ID can match, and the export reads no other.
+                let id = crate::safe::label(&serde_json::Value::from(id))
+                    .ok_or_else(|| ScanError::new("--session requires a native session ID"))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        }
+    };
     if values.ssh_scan {
         return Ok((
             Output::Written,
-            ssh::serve(since, Scope::Sessions { harnesses }),
+            ssh::serve(
+                since,
+                Scope::Sessions {
+                    harnesses,
+                    sessions: targets,
+                },
+            ),
         ));
     }
     let limit = positive_limit(values.limit.as_deref())?;
@@ -1958,6 +1987,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
             harnesses,
             limit,
             remotes,
+            sessions: targets,
         },
         home: None,
         progress: None,
@@ -2626,9 +2656,19 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         shown.panel = panel;
         Arc::new(shown)
     });
-    let scope = match job {
-        Job::Report { vibes, .. } => Scope::Report { defaults, vibes },
-        Job::Sessions { harnesses, .. } => Scope::Sessions { harnesses },
+    let scope = match &job {
+        Job::Report { vibes, .. } => Scope::Report {
+            defaults,
+            vibes: *vibes,
+        },
+        Job::Sessions {
+            harnesses,
+            sessions,
+            ..
+        } => Scope::Sessions {
+            harnesses: *harnesses,
+            sessions: sessions.clone(),
+        },
         Job::Audit { .. } => Scope::Audit,
     };
     // Only a report's card asks whether the token-audit skill is installed.
@@ -2690,6 +2730,7 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         hosts.push(Some(destination.clone()));
         let shown = shown.clone();
         let may_ask = ask.is_some();
+        let scope = scope.clone();
         thread::spawn(move || {
             let audit = || {
                 let cancelled = || ScanError::new("cancelled; no report produced");
@@ -2765,6 +2806,10 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             discovery,
             since,
             reach: scope.reach(),
+            sessions: match &scope {
+                Scope::Sessions { sessions, .. } => sessions.clone(),
+                _ => None,
+            },
             // Counting costs the scan time, so only a progress line has it count.
             reading: progress.map(|_| reading.clone()),
         };
@@ -2895,12 +2940,16 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                             )?))
                         }
                         Job::Sessions {
-                            harnesses, limit, ..
+                            harnesses,
+                            limit,
+                            sessions,
+                            ..
                         } => {
                             let options = SessionOptions {
                                 filter,
                                 harnesses: *harnesses,
                                 limit: *limit,
+                                sessions: sessions.as_deref(),
                             };
                             Reply::Sessions(export(&scan, catalog, &options)?)
                         }

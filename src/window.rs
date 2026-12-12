@@ -1,10 +1,13 @@
-//! Which transcripts a `--since` window depends on, so `token-max sessions` can skip the rest.
+//! Which transcripts a `--since` window or a `--session` selection depends on, so
+//! `token-max sessions` can skip the rest.
 //!
-//! A transcript is read when one of its records is timed inside the window, or when it shares
-//! an identifier with a transcript that is read: the reader joins records of different files
-//! only through such identifiers, so the transcripts left out cannot change the window's
-//! requests or the facts of its sessions. Record timestamps decide, never modification times,
-//! which a clock change or a copy can leave earlier than the records inside.
+//! A transcript is read when it seeds the selection, or when it shares an identifier with a
+//! transcript that is read: the reader joins records of different files only through such
+//! identifiers, so the transcripts left out cannot change the selected requests or the facts
+//! of their sessions. A window seeds with every transcript holding a record timed inside it;
+//! record timestamps decide, never modification times, which a clock change or a copy can
+//! leave earlier than the records inside. A session selection seeds with every transcript
+//! naming one of the sessions.
 
 use std::borrow::Cow;
 use std::hash::BuildHasher;
@@ -52,21 +55,50 @@ impl Summary {
     }
 }
 
-/// Whether each snapshot must be read for the requests at or after `since`. A transcript
-/// that cannot be read fails the scan, since its joins are unknown. With a `cache`
-/// directory, a transcript unchanged since an earlier scan summarized it is not read again.
+/// The transcripts a selection starts from, before those joined to them.
+#[derive(Clone, Copy, Debug)]
+pub enum Seed<'a> {
+    /// Each transcript with a record timed at or after this instant, or that may have one.
+    Since(Millis),
+    /// Each transcript naming one of these native session IDs. The requests a later bound
+    /// leaves out are the reader's to drop, so a session's transcripts from before it still
+    /// join its parents and copies.
+    Sessions(&'a [String]),
+}
+
+impl Seed<'_> {
+    /// Whether `snapshot`, summarized as `summary`, starts the selection; `targets` holds
+    /// the hashes of a session selection's IDs.
+    fn starts(self, snapshot: &Snapshot, summary: &Summary, targets: &HashSet<u64>) -> bool {
+        match self {
+            Seed::Since(since) => summary.reaches(since),
+            // A hash shared by another identifier only reads a transcript that need not be;
+            // the export matches IDs exactly.
+            Seed::Sessions(ids) => {
+                summary.joins.iter().any(|j| targets.contains(j))
+                    || (snapshot.harness == Harness::Claude
+                        && crate::sessions::subagent_file_id(&snapshot.file)
+                            .is_some_and(|id| ids.contains(&id)))
+            }
+        }
+    }
+}
+
+/// Whether each snapshot must be read for the requests `seed` selects. A transcript that
+/// cannot be read fails the scan, since its joins are unknown. With a `cache` directory, a
+/// transcript unchanged since an earlier scan summarized it is not read again.
 pub fn reads(
     snapshots: &[Snapshot],
-    since: Millis,
+    seed: Seed<'_>,
     cache: Option<&Path>,
 ) -> Result<Vec<bool>, ScanError> {
-    Ok(select(snapshots, since, cache, SystemTime::now())?.0)
+    Ok(select(snapshots, seed, cache, SystemTime::now())?.0)
 }
 
 /// [`reads`] for a scan begun at `started`, and how many summaries came from the cache.
 fn select(
     snapshots: &[Snapshot],
-    since: Millis,
+    seed: Seed<'_>,
     cache: Option<&Path>,
     started: SystemTime,
 ) -> Result<(Vec<bool>, usize), ScanError> {
@@ -106,7 +138,20 @@ fn select(
             Err(index) => &loose[*index],
         })
         .collect();
-    let mut read: Vec<bool> = summaries.iter().map(|s| s.reaches(since)).collect();
+    let targets: HashSet<u64> = match seed {
+        Seed::Sessions(ids) => ids.iter().map(|id| HASHER.hash_one(id.as_str())).collect(),
+        Seed::Since(_) => HashSet::default(),
+    };
+    let seeded = snapshots
+        .iter()
+        .zip(&summaries)
+        .map(|(snapshot, summary)| seed.starts(snapshot, summary, &targets))
+        .collect();
+    Ok((close(&summaries, seeded), hits))
+}
+
+/// `read`, grown by every transcript joined to one it holds.
+fn close(summaries: &[&Summary], mut read: Vec<bool>) -> Vec<bool> {
     let mut joined: HashSet<u64> = HashSet::default();
     for (s, _) in summaries.iter().zip(&read).filter(|(_, read)| **read) {
         joined.extend(&s.joins);
@@ -123,7 +168,7 @@ fn select(
             }
         }
         if !grew {
-            return Ok((read, hits));
+            return read;
         }
     }
 }
@@ -794,13 +839,13 @@ mod tests {
         let snapshots = crate::discovery::discover(&options.discovery)
             .unwrap()
             .snapshots;
-        assert_eq!(reads(&snapshots, 0, None).unwrap(), [true]);
+        assert_eq!(reads(&snapshots, Seed::Since(0), None).unwrap(), [true]);
         // Replaced after discovery, so its identifiers are unknown. The replacement is written
         // while the original exists, so it cannot reuse the original's inode.
         let replacement = path.with_extension("new");
         std::fs::write(&replacement, format!("{line}\n")).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
-        assert!(reads(&snapshots, 0, None).is_err());
+        assert!(reads(&snapshots, Seed::Since(0), None).is_err());
     }
 
     /// When a cached test transcript was last modified, long before any scan.
@@ -845,9 +890,10 @@ mod tests {
             .snapshots;
         let mut fewest = usize::MAX;
         for since in WINDOWS.map(at) {
-            let fresh = select(&snapshots, since, None, started).unwrap();
+            let fresh = select(&snapshots, Seed::Since(since), None, started).unwrap();
             assert_eq!(fresh.1, 0);
-            let (cached, hits) = select(&snapshots, since, Some(cache), started).unwrap();
+            let (cached, hits) =
+                select(&snapshots, Seed::Since(since), Some(cache), started).unwrap();
             assert_eq!(cached, fresh.0, "since {since}");
             fewest = fewest.min(hits);
         }
@@ -860,7 +906,7 @@ mod tests {
 
     /// Which of `snapshots` the window from `since` reads, by file name.
     fn chosen(snapshots: &[Snapshot], since: &str) -> Vec<String> {
-        let read = reads(snapshots, at(since), None).unwrap();
+        let read = reads(snapshots, Seed::Since(at(since)), None).unwrap();
         let mut names: Vec<String> = snapshots
             .iter()
             .zip(read)
@@ -1088,5 +1134,85 @@ mod tests {
         assert_eq!(held(), 1);
         assert_eq!(check_at(&w, &cache, now + 12 * day).1, 1);
         assert_eq!(held(), 1);
+    }
+
+    #[test]
+    fn a_session_seeds_by_its_ids_hash_or_subagent_file_and_reads_what_joins_it() {
+        let w = crate::test_support::Workspace::new();
+        let cache = w.home.join("cache");
+        let project = w.claude.join("projects/project");
+        let time = Some("2026-11-01T00:00:00Z");
+        put(
+            &project.join("parent.jsonl"),
+            &[claude("parent", "user", time, "p1")],
+        );
+        // Its records name only the parent; the subagent's own ID is its file's.
+        put(
+            &project.join("parent/subagents/agent-sub.jsonl"),
+            &[claude("parent", "assistant", time, "s1")],
+        );
+        put(
+            &project.join("other.jsonl"),
+            &[claude("other", "user", time, "o1")],
+        );
+        let snapshots = crate::discovery::discover(&w.scan_options().discovery)
+            .unwrap()
+            .snapshots;
+        let names = |read: &[bool]| {
+            let mut names: Vec<&str> = snapshots
+                .iter()
+                .zip(read)
+                .filter(|(_, read)| **read)
+                .map(|(s, _)| s.file.rsplit(['/', '\\']).next().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let ids = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| id.to_string()).collect() };
+        let started = SystemTime::now();
+        for wanted in [ids(&["sub"]), ids(&["parent"])] {
+            let fresh = select(&snapshots, Seed::Sessions(&wanted), None, started).unwrap();
+            assert_eq!(
+                names(&fresh.0),
+                ["agent-sub.jsonl", "parent.jsonl"],
+                "{wanted:?}"
+            );
+            // The second scan with a cache reads no transcript to choose.
+            select(&snapshots, Seed::Sessions(&wanted), Some(&cache), started).unwrap();
+            let cached = select(&snapshots, Seed::Sessions(&wanted), Some(&cache), started);
+            assert_eq!(cached.unwrap(), (fresh.0, snapshots.len()));
+        }
+        let none = select(
+            &snapshots,
+            Seed::Sessions(&ids(&["missing"])),
+            None,
+            started,
+        );
+        assert_eq!(none.unwrap().0, [false; 3]);
+
+        // Another identifier sharing a wanted ID's hash only reads a transcript that need
+        // not be, and what it joins.
+        let mut reader = Summarizer {
+            buffer: vec![],
+            joins: HashSet::default(),
+        };
+        let mut summaries: Vec<Summary> = snapshots
+            .iter()
+            .map(|s| reader.summary(s, false).unwrap().0)
+            .collect();
+        let other = snapshots
+            .iter()
+            .position(|s| s.file.ends_with("other.jsonl"))
+            .unwrap();
+        let wanted = ids(&["missing"]);
+        summaries[other].joins.push(HASHER.hash_one("missing"));
+        let targets = [HASHER.hash_one("missing")].into_iter().collect();
+        let seeded = snapshots
+            .iter()
+            .zip(&summaries)
+            .map(|(s, summary)| Seed::Sessions(&wanted).starts(s, summary, &targets))
+            .collect();
+        let summaries: Vec<&Summary> = summaries.iter().collect();
+        assert_eq!(names(&close(&summaries, seeded)), ["other.jsonl"]);
     }
 }

@@ -231,6 +231,7 @@ impl Workspace {
         ScanOptions {
             cache: None,
             summaries: None,
+            sessions: None,
             discovery: DiscoveryOptions {
                 home: text(self.home.clone()),
                 env: Env::default(),

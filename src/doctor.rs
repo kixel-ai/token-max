@@ -7698,7 +7698,14 @@ mod tests {
         .into_iter()
         .collect();
         match harness {
-            Harness::Claude => crate::effort::claude_effort(&scopes, file, &env, None, None),
+            Harness::Claude => crate::effort::claude_effort(&crate::effort::ClaudeInput {
+                scopes: &scopes,
+                user_file: file,
+                env: &env,
+                recorded: None,
+                lock: None,
+                allowlist: None,
+            }),
             Harness::Codex => crate::effort::codex_effort(&scopes, file, Some(&catalog), None),
             Harness::OpenCode | Harness::Antigravity => {
                 unreachable!("OpenCode and Antigravity have no effort control")
@@ -7851,13 +7858,14 @@ mod tests {
                 file: "/repo/.claude/settings.json",
             },
         ];
-        let control = crate::effort::claude_effort(
-            &scopes,
-            &file,
-            &Default::default(),
-            Some("claude-fable-5-2"),
-            None,
-        )
+        let control = crate::effort::claude_effort(&crate::effort::ClaudeInput {
+            scopes: &scopes,
+            user_file: &file,
+            env: &Default::default(),
+            recorded: Some("claude-fable-5-2"),
+            lock: None,
+            allowlist: None,
+        })
         .unwrap();
         let Some(How::Manual { step, reason }) = default_how(&control, &claude) else {
             panic!("a null model above the user file is changed by hand")

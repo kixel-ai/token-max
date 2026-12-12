@@ -6,7 +6,7 @@
 
 ## Plan
 
-This is step 2 of 2 for [kixel-ai/token-max#445](https://github.com/kixel-ai/token-max/issues/445), building on `.github/workflows/windows.yml` landed on `main` by [Add main-pinned reusable Windows workflow for queue candidates](/quest/m0/candidate-windows-workflow.md) and keeping `source`, `state`, and `check` on hosted `ubuntu-24.04` (matching `kixel-ai/dotfiles`'s `quest/m0/kixel-queue-everywhere.md` and `nixos/modules/ci-public-workflows.nix`).
+This is step 2 of 2 for [kixel-ai/token-max#445](https://github.com/kixel-ai/token-max/issues/445), building on `.github/workflows/windows.yml` landed on `main` by [kixel-ai/token-max#461](https://github.com/kixel-ai/token-max/pull/461) and keeping `source`, `state`, and `check` on hosted `ubuntu-24.04` (matching `kixel-ai/dotfiles`'s `quest/m0/kixel-queue-everywhere.md` and `nixos/modules/ci-public-workflows.nix`).
 
 Implementation details:
 
@@ -35,10 +35,6 @@ Validation and cross-repo handoff:
 - Lint `.github/workflows/check.yml` locally (e.g., `actionlint` and `zizmor` via `nix shell` if available) and run `just check`.
 - Confirm `Check` passes on the PR and GitHub merge queue (verifying `platform` still runs hosted `windows-2025` and `windows` is skipped).
 - Landing this PR on `main` unblocks `kixel-ai/dotfiles`'s `quest/m0/kixel-queue-token-max.md` ([kixel-ai/dotfiles#896](https://github.com/kixel-ai/dotfiles/pull/896)), which owns the GitHub `public-windows` runner-group update, live PC proof (tests pass, `(Get-Command mbx).Source` and class Rust resolve, PR caller and other-ref push are skipped without reaching the runner), and candidate `Check` canary. Note that the canary must be pushed by `moq-bot[bot]` (actor `186640430`): a manual push by another actor is expected to be skipped by `windows.yml`'s guard and fail `Check`.
-
-## Required
-
-- [Add main-pinned reusable Windows workflow for queue candidates](/quest/m0/candidate-windows-workflow.md) - `windows.yml` must exist on `main` before `check.yml` can statically parse `uses: kixel-ai/token-max/.github/workflows/windows.yml@main`
 
 ## Closes
 

@@ -1,6 +1,6 @@
 # token-max
 
-A Rust CLI that reads this host's Claude Code and Codex transcripts and settings and tells a person which settings to change, showing measured evidence instead of asserted advice.
+A Rust CLI that reads this host's Claude Code, Codex, OpenCode and Antigravity transcripts and settings and tells a person which settings to change, showing measured evidence instead of asserted advice.
 
 `src/main.rs` enters `src/cli.rs`, which picks hosts and profiles through `discovery`; `reader::scan` normalizes transcripts and settings, `prices` loads the catalog, and `replay::analyze` computes the checks. `report`, `doctor`, and `vibes` present them; `sessions` and `audit` emit machine-readable output. See [Reference](docs/reference.md) and [Replay semantics](docs/semantics.md).
 

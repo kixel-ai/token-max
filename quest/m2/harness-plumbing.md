@@ -57,5 +57,4 @@ The m2 code audit found these copies, each landed with its harness's support
 
 ## Related
 
-- [Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md) - also updates `t3::enrich`'s SQLite connection setup and pragmas
 - [OpenCode replays](/quest/parked/opencode-replays.md) - will reuse the shared OpenCode profile constructor once unparked

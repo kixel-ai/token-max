@@ -1666,13 +1666,10 @@ const PROVIDER_TURNS: &str = concat!(
     native_turn_ref!(),
     " FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1"
 );
-// The T3 threads holding one Claude provider thread's turns, whose items the join reads.
-const TURN_THREADS: &str = "SELECT DISTINCT thread_id
+// Group the selected Claude turns by T3 thread as we find them. Looking the turns
+// up again by thread would also visit every unselected provider's turn.
+const TURN_THREADS: &str = "SELECT thread_id, provider_turn_id
  FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1";
-// One T3 thread's provider turns, of every provider thread. No payload is read, so an
-// unselected provider's turn past the value bound cannot fail the join.
-const THREAD_TURNS: &str = "SELECT provider_turn_id, provider_thread_id
- FROM orchestration_v2_projection_provider_turns WHERE thread_id=?1";
 // A selected provider turn's native turn reference.
 const TURN_REF: &str = concat!(
     "SELECT ",
@@ -2110,23 +2107,28 @@ fn metadata(
         /// An item whose provider turn names no Claude provider thread.
         orphaned: bool,
     }
-    let mut items: HashMap<((Harness, String), bool), Items> = HashMap::default();
-    let mut item_thread = tx.prepare(ITEM_THREAD)?;
+    // Group repeated native ids before probing the primary key. A native id can
+    // contribute to several roots, or to both sides of the selection window.
+    let mut lookups = Vec::new();
     for r in requests {
         if r.harness != Harness::Claude
             || threads.contains_key(&("claudeAgent", r.native_session.to_string()))
         {
             continue;
         }
-        let key = (
-            (r.harness, r.root.to_string()),
-            since.is_none_or(|s| r.time >= s),
-        );
-        for native in &r.native_turns {
-            let (start, end) = item_range(native);
-            let mut rows = item_thread.query(rusqlite::params![start, end, bound])?;
-            while let Some(row) = rows.next()? {
-                let found = items.entry(key.clone()).or_default();
+        let selected = since.is_none_or(|s| r.time >= s);
+        lookups.extend(r.native_turns.iter().map(|&id| (id, r.root, selected)));
+    }
+    lookups.sort_unstable();
+    lookups.dedup();
+    let mut items: HashMap<(&str, bool), Items> = HashMap::default();
+    let mut item_thread = tx.prepare(ITEM_THREAD)?;
+    for group in lookups.chunk_by(|a, b| a.0 == b.0) {
+        let (start, end) = item_range(group[0].0);
+        let mut rows = item_thread.query(rusqlite::params![start, end, bound])?;
+        while let Some(row) = rows.next()? {
+            for &(_, root, selected) in group {
+                let found = items.entry((root, selected)).or_default();
                 match (text_column(row, 0), text_column(row, 1).as_deref()) {
                     (Some(thread), Some("claudeAgent")) => {
                         if let std::collections::hash_map::Entry::Vacant(e) =
@@ -2179,19 +2181,18 @@ fn metadata(
     // Claude turns also join by item id, and T3 numbers item rows per T3 thread, so the join
     // walks the T3 threads holding the selected Claude provider threads' turns: each one's
     // item ids are read once and dropped before the next.
-    let mut claude_threads: HashMap<&str, &(&str, String)> = HashMap::default();
-    let mut t3_threads: HashSet<String> = HashSet::default();
+    let mut t3_threads: HashMap<String, Vec<_>> = HashMap::default();
     let mut turn_threads = tx.prepare(TURN_THREADS)?;
     for (key, list) in threads.iter().filter(|(key, _)| key.0 == "claudeAgent") {
         for thread in list {
-            claude_threads.insert(&thread.id, key);
             let mut rows = turn_threads.query([&thread.id])?;
             while let Some(row) = rows.next()? {
-                t3_threads.extend(text_column(row, 0));
+                if let (Some(t3), Some(turn)) = (text_column(row, 0), text_column(row, 1)) {
+                    t3_threads.entry(t3).or_default().push((turn, key));
+                }
             }
         }
     }
-    let mut thread_turns = tx.prepare(THREAD_TURNS)?;
     let mut turn_ref = tx.prepare(TURN_REF)?;
     let mut turn_item_rows = tx.prepare(TURN_ITEM_ROWS)?;
     let mut thread_item_ids = tx.prepare(THREAD_ITEM_IDS)?;
@@ -2201,9 +2202,9 @@ fn metadata(
         .filter(|((driver, _), _)| *driver == "claudeAgent")
         .flat_map(|(_, natives)| natives.iter().copied())
         .collect();
-    for t3 in &t3_threads {
+    for (t3, turns) in t3_threads {
         let mut keys: HashMap<i64, String> = HashMap::default();
-        let mut items = thread_item_ids.query([t3])?;
+        let mut items = thread_item_ids.query([&t3])?;
         while let Some(item) = items.next()? {
             if let Some(native) = text_column(item, 1).and_then(|i| item_key(&i))
                 && claude.contains(native.as_str())
@@ -2211,14 +2212,7 @@ fn metadata(
                 keys.insert(item.get(0)?, native);
             }
         }
-        let mut rows = thread_turns.query([t3])?;
-        while let Some(row) = rows.next()? {
-            let (Some(turn), Some(key)) = (
-                text_column(row, 0),
-                text_column(row, 1).and_then(|p| claude_threads.get(p.as_str()).copied()),
-            ) else {
-                continue;
-            };
+        for (turn, key) in turns {
             let (driver, native) =
                 turn_ref.query_row([&turn], |r| Ok((text_column(r, 0), text_column(r, 1))))?;
             if driver.as_deref() != Some(key.0) {
@@ -2239,9 +2233,9 @@ fn metadata(
     }
     let mut attempt_query = tx.prepare(ATTEMPT)?;
     let mut selections_query = tx.prepare(SELECTIONS)?;
-    let mut selections: HashMap<String, Selections> = HashMap::default();
+
     let mut turn_query = tx.prepare(TURN)?;
-    let mut turn_rows: HashMap<String, Option<TurnRow>> = HashMap::default();
+    let mut matched = Vec::new();
     let mut result = Projection {
         items_since,
         retained_since: boundary.since,
@@ -2263,8 +2257,8 @@ fn metadata(
                 .collect();
             let found = [true, false]
                 .into_iter()
-                .find_map(|selected| items.get(&(root.clone(), selected)));
-            if let Some(found) = found.filter(|_| list.is_empty()) {
+                .find_map(|selected| items.get(&(r.root, selected)));
+            if let Some(found) = found.filter(|_| r.harness == Harness::Claude && list.is_empty()) {
                 // An item proves its thread ran the request, so a thread whose owner the
                 // bound cannot confirm blocks the others rather than dropping out.
                 if found.threads.values().all(|(_, linked)| *linked) {
@@ -2281,7 +2275,6 @@ fn metadata(
         if r.native_turns.is_empty() || result.turns.contains_key(r.id) {
             continue;
         }
-        let mut matched = None;
         let mut turns: Vec<&String> = Vec::new();
         for native in &r.native_turns {
             for turn in refs
@@ -2295,94 +2288,95 @@ fn metadata(
                 }
             }
         }
-        let joined = match turns[..] {
-            [turn] => {
-                matched = Some(turn.clone());
-                if !turn_rows.contains_key(turn) {
-                    let attempt = attempt_query
-                        .query_row([turn], |row| {
-                            Ok((
-                                text_column(row, 0),
-                                text_column(row, 1),
-                                text_column(row, 2),
-                            ))
-                        })
-                        .map(Some)
-                        .or_else(|e| match e {
-                            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                            e => Err(e),
-                        })?;
-                    let row = match attempt {
-                        None => None,
-                        Some(attempt) => {
-                            let selection = match attempt {
-                                (Some(thread), Some(run), Some(attempt)) => {
-                                    if !selections.contains_key(&thread) {
-                                        let read = Selections::read(&mut selections_query, &thread);
-                                        selections.insert(thread.clone(), read);
-                                    }
-                                    selections[&thread].first(&run, &attempt)?
-                                }
-                                _ => None,
-                            };
-                            turn_query
-                                .query_row(rusqlite::params![turn, selection], |row| {
-                                    Ok(TurnRow::read(row, bound_ms))
-                                })
-                                .map(Some)
-                                .or_else(|e| match e {
-                                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                                    e => Err(e),
-                                })?
-                        }
-                    };
-                    turn_rows.insert(turn.clone(), row);
-                }
-                turn_rows[turn].as_ref().and_then(|t| t.join(r, bound_ms))
-            }
-            _ => None,
-        };
+
         result.turns.insert(
             r.id.to_string(),
             TurnMatch {
                 count: turns.len(),
-                joined,
-                turn: matched,
+                joined: None,
+                turn: match turns[..] {
+                    [turn] => {
+                        matched.push(*r);
+                        Some(turn.clone())
+                    }
+                    _ => None,
+                },
             },
         );
     }
-    // Only a uniquely joined turn's run can describe the gap after its request.
-    let candidates: HashMap<&str, guards::Candidate<'_>> = turn_rows
-        .iter()
-        .filter_map(|(turn, row)| {
-            let row = row.as_ref()?;
-            Some((
-                turn.as_str(),
-                guards::Candidate {
-                    thread: row.thread.as_deref()?,
-                    run: row.run.as_deref()?,
-                    usage_at: row.usage_updated_at.filter(|t| *t <= bound_ms),
-                    compactable: row.compactable,
-                },
-            ))
-        })
+
+    // Read each thread's selections and guards back to back. They walk the same event
+    // pages, but selections also need events before the guard log's prune boundary.
+    struct Attempt<'a> {
+        turn: &'a str,
+        run: Option<String>,
+        attempt: Option<String>,
+    }
+    let mut by_thread: HashMap<Option<String>, Vec<Attempt<'_>>> = HashMap::default();
+    let turns: HashSet<&str> = result
+        .turns
+        .values()
+        .filter_map(|m| m.turn.as_deref())
         .collect();
-    let rebuilt = guards::rebuild(tx, boundary, &candidates, bound_ms)?;
-    // Every request a turn joins still shares one evidence, now carrying the turn's guards.
-    let evidence: HashMap<&str, std::sync::Arc<T3Request>> = turn_rows
-        .iter()
-        .filter_map(|(turn, row)| {
-            let guards = rebuilt.get(turn.as_str())?;
-            let mut evidence = T3Request::clone(row.as_ref()?.evidence.as_deref()?);
-            evidence.guards = Some(guards.clone());
-            Some((turn.as_str(), std::sync::Arc::new(evidence)))
-        })
-        .collect();
-    for m in result.turns.values_mut() {
-        if let (Some(turn), Some(joined)) = (&m.turn, &mut m.joined)
-            && let Some(evidence) = evidence.get(turn.as_str())
-        {
-            joined.evidence = evidence.clone();
+    for turn in turns {
+        let mut rows = attempt_query.query([turn])?;
+        if let Some(row) = rows.next()? {
+            by_thread
+                .entry(text_column(row, 0))
+                .or_default()
+                .push(Attempt {
+                    turn,
+                    run: text_column(row, 1),
+                    attempt: text_column(row, 2),
+                });
+        }
+    }
+    let mut guards = guards::Reader::new(tx, boundary, bound_ms)?;
+    let mut turn_rows = HashMap::default();
+    for (thread, attempts) in by_thread {
+        let mut selections = None;
+        let mut rows = Vec::new();
+        for Attempt { turn, run, attempt } in attempts {
+            let selection = match (&thread, run, attempt) {
+                (Some(thread), Some(run), Some(attempt)) => selections
+                    .get_or_insert_with(|| Selections::read(&mut selections_query, thread))
+                    .first(&run, &attempt)?,
+                _ => None,
+            };
+            let mut query = turn_query.query(rusqlite::params![turn, selection])?;
+            if let Some(row) = query.next()? {
+                rows.push((turn, TurnRow::read(row, bound_ms)));
+            }
+        }
+        let candidates = rows
+            .iter()
+            .filter_map(|(turn, row)| {
+                Some((
+                    *turn,
+                    guards::Candidate {
+                        thread: row.thread.as_deref()?,
+                        run: row.run.as_deref()?,
+                        usage_at: row.usage_updated_at.filter(|t| *t <= bound_ms),
+                        compactable: row.compactable,
+                    },
+                ))
+            })
+            .collect();
+        let rebuilt = guards.rebuild(&candidates)?;
+        for (turn, mut row) in rows {
+            if let (Some(guards), Some(evidence)) = (rebuilt.get(turn), &mut row.evidence) {
+                std::sync::Arc::make_mut(evidence).guards = Some(guards.clone());
+            }
+            turn_rows.insert(turn.to_owned(), row);
+        }
+    }
+    for r in matched {
+        if let Some(m) = result.turns.get_mut(r.id) {
+            m.joined = m
+                .turn
+                .as_ref()
+                .and_then(|t| turn_rows.get(t))
+                .and_then(|row| row.join(r, bound_ms));
         }
     }
     Ok(result)
@@ -2523,7 +2517,11 @@ pub(crate) fn enrich(
             )?;
             db.busy_timeout(std::time::Duration::ZERO)?;
             db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, VALUE_BOUND)?;
-            db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
+            // Keep hot index pages and the current thread's events between queries.
+            // A negative cache_size is a KiB target, independent of the initial page size.
+            db.execute_batch(
+                "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-32768;",
+            )?;
             let tx = db.transaction()?;
             let relevant: Vec<&NativeRequest> = projections
                 .iter()
@@ -5055,9 +5053,18 @@ mod tests {
             native_turns: vec!["msg_1:thinking"],
             ..request
         };
+        // The same item can decide ownership for more than one unmatched root.
         let other = NativeRequest {
             id: "other",
+            root: "other-root",
             native_session: "other-session",
+            native_turns: vec!["assistant-uuid", "assistant-uuid"],
+            ..request
+        };
+        let copy = NativeRequest {
+            id: "copy",
+            root: "copy-root",
+            native_session: "copy-session",
             native_turns: vec!["assistant-uuid"],
             ..request
         };
@@ -5087,6 +5094,7 @@ mod tests {
                 &tool,
                 &thinking,
                 &other,
+                &copy,
                 &stray,
                 &moved,
                 &unselected,
@@ -5100,7 +5108,10 @@ mod tests {
             assert!(data.turns[id].joined.is_some(), "{id}");
         }
         assert_eq!(data.turns["moved"].turn.as_deref(), Some("moved-turn"));
-        for id in ["other", "stray", "unselected"] {
+        for root in ["other-root", "copy-root"] {
+            assert_eq!(data.owners[&(Harness::Claude, root.into())], ["claude"]);
+        }
+        for id in ["other", "copy", "stray", "unselected"] {
             assert_eq!(data.turns[id].count, 0, "{id}");
         }
         tx.rollback().unwrap();
@@ -5169,7 +5180,6 @@ mod tests {
             (OWNER_EVENT.to_string(), 0, false),
             (PROVIDER_TURNS.to_string(), 0, false),
             (TURN_THREADS.to_string(), 0, false),
-            (THREAD_TURNS.to_string(), 0, false),
             (TURN_REF.to_string(), 0, false),
             (TURN_ITEM_ROWS.to_string(), 0, true),
             (THREAD_ITEM_IDS.to_string(), 0, true),

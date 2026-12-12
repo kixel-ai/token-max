@@ -9,7 +9,8 @@
 //!
 //! Only collections are charged: a struct, tuple, or enum variant's fields are inline in their
 //! parent, whose own slot was charged. A `Box` inside a collection's element is not seen, so
-//! what it points to is charged only for the collections inside it. A `Vec` grows by doubling,
+//! what it points to is charged only for the collections inside it: a constant factor per
+//! element, as with `vibes::After`'s boxed card. A `Vec` grows by doubling,
 //! so what it holds can reach twice its charge.
 
 use std::cell::Cell;

@@ -1,6 +1,5 @@
 use serde_json::json;
 
-use crate::sessions::Session;
 use crate::wire::{Error, Limit, Outcome, Stream};
 
 fn limit(bytes: u64) -> Limit {
@@ -61,10 +60,6 @@ fn typical_sessions_decode_within_what_they_send() {
         panic!("not sessions")
     };
     assert_eq!(sessions.len(), 1000);
-    assert!(
-        size_of::<Session>() > 200,
-        "the hostile test assumes a large row"
-    );
 }
 
 #[test]
@@ -76,13 +71,13 @@ fn tiny_entries_fail_before_they_decode_past_the_limit() {
     assert!(bytes.len() < within);
     assert!(matches!(
         read(&bytes, within as u64),
-        Err(Error::Exceeded(l)) if l == limit(within as u64)
+        Err(Error::Decoded(l)) if l == limit(within as u64)
     ));
     // Empty lists, each a whole `Vec`, and empty maps through an `Option` and an enum.
     let bytes = format!("[{}[]]", "[],".repeat(within / 4));
     assert!(matches!(
         Stream::new(bytes.as_bytes(), Limit::NONE).value::<Vec<Vec<u8>>>(limit(within as u64)),
-        Err(Error::Exceeded(_))
+        Err(Error::Decoded(_))
     ));
     let bytes = format!(r#"{{"Ok":[{}{{}}]}}"#, "{},".repeat(within / 4));
     assert!(matches!(
@@ -90,7 +85,7 @@ fn tiny_entries_fail_before_they_decode_past_the_limit() {
             .value::<Result<Vec<Option<std::collections::BTreeMap<u8, u8>>>, ()>>(limit(
                 within as u64
             )),
-        Err(Error::Exceeded(_))
+        Err(Error::Decoded(_))
     ));
 }
 

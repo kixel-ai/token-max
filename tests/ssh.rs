@@ -1184,7 +1184,7 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
             "doctor",
             "header",
             r#"printf '{"tokenMaxScan":"%01025d' 0; exec sleep 600"#.to_string(),
-            "header: token-max sent more than 1 KiB for its header, the most this host reads or decodes",
+            "header: token-max sent more than 1 KiB for its header, the most this host reads",
         ),
         (
             "doctor",
@@ -1199,7 +1199,7 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
             "doctor",
             "decoded",
             format!("echo '{header}'; cat '{}'; exec sleep 600", roots.display()),
-            "decoded: token-max sent more than 1 MiB for its profiles",
+            "decoded: token-max sent a value that decodes to more than 1 MiB for its profiles",
         ),
         (
             "doctor",

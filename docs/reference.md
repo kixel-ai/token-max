@@ -2106,9 +2106,10 @@ and scan never leave it, and this host never holds more than its own scan.
 A destination may not be trustworthy, so this host reads at most 16 MiB of
 its report, its `vibes` advice or a walk's preview, 64 MiB of its audit
 findings, 256 MiB of its session lines, 1 MiB of its profiles or of the files it wrote, and 1 KiB of its
-header. Each value's lists and maps may also decode into no more than its
-limit in memory, counted per entry, so many tiny entries can't decode into
-far more than was sent. A destination that sends more fails the run, naming
+header. Each value's lists and maps are also charged the inline size of
+every entry they decode into, against the same limit, so many tiny entries
+can't decode into far more than was sent; memory stays within a small
+multiple of the limit, not exactly under it. A destination that sends more fails the run, naming
 the limit it passed. For scale, a report from a host with ten gigabytes of transcripts is
 about 170 KB, and all of that host's session lines about 12 MB.
 When a destination reports an error, this host names the destination and the

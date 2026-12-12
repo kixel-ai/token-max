@@ -885,7 +885,7 @@ pub fn connect(
             return Err(
                 session.fail(!error.is_eof(), |status| match (status, &error) {
                     (Some(SSH_FAILED), _) => connection_failed(destination),
-                    (_, wire::Error::Exceeded(_)) => invalid_stream(&error, status, None),
+                    (_, wire::Error::Exceeded(_) | wire::Error::Decoded(_)) => invalid_stream(&error, status, None),
                     // A stand-in that exits before its header is a build that does not know
                     // this job, such as one from before `--ssh-scan`.
                     (status, _) if stand_in(&ran, binary) => format!(
@@ -1423,7 +1423,11 @@ fn invalid_stream(error: &wire::Error, status: Option<i32>, doing: Option<&str>)
     let after = doing.map_or(String::new(), |doing| format!(" {doing}"));
     match error {
         wire::Error::Exceeded(limit) => format!(
-            "token-max sent more than {limit}, the most this host reads or decodes ({}){after}",
+            "token-max sent more than {limit}, the most this host reads ({}){after}",
+            exit(status)
+        ),
+        wire::Error::Decoded(limit) => format!(
+            "token-max sent a value that decodes to more than {limit}, the most this host holds ({}){after}",
             exit(status)
         ),
         wire::Error::Json(error) => format!(

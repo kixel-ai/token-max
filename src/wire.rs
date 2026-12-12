@@ -336,9 +336,10 @@ impl std::fmt::Display for Limit {
 /// Why a stream's value could not be read.
 #[derive(Debug)]
 pub enum Error {
-    /// The sender passed this limit, for the value or the whole stream, or sent a value whose
-    /// collections decode to more than its limit.
+    /// The sender passed this limit, for the value or the whole stream.
     Exceeded(Limit),
+    /// The sender sent a value whose collections decode to more than this limit.
+    Decoded(Limit),
     Json(serde_json::Error),
 }
 
@@ -429,7 +430,7 @@ impl<R: Read> Stream<R> {
         decoded
             .deserialize(&mut self.json)
             .map_err(|error| match decoded.exceeded() {
-                true => Error::Exceeded(limit),
+                true => Error::Decoded(limit),
                 false => self.error(error, limit),
             })
     }

@@ -96,7 +96,7 @@ run, and the analysis always runs again, so the cache changes only how long a
 run takes, never its report. Deleting the directory is always safe: the next
 run reads every transcript. `sessions`, `audit` and the scans on `--ssh`
 destinations keep none, though they keep the [window summaries](#session-export) that choose which
-transcripts a `--since` window reads.
+transcripts a `--since` window or a `--session` selection reads.
 
 ## Applying changes
 
@@ -1432,6 +1432,7 @@ options, and `--ssh` as `doctor` does;
 token-max sessions --since 2026-11-01
 token-max sessions --repo ~/src/project --ssh devbox
 token-max sessions --since 7d --harness codex --limit 20
+token-max sessions --session 019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b --ssh devbox
 ```
 
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`, and repeats
@@ -1449,6 +1450,17 @@ one. Omitting `--repo` leaves repository selection unrestricted.
 their first request in the selected window. Each host scans its selected history
 and sends at most its newest N matching rows. The coordinator merges those rows,
 keeps the newest N overall, and prints them oldest first.
+`--session ID` repeats to select several sessions by their native ID, the
+`session` field: only the sessions whose ID is exactly one given are printed,
+each with the line an export without `--session` would print for it, and an ID
+no session has prints nothing, as `--since` and `--repo` leave out what they
+don't select. A Claude subagent's ID is its `agentId`, or its transcript's name
+without `agent-` when its records name none. A session found on several hosts is
+printed once for each, and `--harness` keeps only the selected harnesses'
+sessions. Each `--ssh` destination is sent the
+IDs and reads and sends only those sessions. An ID must be one a harness could
+have written: letters, digits and `_.:/@<>+-`, up to 160 bytes; give one that
+starts with `-` as `--session=ID`.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -1492,6 +1504,19 @@ are not used, since a clock change or a copy can leave a transcript's earlier
 than the records inside. A malformed record in a transcript left unread does not
 fail the export. `doctor` reads every transcript, since its checks use the
 history before the window too.
+
+`--session` chooses the same way, starting instead from the Claude Code and
+Codex transcripts that name one of the IDs, or, for a Claude subagent, are
+named for it, and then reading whatever shares an identifier with those: its
+parent's transcript, its subagents', a fork's source, a resumed session's
+earlier transcript. A Claude subagent's records name its parent's session, so
+selecting one subagent also reads the parent's other subagents. With `--since` too, only the selected sessions' transcripts
+start the choice, so a wide window reads no unrelated session in it, and the
+window then bounds which of their requests count. Identifiers are compared by
+their 64-bit hashes, so another identifier sharing one can only make a
+transcript read; the printed lines match IDs exactly. Antigravity reads only
+the selected conversations' transcripts, and OpenCode its whole database, as
+without `--session`.
 
 What that first scan finds in each Claude Code and Codex transcript holds for
 any `--since`, so `sessions`, `audit` and the scans on `--ssh` destinations keep
@@ -2106,8 +2131,11 @@ and scan never leave it, and this host never holds more than its own scan.
 A destination may not be trustworthy, so this host reads at most 16 MiB of
 its report, its `vibes` advice or a walk's preview, 64 MiB of its audit
 findings, 256 MiB of its session lines, 1 MiB of its profiles or of the files it wrote, and 1 KiB of its
-header. A destination that sends more fails the run, naming the limit it
-passed. For scale, a report from a host with ten gigabytes of transcripts is
+header. Each value's lists and maps are also charged the inline size of
+every entry they decode into, against the same limit, so many tiny entries
+can't decode into far more than was sent; memory stays within a small
+multiple of the limit, not exactly under it. A destination that sends more fails the run, naming
+the limit it passed. For scale, a report from a host with ten gigabytes of transcripts is
 about 170 KB, and all of that host's session lines about 12 MB.
 When a destination reports an error, this host names the destination and the
 command you invoked. The message comes from a failure category, with a generic

@@ -38,10 +38,9 @@ about 8 s with its 10 GB database in the page cache and 23 to 185 s once
 evicted. Decided 2026-12-06 (maintainer, on that PR): ✅ stop at the
 read-ahead (rejected: caching each T3 thread's facts; planning a quest for a
 leaner fresh T3 attribution now), because T3 writes its database on every
-agent turn, so reuse would rarely hit. Fresh T3 attribution is now owned by
-[Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md)
-and [cold native transcript reading runs in parallel](https://github.com/kixel-ai/token-max/pull/454).
-This quest's combined-release measurement can proceed independently.
+agent turn, so reuse would rarely hit. The combined measurement can proceed
+independently of [fresh T3 attribution](https://github.com/kixel-ai/token-max/pull/452)
+and [cold transcript reading](https://github.com/kixel-ai/token-max/pull/454).
 
 Measure the combined release with an empty token-max scan cache, an unchanged
 history and a small update to an active session.

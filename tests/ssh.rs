@@ -1171,6 +1171,14 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
     };
     let header = hosts.header();
     let profiles = r#"{"profiles":{"home":null,"roots":[]}}"#;
+    // Well under a MiB on the wire, but each empty root decodes to a whole string.
+    let roots = hosts.root.join("roots");
+    let empty = vec![r#""""#; 100_000].join(",");
+    std::fs::write(
+        &roots,
+        format!(r#"{{"profiles":{{"home":null,"roots":[{empty}]}}}}"#),
+    )
+    .unwrap();
     for (command, host, body, expected) in [
         (
             "doctor",
@@ -1186,6 +1194,12 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
                 pads(1)
             ),
             "profiles: token-max sent more than 1 MiB for its profiles",
+        ),
+        (
+            "doctor",
+            "decoded",
+            format!("echo '{header}'; cat '{}'; exec sleep 600", roots.display()),
+            "decoded: token-max sent a value that decodes to more than 1 MiB for its profiles",
         ),
         (
             "doctor",
@@ -1484,6 +1498,73 @@ fn sessions_from_every_host_interleave_by_first_request() {
 
     let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
     assert!(args.contains("-- devbox sh -c"), "{args}");
+
+    // A selection crosses SSH, so the destination reads and sends only what was asked for.
+    assert_eq!(run_sessions(&["--ssh", "devbox"]).0, 0);
+    let full = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+    for (ids, expected) in [
+        (
+            &["session-early"][..],
+            &[(Some("devbox"), "session-early")][..],
+        ),
+        (
+            &["session-a", "missing"],
+            &[(None, "session-a"), (Some("devbox"), "session-a")],
+        ),
+    ] {
+        let mut args = vec!["--ssh", "devbox"];
+        for id in ids {
+            args.extend(["--session", id]);
+        }
+        let (status, stdout, stderr) = run_sessions(&args);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{ids:?}");
+        let found: Vec<_> = lines(&stdout)
+            .into_iter()
+            .map(|l| (l["host"].as_str().map(str::to_string), l["session"].clone()))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(host, id)| (host.map(str::to_string), Value::from(*id)))
+            .collect();
+        assert_eq!(found, expected, "{ids:?}");
+        let reply = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+        let sent = lines(&reply)[1]["sessions"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(sent, expected.iter().filter(|(h, _)| h.is_some()).count());
+        let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
+        assert!(args.contains(&format!("--session={}", ids[0])), "{args}");
+    }
+    // A destination that scanned for other sessions than the job names refuses it, and one
+    // that sends sessions not asked for fails the run.
+    hosts.fake(
+        "devbox",
+        &format!(
+            r#"for arg; do shift; case "$arg" in --session=*) ;; *) set -- "$@" "$arg" ;; esac; done
+'{BIN}' "$@""#
+        ),
+    );
+    std::fs::write(hosts.root.join("full"), &full).unwrap();
+    let (status, _, stderr) = run_sessions(&["--ssh", "devbox", "--session", "session-a"]);
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("requested a different job than the destination scanned for"),
+        "{stderr}"
+    );
+    hosts.fake(
+        "devbox",
+        r#"{ IFS= read -r header; IFS= read -r outcome; } < "$TEST_ROOT/full"
+printf '%s\n' "$header"
+IFS= read -r request
+printf '%s\n' "$outcome""#,
+    );
+    let (status, stdout, stderr) = run_sessions(&["--ssh", "devbox", "--session", "session-a"]);
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert!(
+        stderr.contains("sent sessions outside the requested selection"),
+        "{stderr}"
+    );
 }
 
 #[test]

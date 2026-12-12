@@ -21,6 +21,9 @@ use crate::model::{
 };
 use crate::safe::{ScanError, identity, label};
 
+#[cfg(any(windows, test))]
+mod registry;
+
 /// The environment variables discovery reads by name.
 pub(crate) const VARIABLES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",

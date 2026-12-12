@@ -1284,6 +1284,9 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                     "0",
                 ),
                 BackgroundFeature::GoalCheckIns => (None, "CLAUDE_CODE_GOAL_CHECKIN_MINUTES", "0"),
+                BackgroundFeature::AgentProgressSummaries => {
+                    (None, crate::controls::PROGRESS_SUMMARIES_OFF, "1")
+                }
                 BackgroundFeature::AutoRecaps => (Some("tui.auto_recap"), "", ""),
             };
             let owner = &b.base.owner;

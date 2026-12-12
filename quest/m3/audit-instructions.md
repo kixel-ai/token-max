@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `instructions` audit: `quest audit instructions` prints what it checks, what each finding becomes, and how to plan its next run.
+Audit repository agent instructions and skill stubs against recent session evidence and current harness guidance, propose edits, and update the baseline for the next run.
 
 ## Plan
 
@@ -14,9 +14,9 @@ Run the `instructions` audit: `quest audit instructions` prints what it checks, 
 - Keep the repo-specific doctor/vibes evidence and confirmation rules, transcript privacy and synthetic fixtures, and demo verification. These carry the product's data boundary or tell agents what ordinary checks do not cover. Keep contributor queue and credential rules plus the skill's home-directory fallback and restricted approvals. Upstream owns the mirrored Quest stubs.
 - Before changing the installed skill stub, verify its capability checks against the latest published CLI and save its prior released bytes under `src/skill/released/`. List that file in `src/skill.rs`'s `OUTDATED` or `COMPATIBLE` too, or `skill install` treats the old stub as a user edit. Check review tiers for agent-instruction-only PRs against `RISK.md`.
 
-## Audit
+## Role
 
-- instructions
+- advice
 
 ## Scheduled
 

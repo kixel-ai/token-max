@@ -51,6 +51,10 @@ pub struct ScanOptions {
     /// The directory where the scan keeps what it read from each transcript, to reuse while
     /// the transcript is unchanged; None reads every transcript.
     pub cache: Option<std::path::PathBuf>,
+    /// The directory where a window keeps which records and identifiers each transcript
+    /// holds, to choose the transcripts it reads without reading the unchanged ones again;
+    /// None reads every transcript to choose.
+    pub summaries: Option<std::path::PathBuf>,
 }
 
 /// Which transcripts a scan reads.
@@ -363,6 +367,7 @@ fn usage_of(u: &Map<String, Value>, harness: Harness) -> Result<Usage, ScanError
         write30m,
         write12h,
         reasoning,
+        context: None,
     })
 }
 
@@ -734,6 +739,11 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
 }
 
 impl<P> Records<'_, P> {
+    /// The open transcript, which is the snapshot's file.
+    pub(crate) fn handle(&self) -> &std::fs::File {
+        &self.handle
+    }
+
     /// The read buffer, to reuse for another snapshot.
     pub(crate) fn into_buffer(self) -> Vec<u8> {
         self.buffer
@@ -952,6 +962,9 @@ struct FileState {
     previous_total: Option<Usage>,
     /// The model of the last pre-window Codex request kept; None before the first.
     earlier_model: Option<Option<Text>>,
+    /// The thread total of the last pre-window Codex `token_usage_record`, which the
+    /// `token_count` that follows it repeats.
+    earlier_modern: Option<Usage>,
     /// A Claude subagent transcript's spawn metadata, read from the file beside it.
     spawn: Option<Spawn>,
 }
@@ -1024,6 +1037,7 @@ impl FileState {
             subagent,
             native: None,
             earlier_model: None,
+            earlier_modern: None,
             session_raw: None,
             previous_total: None,
         }
@@ -1792,19 +1806,23 @@ impl Normalizer {
 
     /// Keep a pre-window Codex request, without usage, when it starts its transcript or changes
     /// its model: subagent attribution needs a run's start and its parent's model at spawn.
+    /// `recorded` is the model the request's own record names, over the turn's.
     fn earlier(
         &mut self,
         snapshot: &Snapshot,
         file: &mut FileState,
         location: &Location,
         time: Option<Millis>,
+        recorded: Option<Text>,
     ) {
         let Some(time) = time else { return };
-        if file.earlier_model.as_ref() == Some(&file.context.model) {
+        let model = recorded.or_else(|| file.context.model.clone());
+        if file.earlier_model.as_ref() == Some(&model) {
             return;
         }
-        file.earlier_model = Some(file.context.model.clone());
+        file.earlier_model = Some(model.clone());
         let mut r = request(snapshot, location, &file.context, time, String::new());
+        r.model = model;
         r.requested_speed = None;
         self.effects.push(Effect::Earlier(r));
     }
@@ -2385,8 +2403,15 @@ impl Normalizer {
                 self.add_event(e);
             }
         } else if kind == Some("token_usage_record") {
+            // Codex 0.174.0 names the model that served each response (the turn-start model
+            // for a compaction), which can differ from the turn's after a mid-turn switch.
+            let recorded = text(member(p, "model"));
             if !selected {
-                self.earlier(snapshot, file, location, time);
+                let total = nested(p, "thread_token_usage");
+                file.earlier_modern = (!total.is_empty())
+                    .then(|| usage_of(total, Harness::Codex).ok())
+                    .flatten();
+                self.earlier(snapshot, file, location, time, recorded);
                 return Ok(());
             }
             let time = time.ok_or_else(|| ScanError::new("missing request timestamp"))?;
@@ -2401,6 +2426,9 @@ impl Normalizer {
                 Some(turn) => Some(turn.into()),
                 None => context.turn.clone(),
             };
+            if recorded.is_some() {
+                r.model = recorded;
+            }
             r.parts = vec![BillingPart {
                 kind: PartKind::Message,
                 model: r.model.clone(),
@@ -2437,7 +2465,7 @@ impl Normalizer {
                 Ok(total) => total,
                 Err(_) if !selected => {
                     file.previous_total = None;
-                    self.earlier(snapshot, file, location, time);
+                    self.earlier(snapshot, file, location, time, None);
                     return Ok(());
                 }
                 Err(error) => {
@@ -2450,7 +2478,10 @@ impl Normalizer {
             let repeated = file.previous_total == Some(total);
             if !selected {
                 file.previous_total = Some(total);
-                self.earlier(snapshot, file, location, time);
+                // The modern record it repeats already kept the request, on its own model.
+                if file.earlier_modern != Some(total) {
+                    self.earlier(snapshot, file, location, time, None);
+                }
                 return Ok(());
             }
             let mut u = if !nested(info, "last_token_usage").is_empty() {
@@ -2470,6 +2501,7 @@ impl Normalizer {
                     write30m: delta(total.write30m, previous.write30m),
                     write12h: delta(total.write12h, previous.write12h),
                     reasoning: delta(total.reasoning, previous.reasoning),
+                    context: None,
                 };
                 let fields = [
                     difference.input,
@@ -2861,7 +2893,8 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     } = discover(&options.discovery)?;
     let snapshot_finished_at = iso(now());
     if let (Reach::Window | Reach::Replay, Some(since)) = (options.reach, since) {
-        let mut reads = crate::window::reads(&snapshots, since)?.into_iter();
+        let mut reads =
+            crate::window::reads(&snapshots, since, options.summaries.as_deref())?.into_iter();
         snapshots.retain(|_| reads.next().expect("one per snapshot"));
     }
     // Counted after the window drops transcripts, so the total is what this pass reads.
@@ -3330,7 +3363,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             .filter(|r| {
                 r.parts
                     .iter()
-                    .any(|p| p.usage.input.is_none() || p.usage.output.is_none())
+                    .any(|p| p.usage.window().is_none() || p.usage.output.is_none())
             })
             .count() as u64,
         deferred_files: snapshots.iter().filter(|s| s.deferred_bytes > 0).count() as u64,
@@ -4137,7 +4170,24 @@ mod tests {
                     json!({ "model": "gpt-6.1-sol" }),
                 ),
                 usage("a3", "2026-10-02T00:00:01Z"),
-                usage("a4", "2026-11-02T00:00:01Z"),
+                // A mid-turn switch the record names, then a record that names none.
+                line(
+                    "token_usage_record",
+                    "2026-10-02T00:00:02Z",
+                    json!({ "response_id": "a4", "model": "gpt-6.2-astra",
+                        "usage": { "input_tokens": 10, "output_tokens": 1 },
+                        "thread_token_usage": { "input_tokens": 40, "output_tokens": 4 } }),
+                ),
+                // The token_count Codex writes after it repeats it, not a switch back.
+                line(
+                    "event_msg",
+                    "2026-10-02T00:00:02Z",
+                    json!({ "type": "token_count", "info": {
+                        "total_token_usage": { "input_tokens": 40, "output_tokens": 4 },
+                        "last_token_usage": { "input_tokens": 10, "output_tokens": 1 } } }),
+                ),
+                usage("a5", "2026-10-02T00:00:03Z"),
+                usage("a6", "2026-11-02T00:00:01Z"),
             ]),
         );
         let data = scan(&since(options(&w), "2026-11-01T00:00:00Z")).unwrap();
@@ -4155,6 +4205,8 @@ mod tests {
             [
                 (at("2026-10-01T00:00:01Z"), Some("gpt-6-luna"), 0),
                 (at("2026-10-02T00:00:01Z"), Some("gpt-6.1-sol"), 0),
+                (at("2026-10-02T00:00:02Z"), Some("gpt-6.2-astra"), 0),
+                (at("2026-10-02T00:00:03Z"), Some("gpt-6.1-sol"), 0),
             ]
         );
         assert!(data.cache_context.requests.is_empty());

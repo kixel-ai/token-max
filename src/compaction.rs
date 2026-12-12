@@ -24,10 +24,11 @@ use crate::prices::{
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls, ReplayedPart, replay_parts};
 use crate::version::Needs;
 
-const SOURCES: [&str; 8] = [
+const SOURCES: [&str; 9] = [
     "https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction (2026-11-07)",
     "https://code.claude.com/docs/en/env-vars (2026-11-18)",
-    "https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds (2026-11-11)",
+    "https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds (2026-12-08)",
+    "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21334 (2026-12-08)",
     "https://platform.claude.com/docs/en/build-with-claude/context-windows (2026-11-11)",
     "https://platform.claude.com/docs/en/build-with-claude/compaction (2026-11-11)",
     "https://code.claude.com/docs/en/settings-reference#modelsettings (2026-11-07)",
@@ -36,10 +37,10 @@ const SOURCES: [&str; 8] = [
 ];
 
 /// What an Antigravity compaction line rests on: agy's own account of its threshold, and
-/// Google's of the implicit cache, which documents no lifetime.
+/// Google's of the implicit cache, which keeps a prefix best-effort for no guaranteed time.
 const AGY_SOURCES: [&str; 2] = [
     "agy changelog 1.5.15: AGY_CLI_AUTO_COMPACT_OVERRIDE (checked 2026-11-29)",
-    "https://ai.google.dev/gemini-api/docs/caching (2026-11-29)",
+    "https://aistudio.google.com/docs/caching#implicit-caching (2026-12-07)",
 ];
 
 /// What a version gate's reason calls the window setting.
@@ -208,7 +209,7 @@ pub(crate) struct Calibration<'a> {
 }
 
 impl<'a> Calibration<'a> {
-    fn new(samples: Vec<CompactionSample<'a>>) -> Self {
+    fn new(catalog: &Catalog, samples: Vec<CompactionSample<'a>>) -> Self {
         let summaries: HashSet<_> = samples
             .iter()
             .map(|s| {
@@ -216,7 +217,7 @@ impl<'a> Calibration<'a> {
                     s.summary_request.provider.as_deref(),
                     s.summary.model.as_deref(),
                     s.summary.tier.as_deref(),
-                    assumed_tier(s.summary_request, s.summary),
+                    assumed_tier(catalog, s.summary_request, s.summary),
                     s.summary.speed.as_deref(),
                     s.summary.geo.as_deref(),
                 )
@@ -272,12 +273,12 @@ pub struct CompactionSamples<'a> {
 
 impl<'a> CompactionSamples<'a> {
     /// Calibrate every cohort and idle key the samples cover.
-    pub fn new(samples: Vec<CompactionSample<'a>>) -> Self {
+    pub fn new(catalog: &Catalog, samples: Vec<CompactionSample<'a>>) -> Self {
         let mut calibrations = vec![];
-        let cohorts = group(&samples, &mut calibrations, |s| {
+        let cohorts = group(catalog, &samples, &mut calibrations, |s| {
             SampleCohort::of(s.request, s.p)
         });
-        let keys = group(&samples, &mut calibrations, |s| {
+        let keys = group(catalog, &samples, &mut calibrations, |s| {
             SampleKey::of(s.request, s.p)
         });
         Self {
@@ -309,6 +310,7 @@ impl<'a> CompactionSamples<'a> {
 /// Group samples by `key`, keeping their order within each group, and calibrate each group
 /// into `calibrations`; a sample without a key calibrates nothing.
 fn group<'a, K: Eq + std::hash::Hash>(
+    catalog: &Catalog,
     samples: &[CompactionSample<'a>],
     calibrations: &mut Vec<Calibration<'a>>,
     key: impl Fn(&CompactionSample<'a>) -> Option<K>,
@@ -325,7 +327,7 @@ fn group<'a, K: Eq + std::hash::Hash>(
         }
     }
     let start = calibrations.len();
-    calibrations.extend(groups.into_iter().map(Calibration::new));
+    calibrations.extend(groups.into_iter().map(|g| Calibration::new(catalog, g)));
     for position in index.values_mut() {
         *position += start;
     }
@@ -600,6 +602,7 @@ fn first_between(
 
 /// Calibrate summaries from billed output and full resumed requests, never postTokens alone.
 pub fn compaction_samples<'a>(
+    catalog: &Catalog,
     requests: &[&'a Request],
     events: &[&'a StructuralEvent],
     summaries: &[CompactionCharge],
@@ -713,7 +716,7 @@ pub fn compaction_samples<'a>(
             summary,
         });
     }
-    CompactionSamples::new(result)
+    CompactionSamples::new(catalog, result)
 }
 
 /// A summary pass over `input` tokens, `read` of them from a warm cache and the rest at
@@ -735,6 +738,7 @@ fn summary_part(
         write1h: Some(0),
         write30m: Some(0),
         write12h: Some(0),
+        context: None,
     };
     if cold {
         u.write = Some(input);
@@ -817,7 +821,7 @@ pub struct WindowOptions<'a> {
 }
 
 /// How an Antigravity request after a modeled compaction reads a recorded cache hit, since
-/// Gemini's implicit cache lifetime is undocumented. The replacement prefix was warmed only
+/// Gemini's implicit cache guarantees no lifetime. The replacement prefix was warmed only
 /// by the conversation's own requests, so a hit carries over only within a gap after which a
 /// fresh prefix was seen read back; past it, the recorded hit could rest on warming the
 /// replacement never got.
@@ -832,7 +836,7 @@ pub struct Fresh<'a> {
 }
 
 /// Why an Antigravity comparison is left unpriced when its cache hits and misses disagree.
-const FRESH_DISAGREE: &str = "Gemini's implicit cache lifetime is undocumented, and whether this window saves depends on whether later cache hits carry over to the shorter context, so the comparison is unpriced";
+const FRESH_DISAGREE: &str = "Gemini's implicit cache guarantees no lifetime, and whether this window saves depends on whether later cache hits carry over to the shorter context, so the comparison is unpriced";
 
 /// [`Fresh::survives`] over `requests`, in time order, from the calibration's samples: for
 /// each first request resumed after a recorded checkpoint, how long until its
@@ -894,7 +898,7 @@ fn fresh_assumption(survives: &[(Option<Text>, Millis)]) -> String {
         )
     };
     format!(
-        "Gemini's implicit cache lifetime is undocumented: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
+        "Gemini's implicit cache guarantees no lifetime: the first Antigravity request after a modeled compaction reads its prefix uncached, as every recorded checkpoint's did; {carried}; any other recorded hit is priced as a hit under the current window and a miss under the candidate, then the reverse, and a window gets a price only where both agree, at the smaller saving"
     )
 }
 
@@ -1159,7 +1163,7 @@ impl<'r, 'o> Simulator<'r, 'o> {
             } else {
                 unknown_cost(DISAGREE)
             },
-            summary_scale: tier_scale(&at_summary, &part),
+            summary_scale: tier_scale(self.options.catalog, &at_summary, &part),
             prefix_cost: zero_cost(),
         });
         self.result.added.len() - 1
@@ -1828,7 +1832,7 @@ impl Candidate<'_, '_, '_> {
             self.pairs.add(b, a);
             if let (Some(b), Some(a)) = (b.total_usd, a.total_usd) {
                 let session = &item.request.session;
-                let scale = |r: &ReplayedPart| tier_scale(r.request, &r.p);
+                let scale = |r: &ReplayedPart| tier_scale(catalog, r.request, &r.p);
                 self.savings.add(session, scale(original).as_ref(), b);
                 self.savings.add(session, scale(item).as_ref(), -a);
             }
@@ -1864,7 +1868,7 @@ struct Observed<'r> {
     input: i64,
     /// The largest ordinary input beyond the cached prefix, or zero.
     ordinary: i64,
-    /// Every recorded provider, for the model's catalog tier sizes.
+    /// Every provider billing the model, for its catalog tier sizes.
     providers: IndexSet<&'r str>,
 }
 
@@ -2251,8 +2255,10 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     (Some(input), Some(prefix)) => facts.ordinary.max(input - prefix),
                     _ => facts.ordinary.max(0),
                 };
-                if let (Some(provider), Some(_)) = (&item.request.provider, &item.p.model) {
-                    facts.providers.insert(&**provider);
+                if let (Some(provider), Some(_)) =
+                    (catalog.billing_provider(item.request), &item.p.model)
+                {
+                    facts.providers.insert(provider);
                 }
             }
             if let Some(evidence) = item.evidence.take() {
@@ -2264,7 +2270,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         // Totals of totals: Usd sums are exact and first-seen reasons keep their order.
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
         let observed_summary_cost = add_costs([&inputs.unmatched, &baseline_summaries.cost()]);
-        let calibration = compaction_samples(requests, events, options.summaries);
+        let calibration = compaction_samples(catalog, requests, events, options.summaries);
         // One Antigravity percentage over models of different context windows has no one window
         // for the line to replay, show as current or replace, counting every model the line's
         // history ran, before the window too, since a replacement moves each one's threshold.
@@ -2309,6 +2315,9 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let (owned, models) = groups
                 .entry(control.owner.clone())
                 .or_insert_with(|| (control.clone(), vec![]));
+            if owned.comparison_unknown.is_none() && control.comparison_unknown.is_some() {
+                *owned = control;
+            }
             if split && owned.comparison_unknown.is_none() {
                 *owned = WindowControl {
                     value: None,
@@ -3346,13 +3355,13 @@ mod tests {
         );
         assert_eq!(window(&scan, "claude-fable-5-2").value, Some(967_000));
         assert_eq!(window(&scan, "claude-opus-4-6").value, Some(200_000));
-        // A [1m] variant may have run the request above 200k, and the gateway ID is undocumented.
-        for model in ["claude-sonnet-4-6", "gateway-opus"] {
-            let control = window(&scan, model);
-            assert_eq!(control.value, None);
-            assert!(!control.applicable);
-            assert!(control.reason.contains("default is not established"));
-        }
+        // A [1m] variant may have run the request above 200k. The old client assumes
+        // 200k for an unrecognized ID.
+        let sonnet = window(&scan, "claude-sonnet-4-6");
+        assert_eq!(sonnet.value, None);
+        assert!(!sonnet.applicable);
+        assert!(sonnet.reason.contains("default is not established"));
+        assert_eq!(window(&scan, "gateway-opus").value, Some(200_000));
 
         let mut capped = scan.clone();
         let mut env = Env::default();
@@ -3383,7 +3392,7 @@ mod tests {
         let control = window(&declared, "gateway-opus");
         assert_eq!(control.value, Some(400_000));
         assert!(control.applicable);
-        assert!(control.reason.contains("assumed"));
+        assert!(control.reason.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
         assert!(
             control
                 .owner
@@ -3515,8 +3524,8 @@ mod tests {
                 .owner
                 .ends_with("(under CLAUDE_CODE_MAX_CONTEXT_TOKENS=400000)")
         );
-        assert!(redeclared.reason.contains("assumed"));
-        assert_eq!(window(&directories, "gateway-opus").value, None);
+        assert!(redeclared.reason.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
+        assert_eq!(window(&directories, "gateway-opus").value, Some(200_000));
 
         env.insert("DISABLE_AUTO_COMPACT".into(), "1".into());
         capped.profiles[0].compaction = unset(&env);
@@ -3555,8 +3564,13 @@ mod tests {
         assert!(opus.applicable);
         let opus_row = "settings.json:modelSettings.claude-opus-4-6.autoCompactWindow";
         assert_eq!(opus.owner, format!("{opus_row} (capped at 200000)"));
-        // Without a declared window, an ID outside the table may be one Claude Code recognizes.
-        for model in ["claude-sonnet-4-6", "claude-opus-5-5", "gateway-opus"] {
+        // The old client caps its unrecognized ID at 200k too.
+        let gateway = window(&top, "gateway-opus");
+        assert_eq!(
+            (gateway.value, gateway.setting),
+            (Some(200_000), Some(400_000))
+        );
+        for model in ["claude-sonnet-4-6", "claude-opus-5-5"] {
             let control = window(&top, model);
             assert_eq!((control.value, control.setting), (Some(400_000), None));
             assert_eq!(control.owner, "settings.json:autoCompactWindow");
@@ -3688,6 +3702,68 @@ mod tests {
             format!("settings.json:modelSettings.claude-opus-5-5.autoCompactWindow{held}")
         );
         assert!(check.base.assumptions[0].contains("context window"));
+    }
+
+    #[test]
+    fn the_400k_rollout_applies_to_a_local_t3_client() {
+        let mut scan = data(1);
+        scan.requests.remove(0);
+        scan.events.clear();
+        scan.requests[0].version = Some("2.1.334".into());
+        scan.requests[0].client = Some("t3-code".into());
+        scan.profiles[0].t3 = crate::test_support::make_t3_profile("profile", "synthetic").t3;
+        for (hosted, expected) in [("0", Some(367_000)), ("1", None)] {
+            scan.profiles[0].compaction = controls(
+                Harness::Claude,
+                json!({"env": {"DISABLE_TELEMETRY": "1", "CLAUDE_CODE_REMOTE": hosted}}),
+                &Env::default(),
+                "settings.json",
+            );
+            crate::controls::tune_windows(&mut scan);
+            let control = window_control(&scan.profiles[0].compaction, Some("claude-opus-5-5"));
+            assert_eq!(control.value, expected);
+        }
+    }
+
+    #[test]
+    fn a_shared_explicit_window_requires_install_caps_to_agree() {
+        let model = "claude-sonnet-latest";
+        let request = |client: &str, version: &str, time| {
+            let mut r = at(client, client, time);
+            r.model = Some(model.into());
+            r.parts[0].model = Some(model.into());
+            r.parts[0].usage = writes(1000);
+            r.client = Some(client.into());
+            r.version = Some(version.into());
+            r
+        };
+        let mut scan = data(0);
+        scan.requests = vec![
+            request("cli", "2.1.324", HOUR),
+            request("sdk-ts", "2.1.323", 2 * HOUR),
+        ];
+        let mut recognized = at("recognized", "recognized", HOUR / 2);
+        recognized.client = Some("cli".into());
+        recognized.version = Some("2.1.324".into());
+        recognized.parts[0].usage = writes(1000);
+        scan.requests.insert(0, recognized);
+        scan.profiles[0].compaction = controls(
+            Harness::Claude,
+            json!({"autoCompactWindow": 600000, "env": {"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}}),
+            &Env::default(),
+            "settings.json",
+        );
+        let window = |scan: &Scan| window_control(&scan.profiles[0].compaction, Some(model));
+        crate::controls::tune_windows(&mut scan);
+        let shared = window(&scan);
+        assert_eq!((shared.value, shared.setting), (None, Some(600_000)));
+        assert!(!shared.applicable);
+        let checks = checks(&scan);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].base.current, None);
+        scan.requests.pop();
+        crate::controls::tune_windows(&mut scan);
+        assert_eq!(window(&scan).value, Some(300_000));
     }
 
     #[test]
@@ -3835,12 +3911,11 @@ mod tests {
         assert_eq!(window(&split, id).value, None);
         // An ID whose context Claude Code does not document compacts where only a recording
         // shows, even under an explicit window.
-        let mut gateway = tuned(
+        let gateway = tuned(
             json!({"env": {key: "50"}, "autoCompactWindow": 300000}),
             &Env::default(),
             None,
         );
-        gateway.profiles[0].compaction.contexts.clear();
         assert_eq!(window(&gateway, "gateway-opus").value, None);
         assert_eq!(window(&gateway, "claude-opus-5-5").value, Some(150_000));
         // A trigger an override lowered never stands for a scope's untouched default.
@@ -4368,7 +4443,7 @@ mod tests {
     ) -> CompactionSamples<'a> {
         let requests: Vec<&Request> = requests.iter().collect();
         let events: Vec<&StructuralEvent> = events.iter().collect();
-        compaction_samples(&requests, &events, summaries)
+        compaction_samples(&prices(), &requests, &events, summaries)
     }
 
     #[test]
@@ -4471,15 +4546,21 @@ mod tests {
         let standard = samples_of(&standard, &events, &[]).samples;
         let priority = samples_of(&priority, &events, &[]).samples;
         assert!(assumed_tier(
+            &prices(),
             standard[0].summary_request,
             standard[0].summary
         ));
         assert!(!assumed_tier(
+            &prices(),
             priority[0].summary_request,
             priority[0].summary
         ));
-        assert!(Calibration::new(vec![standard[0].clone(), standard[0].clone()]).uniform);
-        assert!(!Calibration::new(vec![standard[0].clone(), priority[0].clone()]).uniform);
+        assert!(
+            Calibration::new(&prices(), vec![standard[0].clone(), standard[0].clone()]).uniform
+        );
+        assert!(
+            !Calibration::new(&prices(), vec![standard[0].clone(), priority[0].clone()]).uniform
+        );
     }
 
     #[test]
@@ -4641,7 +4722,7 @@ mod tests {
                 }
                 let refs: Vec<&Request> = requests.iter().collect();
                 let events: Vec<&StructuralEvent> = events.iter().collect();
-                let indexed: Vec<(Id, Text)> = compaction_samples(&refs, &events, &[])
+                let indexed: Vec<(Id, Text)> = compaction_samples(&prices(), &refs, &events, &[])
                     .samples
                     .iter()
                     .map(|s| (s.event.id.clone(), s.request.id.clone()))
@@ -4776,7 +4857,7 @@ mod tests {
         let mut requests: Vec<&Request> = scan.requests.iter().collect();
         requests.sort_by_key(|r| r.time);
         let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-        let samples = compaction_samples(&requests, &events, &[]);
+        let samples = compaction_samples(&catalog, &requests, &events, &[]);
         let index = WindowEvents::new(events.iter().copied());
         let options = window_options(&index, &estimates, &catalog, &samples);
         let models = [Some(Text::from("claude-opus-5-5"))];
@@ -6266,7 +6347,7 @@ mod tests {
             let resumed = scan.requests[resumed].id.clone();
             let requests: Vec<&Request> = scan.requests.iter().collect();
             let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[]);
             let [sample] = &samples.samples[..] else {
                 panic!("expected one sample");
             };
@@ -6302,7 +6383,7 @@ mod tests {
             let scan = agy_scan(&w, Some("25K"), "1.5.17");
             let requests: Vec<&Request> = scan.requests.iter().collect();
             let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-            let samples = super::super::compaction_samples(&requests, &events, &[]);
+            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[]);
             let survives = super::super::fresh_survival(&requests, &samples);
             let [(model, gap)] = survives.as_slice() else {
                 panic!("{survives:?}");

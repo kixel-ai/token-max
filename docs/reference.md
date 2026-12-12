@@ -93,7 +93,8 @@ Settings, prices, T3 Code's database, OpenCode and Antigravity are read on every
 run, and the analysis always runs again, so the cache changes only how long a
 run takes, never its report. Deleting the directory is always safe: the next
 run reads every transcript. `sessions`, `audit` and the scans on `--ssh`
-destinations keep none.
+destinations keep none, though they keep the [window summaries](#session-export) that choose which
+transcripts a `--since` window reads.
 
 ## Applying changes
 
@@ -499,7 +500,9 @@ confirm's diff. The `sessions` export, T3's `opencode` instances and
 
 Every assistant step OpenCode recorded usage for is one request, priced from
 its recorded `providerID` and model ID (see [Prices](#prices)); OpenCode's own
-`cost` field is never read. Its main session and each subagent session it
+`cost` field is never read. A step OpenCode 2.4.4 or later may have recorded at
+its context size instead of as billed, on a Claude or Gemini model or a Google
+provider, prices only its output, and nothing on a model priced by context tier (see [Replay semantics](semantics.md#opencode)). Its main session and each subagent session it
 spawned, such as `explore`, are split as Claude Code's are. Skills, MCP
 servers and instruction files are sized from the instructions, skill listing
 and Code Mode catalog OpenCode 2 recorded for each session, and judged by their
@@ -683,6 +686,12 @@ settings file and the shell, not from project settings, so a project whose
 settings choose a different provider, or turn the profile's off, is still
 priced at the profile's catalog.
 
+A Codex request through a custom provider, one whose ID neither the catalog
+nor the bundled snapshot lists, such as an OpenAI-compatible proxy, is priced
+at the `openai` entry of its model as a labelled OpenAI API equivalent; a model
+`openai` lacks stays unpriced. A provider models.dev lists, such as `azure` or
+`openrouter`, is priced only at its own entry.
+
 An OpenCode request is priced only at the catalog entry of the provider and
 model it recorded, such as `opencode`, `opencode-go` or `anthropic`; a model
 that provider's catalog lacks stays unpriced, even when another provider
@@ -741,7 +750,7 @@ a [`vibes`](#vibes) card, shown when the window holds a Fable request:
 | --- | --- |
 | Main-agent prompt cache TTL, while unset | Claude Code [requests 1h](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets) for the main conversation on a Claude plan within its included usage, and 5m once usage credits or an API key pay for it. When `doctor` asked how the profile pays, the line shows that default, such as `1h (default)`, and prices against it alone. Otherwise token-max can't tell which applies, so the line shows `unset` and names both. When the replay picks a winner, setting it is the cheaper choice either way, so the line recommends `unset -> 1h` (or `5m`) and `doctor` offers to set it; it shows the replay's gap as "saves up to", saved only while the other default would apply. |
 | Claude fast mode | A Claude plan [pays fast mode only from usage credits](https://code.claude.com/docs/en/fast-mode#requirements), at its API rates, even with plan usage left. |
-| Codex fast mode | A ChatGPT plan [counts Fast at 2.5x and Ultrafast at 8x](https://learn.chatgpt.com/docs/pricing) standard against included usage, and 2x and 6x on credits. The API premium priced is the [documented API rate](semantics.md#speed-controls-and-premiums), which can be lower, so included usage can draw faster than it shows. |
+| Codex fast mode | A ChatGPT plan [counts Fast against included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1; GPT-6.3 Astra has no Ultrafast)](https://learn.chatgpt.com/docs/pricing), and bills credits at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models). The API premium priced is the [documented API rate](semantics.md#speed-controls-and-premiums), which can be lower, so included usage can draw faster than it shows. |
 | Prompt suggestions | Claude Code [skips them](https://code.claude.com/docs/en/costs#background-token-usage) while a plan is near its usage limit, which the estimate, run on every eligible turn, cannot see. |
 | Fable weekly use | Anthropic [caps Fable models](https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan) at up to half the weekly usage limit on Max, Ultra and Team and seat-based Enterprise premium seats, drawing it faster than other models, runs them on usage credits on Pro and Team and seat-based Enterprise standard seats, and bills them at API rates on usage-based Enterprise. The line shows weekly API-price spend and no share of the cap, as [Fable weekly use](#fable-weekly-use) explains. |
 | Codex compaction window, turn-end compaction and keepalive pings | ChatGPT credits [charge cache writes as ordinary input](https://learn.chatgpt.com/docs/pricing), while API prices from GPT-5.6 on charge 1.25x for a 30-minute write, so a replay that trades writes for reads can come out differently on credits. |
@@ -1021,7 +1030,7 @@ holding a verdict back, its line keeps its unknown mark and exit code, and the
 line under it says which version the setting needs, which version the latest
 session ran, and to upgrade. `vibes`' window cap and
 subagent default cards and a step by hand to block an MCP server say so too,
-as does its OpenCode upgrade card for OpenCode 2.3.2 on gpt-6.2. token-max never upgrades a
+as does its OpenCode upgrade card for OpenCode 2.3.2 on GPT-6.2 and later. token-max never upgrades a
 harness itself. A version the session didn't record, or one that isn't plain
 digits, still holds the setting back but advises no upgrade and names no
 command, since that release may already meet it: a `doctor` line then gets no
@@ -1423,7 +1432,13 @@ token-max sessions --repo ~/src/project --ssh devbox
 token-max sessions --since 7d --harness codex --limit 20
 ```
 
-`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`.
+`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`, and repeats
+to select several. Each host, this one and every `--ssh` destination, then
+discovers and reads only the selected harnesses: the others' directories, T3
+Code provider instances, OpenCode database and Antigravity transcripts are never
+opened, so a missing or unreadable one cannot fail the run. Directory flags
+still bound the scan, so `--claude-dir DIR --harness codex` reads nothing rather
+than the default Codex home. Without `--harness` every harness is read.
 `--repo DIR` selects sessions for the Git checkout containing `DIR`, with the
 same [repository matching](#transcript-audit) as `audit`. If a session matches
 through its checkout, the export still shows the recorded repository when it has
@@ -1444,6 +1459,10 @@ several models, such as an advisor call, counts once in each model's entry. A re
 into another transcript, as a fork does, counts once, with its original
 session. A cost is a lower bound, marked `"complete": false`, when a request
 could not be priced or a transcript had unreadable or unfinished lines.
+A model's entry whose requests could not all be priced lists why in
+`unpricedReasons`, each reason once, in the order first met; the field is
+omitted when every request it reaches is priced, and an exporter older than it
+omits it too. Adding the field is additive.
 Compaction summaries the transcripts never recorded are not estimated here.
 
 `skippedLines` counts a session's unreadable lines. `deferredBytes` counts the
@@ -1471,6 +1490,26 @@ are not used, since a clock change or a copy can leave a transcript's earlier
 than the records inside. A malformed record in a transcript left unread does not
 fail the export. `doctor` reads every transcript, since its checks use the
 history before the window too.
+
+What that first scan finds in each Claude Code and Codex transcript holds for
+any `--since`, so `sessions`, `audit` and the scans on `--ssh` destinations keep
+it in `token-max/window` under `$XDG_CACHE_HOME` or `~/.cache`, one file per
+token-max build, and a later run, with the same window or another, rescans only
+the transcripts that changed. The file holds, for each transcript, a digest of
+its path, its file identity, length and modification and change times, its
+latest record time, whether it has an untimed request, and 64-bit hashes of the
+identifiers it shares; never a path, an identifier or a record's text. It is
+readable only by you on Linux and macOS. A transcript is scanned again when its
+identity, length, modification time or change time changed; Windows reports no
+change time, so there a same-length rewrite that restores the modification time
+goes unnoticed, as in the [scan cache](#repeat-runs). One written in the 2
+seconds before the run began is scanned but not kept. The file is replaced
+whole, so an interrupted or concurrent run leaves the old file or the new one,
+and a damaged file is read as empty. A transcript no run has used for about a
+week is dropped, and so is a build's file no run has written for a week; no
+other file in the directory is touched.
+Deleting the directory is always safe, and it changes only how long a run
+takes, never what it prints.
 
 Each line names its `host`: the `--ssh` destination as given, or null for this
 host. Lines from every host are ordered together by first request; a session
@@ -1786,8 +1825,15 @@ keepalive and idle comparisons do, so an advisory TTL is not applied; they use
 the current window as their baseline. Claude controls resolve environment overrides,
 managed and user settings, including `modelSettings.<model>.autoCompactWindow`;
 Codex uses `model_auto_compact_token_limit`. An unset Claude window uses each
-model's latest observed automatic-compaction trigger, else Claude Code's
-documented default. A window larger than the model's context window replays
+model's latest observed automatic-compaction trigger under matching settings,
+client, and version. Otherwise it uses Claude Code's documented default where
+the version, model and rollout establish one. Native-1M models compact near
+967K before Claude Code 2.1.334. The staged 400K default window compacts near
+367K. Scheduled or self-hosted sessions, resumed long conversations, and a
+large fixed prefix can use a larger window. Unrecognized IDs without a context
+declaration use the client's 200K assumption before 2.1.323 and its 1M
+assumption from that release. A bare unknown `claude-` ID honors a context
+declaration from 2.1.324. A window larger than the model's context window replays
 at that context window, as Claude Code caps it. Unresolved defaults, disabled
 compaction, unsupported versions/scopes, and ambiguous named Codex profiles stay
 advisory. A window that is set still gets its line when no selected request
@@ -1851,8 +1897,8 @@ entry or a value agy doesn't document. Before 1.5.15 the variable applied only
 to some models, so the line also stays advisory when the newest log runs an
 older agy, with an upgrade line. The change is a step by hand: export the value in
 the shell that starts agy, or set the T3 instance's entry, since token-max edits
-neither a shell profile nor T3's settings. Gemini's implicit cache has no
-documented lifetime, so each candidate is priced twice, once with the current
+neither a shell profile nor T3's settings. Gemini's implicit cache guarantees
+no lifetime, so each candidate is priced twice, once with the current
 window keeping every uncertain cache hit and the candidate losing it, and once
 the reverse, and only a saving both agree
 on counts; see [Replay semantics](semantics.md#antigravity).
@@ -2264,10 +2310,11 @@ default, fast and ultrafast rates, and no bound over the multipliers is shown.
 ## Background generation
 
 The `background-generation` check prints one line per feature: Claude prompt
-suggestions, session recaps and goal check-ins, and Codex automatic recaps. Each
-names its current value and the setting that turns it off:
-`promptSuggestionEnabled`, `awaySummaryEnabled`,
-`CLAUDE_CODE_GOAL_CHECKIN_MINUTES=0` or `tui.auto_recap = false`.
+suggestions, session recaps, goal check-ins and subagent progress summaries, and
+Codex automatic recaps. Each names its current value and the setting that turns
+it off: `promptSuggestionEnabled`, `awaySummaryEnabled`,
+`CLAUDE_CODE_GOAL_CHECKIN_MINUTES=0`,
+`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES=1` or `tui.auto_recap = false`.
 
 Separate lines retain distinct owners across recorded projects and charge only
 their requests. Claude project/local settings and their `env` blocks participate;
@@ -2287,6 +2334,12 @@ are not recorded either, so one never counts as unused: a whole cost above
 `--max-cost-per-use` is worth considering off, an advisory, and one below it is
 kept. Goal check-ins and Codex recaps
 cannot be told apart in transcripts, so their cost is shown as unknown.
+
+Claude Code records no subagent progress summary either, so that line's cost is
+unknown wherever a subagent ran, and nothing, kept, where none did. Claude Code
+2.1.318 is the first to honor its switch; when the switch is set on an older
+install, the line counts summaries as on and names the upgrade as the only
+step. `doctor` never offers the switch, since no cost backs it.
 
 ## Vibes
 
@@ -2315,7 +2368,7 @@ an exit code.
 | [Advisor model](#advisor-model) | Every Claude settings file: with no `advisorModel`, the advisor one rank above the main-session default, citing Claude Code's [advisor page](https://code.claude.com/docs/en/advisor). |
 | [Auto memory](#auto-memory-in-vibes) | Every auto memory or Codex memories line: off is advised when most main sessions ran in a repository with a CLAUDE.md or AGENTS.md. |
 | [Code intelligence](#code-intelligence) | Claude sessions read or edited files of a typed language whose official language server plugin a new session wouldn't load: Anthropic's [costs page](https://code.claude.com/docs/en/costs#install-code-intelligence-plugins-for-typed-languages). |
-| OpenCode upgrade | An OpenCode profile whose latest session, by the creation time OpenCode recorded, was created by a version before 2.3.2 and sent a request to gpt-6.2-sol or gpt-6.2-astra, which never cache a Responses request's top-level instructions but do cache a leading developer message ([openai/codex#62312](https://github.com/openai/codex/issues/62312)); a [user's report](https://x.com/TekonBurns/status/2123525121168314876) says 2.3.2 moved OpenCode's system prompt there. A resumed older session is not the latest, since a session records the version that created it. It names the version alone, as for Codex, prices nothing, and a version that isn't plain digits gets no card. |
+| OpenCode upgrade | An OpenCode profile whose latest session, by the creation time OpenCode recorded, was created by a version before 2.3.2 and sent a request to GPT-6.2 or later (such as `gpt-6.2-sol`, `gpt-6.2-astra` or `gpt-6.3-astra`), which never cache a Responses request's top-level instructions but do cache a leading developer message ([prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), [openai/codex#62312](https://github.com/openai/codex/issues/62312)); a [user's report](https://x.com/TekonBurns/status/2123525121168314876) says 2.3.2 moved OpenCode's system prompt there. A resumed older session is not the latest, since a session records the version that created it. It names the version alone, as for Codex, prices nothing, and a version that isn't plain digits gets no card. |
 | [Token audit skill](#token-audit-skill) | Every Claude Code, Codex, OpenCode and Antigravity profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
 
 The effort, instruction-file, subagent, Fable and advisor lines stay in `doctor`, where
@@ -2419,8 +2472,10 @@ on Kixel's pick alone and say so. Gemini 4's 1M window matches Claude's
 native-1M models, hence the same cap.
 
 The card advises the cap when the window is above it, including an unset
-window on a native-1M Claude model, which compacts near 967K. A window at or
-under the cap, such as a 200K model's, gets a card that advises nothing, and
+window on a native-1M Claude model that still compacts near 967K. When the
+400K Claude default applies, its 367K trigger already satisfies the cap and
+the card offers no edit. A smaller window, such as a 200K model's, also gets
+a card that advises nothing, and
 so does one token-max can't resolve, such as an unset Codex limit or an unset
 `AGY_CLI_AUTO_COMPACT_OVERRIDE`, whose default Google's server sends and no
 record shows: setting the cap there could raise a smaller default.

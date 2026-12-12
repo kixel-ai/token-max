@@ -30,6 +30,8 @@ use crate::safe::{ScanError, count, digest, file_path, identity, label, parse_in
 use crate::sessions::Native;
 use crate::version::Needs;
 
+mod skill_version;
+
 /// The CLI's directory under the Gemini directory.
 pub(crate) const CLI: &str = "antigravity-cli";
 
@@ -1189,6 +1191,8 @@ pub struct Feature {
     /// Empty for a server only the client that started Antigravity supplies, such as T3
     /// Code's, and for a rule file found where Antigravity looks for one.
     pub sources: Vec<String>,
+    /// The current `SKILL.md` files for selected package versions.
+    pub package_files: Vec<String>,
     /// Calls to a server's tools, reads of a skill's `SKILL.md` or of a `model_decision` rule
     /// file, or the window's conversations an `always_on` rule file applies to now. Zero for a
     /// `glob` or `manual` rule file, whose loads no transcript records.
@@ -1405,6 +1409,7 @@ enum Item {
         name: String,
         file: String,
         listed: bool,
+        package: Option<String>,
     },
     /// A rule file Antigravity loads, and when.
     Rule { file: String, trigger: Trigger },
@@ -1453,11 +1458,7 @@ fn item(kind: Kind, path: &str, place: &Place<'_>) -> Result<Option<Item>, ScanE
             let file = join(&[path, "SKILL.md"]);
             // A workspace's skill outside its bound is not read.
             match is_file(&file)? && place.allows(&file) {
-                true => Some(Item::Skill {
-                    name: skill_name(&file)?.unwrap_or_else(|| base(path).into()),
-                    listed: offered(&file)?,
-                    file,
-                }),
+                true => Some(skill_item(file, None)?),
                 false => None,
             }
         }
@@ -1502,9 +1503,22 @@ fn item(kind: Kind, path: &str, place: &Place<'_>) -> Result<Option<Item>, ScanE
     })
 }
 
+/// Read metadata only after the skill's path has passed discovery and confinement.
+fn skill_item(file: String, package: Option<String>) -> Result<Item, ScanError> {
+    let dir = package
+        .as_deref()
+        .unwrap_or_else(|| crate::discovery::dirname(&file));
+    Ok(Item::Skill {
+        name: skill_name(&file)?.unwrap_or_else(|| base(dir).into()),
+        listed: offered(&file)?,
+        file,
+        package,
+    })
+}
+
 /// One `entries` or `inherits` element of a `skills.json`, `rules.json`, `agents.json` or
 /// `plugins.json`.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Entry {
     path: String,
     /// The only items to load, by their paths under `path`, which may name nested ones.
@@ -1516,15 +1530,15 @@ struct Entry {
 }
 
 impl Entry {
-    /// Whether this entry's filters keep the item at `path`.
-    fn keeps(&self, path: &str) -> bool {
-        let name = base(path);
-        !self.exclude.iter().any(|x| x == name)
+    /// Whether the filters keep an item under its file, directory or package name.
+    fn keeps(&self, paths: &[&str]) -> bool {
+        let matches = |name: &str| paths.iter().any(|path| base(path) == name);
+        !self.exclude.iter().any(|x| matches(x))
             && self
                 .include_only
                 .as_ref()
                 .filter(|only| !only.is_empty())
-                .is_none_or(|only| only.iter().any(|o| base(o) == name))
+                .is_none_or(|only| only.iter().any(|o| matches(base(o))))
     }
 }
 
@@ -1576,32 +1590,76 @@ impl Place<'_> {
 }
 
 /// The items of `kind` in `dir`: the one it is, else those directly inside it, or only the
-/// nested ones `entry` names, that `entry` keeps and `place` allows.
-fn items(kind: Kind, dir: &str, entry: &Entry, place: &Place<'_>) -> Result<Vec<Item>, ScanError> {
+/// nested ones a manifest entry names, that the entry keeps and `place` allows.
+fn items(
+    kind: Kind,
+    dir: &str,
+    entry: Option<&Entry>,
+    place: &Place<'_>,
+) -> Result<Vec<Item>, ScanError> {
     if !place.allows(dir) {
         return Ok(vec![]);
     }
+    let keeps = |path: &str| entry.is_none_or(|entry| entry.keeps(&[path]));
     if let Some(one) = item(kind, dir, place)? {
-        let kept = entry.keeps(dir) && place.allows(one.file());
+        let kept = keeps(dir) && place.allows(one.file());
         return Ok(if kept { vec![one] } else { vec![] });
     }
-    let names = match entry.include_only.as_ref().filter(|o| !o.is_empty()) {
-        Some(only) => only.clone(),
+    let only = entry
+        .and_then(|entry| entry.include_only.as_deref())
+        .filter(|only| !only.is_empty());
+    let names = match only {
+        Some(only) => only.to_vec(),
         None => {
             let mut names = entries(dir, true)?;
             names.extend(entries(dir, false)?);
             names
         }
     };
+    // An explicitly named package opts into version discovery. A folder scan stays shallow.
+    if kind == Kind::Skill
+        && entry.is_some()
+        && only.is_none()
+        && let skill_version::Versions::Selected(version) =
+            skill_version::select(dir, &names, place)?
+    {
+        let path = join(&[dir, &version]);
+        // The manifest filters the chosen path. An exclusion does not pick a fallback.
+        return if keeps(dir) && keeps(&path) {
+            Ok(vec![skill_item(
+                join(&[&path, "SKILL.md"]),
+                Some(dir.into()),
+            )?])
+        } else {
+            Ok(vec![])
+        };
+    }
     let mut found = vec![];
     for name in names {
         let path = join(&[dir, &name]);
-        if entry.keeps(&path)
-            && place.allows(&path)
-            && let Some(item) = item(kind, &path, place)?
-            && place.allows(item.file())
-        {
-            found.push(item);
+        if !keeps(&path) || !place.allows(&path) {
+            continue;
+        }
+        if let Some(item) = item(kind, &path, place)? {
+            if place.allows(item.file()) {
+                found.push(item);
+            }
+        } else if kind == Kind::Skill && only.is_some() {
+            let (versions, package) =
+                match skill_version::select(&path, &entries(&path, true)?, place)? {
+                    skill_version::Versions::Selected(version) => {
+                        (vec![version], Some(path.clone()))
+                    }
+                    skill_version::Versions::Unselected(versions) => (versions, None),
+                };
+            for version in versions {
+                if !entry.is_some_and(|entry| entry.exclude.contains(&version)) {
+                    found.push(skill_item(
+                        join(&[&path, &version, "SKILL.md"]),
+                        package.clone(),
+                    )?);
+                }
+            }
         }
     }
     Ok(found)
@@ -1642,13 +1700,26 @@ fn listed(
             ..*place
         };
         for item in listed(kind, &path, &inherited, seen)? {
-            if parent.keeps(item.path()) {
+            let path = item.path();
+            let kept = match &item {
+                Item::Skill {
+                    package: Some(package),
+                    ..
+                } => parent.keeps(&[path, package]),
+                _ => parent.keeps(&[path]),
+            };
+            if kept {
                 found.push(item);
             }
         }
     }
     for entry in &manifest.entries {
-        found.extend(items(kind, &place.resolve(&entry.path), entry, place)?);
+        found.extend(items(
+            kind,
+            &place.resolve(&entry.path),
+            Some(entry),
+            place,
+        )?);
     }
     Ok(found)
 }
@@ -1665,6 +1736,8 @@ struct Server {
 struct Skill {
     files: IndexSet<String>,
     sources: IndexSet<String>,
+    /// The package directories whose selected file this skill is.
+    packages: IndexMap<String, String>,
     /// Whether any of its files is offered to the model, not only to the user's `/name`.
     listed: bool,
     /// Known only from transcripts' reads of its `SKILL.md`, not found where Antigravity looks.
@@ -1740,11 +1813,19 @@ impl Finder<'_> {
         scope: &mut Vec<String>,
     ) -> Result<(), ScanError> {
         match item {
-            Item::Skill { name, file, listed } => {
+            Item::Skill {
+                name,
+                file,
+                listed,
+                package,
+            } => {
                 let skill = self.found.skills.entry(name).or_default();
                 skill
                     .sources
                     .insert(source.map_or_else(|| file.clone(), String::from));
+                if let Some(package) = package {
+                    skill.packages.insert(package, file.clone());
+                }
                 skill.files.insert(file);
                 skill.listed |= listed;
             }
@@ -1796,7 +1877,7 @@ impl Finder<'_> {
                 continue;
             }
             let folder = join(&[dir, kind.folder()]);
-            for item in items(kind, &folder, &Entry::default(), &folders)? {
+            for item in items(kind, &folder, None, &folders)? {
                 let source = (kind == Kind::Rule).then_some(owner).flatten();
                 self.add(item, source, scope)?;
             }
@@ -1945,21 +2026,11 @@ impl Finder<'_> {
         self.root(&config_dir, &place, None, &mut scope)?;
         let builtin = join(&[root, "builtin"]);
         for kind in [Kind::Skill, Kind::Plugin] {
-            for item in items(
-                kind,
-                &join(&[&builtin, kind.folder()]),
-                &Entry::default(),
-                &place,
-            )? {
+            for item in items(kind, &join(&[&builtin, kind.folder()]), None, &place)? {
                 self.add(item, None, &mut scope)?;
             }
         }
-        for item in items(
-            Kind::Skill,
-            &join(&[home, CLI, "skills"]),
-            &Entry::default(),
-            &place,
-        )? {
+        for item in items(Kind::Skill, &join(&[home, CLI, "skills"]), None, &place)? {
             self.add(item, None, &mut scope)?;
         }
         self.found.global.extend(scope);
@@ -2061,6 +2132,13 @@ fn project_skill(path: &str) -> Option<(String, bool)> {
             .unwrap_or_else(|| name.into()),
         offered(path).unwrap_or(true),
     ))
+}
+
+/// The package named by a versioned skill's file path.
+fn skill_package(file: &str) -> Option<&str> {
+    let folder = crate::discovery::dirname(file);
+    (base(file) == "SKILL.md" && skill_version::Version::parse(base(folder)).is_some())
+        .then(|| crate::discovery::dirname(folder))
 }
 
 /// The server of `servers` whose tool `tool` is: Antigravity names one `mcp_<server>_<tool>`.
@@ -2171,7 +2249,7 @@ fn global<'a>(at: &Inventory<'a>) -> Result<Finder<'a>, ScanError> {
         bound: None,
         user_home: at.user_home,
     };
-    for item in items(Kind::Skill, &shared, &Entry::default(), &place)? {
+    for item in items(Kind::Skill, &shared, None, &place)? {
         if let Item::Skill { name, .. } = &item
             && !finder.found.skills.contains_key(name)
         {
@@ -2257,6 +2335,7 @@ pub(crate) fn features(
     // Each skill's and rule file's key by its path as found and as resolved, since a
     // transcript may name it through a symlink or its target.
     let mut files: HashMap<String, (ContextKind, String)> = HashMap::default();
+    let mut packages = HashMap::default();
     let mut index = |file: &str, kind, name: &str| {
         files.insert(file.into(), (kind, name.into()));
         if let Ok(real) = crate::discovery::realpath(file) {
@@ -2266,6 +2345,12 @@ pub(crate) fn features(
     for (name, skill) in &found.skills {
         for file in &skill.files {
             index(file, ContextKind::Skill, name);
+        }
+        for package in skill.packages.keys() {
+            packages.insert(package.clone(), name);
+            if let Ok(real) = crate::discovery::realpath(package) {
+                packages.insert(real, name);
+            }
         }
     }
     for (file, rule) in &found.rules {
@@ -2304,7 +2389,15 @@ pub(crate) fn features(
         match known {
             Some((kind, name)) => credit(kind, &name, call.time),
             None => {
-                if let Some((name, offered)) = project_skill(path) {
+                let package = skill_package(path).and_then(|package| {
+                    packages.get(package).or_else(|| {
+                        let real = crate::discovery::realpath(package).ok()?;
+                        packages.get(&real)
+                    })
+                });
+                if let Some(name) = package {
+                    credit(ContextKind::Skill, name, call.time);
+                } else if let Some((name, offered)) = project_skill(path) {
                     credit(ContextKind::Skill, &name, call.time);
                     read.push((name, path.into(), offered));
                 }
@@ -2362,6 +2455,7 @@ pub(crate) fn features(
             name,
             profiles: at.profiles.to_vec(),
             sources: sources.into_iter().collect(),
+            package_files: vec![],
             uses,
             last_used: (uses > 0).then_some(last),
             trigger: None,
@@ -2381,6 +2475,7 @@ pub(crate) fn features(
         let mut line = feature(ContextKind::Skill, name, skill.sources);
         line.trigger = (!skill.listed).then_some(Trigger::Manual);
         line.read_only = skill.read_only;
+        line.package_files = skill.packages.into_values().collect();
         features.push(line);
     }
     for (file, rule) in found.rules {
@@ -2398,6 +2493,9 @@ pub(crate) fn features(
     }
     Ok((features, agents))
 }
+
+#[cfg(test)]
+mod skill_packages_test;
 
 #[cfg(test)]
 mod tests {

@@ -163,7 +163,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         usable.iter().map(|u| (u.model.clone(), u.tokens)).collect(),
         index.carried(requests),
     );
-    let calibration = compaction_samples(requests, events, options.summaries);
+    let calibration = compaction_samples(catalog, requests, events, options.summaries);
     let window_options = WindowOptions {
         events: &index,
         estimates: options.estimates,
@@ -186,7 +186,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
     let mut providers: IndexMap<&Option<Text>, IndexSet<&str>> = IndexMap::default();
     for r in requests {
         for p in r.parts.iter().filter(|p| is_conversation(p)) {
-            if let (Some(provider), Some(_)) = (&r.provider, &p.model) {
+            if let (Some(provider), Some(_)) = (catalog.billing_provider(r), &p.model) {
                 providers.entry(&p.model).or_default().insert(provider);
             }
         }

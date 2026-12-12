@@ -69,8 +69,8 @@ pub use controls::Env;
 pub use discovery::DiscoveryOptions;
 pub use doctor::fixes;
 pub use model::{
-    Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Report, Usd,
-    Verdict,
+    Action, BackgroundCheck, BackgroundFeature, CheckResult, ContextKind, Harness, Harnesses,
+    Report, Usd, Verdict,
 };
 pub use prices::load_prices;
 pub use reader::{Reach, ScanOptions, scan};

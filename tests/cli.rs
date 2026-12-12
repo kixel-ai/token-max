@@ -231,6 +231,7 @@ fn analysis(
         opencode_dirs: vec![],
         antigravity_dirs: vec![],
         unreplayed: true,
+        harnesses: Default::default(),
         t3_dirs: vec![],
         managed_settings_file: native_path(w.home.join("managed-settings.json")),
         codex_system_config_file: native_path(w.home.join("system.toml")),
@@ -244,6 +245,7 @@ fn analysis(
     analyze(AnalyzeOptions {
         scan: scan(&ScanOptions {
             cache: None,
+            summaries: None,
             discovery,
             since: None,
             reach: Reach::History,
@@ -1384,6 +1386,57 @@ fn sessions_exports_an_opencode_database_the_directory_flag_selects() {
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
+/// A step OpenCode 2.4.4 or later may have recorded at its context size rather than as billed
+/// prices only its output, and leaves its session incomplete, even in a session an earlier
+/// version created and priced in full.
+#[test]
+fn sessions_prices_only_the_output_of_a_step_recorded_at_its_context_size() {
+    let w = Workspace::new();
+    let dir = w.home.join("opencode-data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+           version TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+           data TEXT NOT NULL);
+         INSERT INTO session_v2 VALUES ('ses_one', NULL, '/work', '2.4.3', 1796000000000);",
+    )
+    .unwrap();
+    // One step before OpenCode began storing context sizes on 2026-12-02 at 19:49:12 UTC,
+    // and one after.
+    for (seq, created) in [(1, 1_796_240_951_999_i64), (2, 1_796_240_952_000)] {
+        let step = json!({
+            "model": {"id": "claude-opus-5-5", "providerID": "anthropic"},
+            "time": {"created": created, "completed": created + 1000},
+            "tokens": {"input": 1000, "output": 10, "reasoning": 0,
+                "cache": {"read": 0, "write": 0}},
+        });
+        db.execute(
+            "INSERT INTO session_message VALUES (?1, 'ses_one', 'assistant', ?2, ?3, ?4)",
+            rusqlite::params![format!("msg_{seq}"), seq, created, step.to_string()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    w.fixture();
+    let prices = native_path(fixture("prices.json"));
+    let dir = native_path(&dir);
+    let args = ["sessions", "--opencode-dir", &dir, "--prices-file", &prices];
+    let (status, stdout, stderr) = run(&mut command(&w, &args));
+    assert_eq!((status, &*stderr), (0, ""));
+    let line: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(line["complete"], false);
+    let model = &line["models"][0];
+    assert_eq!(model["requests"], 2);
+    // Only the earlier step's input is known as billed.
+    assert_eq!(model["inputTokens"], 1000);
+    assert_eq!(model["outputTokens"], 20);
+    // 1,000 input at $4 per million, and each step's 10 output at $20 per million.
+    assert!((line["costUsd"].as_f64().unwrap() - 0.0044).abs() < 1e-12);
+}
+
 /// `--antigravity-dir` selects an Antigravity directory alone and exports each conversation
 /// with a recorded request, its effort split from the recorded model, and no text.
 #[test]
@@ -1437,6 +1490,175 @@ fn sessions_exports_antigravity_conversations_the_directory_flag_selects() {
     assert_eq!(line["complete"], false);
 }
 
+#[test]
+fn doctor_replays_the_installs_claude_auto_compaction_default() {
+    let w = Workspace::new();
+    let opus = "claude-opus-5-5";
+    let custom = "claude-sonnet-latest";
+    let render =
+        |model: &str, version: &str, input: i64, env: Value, older: Option<(&str, i64, bool)>| {
+            let reply = |session: &str, version: &str, day: u32, input: i64| {
+                json!({"type": "assistant", "uuid": session, "sessionId": session,
+                "timestamp": format!("2026-11-{day:02}T00:00:00Z"), "version": version,
+                "entrypoint": "cli", "message": {"id": session, "model": model,
+                    "usage": {"input_tokens": input, "output_tokens": 10,
+                        "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+            };
+            let mut records = vec![];
+            if let Some((old_version, trigger, _)) = older {
+                records.push(reply("earlier", old_version, 1, 1_000));
+                records.push(json!({"type": "system", "subtype": "compact_boundary",
+                "uuid": "boundary", "sessionId": "earlier", "version": old_version,
+                "entrypoint": "cli", "timestamp": "2026-11-01T00:01:00Z",
+                "compactMetadata": {"trigger": "auto", "preTokens": trigger}}));
+            }
+            let mut latest = reply("latest", version, 2, input);
+            if input > 400_000 && older.is_some() {
+                latest["sessionId"] = json!("earlier");
+            }
+            records.push(latest);
+            let jsonl = records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(w.transcript(), format!("{jsonl}\n")).unwrap();
+            w.settings(&json!({"env": env}).to_string());
+            let written = if older.is_some_and(|(_, _, stale)| stale) {
+                // Midday between the two session starts.
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_534_400)
+            } else {
+                std::time::UNIX_EPOCH
+            };
+            std::fs::File::options()
+                .write(true)
+                .open(w.claude.join("settings.json"))
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(written))
+                .unwrap();
+            let args = prices_args(&w);
+            let (status, report, stderr) =
+                run(command(&w, &["doctor", "--plain", "--details"]).args(args));
+            assert!(
+                status <= 1 && stderr.is_empty(),
+                "{status} {stderr}\n{report}"
+            );
+            report
+        };
+    let telemetry_off = json!({"DISABLE_TELEMETRY": "1"});
+    for (model, version, input, env, older, expected) in [
+        (opus, "2.1.333", 1_000, json!({}), None, "967k"),
+        (opus, "2.1.334", 1_000, json!({}), None, "staged rollout"),
+        (opus, "2.1.334", 1_000, telemetry_off.clone(), None, "367k"),
+        (
+            opus,
+            "2.1.334",
+            410_000,
+            telemetry_off.clone(),
+            Some(("2.1.333", 967_000, false)),
+            "400k at session start",
+        ),
+        (
+            opus,
+            "2.1.334",
+            410_000,
+            telemetry_off.clone(),
+            None,
+            "400k at session start",
+        ),
+        (
+            opus,
+            "2.1.334",
+            190_000,
+            telemetry_off.clone(),
+            None,
+            "fixed prefix",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({}),
+            Some(("2.1.333", 967_000, false)),
+            "staged rollout",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({}),
+            Some(("2.1.334", 410_000, false)),
+            "410k",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({}),
+            Some(("2.1.334", 410_000, true)),
+            "staged rollout",
+        ),
+        (
+            opus,
+            "2.1.334",
+            1_000,
+            json!({"ANTHROPIC_BASE_URL": "https://proxy.invalid"}),
+            None,
+            "custom ANTHROPIC_BASE_URL",
+        ),
+        (custom, "2.1.322", 1_000, json!({}), None, "200k"),
+        (custom, "2.1.323", 1_000, json!({}), None, "1M"),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"ANTHROPIC_DEFAULT_SONNET_MODEL": custom}),
+            None,
+            "alias or gateway mapping is unresolved",
+        ),
+        (
+            custom,
+            "2.1.323",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}),
+            None,
+            "1M",
+        ),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000"}),
+            None,
+            "300k",
+        ),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000", "ANTHROPIC_MODEL": format!("{custom}-20261101[1M]")}),
+            None,
+            "1M",
+        ),
+        (
+            custom,
+            "2.1.324",
+            1_000,
+            json!({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": "300000", "CLAUDE_CODE_DISABLE_1M_CONTEXT": "1",
+                   "ANTHROPIC_MODEL": format!("{custom}[1M]")}),
+            None,
+            "300k",
+        ),
+    ] {
+        let report = render(model, version, input, env, older);
+        let (_, heading, evidence) = report_line(&report, "Auto-compact window");
+        assert!(
+            heading.contains(expected) || evidence.contains(expected),
+            "{model} {version} (input {input}, earlier {older:?}) expected {expected}: {heading} {evidence}\n{report}"
+        );
+    }
+}
+
 /// An Antigravity profile's `Main-session effort` line reads the label `/model` saved in
 /// its `settings.json`, byte order mark and all, with no verdict, and `vibes` has no pick
 /// for it.
@@ -1482,16 +1704,17 @@ fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
 }
 
 /// `vibes` advises an OpenCode upgrade only when a plain version before 2.3.2 created the
-/// profile's latest session, which sent a request to gpt-6.2, citing the issue and pricing
-/// nothing.
+/// profile's latest session, which sent a request to GPT-6.2 or later, citing the docs and
+/// issue and pricing nothing.
 #[test]
-fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_before_2_3_2() {
+fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_or_later_before_2_3_2() {
     // Each request: its session's ID, the version that created the session and when, the
     // request's own time and model; the session created last decides.
     type Step = (&'static str, &'static str, i64, i64, &'static str);
-    let cases: [(&[Step], bool); 8] = [
+    let cases: [(&[Step], bool); 9] = [
         (&[("ses_old", "2.3.1", 0, 1_000, "gpt-6.2-sol")], true),
-        // An older session on gpt-6.2 is not the latest, which ran another model.
+        (&[("ses_old", "2.3.1", 0, 1_000, "gpt-6.3-astra")], true),
+        // An older session on GPT-6.2 is not the latest, which ran another model.
         (
             &[
                 ("ses_a", "2.2.0", 0, 1_000, "gpt-6.2-astra-2026-10-01"),
@@ -1572,17 +1795,22 @@ fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_before_
             "{sessions:?}\n{stdout}"
         );
         if advised {
+            let model = sessions[0].4;
             assert!(
-                stdout.contains("        2.3.1 -> 2.3.2\n        Advice  gpt-6.2-sol and gpt-6.2-astra never cache"),
+                stdout.contains(
+                    "        2.3.1 -> 2.3.2\n        Advice  GPT-6.2 and later models never cache"
+                ),
                 "{stdout}"
             );
             assert!(
-                stdout.contains("Caching it on gpt-6.2-sol needs OpenCode 2.3.2 or later, but OpenCode 2.3.1 created the latest session: upgrade OpenCode. What the uncached prompt cost is not measured"),
+                stdout.contains(&format!(
+                    "Caching it on {model} needs OpenCode 2.3.2 or later, but OpenCode 2.3.1 created the latest session: upgrade OpenCode. What the uncached prompt cost is not measured"
+                )),
                 "{stdout}"
             );
             assert!(
                 stdout.contains(
-                    "Source  OpenAI's open issue: https://github.com/openai/codex/issues/62312 The user's report: https://x.com/TekonBurns/status/2123525121168314876\n"
+                    "Source  OpenAI's prompt caching guide: https://developers.openai.com/api/docs/guides/prompt-caching OpenAI's open issue: https://github.com/openai/codex/issues/62312 The user's report: https://x.com/TekonBurns/status/2123525121168314876\n"
                 ),
                 "{stdout}"
             );
@@ -1683,6 +1911,7 @@ fn explicit_windows_match_the_library_replay() {
         let since = 18 * MIN;
         let selected = scan(&ScanOptions {
             cache: None,
+            summaries: None,
             discovery: DiscoveryOptions {
                 home: native_path(&w.home),
                 env: Env::default(),
@@ -1691,6 +1920,7 @@ fn explicit_windows_match_the_library_replay() {
                 opencode_dirs: vec![],
                 antigravity_dirs: vec![],
                 unreplayed: true,
+                harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: native_path(w.home.join("managed-settings.json")),
                 codex_system_config_file: native_path(w.home.join("system.toml")),
@@ -2800,7 +3030,7 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
         std::fs::create_dir_all(directory.join(".claude")).unwrap();
         std::fs::create_dir_all(directory.join(".git")).unwrap();
     }
-    std::fs::write(off.join(".claude/settings.local.json"), r#"{"promptSuggestionEnabled":false,"awaySummaryEnabled":false,"env":{"CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0"}}"#).unwrap();
+    std::fs::write(off.join(".claude/settings.local.json"), r#"{"promptSuggestionEnabled":false,"awaySummaryEnabled":false,"env":{"CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0","CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES":"0"}}"#).unwrap();
     std::fs::write(on.join(".claude/settings.local.json"), r#"{"env":{"CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION":"1","CLAUDE_CODE_ENABLE_AWAY_SUMMARY":"1","CLAUDE_CODE_GOAL_CHECKIN_MINUTES":"0","SECRET":"SYNTHETIC_PRIVATE_SETTINGS"}}"#).unwrap();
     let template = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
     for (index, cwd) in [
@@ -2830,6 +3060,13 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
                 row["message"]["id"] = format!("{value}-{index}").into();
             }
             lines += &format!("{row}\n");
+            // A subagent's response in the project whose summaries are on by default.
+            if index == 1 && row["message"]["id"] == "message-b-1" {
+                row["isSidechain"] = true.into();
+                row["uuid"] = "sidechain-1".into();
+                row["message"]["id"] = "sidechain-message-1".into();
+                lines += &format!("{row}\n");
+            }
         }
         std::fs::write(
             w.claude
@@ -2897,6 +3134,17 @@ fn background_reports_keep_project_overrides_and_unresolved_history_separate() {
     let (mark, _, evidence) = report_line(&stdout, "Prompt suggestions");
     assert_eq!(mark, "consider");
     assert!(evidence.contains("its uses are not recorded"));
+    // Summaries are never recorded: kept only where no subagent ran. Left on, they need
+    // no upgrade even on 2.1.314, which predates the switch.
+    let kept = format!(
+        "No subagent ran, so no progress summaries did. Set \"env\": {{\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"}} in {} to turn it off.",
+        native_path("~/off/.claude/settings.local.json")
+    );
+    assert!(stdout.contains(&kept), "{stdout}");
+    assert!(!stdout.contains("Turning it off needs"), "{stdout}");
+    assert!(
+        stdout.contains("Cost unknown: Claude Code does not record progress summary requests.")
+    );
 }
 
 #[test]
@@ -3750,4 +3998,269 @@ fn skill_install_writes_a_shared_skills_directory_once() {
         "{stderr}"
     );
     assert!(!shared.join("token-audit/SKILL.md").exists());
+}
+
+/// A Codex session through a provider models.dev doesn't list prices at the public OpenAI rate
+/// of its model, with no `[model_providers.*]` entry left in `config.toml`; a provider
+/// models.dev lists keeps its own catalog, even one the `--prices-file` leaves out.
+#[test]
+fn custom_codex_providers_price_as_openai_equivalents() {
+    let w = Workspace::new();
+    // Today's config names the proxy but no longer defines it.
+    std::fs::write(
+        w.codex.join("config.toml"),
+        "model_provider = 'cliproxy'\nservice_tier = 'fast'\nmodel = 'gpt-6.1-sol'\n",
+    )
+    .unwrap();
+    let thread = |id: &str, provider: &str, model: &str, source: Value| {
+        let meta = json!({"type": "session_meta", "timestamp": "2026-11-01T00:00:00Z",
+            "payload": {"id": id, "model_provider": provider, "source": source}});
+        let context = json!({"type": "turn_context", "timestamp": "2026-11-01T00:00:00Z",
+            "payload": {"turn_id": format!("turn-{id}"), "model": model}});
+        let usage = json!({"type": "token_usage_record", "timestamp": "2026-11-01T00:00:01Z",
+            "payload": {"response_id": format!("response-{id}"), "turn_id": format!("turn-{id}"),
+                "usage": {"input_tokens": 1000, "output_tokens": 100, "cached_input_tokens": 0,
+                "cache_write_input_tokens": 0}}});
+        std::fs::write(
+            w.codex.join(format!("sessions/rollout-{id}.jsonl")),
+            format!("{meta}\n{context}\n{usage}\n"),
+        )
+        .unwrap();
+    };
+    let spawn = json!({"subagent": {"thread_spawn": {"parent_thread_id": "proxy", "depth": 1}}});
+    thread("proxy", "cliproxy", "gpt-6.1-sol", json!("cli"));
+    thread("child", "cliproxy", "gpt-6.1-sol", spawn);
+    thread("unlisted", "cliproxy", "proxy-only-model", json!("cli"));
+    thread("azure", "azure", "gpt-6.1-sol", json!("cli"));
+    thread("router", "openrouter", "gpt-6.1-sol", json!("cli"));
+
+    let report = analysis(&w, |d| d.codex_dirs = vec![native_path(&w.codex)], 1.0);
+    let row = &report.historical[0];
+    // 1,000 input and 100 output tokens at the fixture's OpenAI rates, twice; the rest unpriced.
+    assert!(
+        (row.cost.known_usd.to_f64() - 0.006).abs() < 1e-12,
+        "{:?}",
+        row.cost
+    );
+    let assumptions = row.cost.assumptions.join("\n");
+    assert!(
+        assumptions.contains("Codex provider cliproxy is not in the public catalog"),
+        "{assumptions}"
+    );
+    // The tier stays a conditional estimate, as for `openai` itself.
+    assert!(
+        assumptions.contains("conditional default-rate"),
+        "{assumptions}"
+    );
+    // The proxy need not serve OpenAI's cheapest model.
+    let subagents: Vec<_> = report.subagents.iter().map(|s| &s.cheapest).collect();
+    assert!(!subagents.is_empty() && subagents.iter().all(|c| c.is_none()));
+    // Today's proxy still leaves the speed setting unresolved.
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "doctor",
+            "--details",
+            "--codex-dir",
+            &native_path(&w.codex),
+            "--prices-file",
+            &native_path(fixture("prices.json")),
+        ],
+    ));
+    assert!((0..=1).contains(&status), "{stderr}");
+    assert!(
+        stdout.contains("custom provider speed support and ownership are unresolved"),
+        "{stdout}"
+    );
+
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "sessions",
+            "--codex-dir",
+            &native_path(&w.codex),
+            "--prices-file",
+            &native_path(fixture("prices.json")),
+        ],
+    ));
+    assert_eq!((status, &*stderr), (0, ""));
+    let sessions: std::collections::HashMap<String, Value> = stdout
+        .lines()
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap();
+            (line["session"].as_str().unwrap().to_string(), line)
+        })
+        .collect();
+    let model = |id: &str| sessions[id]["models"][0].clone();
+    for id in ["proxy", "child"] {
+        let m = model(id);
+        assert_eq!(m["complete"], true, "{m}");
+        assert!(
+            (m["costUsd"].as_f64().unwrap() - 0.003).abs() < 1e-12,
+            "{m}"
+        );
+        assert!(m.get("unpricedReasons").is_none(), "{m}");
+    }
+    let reasons = |id: &str| model(id)["unpricedReasons"].clone();
+    assert_eq!(
+        reasons("unlisted"),
+        json!(["custom Codex provider's model has no public OpenAI catalog price"])
+    );
+    for id in ["azure", "router"] {
+        assert_eq!(model(id)["complete"], false);
+        assert_eq!(
+            reasons(id),
+            json!(["exact model/provider has no public catalog price"])
+        );
+    }
+}
+
+/// `sessions` prints the same lines for every `--since` whether its window summaries come
+/// from a cache an earlier window filled or are read fresh.
+#[test]
+fn sessions_print_the_same_from_cached_window_summaries() {
+    let w = Workspace::new();
+    let claude = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    let later = claude
+        .replace("session-a", "session-b")
+        .replace("2026-11-01", "2026-11-02");
+    let transcripts = [
+        (w.transcript(), claude),
+        (w.claude.join("projects/project/later.jsonl"), later),
+        (
+            w.codex.join("sessions/main.jsonl"),
+            std::fs::read_to_string(fixture("codex.jsonl")).unwrap(),
+        ),
+    ];
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for (path, text) in &transcripts {
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(past).unwrap();
+    }
+    let shared = w.home.join("shared-cache");
+    let sessions = |cache: &Path, since: &str| {
+        let mut args = vec!["sessions", "--since", since, "--codex-dir"];
+        let codex = native_path(&w.codex);
+        args.push(&codex);
+        let base = prices_args(&w);
+        args.extend(base.iter().map(String::as_str));
+        let (status, stdout, stderr) =
+            run(command(&w, &args).env("XDG_CACHE_HOME", native_path(cache)));
+        assert_eq!(status, 0, "{stderr}");
+        stdout
+    };
+    let mut lines = vec![];
+    for (i, since) in [
+        "2026-12-01",
+        "2026-11-02",
+        "2026-11-01T00:05:00Z",
+        "2026-10-01",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fresh = sessions(&w.home.join(format!("fresh-{i}")), since);
+        assert_eq!(sessions(&shared, since), fresh, "since {since}");
+        lines.push(fresh);
+    }
+    // The windows print three different exports, so the comparison covers what each reads.
+    lines.sort();
+    lines.dedup();
+    assert_eq!(lines.len(), 3);
+    let files: Vec<_> = std::fs::read_dir(shared.join("token-max/window"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        files.len() == 1 && files[0].starts_with("summaries-"),
+        "{files:?}"
+    );
+}
+
+/// `sessions --harness`, repeated, discovers and reads only the harnesses it names: an
+/// unselected backend that would fail the scan is never opened, and the selected harnesses'
+/// lines are the ones an unfiltered export prints for them.
+#[test]
+fn sessions_read_only_the_selected_harnesses() {
+    let w = Workspace::new();
+    w.fixture();
+    std::fs::copy(fixture("codex.jsonl"), w.codex.join("sessions/main.jsonl")).unwrap();
+    let opencode = w.home.join("opencode");
+    std::fs::create_dir_all(&opencode).unwrap();
+    std::fs::write(opencode.join("opencode.db"), "not a database").unwrap();
+    // An Antigravity root that is a file fails discovery.
+    let antigravity = w.home.join("antigravity");
+    std::fs::write(&antigravity, "").unwrap();
+    let (claude, codex) = (native_path(&w.claude), native_path(&w.codex));
+    let (opencode, antigravity) = (native_path(&opencode), native_path(&antigravity));
+    let prices = native_path(fixture("prices.json"));
+    let sessions = |extra: &[&str]| {
+        let mut args = vec![
+            "sessions",
+            "--claude-dir",
+            &claude,
+            "--codex-dir",
+            &codex,
+            "--prices-file",
+            &prices,
+        ];
+        args.extend(extra);
+        run(&mut command(&w, &args))
+    };
+    let (status, all, stderr) = sessions(&[]);
+    assert_eq!(status, 0, "{stderr}");
+    let harnesses: Vec<String> = all
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["harness"].to_string())
+        .collect();
+    assert_eq!(harnesses, [r#""claude""#, r#""codex""#]);
+    for broken in [
+        ["--opencode-dir", &opencode],
+        ["--antigravity-dir", &antigravity],
+    ] {
+        let (status, _, stderr) = sessions(&broken);
+        assert_eq!(status, 2, "{broken:?} {stderr}");
+        for selected in [
+            &["claude", "codex"][..],
+            &["codex"],
+            &["claude"],
+            &["codex", "claude", "codex"],
+        ] {
+            let mut args = broken.to_vec();
+            for harness in selected {
+                args.extend(["--harness", harness]);
+            }
+            let (status, stdout, stderr) = sessions(&args);
+            assert_eq!((status, stderr.as_str()), (0, ""), "{args:?}");
+            let expected: String = all
+                .lines()
+                .zip(&harnesses)
+                .filter(|(_, h)| selected.iter().any(|s| h.trim_matches('"') == *s))
+                .map(|(line, _)| format!("{line}\n"))
+                .collect();
+            assert_eq!(stdout, expected, "{args:?}");
+        }
+    }
+    // Directory flags still bound the scan: a Claude directory with only Codex selected
+    // reads nothing, not the default Codex home.
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "sessions",
+            "--claude-dir",
+            &claude,
+            "--harness",
+            "codex",
+            "--prices-file",
+            &prices,
+        ],
+    ));
+    assert_eq!((status, stdout.as_str(), stderr.as_str()), (0, "", ""));
+    let (status, _, stderr) = sessions(&["--harness", "claude", "--harness", "t3"]);
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("--harness requires claude, codex, opencode or antigravity"),
+        "{stderr}"
+    );
 }

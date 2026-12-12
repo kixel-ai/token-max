@@ -55,6 +55,7 @@ pub fn claude_usage(options: ClaudeUsage) -> Usage {
         write30m: None,
         write12h: None,
         reasoning: None,
+        context: None,
     }
 }
 
@@ -230,6 +231,7 @@ impl Workspace {
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
         ScanOptions {
             cache: None,
+            summaries: None,
             discovery: DiscoveryOptions {
                 home: text(self.home.clone()),
                 env: Env::default(),
@@ -238,6 +240,7 @@ impl Workspace {
                 opencode_dirs: vec![],
                 antigravity_dirs: vec![],
                 unreplayed: true,
+                harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: text(self.managed_settings_file()),
                 managed_preferences: vec![],

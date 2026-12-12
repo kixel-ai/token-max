@@ -2461,3 +2461,39 @@ fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
         );
     }
 }
+
+/// `--harness` reaches each destination before it scans, so neither host opens an
+/// unselected harness's history, even one that would fail the scan.
+#[test]
+fn sessions_select_harnesses_on_each_host_before_scanning() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let run_sessions = |args: &[&str]| run(&mut hosts.invoke("sessions", args));
+    let (status, before, stderr) = run_sessions(&["--ssh", "devbox"]);
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    assert_eq!(lines(&before).len(), 2);
+    for home in [hosts.root.join("homes/local"), home] {
+        let data = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("opencode.db"), "not a database").unwrap();
+    }
+    let (status, _, stderr) = run_sessions(&["--ssh", "devbox"]);
+    assert_ne!(status, 0, "{stderr}");
+    let selected = [
+        "--ssh",
+        "devbox",
+        "--harness",
+        "claude",
+        "--harness",
+        "codex",
+    ];
+    let (status, after, stderr) = run_sessions(&selected);
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    assert_eq!(after, before);
+    let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
+    let last = args.lines().last().unwrap();
+    assert!(
+        last.ends_with("'sessions' '--ssh-scan' '--harness' 'claude' '--harness' 'codex'"),
+        "{last}"
+    );
+}

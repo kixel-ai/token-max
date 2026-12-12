@@ -106,6 +106,7 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
                 write30m: None,
                 write12h: None,
                 reasoning: None,
+                context: None,
             },
         }],
         meta: RequestMeta {
@@ -1351,7 +1352,7 @@ fn analyze_scoped<'scope, 'env>(
 /// counts when part of it is priced, since that part still reaches the spend floor.
 fn assumed_tier_charge(catalog: &Catalog, r: &Request) -> bool {
     r.parts.iter().any(|p| {
-        assumed_tier(r, p) && {
+        assumed_tier(catalog, r, p) && {
             let c = price_part(catalog, r, p);
             c.total_usd.is_some() || c.known_usd > Usd::ZERO
         }
@@ -2858,7 +2859,7 @@ mod tests {
     #[test]
     fn a_pre_window_automatic_compaction_still_sets_an_unset_window() {
         let records = [
-            assistant(0, "first", 100_000, 2000),
+            assistant(1, "first", 100_000, 2000),
             compact_boundary(
                 18,
                 "boundary",
@@ -2867,6 +2868,12 @@ mod tests {
             assistant(20, "last", 100_000, 2000),
         ];
         let w = profile_with(&records);
+        std::fs::File::options()
+            .write(true)
+            .open(w.claude.join("settings.json"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
         let mut selected = scan(&options(&w, Some(19 * MIN))).unwrap();
         assert_eq!(
             selected.cache_context.boundaries[0].pre_tokens,

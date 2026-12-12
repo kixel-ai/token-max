@@ -233,6 +233,14 @@ pub enum Harness {
 }
 
 impl Harness {
+    /// Every harness.
+    pub const ALL: [Harness; 4] = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::OpenCode,
+        Harness::Antigravity,
+    ];
+
     /// The lowercase name it serializes as.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -278,6 +286,49 @@ impl Harness {
             Harness::Claude | Harness::Codex => false,
             Harness::OpenCode | Harness::Antigravity => true,
         }
+    }
+}
+
+/// A set of harnesses, such as the ones `token-max sessions --harness` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Vec<Harness>", into = "Vec<Harness>")]
+pub struct Harnesses(u8);
+
+impl Harnesses {
+    /// Every harness.
+    pub const ALL: Self = Self((1 << Harness::ALL.len()) - 1);
+
+    fn bit(harness: Harness) -> u8 {
+        1 << harness as u8
+    }
+
+    /// Whether `harness` is in the set.
+    pub fn has(self, harness: Harness) -> bool {
+        self.0 & Self::bit(harness) != 0
+    }
+}
+
+impl Default for Harnesses {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl FromIterator<Harness> for Harnesses {
+    fn from_iter<I: IntoIterator<Item = Harness>>(harnesses: I) -> Self {
+        Self(harnesses.into_iter().fold(0, |bits, h| bits | Self::bit(h)))
+    }
+}
+
+impl From<Vec<Harness>> for Harnesses {
+    fn from(harnesses: Vec<Harness>) -> Self {
+        harnesses.into_iter().collect()
+    }
+}
+
+impl From<Harnesses> for Vec<Harness> {
+    fn from(set: Harnesses) -> Self {
+        Harness::ALL.into_iter().filter(|h| set.has(*h)).collect()
     }
 }
 
@@ -418,12 +469,21 @@ pub struct Usage {
     pub write30m: Option<i64>,
     pub write12h: Option<i64>,
     pub reasoning: Option<i64>,
+    /// How much of the model's window the prompt filled, where a harness records that instead
+    /// of the billed prompt, which `input`, `read` and `write` then leave unknown; None where
+    /// `input` is both.
+    pub context: Option<i64>,
 }
 
 impl Usage {
     /// The cached prefix: cache reads plus writes, unknown if either is.
     pub fn cached_prefix(&self) -> Option<i64> {
         Some(self.read? + self.write?)
+    }
+
+    /// How much of the model's window the prompt filled.
+    pub fn window(&self) -> Option<i64> {
+        self.context.or(self.input)
     }
 }
 
@@ -919,6 +979,8 @@ pub struct TunedWindow {
     /// The trigger in tokens, or None when neither a compaction nor the documented table establishes it.
     pub value: Option<i64>,
     pub reason: String,
+    /// A context cap known to apply to only some installs sharing the setting.
+    pub conflicting_cap: Option<i64>,
 }
 
 /// A current TTL control for one bucket.
@@ -1466,6 +1528,8 @@ pub enum BackgroundFeature {
     SessionRecaps,
     /// Claude's turns that check on background work an active goal waits for.
     GoalCheckIns,
+    /// Claude's short status line for each running subagent.
+    AgentProgressSummaries,
     /// Codex's recap while the terminal is unfocused.
     AutoRecaps,
 }
@@ -2199,6 +2263,8 @@ pub struct EffortCheck {
 pub struct BackgroundCheck {
     /// Current and recommended values: true is on.
     pub base: CheckBase<bool>,
+    /// Why the switch that turns it off does not apply yet; None when it does.
+    pub held: Option<crate::version::Upgrade>,
     /// The background feature this result is for.
     pub feature: BackgroundFeature,
     /// Recorded directories whose requests this control applies to; None means absent.
@@ -2418,6 +2484,8 @@ pub struct OnOff<T> {
 pub struct ScenarioWindow {
     pub owner: String,
     pub models: Vec<Option<Text>>,
+    /// The effective trigger in the scopes that this scenario applies to.
+    pub current: Option<i64>,
     pub value: Option<i64>,
 }
 

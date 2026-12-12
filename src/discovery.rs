@@ -15,9 +15,9 @@ use crate::controls::{
 };
 use crate::effort::{claude_effort, codex_catalog, codex_effort, latest_model};
 use crate::model::{
-    Agent, Allowlist, BackgroundControl, Billing, Control, ControlValue, Harness, IdleControl,
-    InboundControl, Location, MemoryControl, PerBucket, Profile, Request, RootOrigin, RootState,
-    RootStatus, Scalar, Snapshot, SpeedControl, Ttl, TtlControl,
+    Agent, Allowlist, BackgroundControl, Billing, Control, ControlValue, Harness, Harnesses,
+    IdleControl, InboundControl, Location, MemoryControl, PerBucket, Profile, Request, RootOrigin,
+    RootState, RootStatus, Scalar, Snapshot, SpeedControl, Ttl, TtlControl,
 };
 use crate::safe::{ScanError, identity, label};
 
@@ -59,6 +59,9 @@ pub struct DiscoveryOptions {
     pub unreplayed: bool,
     /// Explicit T3 state directories: settings.json, and statev2.sqlite when it exists.
     pub t3_dirs: Vec<String>,
+    /// The harnesses to discover; the others' roots, T3 instances and histories are never
+    /// looked at.
+    pub harnesses: Harnesses,
     /// The system managed Claude settings file; overridable for host adapters and synthetic tests.
     pub managed_settings_file: String,
     /// Where an MDM profile delivers Claude Code's managed settings, which token-max only
@@ -101,6 +104,7 @@ impl DiscoveryOptions {
             opencode_dirs: vec![],
             antigravity_dirs: vec![],
             unreplayed: true,
+            harnesses: Harnesses::ALL,
             t3_dirs: vec![],
             managed_settings_file: managed_settings_path(std::env::consts::OS).into(),
             managed_preferences: managed_preferences_paths(std::env::consts::OS),
@@ -3454,8 +3458,11 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let env = &options.env;
     let explicit = options.explicit();
     let mut candidates = IndexMap::default();
+    let selected = |harness| options.harnesses.has(harness);
     let add = |candidates: &mut IndexMap<String, RootStatus>, harness, path: &str, origin| {
-        add_root(candidates, explicit, harness, path, origin)
+        if selected(harness) {
+            add_root(candidates, explicit, harness, path, origin)
+        }
     };
     let defaults = [(Harness::Claude, ".claude"), (Harness::Codex, ".codex")];
     for (harness, name) in defaults {
@@ -3482,7 +3489,13 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let unreadable = || error("cannot discover home directory", home, 0);
     let mut entries = Vec::new();
-    for entry in fs::read_dir(home).map_err(|_| unreadable())? {
+    let named = selected(Harness::Claude) || selected(Harness::Codex);
+    for entry in named
+        .then(|| fs::read_dir(home).map_err(|_| unreadable()))
+        .transpose()?
+        .into_iter()
+        .flatten()
+    {
         let entry = entry.map_err(|_| unreadable())?;
         let kind = entry.file_type().map_err(|_| unreadable())?;
         entries.push((entry.file_name().to_string_lossy().into_owned(), kind));
@@ -3500,6 +3513,9 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         } else {
             continue;
         };
+        if !selected(harness) {
+            continue;
+        }
         let path = join(&[home, &name]);
         if candidates.contains_key(&format!("{}{}", harness.as_str(), resolve(&path))) {
             continue;
@@ -3846,6 +3862,7 @@ mod tests {
             opencode_dirs: vec![],
             antigravity_dirs: vec![],
             unreplayed: true,
+            harnesses: Harnesses::ALL,
             t3_dirs: vec![],
             managed_settings_file: native_path(w.managed_settings_file()),
             managed_preferences: vec![],

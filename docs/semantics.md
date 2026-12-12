@@ -115,7 +115,12 @@ unpriced when it is not. Any other disagreement between a total and its subsets
 still fails the scan.
 
 Codex `token_usage_record.usage` is individual response usage, deduplicated by
-`response_id`. `turn_token_usage` and `thread_token_usage` are cumulative.
+`response_id`. Each record is priced on the `model` it names (Codex 0.174.0 and
+later): the sampling model, or the turn-start model for a compaction, so a mid-turn
+model switch is priced on the model that served each response. A record without a
+model, like every older `token_count` record, takes the current model from
+`turn_context` or applied thread settings. Only the model follows the record; its
+effort and requested tier stay the turn's. `turn_token_usage` and `thread_token_usage` are cumulative.
 Overlapping `event_msg.token_count` records are removed by matching cumulative
 thread usage, not added again. Older records use `last_token_usage` where present;
 otherwise only verified differences between successive cumulative counters are
@@ -135,7 +140,16 @@ or a `--prices-file`. Missing costs have both a known subtotal and
 an unknown total, with reasons. An internal model is never replaced with a public one.
 A Claude profile with a custom `ANTHROPIC_BASE_URL`, such as a gateway or proxy,
 still speaks the Anthropic API and is priced as the public Anthropic API
-equivalent. Unsupported providers/tiers are not assigned standard rates.
+equivalent. A Codex request through a custom `[model_providers.<id>]`, such
+as an OpenAI-compatible proxy, records that provider's ID; when neither the
+catalog nor the bundled models.dev snapshot lists the ID, the request is priced
+as the public OpenAI API equivalent of its model, with OpenAI's context and
+service-tier rules, and says so in its assumptions. This reads only the
+recorded ID, so it holds after `config.toml` drops the provider. A provider
+models.dev lists, such as `azure` or `openrouter`, keeps its own catalog
+prices, even when a `--prices-file` lacks it, and its model stays unpriced
+there. Speed settings on a custom provider stay unresolved.
+Unsupported providers/tiers are not assigned standard rates.
 Without historical endpoint metadata, a standard Claude profile uses an explicitly
 labelled public Anthropic API equivalent. Conflicting provider conditions on a
 shared history stay unknown. Historical spend is never assigned to all aliases.
@@ -363,34 +377,52 @@ tuned window, owned by that model's `modelSettings` row because the defaults
 differ by model. The profile's controls and each recorded directory's, which
 idle and keepalive read, are tuned under what sizes the model's context there.
 `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` holds every model at 200k,
-except an ID outside the table when `CLAUDE_CODE_MAX_CONTEXT_TOKENS` may size it.
+except an unrecognized ID that honors `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
 A window sized by either variable is owned by the row under that variable and
 value, so directories sized apart never share a replayed window.
-Otherwise the trigger of the latest automatic, non-idle compaction between 100k
-and 1M on the model, across the profiles whose window one file sets, under the
-same sizing with no explicit window and no `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`,
-comes first, including
-one before `--since`, since the server can
-retune the default without a release. Failing that, the [documented defaults](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds),
-checked 2026-11-11, are an assumption: about 967k for native-1M models (Fable,
-Sonnet 5 and later, Haiku 5.5, Opus 4.7 and later), and 200k for older Opus,
-Sonnet and Haiku models.
-A recorded request above 200k on an older model leaves its default unresolved,
-because a `[1m]` variant may have set it; so does a model ID outside that table,
-such as a gateway alias or Mythos, unless `CLAUDE_CODE_MAX_CONTEXT_TOKENS` is
-set. Claude Code then [compacts](https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to)
-(checked 2026-11-11) a provider or custom ID at the declared window, which is
-assumed as its default unless the ID is a bare `claude-` name, where the variable
-applies only with compaction off, or a recorded request above the declared
-window without the 1M opt-out shows a `[1m]` spelling ran, which ignores it.
-Claude Code caps any window at the model's context window, so a larger explicit
-window replays at that context window where it is known: 200k under
-`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, or for an older model unless a recorded
-request above 200k shows its `[1m]` variant ran; and the
-`CLAUDE_CODE_MAX_CONTEXT_TOKENS` value for an ID outside the table, unless,
-without the opt-out, a recorded request above it shows a `[1m]` spelling ran.
-Without that variable, an ID outside the table may be one Claude Code
-recognizes, so its window stays uncapped. The report names both the setting's
+The latest recorded automatic, non-idle boundary comes first, including
+one before `--since`. It must match the install's latest recorded version and
+client, the model, and the current window settings. As a conservative cutoff,
+the session must start after the latest settings-file modification, even if
+the file was last changed for another reason. An explicit
+window or percentage override cannot supply evidence for the unset default.
+
+Without a matching boundary, native-1M models (Fable, Sonnet 5 and later,
+Haiku 5.5, and Opus 4.7 and later) use the documented pre-2.1.334 trigger
+near 967K. Starting with 2.1.334, Claude Code began rolling out a 400K default
+window with a trigger near 367K. Third-party provider or telemetry opt-out
+settings can establish that the rollout applies. A custom base URL alone
+does not establish enrollment or reveal a lower limit imposed by the gateway.
+A recorded scheduled or self-hosted client uses the 1M window. Ambiguous
+hosted clients, missing versions, and unconfirmed rollout enrollment leave
+the trigger unknown. A session starting above 400K may have resumed a long
+conversation, which keeps 1M until it compacts. A version change within the
+conversation marks a new launch. A latest request above 400K can also follow
+a same-version resume. An initial request above
+about 180K can contain enough fixed instructions and tools to raise the
+window. Aggregate token counts cannot isolate that prefix or recover the
+raised trigger. If installs share a setting, they must agree on the trigger
+to establish a baseline.
+[Claude model configuration](https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds)
+[Claude Code 2.1.334 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21334)
+
+Older known models default to 200K unless a recorded input above it suggests
+an unrecorded `[1m]` launch. Starting with 2.1.223, Claude Code proactively
+compacts unrecognized IDs at their assumed context. It assumes 200K before
+2.1.323 and 1M from 2.1.323.
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS` declares the context for unrecognized
+custom IDs. Bare unknown `claude-` IDs honor it from 2.1.324 only. A
+`[1m]` selection takes precedence over the declaration unless the 1M
+opt-out applies. A `[1m]` selection establishes context size, but the trigger
+still needs a recorded boundary. An opaque provider pin, alias mapping, or
+unknown version can also leave context size unresolved.
+[Unknown-model settings](https://code.claude.com/docs/en/model-config#which-ids-claude_code_max_context_tokens-applies-to)
+[Claude Code 2.1.223 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21223)
+[Claude Code 2.1.323 release notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323)
+
+An explicit window takes precedence over the tuned default. Claude Code caps
+it at the model's context window when that context is known.
+The report names both the setting's
 value and the capped window. A capped user or managed global window is owned by
 the model's `modelSettings` row, the only setting that changes it alone; a
 capped environment or T3 window applies to every model, so it stays advisory.
@@ -1098,7 +1130,8 @@ enabled Codex memories, so its tests use synthetic records derived from the
 ## Background generation
 
 `background-generation` checks one feature each: Claude `prompt-suggestions`,
-`session-recaps` and `goal-check-ins`, and Codex `auto-recaps`. Controls come
+`session-recaps`, `goal-check-ins` and `agent-progress-summaries`, and Codex
+`auto-recaps`. Controls come
 from user, shared project, local and managed Claude settings, in ascending
 precedence, and the active profile's inherited environment. Shared settings are
 read at the recorded session directory. On user-owned Unix git repositories,
@@ -1120,6 +1153,8 @@ variable that turns off their fetch, read as the advisor card reads them (see
 the [reference](reference.md#advisor-model)); a provider variable selects its
 provider with any true value, and an empty one selects none. `CLAUDE_CODE_GOAL_CHECKIN_MINUTES` accepts plain whole minutes up
 to 10,080; `0` turns check-ins off and anything else means the 30-minute default.
+`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES` turns progress summaries off when
+it holds a true boolean form; a false or other value leaves them on.
 Codex reads `tui.auto_recap`, default true, from system and user config, then
 trusted project `.codex/config.toml` layers from root down to the recorded cwd.
 Root discovery honors `project_root_markers`, including an empty list. Current
@@ -1178,7 +1213,26 @@ proven and the check never recommends a change: a feature that cost more than
 exit 0), and one that cost less is kept, since it cannot have cost
 more than that per use. Goal check-ins start ordinary-looking task
 notification turns and Codex does not record automatic recaps, so both report an
-unknown cost and stay advisory. Each line names where to turn the feature off:
+unknown cost and stay advisory.
+
+Subagent progress summaries are forks with `skipTranscript` too, one per running
+subagent's changed transcript every 30 seconds or so; since 2.1.327 they are
+written from short notes, on the small fast model for the Anthropic API from
+2.1.328, so neither their count nor their size follows from what transcripts
+record. A line whose window holds no subagent or unattributed request in its
+directories, nor a subagent launched from one of its sessions (such as one in an
+isolated worktree), wrote none, so it is measured at nothing and kept. Any such request
+leaves the cost unknown and the line advisory, whichever client ran it: forks
+are summarized in every mode, and other subagents in interactive terminals.
+Claude Code honors the switch from 2.1.318; when the switch is set and an
+install that reads the profile is older, or its version is unrecorded, the line
+counts summaries as on and names the upgrade, or, when an upgrade can't reach
+that install (such as a client that pins its own Claude Code), names that client
+and suggests no switch. The `Subagent models` line
+prices recorded subagent requests only, so it never includes summaries.
+Sources: [the 2.1.323 notes](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21323)
+and [the upstream report](https://github.com/anthropics/claude-code/issues/86879),
+checked 2026-12-08. Each line names where to turn the feature off:
 the settings file that owns the effective value, managed settings included, or
 the environment variable that forces it. Every other check's recorded baseline omits
 these unlogged requests and their cache refreshes. Sources:
@@ -1234,11 +1288,10 @@ and GPT-5.5 at 2.5x and GPT-5.4 at 2x, each only at or below 272K input; ultrafa
 is 6x across context tiers on the models it lists for it. `premium_multiplier` in `src/prices.rs` lists the
 verified models. For `gpt-6.2-sol` and `gpt-6.2-astra`, checked 2026-11-27, fast is 2x at
 every context size and ultrafast is 3x through 2027-02-28 and 6x from 2027-03-01
-(Pacific time), so the ultrafast multiplier follows the time priced: a request's own for its recorded premium and a replayed compaction summary's, and the report's date for the current-setting estimate. Older or
-unsupported combinations remain unknown. These API rates differ from
-a ChatGPT plan's multipliers, Fast at 2.5x and Ultrafast at 8x standard against
-included usage and 2x and 6x on credits
-([Codex pricing](https://learn.chatgpt.com/docs/pricing), checked 2026-11-14),
+(Pacific time), so the ultrafast multiplier follows the time priced: a request's own for its recorded premium and a replayed compaction summary's, and the report's date for the current-setting estimate. For `gpt-6.3-astra`, checked 2026-12-11, fast is 2x at every context size and ultrafast is unsupported. Older or
+unsupported combinations remain unknown. These API rates can differ from
+a ChatGPT plan's multipliers, Fast at 2x on GPT-6.2 and GPT-6.3 Astra or 2.5x on GPT-6 and GPT-6.1 against included usage (2x on credits), and Ultrafast at 6x on GPT-6.2 or 8x on GPT-6 and GPT-6.1 against included usage (3x through 2027-02-28 then 6x on credits for GPT-6.2, and 6x for earlier models)
+([Codex pricing](https://learn.chatgpt.com/docs/pricing), checked 2026-12-11),
 which the report states beside the priced API premium. The existing same-model
 pricing path preserves
 reads, writes, write lifetimes, context tiers and Claude geography, with unchanged
@@ -1273,12 +1326,34 @@ running or one that failed before its first token, is no request. OpenCode's
 input count leaves out cache reads and writes and its output count leaves out
 reasoning, so both are added back to match the other harnesses' usage.
 
+OpenCode 2.4.4 and later store a step's input and cache counts at the size of
+the final attempt's context, which the provider reports apart from what it
+billed, rather than as billed; its output and reasoning stay billed
+([anomalyco/opencode#67833](https://github.com/anomalyco/opencode/pull/67833)).
+Two routes report such a size: Anthropic Messages, where a refusal fallback
+bills the declined attempt too, and Google Interactions, where server-side
+continuation bills the prompt again. A step records neither its route nor
+whether either happened, and no billed breakdown survives, so a step started
+from 2026-12-02T19:49:12Z, when that change merged, on a Claude or Gemini
+model, which OpenCode's own gateway can route to either, on `anthropic` or
+`google-vertex-anthropic`, or on `google`, `google-vertex` or `google-ai-plan`,
+which can route to Interactions, keeps its counts only as how
+much of the window it filled. Its input, cache reads and cache writes are left
+unpriced, so it prices only its output, or nothing on a model priced by
+context tier, whose tier the unknown billed prompt picks, and lines that price
+it extrapolate over it. This holds for a step from an older version too, since
+nothing in the database says which version wrote it. A session records only the version that created it, and a later one
+may resume it, so the step's own start decides, whichever version created its
+session; one started earlier came from a version that recorded billed counts.
+Steps read from OpenCode 1's own tables are always billed. The window a step filled still bounds
+the system prompt below.
+
 OpenCode keeps only each session's latest instructions, skill listing and Code
 Mode catalog (`instruction_state`), not what each request carried, so every
 request of a session is taken to have carried them, at the start of its
 messages, after the system prompt. They are sized at a quarter token per
 character, as Codex's are. The system prompt's length is not recorded, but it
-and those pieces fit in the session's smallest input, so a piece is priced only
+and those pieces fit in the smallest window the session's requests filled, so a piece is priced only
 when every start that bound allows pays one rate, and is otherwise unpriced
 and extrapolated over. A session OpenCode 1 wrote, or one OpenCode 2 recorded no
 instruction state for, prices no pieces; its requests still count. A Code
@@ -1389,10 +1464,28 @@ server off while another turns it on leaves it on. A read of a `SKILL.md` credit
 any other path in a project's `.agents/skills`, or `.agent`'s, `_agents`' or `_agent`'s, such as one in a workspace that
 no longer exists, the skill it is. A skill is named as `agy`'s `/skills` names
 it: by its `SKILL.md` frontmatter's `name`, else by its directory, which is also
-the name of a read whose file is gone. A skill known only from such reads,
-not found where Antigravity looks, says whether Antigravity listed it for the
-model is unverified, since a recorded call proves neither. So one skill in many workspaces is one
-line, and the built-in `native_swarm` is `swarm`. A skill with
+the name of a read whose file is gone.
+
+When `skills.json` names a package directory, directly or through
+`include_only`, token-max models the selector introduced in `agy` 1.5.21.
+A direct `SKILL.md` takes precedence. A directory with both version and
+ordinary skill children uses ordinary skill discovery. For a versioned package,
+`channels.json` can map `"stable"` to a version directory with a
+`SKILL.md`. Without a valid mapping, the highest version with a `SKILL.md`
+loads. agy compares the numeric components of the directory names and
+accepts short versions, a `v` prefix and prereleases. A manifest can still
+name an individual version directory or a direct skill in a directory
+named `stable`. Excluding the selected version leaves the package unlisted.
+Automatic skill folders still scan their immediate children for direct skills.
+
+The chosen package version's `SKILL.md` is listed beside its manifest in `--details`. A
+recorded read of another version under the same package credits the chosen
+skill, even if the earlier file is gone. Only the chosen file supplies the
+skill's name and whether it is offered to the model.
+
+A recorded read of a skill outside the inventory leaves its place in the
+model's list unverified. One skill in many workspaces is one line, and the
+built-in `native_swarm` is `swarm`. A skill with
 `disable-model-invocation: true` stays off the model's list and loads only when
 the user types its `/name`, so its line says so; whether such a load leaves a
 `read_file` call is unconfirmed. `disable-slash-command: true` hides a skill

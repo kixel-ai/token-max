@@ -864,7 +864,7 @@ fn plan_note(
             "https://code.claude.com/docs/en/fast-mode#requirements",
         )),
         CheckResult::Speed(_) if harness == Some(Harness::Codex) => Some((
-            "on a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here.",
+            "on a ChatGPT plan, Fast draws included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1), which can exceed the API premium priced here; credits bill at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models).",
             "https://learn.chatgpt.com/docs/pricing",
         )),
         CheckResult::Background(b)
@@ -984,6 +984,7 @@ fn feature_label(feature: BackgroundFeature) -> &'static str {
         BackgroundFeature::PromptSuggestions => "prompt-suggestions",
         BackgroundFeature::SessionRecaps => "session-recaps",
         BackgroundFeature::GoalCheckIns => "goal-check-ins",
+        BackgroundFeature::AgentProgressSummaries => "agent-progress-summaries",
         BackgroundFeature::AutoRecaps => "auto-recaps",
     }
 }
@@ -3853,6 +3854,9 @@ fn reason(result: &CheckResult, r: &Common<'_>) -> String {
                 }
                 Action::Advisory => format!("{} {}", background_unknown(b), b.reason),
                 _ if r.current == Some(Setting::Toggle(false)) => "Off; it costs nothing.".into(),
+                _ if b.feature == BackgroundFeature::AgentProgressSummaries => {
+                    "No subagent ran, so no progress summaries did.".into()
+                }
                 _ => "Its whole cost is within --max-cost-per-use, so it costs no more than that per use.".into(),
             };
         }
@@ -3941,6 +3945,7 @@ fn setting_name(result: &CheckResult) -> String {
             BackgroundFeature::PromptSuggestions => "Prompt suggestions".into(),
             BackgroundFeature::SessionRecaps => "Session recaps".into(),
             BackgroundFeature::GoalCheckIns => "Goal check-ins".into(),
+            BackgroundFeature::AgentProgressSummaries => "Subagent progress summaries".into(),
             BackgroundFeature::AutoRecaps => "Codex automatic recaps".into(),
         },
     }
@@ -3977,6 +3982,9 @@ fn background_unknown(b: &BackgroundCheck) -> &'static str {
     match b.feature {
         BackgroundFeature::GoalCheckIns => {
             "Cost unknown: check-in turns are not marked in transcripts."
+        }
+        BackgroundFeature::AgentProgressSummaries => {
+            "Cost unknown: Claude Code does not record progress summary requests."
         }
         BackgroundFeature::AutoRecaps => "Cost unknown: Codex does not record recap requests.",
         _ => "Cost unknown: none of the turns where it would have run have recorded usage.",
@@ -4139,7 +4147,7 @@ fn held_back(r: &Common<'_>) -> Option<(String, String)> {
 }
 
 /// One plain sentence on why a check could not reach a verdict.
-fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
+fn unresolved(result: &CheckResult, r: &Common<'_>, profile: Option<&Profile>) -> String {
     if r.uncertainty.iter().any(|s| s == TIER_SENSITIVITY) {
         let baseline = match result {
             CheckResult::Compaction(c) => c
@@ -4176,6 +4184,13 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
     if let CheckResult::Keepalive(k) = result {
         return keepalive_unresolved(k, r);
     }
+    if let CheckResult::Compaction(c) = result
+        && profile.is_some_and(|profile| profile.harness == Harness::Claude)
+        && r.current.is_none()
+        && let Some(reason) = &c.unsettable
+    {
+        return format!("{}.", capitalize(reason.trim_end_matches('.')));
+    }
     if let Some(recommended) = r.recommended {
         return if Some(recommended) == r.current {
             "The replay favors the current value, but could not confirm it applies to your current sessions.".into()
@@ -4195,12 +4210,6 @@ fn unresolved(result: &CheckResult, r: &Common<'_>) -> String {
         CheckResult::Compaction(c) => {
             if r.current.is_none() {
                 return if r
-                    .uncertainty
-                    .iter()
-                    .any(|u| u.contains("default is not established"))
-                {
-                    "No window is set for this model and neither a recorded compaction nor Claude Code's documented defaults establish its default."
-                } else if r
                     .uncertainty
                     .iter()
                     .any(|u| u.contains(crate::antigravity::SERVER_DEFAULT))
@@ -6038,6 +6047,16 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
         }
         ContextKind::Skill => (
             match (f.trigger, f.uses) {
+                (trigger, uses) if !f.package_files.is_empty() => {
+                    let mut used = format!(
+                        "Recorded {} across package versions{last}",
+                        plural(uses, "read")
+                    );
+                    if trigger == Some(Trigger::Manual) && uses == 0 {
+                        used.push_str(", and a typed /name may load it without a read");
+                    }
+                    used
+                }
                 (Some(Trigger::Manual), 0) => {
                     "Its SKILL.md was never read, and a typed /name may load it without a read"
                         .into()
@@ -6081,7 +6100,11 @@ fn antigravity_row(f: &crate::antigravity::Feature, out: &Out<'_>) -> Row {
     row.evidence = format!(
         "{used}. Antigravity's transcripts record no prompt, so what it cost is unmeasured, and no change is offered."
     );
-    row.setting = setting.clone();
+    row.setting = if out.options.details && !f.package_files.is_empty() {
+        format!("{setting}, selected {}", listed(&f.package_files))
+    } else {
+        setting.clone()
+    };
     (row.group, row.key) = (kind_group(f.kind), setting);
     // Each profile's features are its own lines.
     row.apart = true;
@@ -8030,7 +8053,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             format!(
                 "{}{}{} {set_in}",
                 held.as_ref().map_or_else(
-                    || not_enough(&unresolved(result, r)),
+                    || not_enough(&unresolved(result, r, out.lead(r))),
                     |(_, favors)| favors.clone()
                 ),
                 context_sizes(report, result, r.profile),
@@ -8229,7 +8252,20 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         }
                     }
                 };
-                let off = format!("{official}{}", background_off(b, out));
+                let off = match r.upgrade {
+                    // The switch is already set and waits only on an upgrade.
+                    Some(upgrade) => format!(
+                        "{official}{}: {}",
+                        capitalize(&upgrade.why("turning it off")),
+                        upgrade.step()
+                    ),
+                    None => format!("{official}{}", background_off(b, out)),
+                };
+                let ignored = b
+                    .held
+                    .as_ref()
+                    .filter(|_| r.upgrade.is_none())
+                    .map(|held| capitalize(&held.why("turning it off")));
                 text += &match mark {
                     Mark::Change => format!(
                         "Estimated where it would have run{}; its uses are not recorded. {off}.",
@@ -8243,6 +8279,13 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     Mark::Keep if r.current != Some(Setting::Toggle(true)) => {
                         format!("Costs nothing. {set_in}")
                     }
+                    Mark::Keep if b.feature == BackgroundFeature::AgentProgressSummaries => {
+                        let step = match &ignored {
+                            Some(ignored) => format!("{ignored}."),
+                            None => format!("{off} to turn it off."),
+                        };
+                        format!("No subagent ran, so no progress summaries did. {step}")
+                    }
                     Mark::Keep if b.generations == Some(0) => format!(
                         "No recorded interactive terminal turn would have run it, so it cost nothing. {off} to turn it off."
                     ),
@@ -8250,6 +8293,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         "Estimated where it would have run{}; its whole cost is under {}, so it costs no more than that per use. {off} to turn it off.",
                         coverage_note(r, MEASURED),
                         about(report.max_cost_per_use_usd)
+                    ),
+                    // No switch applies until a client this tool cannot upgrade is newer.
+                    _ if ignored.is_some() => format!(
+                        "{} {}.",
+                        not_enough(background_unknown(b)),
+                        ignored.as_deref().unwrap_or_default()
                     ),
                     _ if r.current.is_none() => format!(
                         "{} {} Candidate owner: {}. {official}Verify ownership before using: {}.",
@@ -8316,7 +8365,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     }
                     Mark::Keep if r.current == Some(Setting::Speed("standard")) => String::new(),
                     Mark::Keep => "Its premium over the recorded usage came to nothing.".into(),
-                    _ => not_enough(&unresolved(result, r)),
+                    _ => not_enough(&unresolved(result, r, out.lead(r))),
                 };
                 [measured, set_in]
                     .into_iter()
@@ -10001,6 +10050,7 @@ pub(crate) mod tests {
             windows: vec![ScenarioWindow {
                 owner: "default".into(),
                 models: vec![Some("claude-opus-5-5".into()), None],
+                current: Some(200_000),
                 value: Some(200_000),
             }],
             periods,
@@ -10550,6 +10600,7 @@ pub(crate) mod tests {
             name: name.into(),
             profiles: vec!["profile".into()],
             sources: sources.iter().map(|s| s.to_string()).collect(),
+            package_files: vec![],
             uses,
             last_used,
             trigger: None,
@@ -10573,13 +10624,16 @@ pub(crate) mod tests {
                     None,
                 )
             },
-            feature(
-                ContextKind::Skill,
-                "review",
-                &["/s/review/SKILL.md"],
-                1,
-                Some(NOV1),
-            ),
+            Feature {
+                package_files: vec!["/s/review/2.0.0/SKILL.md".into()],
+                ..feature(
+                    ContextKind::Skill,
+                    "review",
+                    &["/g/config/skills.json"],
+                    1,
+                    Some(NOV1),
+                )
+            },
             Feature {
                 read_only: true,
                 ..feature(
@@ -10650,8 +10704,12 @@ pub(crate) mod tests {
         );
         let skill = report_line(&details, "Skill review");
         assert_eq!(
+            skill.setting,
+            "/g/config/skills.json, selected /s/review/2.0.0/SKILL.md",
+        );
+        assert_eq!(
             skill.evidence,
-            format!("Its SKILL.md was read once, last on 2026-11-01. {unmeasured}")
+            format!("Recorded 1 read across package versions, last on 2026-11-01. {unmeasured}")
         );
         let swarm = report_line(&details, "Skill swarm");
         assert_eq!(
@@ -10842,6 +10900,7 @@ pub(crate) mod tests {
             TunedWindow {
                 value: Some(1_000_000),
                 reason: "synthetic".into(),
+                conflicting_cap: None,
             },
         );
         // Workflow's switch is on, Retired was turned off after it was sent, and Monitor
@@ -11669,6 +11728,7 @@ pub(crate) mod tests {
             base.profiles = vec![profile.into()];
             base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature,
                 directories: vec![],
@@ -11713,7 +11773,7 @@ pub(crate) mod tests {
         // A set TTL is the same on any plan.
         assert!(!evidence("Subagent prompt cache TTL").contains("plan"));
         assert!(evidence("Fast mode fast -> off").contains(
-            " On a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here. Set in /synthetic/second-profile/config.toml:service_tier."
+            " On a ChatGPT plan, Fast draws included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1), which can exceed the API premium priced here; credits bill at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models). Set in /synthetic/second-profile/config.toml:service_tier."
         ));
         assert!(
             evidence("Fast mode off")
@@ -11758,7 +11818,7 @@ pub(crate) mod tests {
             details.contains(&format!("\n  {PRICES_MEAN} Nothing was changed.\n")),
             "{details}"
         );
-        assert!(details.contains("\n    Plan: On a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here. https://learn.chatgpt.com/docs/pricing\n"), "{details}");
+        assert!(details.contains("\n    Plan: On a ChatGPT plan, Fast draws included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1), which can exceed the API premium priced here; credits bill at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models). https://learn.chatgpt.com/docs/pricing\n"), "{details}");
         assert!(!details.contains("subscription"));
         assert!(!summary.contains("subscription"));
     }
@@ -15372,6 +15432,7 @@ pub(crate) mod tests {
             base.savings_usd = usd;
             base.monthly_savings_usd = usd;
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature: BackgroundFeature::PromptSuggestions,
                 directories: vec![Some(directory.into())],
@@ -15396,12 +15457,82 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_progress_summary_switch_a_pinned_client_ignores_is_not_suggested() {
+        let mut report = synthetic_report();
+        report
+            .checks
+            .retain(|c| !matches!(c, CheckResult::Background(_)));
+        let mut base = check_base(Action::Advisory, Some(true), None);
+        base.owner =
+            format!("{ROOT}/settings.json:env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES");
+        base.evidence = Evidence::Guidance;
+        base.savings_usd = None;
+        base.monthly_savings_usd = None;
+        report.checks.push(CheckResult::Background(BackgroundCheck {
+            held: Some(crate::version::Upgrade {
+                needs: crate::version::Needs::claude(1, 318),
+                ran: Some("2.1.300".into()),
+                command: None,
+                several: false,
+                pinned: true,
+            }),
+            base,
+            feature: BackgroundFeature::AgentProgressSummaries,
+            directories: vec![],
+            reason: "synthetic".into(),
+            scope: None,
+            off: "\"env\": {\"CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES\": \"1\"}".into(),
+            off_file: Some(format!("{ROOT}/settings.json")),
+            generations: None,
+            cost: cost(None, 0.0),
+            cost_estimate: None,
+            lost_warming: cost(None, 0.0),
+            lost_estimate: None,
+        }));
+        let shown = text(&report, None, true);
+        assert!(
+            shown.contains(
+                "a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.300"
+            ),
+            "{shown}"
+        );
+        assert!(!shown.contains("to turn it off"), "{shown}");
+        // With no subagent in the window it costs nothing, and the switch is still not offered.
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        b.base.action = Action::Keep;
+        b.cost = cost(Some(0.0), 0.0);
+        let shown = text(&report, None, true);
+        assert!(shown.contains("No subagent ran, so no progress summaries did. Turning it off needs Claude Code 2.1.318 or later, but a client that pins"), "{shown}");
+        assert!(!shown.contains("to turn it off"), "{shown}");
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        b.base.action = Action::Advisory;
+        b.cost = cost(None, 0.0);
+        // The switch is already set, so an upgrade it waits on is the only step.
+        let Some(CheckResult::Background(b)) = report.checks.last_mut() else {
+            unreachable!()
+        };
+        let upgrade = b.held.as_mut().unwrap();
+        (upgrade.pinned, upgrade.command) = (false, Some("claude update"));
+        b.base.upgrade = b.held.clone();
+        let shown = text(&report, None, true);
+        assert!(
+            shown.contains("its latest session ran 2.1.300: upgrade Claude Code with `claude update` to turn it off."),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn one_setting_resolved_apart_for_groups_of_directories_gets_a_line_that_names_each() {
         let mut report = synthetic_report();
         let group = |scope: Option<&str>, directories: &[Option<&str>]| {
             let mut base = check_base(Action::Advisory, None, None);
             base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
+                held: None,
                 base,
                 feature: BackgroundFeature::PromptSuggestions,
                 directories: directories.iter().map(|d| d.map(Into::into)).collect(),

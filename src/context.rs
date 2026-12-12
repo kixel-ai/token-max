@@ -1053,9 +1053,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // A request no selected profile owns, such as a removed T3 instance's, has no setting to change.
     ordered.retain(|(_, r)| r.profiles.iter().any(|p| files.contains_key(p.as_str())));
     // OpenCode's system prompt leads its context pieces at a length it does not record. Its
-    // agent and model choose it, so the prompt and the pieces fit in the smallest input of
-    // the session's requests from that agent on that model, which bounds it. A request
-    // with neither recorded is bounded by its own input.
+    // agent and model choose it, so the prompt and the pieces fit in the smallest window any
+    // of the session's requests from that agent on that model filled, which bounds it. A
+    // request with neither recorded is bounded by its own input.
     let prompt = |r: &Request| -> Option<(Text, Text, Text)> {
         Some((r.session.clone(), r.mode.clone()?, r.model.clone()?))
     };
@@ -1065,7 +1065,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             && r.source.is_none()
             && let Some(key) = prompt(r)
             && let [part] = r.parts.as_slice()
-            && let Some(input) = part.usage.input
+            && let Some(input) = part.usage.window()
         {
             let n = smallest.entry(key).or_insert(input);
             *n = (*n).min(input);

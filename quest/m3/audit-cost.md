@@ -61,8 +61,11 @@ Baseline from the m2 run (2026-11-27, main at 104ec46), before its fixes:
   1,756,394, crate 842,687.
 
 Check first: the gate latency and Windows job time after the m2 fixes, whether
-the `macOS` workflow failed on `main` and filed its issue, and the release
-assets against the sizes above.
+the `macOS` workflow failed on `main` and filed its issue, and the latest
+crabx-built release assets (`v0.1.0` through `v0.1.2`, using `profile.release`
+and `social.gif` after `walk.gif` was retired in
+[kixel-ai/token-max#388](https://github.com/kixel-ai/token-max/pull/388))
+against the `v0.0.1` sizes above.
 
 Tried and rejected in m1: stripping symbols from release binaries (saves
 2.6 MB unpacked but only 330 KB of the 4.57 MB archive, and loses symbolized

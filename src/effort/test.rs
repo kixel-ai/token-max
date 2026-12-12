@@ -149,7 +149,10 @@ fn an_alias_resolves_within_the_allowlist() {
     // snapshot is exact too.
     for recorded in [newest, None] {
         assert_eq!(
-            model(Some(&["sonnet", "claude-sonnet-4-6", "claude-sonnet-5-20260101"]), recorded),
+            model(
+                Some(&["sonnet", "claude-sonnet-4-6", "claude-sonnet-5-20260101"]),
+                recorded
+            ),
             (Some("claude-sonnet-5".into()), None),
             "{recorded:?}"
         );
@@ -437,8 +440,7 @@ fn a_managed_lock_outranks_every_level_and_only_managed_caps_lower_it() {
     assert_eq!(level(&c).1, Some("high"));
     // Claude Code ignores `max`, `auto` and anything else, which token-max reports.
     for bad in ["max", "auto", "bogus"] {
-        let error =
-            locked(json!({}), json!({"lockedEffortLevel": bad}), &[], opus).unwrap_err();
+        let error = locked(json!({}), json!({"lockedEffortLevel": bad}), &[], opus).unwrap_err();
         assert_eq!(error.message, "invalid lockedEffortLevel");
     }
 }
@@ -537,8 +539,7 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
     assert_eq!(picked.caps.len(), 1);
     // With no setting for it, it takes its own default, which differs from Fable's level.
     let c = resolve(user, json!({}), json!({}), &[], None).unwrap();
-    let default =
-        format!("{USER}:modelSettings.claude-opus-5-5.effortLevel (the model's default)");
+    let default = format!("{USER}:modelSettings.claude-opus-5-5.effortLevel (the model's default)");
     assert_eq!(
         level(&c.picked.unwrap()),
         (Some("medium"), Some("medium"), default.as_str())
@@ -573,8 +574,10 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
         (
             None,
             Some(
-                format!("invalid modelSettings effortLevel in {USER}, which only claude-opus-5-5 reads")
-                    .as_str()
+                format!(
+                    "invalid modelSettings effortLevel in {USER}, which only claude-opus-5-5 reads"
+                )
+                .as_str()
             )
         )
     );
@@ -586,11 +589,10 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
 
     // Codex's level is the model's only when no layer sets one.
     let user_file = "/home/u/.codex/config.toml";
-    let catalog: IndexMap<String, CodexModel> =
-        [("gpt-6.1-sol", "low"), ("gpt-6.2-sol", "medium")]
-            .into_iter()
-            .map(|(m, d)| (m.to_string(), CodexModel { default: d.into() }))
-            .collect();
+    let catalog: IndexMap<String, CodexModel> = [("gpt-6.1-sol", "low"), ("gpt-6.2-sol", "medium")]
+        .into_iter()
+        .map(|(m, d)| (m.to_string(), CodexModel { default: d.into() }))
+        .collect();
     let unset = config(json!({"model": "gpt-6.1-sol"}));
     let set = config(json!({"model": "gpt-6.1-sol", "model_reasoning_effort": "xhigh"}));
     let picked = |user: &Map<String, Value>| {

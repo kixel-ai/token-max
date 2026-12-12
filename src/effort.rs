@@ -11,8 +11,8 @@ use crate::controls::{
     Env, ScopedEnvironment, SettingsScope, highest, invalid, members, scoped_environment,
 };
 use crate::model::{
-    Action, Allowlist, Agent, CheckBase, EffortCheck, EffortControl, EffortRun, Evidence, Harness, Millis,
-    Owned, Profile, Request, Scan,
+    Action, Agent, Allowlist, CheckBase, EffortCheck, EffortControl, EffortRun, Evidence, Harness,
+    Millis, Owned, Profile, Request, Scan,
 };
 use crate::prices::{Catalog, Sample, Sum, price_request};
 use crate::safe::ScanError;

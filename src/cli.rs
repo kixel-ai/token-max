@@ -3718,45 +3718,14 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                 };
                 let items = self.vibes_items.get(host_idx).and_then(Option::as_ref);
                 for (item_idx, item) in items.unwrap_or(&host.items).iter().enumerate() {
-                    // Each version as `vibes`' walk would ask it, with the change it offers.
-                    let version = |item: &Item, origin: Origin, after: Vec<Origin>| {
-                        let change = offers
-                            .and_then(|o| o.change(origin))
-                            .filter(|_| !item.quiet);
-                        let (offer, accepts) = match change {
-                            Some(crate::doctor::Change::Offer(offer, fix)) => {
-                                (Some(offer), fix.origins.clone())
-                            }
-                            _ => (None, vec![]),
-                        };
-                        // A step by hand names paths from `~`, as `vibes`' walk shows it.
-                        let mut item = item.clone();
-                        if let Some(crate::doctor::How::Manual { step, .. }) = &mut item.how {
-                            *step = crate::doctor::home_in(step, host.style.home.as_deref());
-                        }
-                        tui::VibeVersion {
-                            after,
-                            item,
-                            offer,
-                            accepts,
-                        }
-                    };
-                    let mut versions = vec![version(item, Origin::Vibe(item_idx), vec![])];
-                    for (k, after) in item.after.iter().enumerate().filter(|(_, a)| a.walked()) {
-                        versions.push(version(
-                            &after.item,
-                            Origin::Walked(item_idx, k),
-                            after.origins.clone(),
-                        ));
-                    }
-                    rows.push(VibeRow {
-                        host: host_idx,
-                        host_label: host.label.clone(),
-                        versions,
-                        shown: 0,
-                        checked: false,
-                        read_only: offers.is_none(),
-                    });
+                    rows.push(tui::vibe_row(
+                        host_idx,
+                        host.label.clone(),
+                        item_idx,
+                        item,
+                        offers,
+                        host.style.home.as_deref(),
+                    ));
                 }
             }
             Ok(rows)

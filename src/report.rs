@@ -9631,6 +9631,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         ),
     };
     sectioned(&mut rows, fixes, out);
+    // A card a rebuilt card stops or starts clashing with is weighed again on its change.
+    crate::vibes::peers(&mut vibes);
     Summary {
         title,
         notes,

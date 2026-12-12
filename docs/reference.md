@@ -283,7 +283,10 @@ its own advice and sources;
 an SSH destination's show without a box, since asking it for them would swap
 its offers, so `token-max vibes` applies them. A card that another card's
 change rebuilds, such as the advisor card once an Opus main default is
-checked, shows its rebuilt version, as the walk would ask it after a yes.
+checked, shows its rebuilt version, as the walk would ask it after a yes. So
+does a card whose clash with another card's change a rebuilt card ends or
+starts: it is offered as weighed beside the rebuilt cards while the change
+they wait on is checked, and as read when it is unchecked or declined.
 
 `Enter` shows the checked edits as the diff the confirm above describes, its
 long lines wrapped. `y` writes them; `Esc` goes back and `q` leaves with
@@ -370,7 +373,9 @@ a declared key and a plugin or connector give one prefix, a recorded tool's
 name holds another `__` after the server's, the Claude Code is older, or
 `deniedMcpServers` is not a list, the walk names
 the step to take by hand instead: remove it from `.mcp.json`, uninstall the
-plugin, disconnect the connector at claude.ai, or remove it where it is
+plugin (naming how to start each Claude Code whose requests carried the
+server, while every profile on the line still counts for name collisions and
+versions), disconnect the connector at claude.ai, or remove it where it is
 configured. Where only the Claude Code is older, the step also offers
 [upgrading it](#harness-upgrades). `disableClaudeAiConnectors` is never offered, since it turns off
 every connector, including ones added later.
@@ -1788,6 +1793,12 @@ longer exists runs nothing more and decides nothing. An unset main TTL
 whose billing is unknown stays pinnable while every project leaves it to the same
 setting.
 
+`ENABLE_PROMPT_CACHING_1H` sets 1h for the main agent and subagents alike, below
+each bucket's own `promptCacheTtl` or `subagentPromptCacheTtl`. A line it owns
+keeps naming it, and its change sets the bucket's own key instead, which
+outranks the variable for that bucket only, so the other bucket keeps its 1h;
+the line and any step by hand say so.
+
 Unlinked API attempts stay in coverage. A TTL comparison may estimate input from
 matching adjacent measured requests, including growing-context retry geometry
 within one five-minute cache lifetime, with their IDs and assumptions reported;
@@ -2880,6 +2891,11 @@ edit would move the main model, the advisor card says what accepting it would
 change, such as a Fable advisor instead of Opus for a Sonnet user taking the
 Opus default. On a terminal, a yes to that edit rebuilds the advisor card
 against the accepted model before it is asked; a no leaves the card as built.
+Any profile's default card whose edit writes the main model this card ranks
+against rebuilds it, such as one writing a file this profile reads as its
+project's, and the rebuilt card takes the written file as the model's owner:
+a project's file then owning it leaves the suggestion by hand. When several
+such cards' edits reach it, the one whose write wins comes first.
 
 The card says no advisor would load, and offers no edit, when the settings or
 environment read set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, send requests to
@@ -2912,7 +2928,9 @@ list blocks is not offered, and the card says so. When the list permits only
 some versions of the suggested alias's family, such as `claude-opus-5` for
 `opus`, Claude Code runs the alias on the newest of them on the Anthropic API,
 so the card still offers it and says so, unless the pairing table takes none
-of those versions for the main model. A rebuilt card, after a yes to the
+of those versions for the main model. A suggested advisor is weighed against
+the list of every profile its edit reaches, such as one that reads the
+edited file as its project's and sets no `advisorModel` above it. A rebuilt card, after a yes to the
 Main-session default card's edit, follows the same rules, and a set alias
 narrowed to versions the table doesn't pair is advice with no edit.
 
@@ -2921,12 +2939,21 @@ narrowed to versions the table doesn't pair is advice with no edit.
 Claude Code's [`availableModels`](https://code.claude.com/docs/en/model-config#restrict-model-selection)
 restricts the models a setting can name. The model cards read it where the
 advisor is read. A list in the managed settings file applies on its own;
-otherwise the user, project and local lists are concatenated. An empty list
+otherwise the user, project and local lists are concatenated. Claude Code
+takes one managed source, so a nonempty admin-console cache replaces the
+managed file, whose list and keys then apply nowhere, while user, project and
+local lists still do. An empty list
 blocks every model a setting names. An entry is a family such as `sonnet`, a
 version prefix such as `claude-opus-5`, which also permits the IDs that
 extend it, such as `claude-opus-5-5`, or a full model ID; a version prefix or
 full ID in a family turns off that family's own entry. A family alias whose
 family the list narrows that way runs on the newest version the list permits.
+The [Main-session default](#main-session-default) card resolves a `model`
+alias the same way: to the newest version the list names exactly (a dated
+snapshot counts), else to the latest session's recorded version when the list
+permits it. A version prefix may reach versions token-max doesn't know, so
+under one with no permitted recorded version, or a list that blocks the
+alias, the default is unknown and the card says why.
 
 A list in the admin console's settings, which Claude Code caches in
 `remote-settings.json` in its config directory, outranks the managed file.

@@ -176,6 +176,54 @@ impl VibeRow {
     }
 }
 
+/// A host's card `item`, its `index`th, as the Vibes tab shows it: the card and each version
+/// rebuilt in `vibes`' walk, with the change `offers` makes for each; read-only with no offers.
+/// A step by hand names paths from `home`, as `vibes`' walk shows it.
+pub(crate) fn vibe_row(
+    host: usize,
+    host_label: Option<String>,
+    index: usize,
+    item: &VibeItem,
+    offers: Option<&crate::doctor::Offers>,
+    home: Option<&str>,
+) -> VibeRow {
+    let version = |item: &VibeItem, origin: Origin, after: Vec<Origin>| {
+        let change = offers
+            .and_then(|o| o.change(origin))
+            .filter(|_| !item.quiet);
+        let (offer, accepts) = match change {
+            Some(crate::doctor::Change::Offer(offer, fix)) => (Some(offer), fix.origins.clone()),
+            _ => (None, vec![]),
+        };
+        let mut item = item.clone();
+        if let Some(crate::doctor::How::Manual { step, .. }) = &mut item.how {
+            *step = crate::doctor::home_in(step, home);
+        }
+        VibeVersion {
+            after,
+            item,
+            offer,
+            accepts,
+        }
+    };
+    let mut versions = vec![version(item, Origin::Vibe(index), vec![])];
+    for (k, after) in item.after.iter().enumerate().filter(|(_, a)| a.walked()) {
+        versions.push(version(
+            &after.item,
+            Origin::Walked(index, k),
+            after.origins.clone(),
+        ));
+    }
+    VibeRow {
+        host,
+        host_label,
+        versions,
+        shown: 0,
+        checked: false,
+        read_only: offers.is_none(),
+    }
+}
+
 /// Show each card's version as `vibes`' own walk does: the first rebuilt on a change checked on
 /// an earlier card of its host, else the card as read. A card whose version changes, or that
 /// offers nothing, is unchecked, so a check always means the change its card shows.

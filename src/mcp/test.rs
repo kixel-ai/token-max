@@ -218,8 +218,7 @@ fn a_server_token_max_cannot_remove_is_denied_by_the_name_it_can_spell() {
         r#"{"mcpServers": {"plugin_github_github": {}, "claude_ai_Slack_2": {}}}"#,
     );
     let mut state: Value =
-        serde_json::from_str(&fs::read_to_string(w.home.join(".claude.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&fs::read_to_string(w.home.join(".claude.json")).unwrap()).unwrap();
     state["projects"] = serde_json::json!({ project.as_ref(): {} });
     write(w.home.join(".claude.json"), &state.to_string());
     for server in ["plugin_github_github", "claude_ai_Slack_2"] {

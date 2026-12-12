@@ -48,10 +48,10 @@ changing non-Windows managed-settings precedence.
 
 - windows - needs Windows `reg query` and Windows Claude Code to verify registry policy behavior
 
-## Required
-
-- [Honor Claude Code's managed effort lock](/quest/m1/claude-managed-effort.md) - introduces `lockedEffortLevel` resolution and owner reporting that Windows registry policy plugs into
-
 ## Closes
 
 - [#430](https://github.com/kixel-ai/token-max/issues/430)
+
+## Related
+
+- [kixel-ai/token-max#424](https://github.com/kixel-ai/token-max/pull/424) - introduces `lockedEffortLevel` resolution and owner reporting that Windows registry policy plugs into

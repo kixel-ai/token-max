@@ -3486,6 +3486,9 @@ pub struct Replacement {
     pub present: Vec<String>,
     /// Whether CLAUDE_CODE_SUBAGENT_MODEL_FORCE applies to some run, dropping a file's model.
     pub forced: bool,
+    /// Why the agent settings of some runs no file replaces stay unresolved, so whether a
+    /// forced subagent model would drop a new file's is unknown there.
+    pub unresolved: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

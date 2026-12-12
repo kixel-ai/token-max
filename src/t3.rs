@@ -126,6 +126,25 @@ pub(crate) const UNSETTLED: &str = "T3/shared native history ownership is unreso
 /// What that issue adds when T3 names a possible owner outside the request's profiles.
 pub(crate) const OUTSIDE: &str = ", and T3 names an owner outside this home";
 
+/// Why a control's current value is unknown when T3 left a request open between its line
+/// and another.
+pub(crate) const OPEN_CONTROL: &str = "shared native history has unresolved T3 control ownership";
+
+/// The originator T3 Code gives the Codex sessions it starts.
+pub(crate) const CODEX_CLIENT: &str = "T3 Code";
+
+/// Whether T3 could not settle `r`'s owner.
+pub(crate) fn unsettled(r: &Request) -> bool {
+    r.issues.iter().any(|i| i.starts_with(UNSETTLED))
+}
+
+/// Whether T3 left `r`'s owner open between profiles of `line` and an owner off it: a
+/// candidate no line member is, or one outside this home.
+pub(crate) fn open_beyond(r: &Request, line: &[String]) -> bool {
+    let outside = || r.issues.iter().any(|i| i.contains(OUTSIDE));
+    unsettled(r) && (outside() || r.profiles.iter().any(|p| !line.contains(p)))
+}
+
 /// Why a check of a T3 instance gives no verdict when the instance's settings owner is unknown.
 pub(crate) const UNOWNED: &str = "T3 instance is disabled or its effective control ownership is unresolved; retained historical costs do not establish an active setting to change";
 
@@ -940,6 +959,8 @@ pub(crate) fn discover(
             };
             let key = profile_key(&state.path, &id);
             let mut profile = crate::discovery::profile(&local, harness, root.clone(), root, &key)?;
+            // The skill install reads the user's shell, not the home T3 injects.
+            profile.skill = crate::discovery::skill(options, harness, &profile.root);
             if let Some(plugins) = profile.plugins.as_mut().filter(|_| secret_plugins) {
                 plugins.dir = None;
                 plugins.cache_dir = None;
@@ -1269,13 +1290,10 @@ fn antigravity_instance(
     };
     let key = profile_key(state, id);
     let own = threshold.owner != crate::antigravity::OVERRIDE;
-    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
     // T3's own path to the root names the `--gemini-dir` it gives the instance, which a
-    // symlinked root's target would not.
+    // symlinked root's target would not, so it is the one alias.
     let native = native_root.to_string_lossy().into_owned();
-    if native != root {
-        profile.aliases.push(native);
-    }
+    let mut profile = crate::antigravity::profile(root, native, &key, threshold)?;
     profile.effort = Some(thread_effort(id));
     let environment = own.then(|| crate::antigravity::OVERRIDE.to_string());
     Ok(Ok((profile, environment.into_iter().collect())))
@@ -2740,11 +2758,11 @@ pub(crate) fn enrich(
                 && r.source.as_deref() == Some("repl_main_thread"))
                 || (r.harness == Harness::Codex
                     && matches!(r.source.as_deref(), Some("cli" | "exec"))
-                    && r.client.as_deref() != Some("T3 Code"));
+                    && r.client.as_deref() != Some(CODEX_CLIENT));
             // T3's Codex originator, or none: a missing label proves nothing. Claude labels
             // decide nothing, since `claude -p` from a T3 agent's shell inherits T3's.
             let t3_label = r.harness == Harness::Codex
-                && matches!(r.client.as_deref(), None | Some("T3 Code"));
+                && matches!(r.client.as_deref(), None | Some(CODEX_CLIENT));
             // T3 records a turn item for each Claude request after it began recording them.
             let recorded = r
                 .profiles
@@ -2957,7 +2975,7 @@ pub(crate) fn enrich(
         Control::Bash,
     ]
     .map(open);
-    const REASON: &str = "shared native history has unresolved T3 control ownership";
+    const REASON: &str = OPEN_CONTROL;
     for p in profiles.iter_mut() {
         if p.t3.is_some() || speed.contains(&p.id) {
             p.speed_directories = None;
@@ -3587,6 +3605,66 @@ mod tests {
                 .any(|e| e.contains("instance claudeAgent"))
         );
         assert_eq!((scan.t3[0].missing, scan.t3[0].unsupported), (1, 1));
+    }
+
+    #[test]
+    fn an_instance_finds_the_skill_against_the_shell_home_not_the_one_t3_injects() {
+        let w = Workspace::new();
+        let (claude, codex) = (w.home.join("t3-claude"), w.home.join("t3-codex"));
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        // With neither ~/.agents nor the shell's ~/.codex, a bare install has no Codex home.
+        fs::remove_dir_all(&w.codex).unwrap();
+        state(
+            &w,
+            json!({"providerInstances":{
+                "claudeAgent":{"driver":"claudeAgent","config":{"homePath":claude}},
+                "codex":{"driver":"codex","config":{"homePath":codex}}
+            }}),
+        );
+        let scan = scan(&w.scan_options()).unwrap();
+        for harness in [Harness::Claude, Harness::Codex] {
+            let instance = scan
+                .profiles
+                .iter()
+                .find(|p| p.harness == harness && p.t3.is_some())
+                .unwrap();
+            // T3 sets CLAUDE_CONFIG_DIR or CODEX_HOME to the instance's root, which a bare
+            // `token-max skill install` from the shell never selects.
+            assert!(!instance.skill.as_ref().unwrap().default, "{harness:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_antigravity_instance_reads_only_its_own_gemini_home() {
+        let w = Workspace::new();
+        let root = state(
+            &w,
+            json!({"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}}),
+        );
+        let home = root
+            .join("providers/antigravity")
+            .join(identity("antigravity"));
+        let target = w.home.join("elsewhere/acp");
+        crate::test_support::antigravity_root(&target);
+        // The target's parent is no Gemini home of the instance's: its config must not be read.
+        write(w.home.join("elsewhere/config/config.json"), "not json");
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&target, home.join(crate::antigravity::ACP)).unwrap();
+        let scan = scan(&w.scan_options()).unwrap();
+        let instance = scan
+            .profiles
+            .iter()
+            .find(|p| p.harness == Harness::Antigravity && p.t3.is_some())
+            .unwrap();
+        assert_eq!(
+            instance.aliases,
+            [home
+                .join(crate::antigravity::ACP)
+                .to_string_lossy()
+                .into_owned()]
+        );
     }
 
     #[test]

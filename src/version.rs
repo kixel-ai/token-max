@@ -75,9 +75,11 @@ pub(crate) fn latest_runs<'a>(
         Harness::OpenCode => (sessions.created(&r.session), r.time),
         _ => (None, r.time),
     };
+    // A request whose owner T3 could not settle may have run another install's binary.
     let requests: Vec<&Request> = requests
         .into_iter()
         .filter(|r| members.iter().any(|p| r.profiles.contains(&p.id)))
+        .filter(|r| !crate::t3::unsettled(r))
         .collect();
     // A request that recorded no client, such as one before Claude Code recorded it, takes
     // the one client the rest of its session recorded; None marks a session with several.
@@ -447,6 +449,16 @@ mod tests {
                 ("native", false, false, Some("2.1.100")),
                 ("native", false, false, Some("2.1.50")),
             ]
+        );
+        // A later request T3 could not settle between native and an instance may have run
+        // either binary, so it shows neither install.
+        let mut unsettled = request("native", 40, "cli", "2.1.900");
+        unsettled.profiles = vec!["native".into(), "t3".into()].into();
+        unsettled.issues = vec![format!("{}: synthetic", crate::t3::UNSETTLED).into()];
+        let with: Vec<_> = requests.iter().cloned().chain([unsettled]).collect();
+        assert_eq!(
+            listed(&super::installs(&members, &with, &Default::default())),
+            listed(&installs)
         );
         // Its own install too old, a request with no client names no pinned app.
         let held = Needs::claude(1, 242).gate(&installs[2..3]);

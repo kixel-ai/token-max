@@ -2809,7 +2809,9 @@ has one the card says so and advises nothing. A file counts only with the
 `name` and `description` Claude Code requires. Where
 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` applies, per profile and project, it drops
 an agent file's model, so the card says the tip doesn't apply to those runs and
-asks for no file there. A run of an agent file
+asks for no file there; where agent settings are unresolved, such as a T3
+instance's unreadable subagent variable, whether it applies is unknown, and the
+card says so and asks for no file there either. A run of an agent file
 named `Explore`, which replaces the built-in, gets none. Other types get no card:
 the guide splits subagents by whether they search or edit, which the
 transcripts don't record.

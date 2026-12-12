@@ -2730,8 +2730,25 @@ fn explore_item(c: &SubagentCost, profile: &str, out: &Out<'_>) -> Option<Item> 
             " CLAUDE_CODE_SUBAGENT_MODEL_FORCE is set{scope}, which drops an agent file's model, so the tip does not apply{whom} while it is."
         );
     }
+    if !r.unresolved.is_empty() {
+        // Unknown is not forced: the step covers only runs whose settings resolve.
+        let scope = if r.missing.is_empty() {
+            ""
+        } else {
+            " for some runs"
+        };
+        text += &format!(
+            " Agent settings are unresolved{scope} ({}), so whether CLAUDE_CODE_SUBAGENT_MODEL_FORCE would drop an agent file's model is unknown, and the tip is not offered{}.",
+            r.unresolved.join("; "),
+            if r.missing.is_empty() {
+                ""
+            } else {
+                " for them"
+            }
+        );
+    }
     // Nothing left to do once every run has its replacement; nothing a file can do under force.
-    let quiet = r.missing.is_empty() && !r.forced;
+    let quiet = r.missing.is_empty() && !r.forced && r.unresolved.is_empty();
     let how = (!r.missing.is_empty()).then(|| How::Manual {
         // The built-in's documented restriction and its start without CLAUDE.md.
         step: format!(
@@ -14382,7 +14399,7 @@ pub(crate) mod tests {
         partial.replacement = Replacement {
             missing: vec![ROOT_AGENTS.into(), missing.into()],
             present: vec![project.into()],
-            forced: false,
+            ..Replacement::default()
         };
         let card = &cards(vec![partial.clone()])[0];
         let Some(How::Manual { step, .. }) = &card.how else {
@@ -14427,6 +14444,22 @@ pub(crate) mod tests {
             "{}",
             card.text
         );
+        // Unresolved agent settings may force the model too: no file is asked for there.
+        let mut unresolved = line(Harness::Claude, "Explore", "claude-opus-5-5");
+        unresolved.replacement = Replacement {
+            unresolved: vec!["synthetic secret".into()],
+            ..Replacement::default()
+        };
+        let card = &cards(vec![unresolved.clone()])[0];
+        assert_eq!(
+            (card.quiet, card.how.as_ref(), card.value.as_str()),
+            (false, None, "")
+        );
+        assert!(card.text.contains("(synthetic secret)"), "{}", card.text);
+        unresolved.replacement.missing = vec![ROOT_AGENTS.into()];
+        let card = &cards(vec![unresolved])[0];
+        assert!(matches!(card.how, Some(How::Manual { .. })), "{card:?}");
+        assert!(card.text.contains("not offered for them"), "{}", card.text);
         // Force in one scope leaves the step for the runs where a file would work.
         forced.replacement.missing = vec![ROOT_AGENTS.into()];
         let card = &cards(vec![forced])[0];

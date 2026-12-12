@@ -1069,7 +1069,9 @@ memory is on, as every other check reads today's settings. It is resolved at the
 working directory of the profile's latest main-agent request, where the user
 worked most recently, once T3 has attributed requests, so a T3 thread sharing
 the history never decides it, nor does a request whose owner T3 can't settle;
-without one, the user and managed files decide. The project's
+without one, the user and managed files decide. A request T3 left open between
+the line's profiles and an owner off the line may have run under that owner's
+switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
 names the file that owns it. Claude
 Code reads the setting when a session starts, so a session begun before a change

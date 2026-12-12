@@ -1340,17 +1340,19 @@ fn t3_instances(profiles: &[Profile]) -> HashSet<String> {
 /// Whether T3 settled that `profile` owns `r`. A request whose owner T3 can't settle keeps
 /// every candidate, so a native profile counts only requests that name no T3 instance, and
 /// an instance only those that name it alone. One T3 marked unsettled decides for no one,
-/// even when it names a single candidate.
+/// even when it names a single candidate. A Codex session T3 started names T3 as its
+/// originator, which keeps it from a native profile even when no T3 instance was read, as
+/// under `--codex-dir`.
 fn owned_by(r: &Request, profile: &Profile, t3: &HashSet<String>) -> bool {
-    if !r.profiles.iter().any(|p| **p == *profile.id)
-        || r.issues.iter().any(|i| i.starts_with(crate::t3::UNSETTLED))
-    {
+    if !r.profiles.iter().any(|p| **p == *profile.id) || crate::t3::unsettled(r) {
         return false;
     }
     if profile.t3.is_some() {
         r.profiles.iter().all(|p| **p == *profile.id)
     } else {
         !r.profiles.iter().any(|p| t3.contains(p))
+            && !(r.harness == Harness::Codex
+                && r.client.as_deref() == Some(crate::t3::CODEX_CLIENT))
     }
 }
 
@@ -2986,6 +2988,35 @@ fn add_root(
 }
 
 /// Resolve one canonical root's current settings into a profile, without walking its histories.
+/// Whether the Claude Code or Codex profile rooted at `canonical` finds the skill, against the
+/// home `token-max skill install` selects from `options`' environment, which must be the
+/// user's shell's: a T3 instance's own selects its root, which a bare install never writes.
+/// `--defaults`, whose report has no cards, looks for none.
+pub(crate) fn skill(
+    options: &DiscoveryOptions,
+    harness: Harness,
+    canonical: &str,
+) -> Option<crate::skill::Found> {
+    if !options.skills || options.defaults {
+        return None;
+    }
+    let (variable, default_dir) = match harness {
+        Harness::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
+        _ => ("CODEX_HOME", ".codex"),
+    };
+    let default_root = join(&[&options.home, default_dir]);
+    // The install reads an empty variable as unset.
+    let installer = options.env.get(variable).filter(|v| !v.is_empty());
+    let installer = resolve(installer.unwrap_or(&default_root));
+    let installer = realpath(&installer).unwrap_or(installer);
+    let homes = crate::skill::Homes {
+        user: &options.home,
+        active: &installer,
+        gemini: &[],
+    };
+    crate::skill::found(harness, canonical, &homes)
+}
+
 pub(crate) fn profile(
     options: &DiscoveryOptions,
     harness: Harness,
@@ -3238,20 +3269,7 @@ pub(crate) fn profile(
             managed: crate::lsp::enabled_entries(&managed, managed_file),
         }
     });
-    // `--defaults`, whose report has no cards, looks for no skill.
-    let skill = (options.skills && !options.defaults).then(|| {
-        // The home `token-max skill install` selects, which reads an empty variable as unset.
-        let installer = options.env.get(variable).filter(|v| !v.is_empty());
-        let installer = resolve(installer.unwrap_or(&default_root));
-        let installer = realpath(&installer).unwrap_or(installer);
-        let homes = crate::skill::Homes {
-            user: &options.home,
-            active: &installer,
-            gemini: &[],
-        };
-        crate::skill::found(harness, &canonical, &homes)
-    });
-    let skill = skill.flatten();
+    let skill = skill(options, harness, &canonical);
     let claude_config = claude.then(|| claude_config(&options.home, &canonical, explicit));
     // Claude Code rewrites its state file while it runs, so one that doesn't parse now
     // leaves the install unknown, as a missing one does, rather than failing the scan.
@@ -6121,6 +6139,23 @@ mod tests {
         assert_eq!(
             effort.model,
             Some(requests[0].model.clone().unwrap().to_string())
+        );
+
+        // A session T3 started names T3 as its originator: under `--codex-dir`, which reads
+        // no T3 instance, it still decides nothing for the native profile.
+        let mut started = codex(request(&profile, Some(&theirs)), 4, &[&id]);
+        started.client = Some(crate::t3::CODEX_CLIENT.into());
+        let mut data = discover(&options(&w)).unwrap();
+        codex_controls(
+            &options(&w),
+            &mut data.profiles,
+            &[requests[0].clone(), started],
+        )
+        .unwrap();
+        let memory = native(&data).memory.unwrap();
+        assert_eq!(
+            memory.directory.as_deref(),
+            Some(native_path(&mine).as_str())
         );
 
         // With only an unsettled request, the user and system files decide.

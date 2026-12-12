@@ -19,7 +19,7 @@ use crate::discovery::{
     Discovery, DiscoveryOptions, discover, discover_claude_controls, discover_codex_controls,
     structural_settings,
 };
-use crate::evidence::Encoder;
+use crate::evidence::{self, Encoder, Entry};
 use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
     Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
@@ -1754,35 +1754,96 @@ fn emit(reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text, effect: Ef
     reader.apply(file, effect);
 }
 
+/// A speculative file sees no earlier files. It needs only its own merged replies to
+/// price later records. A streaming file applies each record to the live scan immediately.
+enum Destination<'a, 'p> {
+    Buffer(&'a ExposureCollector, &'a mut Requests),
+    Stream(
+        &'a mut Reader,
+        &'a mut Option<Encoder>,
+        &'a mut Progress<'p>,
+    ),
+}
+
+struct Progress<'a> {
+    reading: Option<&'a Reading>,
+    profiles: &'a [Profile],
+    finished: u64,
+    pace: Pace,
+}
+
+impl Progress<'_> {
+    fn update(&mut self, reader: &mut Reader, position: u64) {
+        let Some(reading) = self.reading else { return };
+        reading
+            .read
+            .store(self.finished + position, Ordering::Relaxed);
+        let now = Instant::now();
+        let catalog = reading.catalog.get();
+        #[cfg(not(test))]
+        let every_record = false;
+        #[cfg(test)]
+        let every_record = reading.every_record;
+        if every_record || self.pace.due(now, catalog.is_some()) {
+            reader.count(reading, catalog, self.profiles);
+            self.pace.counted(now, Instant::now(), catalog.is_some());
+        }
+    }
+}
+
 impl Normalizer {
-    /// Apply the effects read so far, in order.
+    fn new(options: &evidence::Reading, profiles: &[Profile]) -> Self {
+        let mut exposure = ExposureReader::new(options.since);
+        exposure.roots(profiles);
+        Self {
+            since: options.since,
+            replay: options.replay,
+            t3: options.t3,
+            exposure,
+            keep: false,
+            strings: Interner::default(),
+            effects: vec![],
+        }
+    }
+
     fn flush(&mut self, reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text) {
         for effect in self.effects.drain(..) {
             emit(reader, kept, file, effect);
         }
     }
 
-    /// Apply a Claude reply now and return its merged request, whose billing prices the
-    /// transcript's later records. That merge reads the copy earlier transcripts left, so the
-    /// copy is a lookup.
+    /// A Claude reply prices later records with its merged billing. Keep the original
+    /// effect in the same position regardless of where the merge takes place.
     fn reply<'r>(
         &mut self,
-        reader: &'r mut Reader,
-        kept: &mut Option<Encoder>,
+        dest: &'r mut Destination<'_, '_>,
         file: &Text,
         mut r: Request,
     ) -> &'r Request {
-        self.flush(reader, kept, file);
         if self.keep {
             self.strings.request(&mut r);
-            if !self.exposure.lookups.replies.contains_key(&r.id) {
-                let prior = reader.request(&r.id).cloned();
-                self.exposure.lookups.replies.insert(r.id.clone(), prior);
-            }
         }
         let id = r.id.clone();
-        emit(reader, kept, file, Effect::Request(r));
-        reader.request(&id).expect("an applied request is held")
+        self.exposure
+            .lookups
+            .replies
+            .entry(id.clone())
+            .or_insert_with(|| match dest {
+                Destination::Buffer(..) => None,
+                Destination::Stream(reader, ..) => reader.request(&id).cloned(),
+            });
+        match dest {
+            Destination::Buffer(_, replies) => {
+                self.effects.push(Effect::Request(r.clone()));
+                let (index, _) = add(replies, &mut self.strings, r);
+                &replies.list[index]
+            }
+            Destination::Stream(reader, kept, _) => {
+                self.effects.push(Effect::Request(r));
+                self.flush(reader, kept, file);
+                reader.request(&id).expect("an applied request is held")
+            }
+        }
     }
 
     // Shared within a transcript the cache keeps, so its entry stores each shared value once.
@@ -1829,8 +1890,7 @@ impl Normalizer {
 
     fn consume(
         &mut self,
-        reader: &mut Reader,
-        kept: &mut Option<Encoder>,
+        dest: &mut Destination<'_, '_>,
         snapshot: &Snapshot,
         file: &mut FileState,
         raw: &Map<String, Value>,
@@ -1841,9 +1901,11 @@ impl Normalizer {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        let observed = self
-            .exposure
-            .observe(raw, snapshot, location, &reader.exposure);
+        let shared = match dest {
+            Destination::Buffer(shared, _) => *shared,
+            Destination::Stream(reader, ..) => &reader.exposure,
+        };
+        let observed = self.exposure.observe(raw, snapshot, location, shared);
         self.effects
             .extend(self.exposure.effects.drain(..).map(Effect::Exposure));
         if let Err(error) = observed {
@@ -1864,7 +1926,7 @@ impl Normalizer {
                     location,
                     time,
                 };
-                self.claude(reader, kept, file, at, retained)
+                self.claude(dest, file, at, retained)
             }
             Harness::Codex => self.codex(snapshot, file, raw, location, time, retained),
             Harness::OpenCode | Harness::Antigravity => {
@@ -1910,8 +1972,7 @@ impl Normalizer {
 
     fn claude(
         &mut self,
-        reader: &mut Reader,
-        kept: &mut Option<Encoder>,
+        dest: &mut Destination<'_, '_>,
         file: &mut FileState,
         at: RecordAt,
         selected: bool,
@@ -2112,7 +2173,7 @@ impl Normalizer {
                 r.issues.push("request usage is absent".into());
             }
             let request_id = r.id.clone();
-            let merged = self.reply(reader, kept, &location.file, r);
+            let merged = self.reply(dest, &location.file, r);
             // A later boundary uses the reply's merged billing metadata, even before --since.
             let mut pricing = crate::prices::claude_proxy_pricing(merged);
             context.model = pricing.model.clone();
@@ -2872,8 +2933,87 @@ pub(crate) fn now() -> Millis {
         .as_millis() as Millis
 }
 
+/// Bound both the input retained indirectly by effects and the effect slots themselves.
+/// Dense files can produce a session effect for every few bytes of input.
+const SPECULATE_BYTES: u64 = 16 << 20;
+const EFFECT_LIMIT: usize = (4 << 20) / std::mem::size_of::<Effect>();
+
+enum Source {
+    Cached(Entry<Effect>),
+    Fresh(Entry<Effect>, File),
+    Failed(ScanError, crate::exposure::Lookups),
+    Stream,
+}
+
+impl Normalizer {
+    fn speculate(&mut self, mut snapshot: Snapshot) -> Source {
+        let dest = Destination::Buffer(&ExposureCollector::new(), &mut Requests::default());
+        let result = self.read(&mut snapshot, dest);
+        let lookups = std::mem::take(&mut self.exposure.lookups);
+        let effects = std::mem::take(&mut self.effects);
+        match result {
+            Ok(Some(handle)) => Source::Fresh(
+                Entry {
+                    counts: evidence::Counts::of(&snapshot),
+                    lookups,
+                    effects,
+                },
+                handle,
+            ),
+            Ok(None) => Source::Stream,
+            Err(error) => Source::Failed(error, lookups),
+        }
+    }
+
+    /// None hands an oversized result back to the streaming path.
+    fn read(
+        &mut self,
+        snapshot: &mut Snapshot,
+        mut dest: Destination<'_, '_>,
+    ) -> Result<Option<File>, ScanError> {
+        self.strings = Interner::default();
+        // Records update the snapshot's counters while records are consumed against its metadata.
+        let view = snapshot.clone();
+        let mut file = FileState::new(&view, &mut self.strings);
+        let mut ids = ToolIds::default();
+        let mut records = read_snapshot(snapshot)?;
+        let mut drained = 0;
+        while let Some(record) = records.next() {
+            let (raw, location) = record?;
+            // A line too long to read could have changed what prices the records after it,
+            // which then stay unpriced rather than inherit an earlier model.
+            if records.drained != drained {
+                drained = records.drained;
+                file.context.forget_pricing();
+            }
+            self.consume(&mut dest, &view, &mut file, &raw, &location)
+                .map_err(|error| ScanError::at(error.message, location.clone()))?;
+            ids.observe(&raw, view.harness);
+            match &mut dest {
+                Destination::Buffer(..) if self.effects.len() > EFFECT_LIMIT => return Ok(None),
+                Destination::Buffer(..) => {}
+                Destination::Stream(reader, kept, progress) => {
+                    self.flush(reader, kept, &location.file);
+                    progress.update(reader, records.position);
+                }
+            }
+        }
+        let handle = records.handle;
+        snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
+        Ok(Some(handle))
+    }
+}
+
 /// Parse request and structural metadata, deduplicating streams and inherited history.
 pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
+    #[cfg(test)]
+    if options.reading.as_ref().is_some_and(|r| r.every_record) {
+        return scan_with_limit(options, 0);
+    }
+    scan_with_limit(options, SPECULATE_BYTES)
+}
+
+fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError> {
     let since = options.since;
     // A reused counter shows no progress from an earlier scan.
     if let Some(reading) = &options.reading {
@@ -2902,15 +3042,6 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         let total = snapshots.iter().map(|s| s.bytes).sum();
         reading.total.store(total, Ordering::Relaxed);
     }
-    let mut normalizer = Normalizer {
-        since,
-        replay: options.reach == Reach::Replay,
-        t3: profiles.iter().any(|p| p.t3.is_some()),
-        exposure: ExposureReader::new(since),
-        keep: false,
-        strings: Interner::default(),
-        effects: vec![],
-    };
     let mut reader = Reader {
         since,
         exposure: ExposureCollector::new(),
@@ -2933,7 +3064,6 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         sessions: Sessions::default(),
         antigravity: vec![],
     };
-    normalizer.exposure.roots(&profiles);
     let profile_roots: HashMap<String, Vec<String>> = profiles
         .iter()
         .map(|p| {
@@ -2941,104 +3071,90 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             (p.id.clone(), roots.collect())
         })
         .collect();
-    let keyed = Arc::new(crate::evidence::Reading {
+    let keyed = Arc::new(evidence::Reading {
         since,
-        replay: normalizer.replay,
-        t3: normalizer.t3,
+        replay: options.reach == Reach::Replay,
+        t3: profiles.iter().any(|p| p.t3.is_some()),
         roots: profile_roots,
     });
-    let mut cache = options.cache.clone().map(crate::evidence::Cache::new);
-    let mut ahead = cache
-        .as_ref()
-        .map(|cache| cache.ahead::<Effect>(snapshots.clone(), keyed.clone()));
+    let mut cache = options.cache.clone().map(evidence::Cache::new);
     let started = SystemTime::now();
-    // Bytes in the transcripts already read.
-    let mut finished = 0;
-    let mut pace = Pace::new(Instant::now());
+    let mut normalizer = Normalizer::new(&keyed, &profiles);
+    let mut progress = Progress {
+        reading: options.reading.as_deref(),
+        profiles: &profiles,
+        finished: 0,
+        pace: Pace::new(Instant::now()),
+    };
+    let mut ahead = evidence::Ahead::new(snapshots.clone(), || {
+        let mut loader = cache.as_ref().map(evidence::Cache::loader);
+        let mut worker = Normalizer::new(&keyed, &profiles);
+        let keyed = keyed.clone();
+        move |snapshot| {
+            let key = loader
+                .as_ref()
+                .and_then(|_| evidence::Key::of(snapshot, &keyed));
+            let hit = key.as_ref().and_then(|key| loader.as_mut()?.load(key));
+            let source = match hit {
+                Some(entry) => Source::Cached(entry),
+                None if snapshot.bytes <= limit => {
+                    worker.keep = key.as_ref().is_some_and(|key| key.settled(started));
+                    worker.speculate(snapshot.clone())
+                }
+                None => Source::Stream,
+            };
+            (key, source)
+        }
+    });
     for snapshot in &mut snapshots {
-        let (key, entry) = match &mut ahead {
-            Some(ahead) => ahead.next().expect("one read per transcript"),
-            None => (None, None),
-        };
+        let (key, source) = ahead.next().expect("one read per transcript");
         if let (Some(cache), Some(key)) = (&mut cache, &key) {
             cache.used(key);
         }
-        // An entry holds only while what it read from earlier transcripts is unchanged.
-        if let Some(entry) = entry.filter(|entry| reader.holds(&entry.lookups)) {
-            #[cfg(test)]
-            crate::evidence::HITS.with(|h| h.set(h.get() + 1));
-            let file = Text::from(snapshot.file.as_str());
-            for effect in entry.effects {
-                reader.apply(&file, effect);
-            }
-            entry.counts.restore(snapshot);
-            finished += snapshot.bytes;
-            if let Some(reading) = &options.reading {
-                reading.read.store(finished, Ordering::Relaxed);
-                let now = Instant::now();
-                let catalog = reading.catalog.get();
-                if pace.due(now, catalog.is_some()) {
-                    reader.count(reading, catalog, &profiles);
-                    pace.counted(now, Instant::now(), catalog.is_some());
-                }
-            }
-            continue;
-        }
-        // Each transcript's effects are kept as they are applied, for its entry.
+        let file = Text::from(snapshot.file.as_str());
         let mut kept = key
             .as_ref()
             .filter(|key| key.settled(started))
-            .map(|_| crate::evidence::Encoder::default());
-        normalizer.keep = kept.is_some();
-        normalizer.strings = Interner::default();
-        normalizer.exposure.lookups = Default::default();
-        // Records update the snapshot's counters while records are consumed against its metadata.
-        let view = snapshot.clone();
-        let mut file = FileState::new(&view, &mut normalizer.strings);
-        let mut ids = ToolIds::default();
-        let mut records = read_snapshot(snapshot)?;
-        let mut drained = 0;
-        while let Some(record) = records.next() {
-            let (raw, location) = record?;
-            // A line too long to read could have changed what prices the records after it,
-            // which then stay unpriced rather than inherit an earlier model.
-            if records.drained != drained {
-                drained = records.drained;
-                file.context.forget_pricing();
-            }
-            normalizer
-                .consume(&mut reader, &mut kept, &view, &mut file, &raw, &location)
-                .map_err(|error| ScanError::at(error.message, location.clone()))?;
-            normalizer.flush(&mut reader, &mut kept, &location.file);
-            ids.observe(&raw, view.harness);
-            // Counted by the chunk, so one large transcript still moves the bar.
-            if let Some(reading) = &options.reading {
-                let read = finished + records.position;
-                reading.read.store(read, Ordering::Relaxed);
-                let now = Instant::now();
-                let catalog = reading.catalog.get();
-                #[cfg(not(test))]
-                let every_record = false;
+            .map(|_| Encoder::default());
+        let fresh = match source {
+            Source::Cached(entry) if reader.holds(&entry.lookups) => {
                 #[cfg(test)]
-                let every_record = reading.every_record;
-                if every_record || pace.due(now, catalog.is_some()) {
-                    reader.count(reading, catalog, &profiles);
-                    pace.counted(now, Instant::now(), catalog.is_some());
+                evidence::HITS.with(|h| h.set(h.get() + 1));
+                for effect in entry.effects {
+                    reader.apply(&file, effect);
                 }
+                entry.counts.restore(snapshot);
+                None
             }
-        }
-        snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
-        // Kept only when the transcript was the same file, unchanged, before and after reading.
-        if let (Some(cache), Some(key), Some(kept)) = (&mut cache, &key, kept)
-            && crate::evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
+            Source::Fresh(entry, handle) if reader.holds(&entry.lookups) => {
+                for effect in entry.effects {
+                    emit(&mut reader, &mut kept, &file, effect);
+                }
+                entry.counts.restore(snapshot);
+                Some((entry.lookups, handle))
+            }
+            Source::Failed(error, lookups) if reader.holds(&lookups) => return Err(error),
+            // No speculative effects or counts have reached the scan. Read once against
+            // the actual preceding transcripts, including on a stale cache hit.
+            stale => {
+                drop(stale);
+                normalizer.keep = kept.is_some();
+                let dest = Destination::Stream(&mut reader, &mut kept, &mut progress);
+                let handle = normalizer
+                    .read(snapshot, dest)?
+                    .expect("streaming never buffers");
+                Some((std::mem::take(&mut normalizer.exposure.lookups), handle))
+            }
+        };
+        if let (Some(cache), Some(key), Some(kept), Some((lookups, handle))) =
+            (&mut cache, &key, kept, fresh)
+            && evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
         {
-            let counts = crate::evidence::Counts::of(snapshot);
-            cache.store(key, &counts, &normalizer.exposure.lookups, kept);
+            let counts = evidence::Counts::of(snapshot);
+            cache.store(key, &counts, &lookups, kept, handle);
         }
-        finished += snapshot.bytes;
-        if let Some(reading) = &options.reading {
-            reading.read.store(finished, Ordering::Relaxed);
-        }
+        progress.finished += snapshot.bytes;
+        progress.update(&mut reader, 0);
     }
     drop(ahead);
     if let Some(cache) = cache {
@@ -5180,7 +5296,7 @@ pub(crate) mod cache_tests {
 
     /// Write `text` to `path` and date it `step` seconds after a fixed past instant, so the
     /// scan keeps it and each step's change has its own time.
-    fn put(path: &Path, text: &str, step: u64) {
+    pub(super) fn put(path: &Path, text: &str, step: u64) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
         date(path, step);
@@ -5193,7 +5309,7 @@ pub(crate) mod cache_tests {
     }
 
     /// The scan without its snapshot times, which differ between any two scans.
-    fn timeless(mut scan: Scan) -> Scan {
+    pub(super) fn timeless(mut scan: Scan) -> Scan {
         scan.snapshot_started_at.clear();
         scan.snapshot_finished_at.clear();
         for state in &mut scan.t3 {
@@ -5206,7 +5322,7 @@ pub(crate) mod cache_tests {
     /// Scan with and without `cache`, twice with it, and require the same scan each time;
     /// returns how many transcripts the second cached scan reused.
     pub(crate) fn same(w: &Workspace, cache: &Path) -> u64 {
-        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let fresh = timeless(scan_with_limit(&w.scan_options(), 0).unwrap());
         let options = ScanOptions {
             cache: Some(cache.to_path_buf()),
             ..w.scan_options()
@@ -5219,7 +5335,7 @@ pub(crate) mod cache_tests {
         crate::evidence::HITS.with(|h| h.replace(0))
     }
 
-    fn lines(name: &str) -> String {
+    pub(super) fn lines(name: &str) -> String {
         std::fs::read_to_string(crate::test_support::fixture_path(name)).unwrap()
     }
 
@@ -5341,7 +5457,7 @@ pub(crate) mod cache_tests {
             .min_by_key(|p| std::fs::metadata(p).unwrap().len())
             .unwrap();
         let whole = std::fs::read(&smallest).unwrap();
-        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let fresh = timeless(scan_with_limit(&w.scan_options(), 0).unwrap());
         let options = ScanOptions {
             cache: Some(cache.clone()),
             ..w.scan_options()
@@ -5438,7 +5554,7 @@ pub(crate) mod cache_tests {
 
         // Scans sharing the cache at once each see a whole entry or none.
         put(&claude, &lines("claude.jsonl"), 8);
-        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let fresh = timeless(scan_with_limit(&w.scan_options(), 0).unwrap());
         std::thread::scope(|s| {
             let scans: Vec<_> = (0..4)
                 .map(|_| {
@@ -5460,3 +5576,6 @@ pub(crate) mod cache_tests {
         assert_eq!(same(&w, &cache), total);
     }
 }
+
+#[cfg(test)]
+mod test;

@@ -47,5 +47,4 @@ billing/simulation semantics, and native transcript or T3 SQLite reading.
 
 ## Related
 
-- [Parallelize cold native transcript reading and drop finished pages on Linux](/quest/m1/parallel-transcript-reading.md) - addresses cold transcript reading in the same `doctor` pipeline
 - [Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md) - addresses evicted-cache T3 SQLite attribution in the same `doctor` pipeline

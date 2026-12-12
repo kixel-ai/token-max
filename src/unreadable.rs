@@ -7,6 +7,8 @@
 //! that ran leaves a result, so such a result shows a call is missing. Only hashes of
 //! the names and ids survive, in memory and in the scan cache, and never in output.
 
+use std::collections::BTreeSet;
+
 use sha2::Digest as _;
 
 use serde_json::{Map, Value};
@@ -21,11 +23,11 @@ const LONGEST_NAME: usize = 256;
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Unreadable {
     /// Hashes of the names, MCP servers and ids in the unreadable lines' bytes.
-    names: HashSet<u64>,
+    names: BTreeSet<u64>,
     /// Set by a line too long to search, which could mention any name.
     unsearched: bool,
     /// Hashes of the tool call ids the unreadable lines' bytes name as results.
-    results: HashSet<u64>,
+    results: BTreeSet<u64>,
     /// Tool results, in parsed records or unreadable lines, whose id matches no parsed
     /// call anywhere in the file; zero unless the file has an unreadable line.
     pub unmatched_results: u64,

@@ -55,7 +55,3 @@ and keepalive replay
   `libfaketime` with `NO_FAKE_STAT=1`) on both warm and evicted page caches,
   retaining only aggregate measurements and no transcript excerpts, plus
   `just check`.
-
-## Related
-
-- [Parallelize cold native transcript reading and drop finished pages on Linux](/quest/m1/parallel-transcript-reading.md) - avoids evicting `statev2.sqlite` during cold transcript scans

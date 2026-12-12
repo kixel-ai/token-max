@@ -40,9 +40,8 @@ read-ahead (rejected: caching each T3 thread's facts; planning a quest for a
 leaner fresh T3 attribution now), because T3 writes its database on every
 agent turn, so reuse would rarely hit. Fresh T3 attribution is now owned by
 [Make fresh T3 SQLite attribution leaner on evicted caches](/quest/m1/lean-t3-attribution.md)
-and cold native transcript reading by
-[Parallelize cold native transcript reading and drop finished pages on Linux](/quest/m1/parallel-transcript-reading.md);
-this quest's combined-release measurement does not wait on them.
+and [cold native transcript reading runs in parallel](https://github.com/kixel-ai/token-max/pull/454).
+This quest's combined-release measurement can proceed independently.
 
 Measure the combined release with an empty token-max scan cache, an unchanged
 history and a small update to an active session.

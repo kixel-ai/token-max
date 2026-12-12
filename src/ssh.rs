@@ -285,12 +285,16 @@ fn copy_command(name: &str, sha256: &str) -> String {
 }
 
 /// What a destination scans for, which it must know before its job arrives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
     /// A report or advice, with every settings file pretended away for `--defaults`.
     Report { defaults: bool, vibes: bool },
-    /// Session lines of these harnesses, which the destination discovers alone.
-    Sessions { harnesses: Harnesses },
+    /// Session lines of these harnesses, which the destination discovers alone, and of
+    /// only these native session IDs when set, whose transcripts it reads alone.
+    Sessions {
+        harnesses: Harnesses,
+        sessions: Option<Vec<String>>,
+    },
     /// An audit's findings.
     Audit,
     /// One transcript's lines, which scans nothing.
@@ -298,7 +302,7 @@ pub enum Scope {
 }
 
 impl Scope {
-    fn command(self) -> &'static str {
+    fn command(&self) -> &'static str {
         match self {
             Scope::Report { vibes: false, .. } => "doctor",
             Scope::Report { vibes: true, .. } => "vibes",
@@ -309,7 +313,7 @@ impl Scope {
     }
 
     /// The transcripts the scan reads.
-    pub fn reach(self) -> Reach {
+    pub fn reach(&self) -> Reach {
         match self {
             Scope::Report { .. } => Reach::History,
             Scope::Sessions { .. } => Reach::Window,
@@ -320,7 +324,7 @@ impl Scope {
 
     /// The most this host reads of the destination's stream: each value the audit reads,
     /// once, and a walk's two reviews and writes, `doctor`'s and then `vibes`'.
-    fn stream(self) -> Limit {
+    fn stream(&self) -> Limit {
         match self {
             Scope::Report { .. } => Limit::stream(&[
                 Limit::HEADER,
@@ -340,7 +344,7 @@ impl Scope {
     }
 }
 
-fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
+fn run_command(binary: &Binary, since: Option<Millis>, scope: &Scope) -> String {
     let since = since.map(iso);
     let command: &[&str] = match scope {
         Scope::Report { .. } => &["doctor"],
@@ -363,13 +367,22 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: Scope) -> String {
     if matches!(scope, Scope::Report { defaults: true, .. }) {
         args.push("--defaults");
     }
-    if let Scope::Sessions { harnesses } = scope
-        && harnesses != Harnesses::ALL
+    if let Scope::Sessions { harnesses, .. } = scope
+        && *harnesses != Harnesses::ALL
     {
-        for harness in Vec::from(harnesses) {
+        for harness in Vec::from(*harnesses) {
             args.extend(["--harness", harness.as_str()]);
         }
     }
+    // Inline, so an ID that starts with a dash stays a value.
+    let sessions: Vec<String> = match scope {
+        Scope::Sessions {
+            sessions: Some(ids),
+            ..
+        } => ids.iter().map(|id| format!("--session={id}")).collect(),
+        _ => vec![],
+    };
+    args.extend(sessions.iter().map(String::as_str));
     remote(RUN, &args)
 }
 
@@ -452,7 +465,7 @@ impl Session {
 
     /// Attribute a failed command locally and render only its known category, followed by
     /// what `doing` it cut short when that names the step.
-    fn remote_error(&mut self, scope: Scope, kind: FailureKind, doing: Option<&str>) -> ScanError {
+    fn remote_error(&mut self, scope: &Scope, kind: FailureKind, doing: Option<&str>) -> ScanError {
         self.fail(true, |_| {
             let mut message = format!("token-max {} failed there", scope.command());
             if let Some(detail) = kind.description() {
@@ -813,7 +826,7 @@ pub fn connect(
     let mut copied = Copied::Untried;
     let mut installed = false;
     let (mut session, stdout, ran) = loop {
-        let command = run_command(binary, since, scope);
+        let command = run_command(binary, since, &scope);
         let (mut session, mut stdout) = spawn(destination, command, Stdio::piped())?;
         let (found, skipped, remembered) = match found(&mut stdout) {
             Ok(found) => found,
@@ -920,7 +933,7 @@ pub fn connect(
         Scope::Report { .. } => match stream.value::<Outcome>(Limit::PROFILES) {
             Ok(Outcome::Profiles { home, roots }) => Some(Profiles { home, roots }),
             Ok(Outcome::Error(failed)) => {
-                return Err(session.remote_error(scope, failed.kind, None));
+                return Err(session.remote_error(&scope, failed.kind, None));
             }
             Ok(_) => return Err(session.wrong_result(None)),
             Err(error) => {
@@ -1053,7 +1066,7 @@ impl Connected {
                 return Err(session.wrong_result(None));
             }
             Ok(Outcome::Error(failed)) => {
-                return Err(session.remote_error(scope, failed.kind, None));
+                return Err(session.remote_error(&scope, failed.kind, None));
             }
             Err(error) => return Err(invalid(&mut session, error)),
         };
@@ -1102,13 +1115,21 @@ impl Connected {
             }
             (
                 Some(Job::Sessions {
-                    limit, harnesses, ..
+                    limit,
+                    harnesses,
+                    sessions: targets,
+                    ..
                 }),
                 Reply::Sessions(sessions),
                 None,
             ) => {
-                if limit.is_some_and(|limit| sessions.len() > limit)
-                    || sessions.iter().any(|row| !harnesses.has(row.harness))
+                let unasked = |row: &sessions::Session| {
+                    !harnesses.has(row.harness)
+                        || targets.as_ref().is_some_and(|ids| {
+                            !row.session.as_ref().is_some_and(|id| ids.contains(id))
+                        })
+                };
+                if limit.is_some_and(|limit| sessions.len() > limit) || sessions.iter().any(unasked)
                 {
                     return Err(session.fail(true, |_| {
                         "token-max there sent sessions outside the requested selection".into()
@@ -1171,7 +1192,7 @@ pub fn slice(destination: &str, request: &SliceRequest) -> Result<Vec<Line>, Sca
         Ok(Outcome::Slice { lines }) => lines,
         Ok(Outcome::Error(failed)) => {
             const MAX_PATH_BYTES: usize = 1024;
-            let mut error = session.remote_error(Scope::Slice, failed.kind, None);
+            let mut error = session.remote_error(&Scope::Slice, failed.kind, None);
             let names_file = matches!(
                 failed.kind,
                 FailureKind::NotTranscript
@@ -1276,7 +1297,7 @@ impl Remote {
             Outcome::Error(failed) => {
                 Err(self
                     .session
-                    .remote_error(self.scope, failed.kind, Some(doing)))
+                    .remote_error(&self.scope, failed.kind, Some(doing)))
             }
             outcome => Ok(outcome),
         }
@@ -1349,7 +1370,7 @@ impl Remote {
         Ok(match self.reply(&Answer::Write, Limit::WROTE, WRITING)? {
             Outcome::Wrote { written } => Ok(written),
             Outcome::Error(failed) => Err(Failed {
-                error: self.session.remote_error(self.scope, failed.kind, None),
+                error: self.session.remote_error(&self.scope, failed.kind, None),
                 written: failed.written,
                 targets: failed.targets,
             }),
@@ -1499,10 +1520,11 @@ static WRITES: AtomicUsize = AtomicUsize::new(0);
 /// coordinator or its connection ends, unless it already asked this host to write.
 pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
     let (sender, incoming) = mpsc::channel();
+    let report = matches!(scope, Scope::Report { .. });
     std::thread::spawn(move || {
         let mut stdin = BufReader::new(io::stdin());
         let mut stream = Stream::new(&mut stdin, Limit::NONE);
-        if matches!(scope, Scope::Report { .. }) {
+        if report {
             let Ok(paid) = stream.value::<Paid>(Limit::NONE) else {
                 std::process::exit(2);
             };
@@ -1554,7 +1576,7 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
         }
         // The transcript audit reads Claude Code and Codex alone.
         discovery.unreplayed = scope != Scope::Audit;
-        if let Scope::Sessions { harnesses } = scope {
+        if let Scope::Sessions { harnesses, .. } = scope {
             discovery.harnesses = harnesses;
         }
         // Only a report's card asks whether the token-audit skill is installed.
@@ -1597,15 +1619,30 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             since,
             reach,
             reading: None,
+            sessions: match &scope {
+                Scope::Sessions { sessions, .. } => sessions.clone(),
+                _ => None,
+            },
         })
         .map_err(|error| error.with_kind(FailureKind::Scan))?;
         // The stdin thread sends the request before anything ends it.
         let Ok(Incoming::Request(request)) = incoming.recv() else {
             unreachable!("the request comes next")
         };
-        let asked = match request.job {
+        let asked = match &request.job {
             Job::Report { .. } => matches!(scope, Scope::Report { .. }),
-            Job::Sessions { harnesses, .. } => scope == Scope::Sessions { harnesses },
+            // The scan read only the sessions it was started for.
+            Job::Sessions {
+                harnesses,
+                sessions,
+                ..
+            } => {
+                scope
+                    == Scope::Sessions {
+                        harnesses: *harnesses,
+                        sessions: sessions.clone(),
+                    }
+            }
             Job::Audit { .. } => scope == Scope::Audit,
         };
         if !asked {
@@ -1622,11 +1659,13 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 harnesses,
                 limit,
                 remotes,
+                sessions: targets,
             } => {
                 let options = sessions::Options {
                     filter: remotes.as_deref().map_or(Filter::All, Filter::Plain),
                     harnesses: *harnesses,
                     limit: *limit,
+                    sessions: targets.as_deref(),
                 };
                 let sessions = export(&scan, &request.catalog, &options)
                     .map_err(|error| error.with_kind(FailureKind::Analysis))?;

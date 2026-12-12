@@ -89,6 +89,9 @@ pub enum Job {
         limit: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         remotes: Option<Vec<String>>,
+        /// Only the sessions with these native IDs, when set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sessions: Option<Vec<String>>,
     },
     /// `token-max audit`'s findings since `since` for the sessions `filter` selects, each
     /// ranking cut to `limit`. The destination scans with [`crate::reader::Reach::Replay`], so

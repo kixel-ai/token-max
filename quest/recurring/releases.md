@@ -60,15 +60,14 @@ OpenCode 2.4.6 and agy 1.5.27. Read stable notes since 2.1.322, 0.167.1,
 Keep the earlier survey's rejections unless changed: Claude Code
 `includeGitInstructions: false` (right only
 for users with their own git workflow), spend caps (`workflowSizeGuideline:
-small`, Codex `goals.max_goal_token_budget`), telemetry opt-outs (privacy,
-not cost or capability), `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` tuning
-(decided 2026-11-17 in [m0](/quest/m0/README.md)).
+small`, Codex `goals.max_goal_token_budget`), telemetry opt-outs (privacy, not cost or capability),
+`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` tuning (decided 2026-11-17, rejected
+replaying modeled thresholds; in `quest/m0/README.md` git history).
 
 OpenCode and agy coverage, decided 2026-11-29 (maintainer, `/quest-plan`
 asking which Antigravity and Gemini settings token-max misses):
-✅ track both from now, without waiting for
-[the harness epic](/quest/m1/harnesses/README.md) to finish (rejected: agy
-only). Keep the earlier rejections unless changed: agy's `showThinking`,
+✅ track both from now, without waiting for the OpenCode/Antigravity harness
+epic to finish (rejected: agy only). Keep the earlier rejections unless changed: agy's `showThinking`,
 `agentMode`, `trustedWorkspaces`, themes and
 telemetry (not cost or capability); the Antigravity IDE and desktop app
 (`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
@@ -143,7 +142,9 @@ Decided 2026-11-25 (maintainer, /quest-plan over three posts):
   the card cites already says toggling it keeps the cache.
 - ✅ Drop a caveat for GPT-6.2's `configuration_update` effort changes
   (rejected: a line pricing cache rebuilds after a mid-session model or
-  effort switch, which m0's 2026-11-17 no-habit-lines decision rules out).
+  effort switch, which the 2026-11-17 no-habit-lines decision in
+  `quest/m0/README.md` git history rules out: take only what changes a setting
+  token-max can measure or cite).
   token-max has no switch-cost line to caveat, models.dev already lists
   `gpt-6.2-astra` and `gpt-6.2-sol`, and no card offers effort `none`.
 

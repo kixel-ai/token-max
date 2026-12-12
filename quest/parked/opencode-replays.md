@@ -22,7 +22,7 @@ warming and compaction until a host records OpenCode compactions or Anthropic
 requests (rejected: keep the rest a ready quest; hold the PR until both are
 built).
 
-Settled decisions (from [the epic](/quest/m1/harnesses/README.md)):
+Settled decisions (from the OpenCode/Antigravity harness epic, in git history):
 
 - Cover every measurable replay check OpenCode's transcripts and settings
   support, priced via `models.dev` by `providerID`/`model.id`.

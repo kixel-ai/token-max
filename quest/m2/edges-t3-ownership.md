@@ -18,9 +18,6 @@ originating PRs under `## Caused by`.
   without filtering `t3::UNSETTLED` or splitting via `t3::Split`, so unsettled
   T3 requests can drive a native memory recommendation. Exclude unsettled
   requests or add `Memory` to `t3::Control` (`src/t3.rs:2998-3065`).
-- **Missing advisor toggle in `t3::ENVIRONMENT`** ([#217](https://github.com/kixel-ai/token-max/pull/217)):
-  add `"CLAUDE_CODE_DISABLE_ADVISOR_TOOL"` to `t3::ENVIRONMENT`
-  (`src/t3.rs:46-74`).
 - **Unreadable `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`** ([#248](https://github.com/kixel-ai/token-max/pull/248)):
   `src/subagents.rs:412, 438-462` leaves `controls.force = false` when
   `controls.unresolved` is set, and `src/subagents.rs:1542-1552` checks only

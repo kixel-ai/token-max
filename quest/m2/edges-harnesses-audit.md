@@ -29,17 +29,17 @@ originating PRs under `## Caused by`.
   - Read legacy global `~/.agent/skills` alongside `~/.agents/skills` in
     `src/antigravity.rs:2245-2258` (workspace `DOT_DIRS` already includes both).
   - Do not credit an MCP tool to a single prefix match (`src/antigravity.rs:2159-2161`)
-    when that server's cached tools do not list it, and do not report cache-only
-    `mcp/<dir>` folders (`src/antigravity.rs:2314-2326`) as user-configured
-    servers.
-  - Parse `tool_calls` leniently (`Option<Value>` rather than strict
-    `Option<Vec<StepCall>>` at `src/antigravity.rs:572-598`) so an unknown tool
-    call shape does not drop a priced step.
+    when that server's cached tools exist and do not list it (preserving
+    cache-only `mcp/<dir>` entries for client-supplied servers such as T3 Code's
+    `t3-code`, per `src/report.rs:6042-6045` and `docs/reference.md:618-620`).
+  - Decode `tool_calls` (`src/antigravity.rs:582-598`) with a tolerant selective
+    deserializer that still reads only `name` and `args.Path` and skips all
+    other tool arguments unread (preserving `docs/semantics.md:1390-1394` and
+    the transcript privacy rule), so an unexpected `tool_calls` or `args` shape
+    does not drop a priced step.
   - Handle missing `cache_read_tokens` (`src/antigravity.rs:833-841`) explicitly
-    (deciding unknown vs zero without silently dropping priced steps) and tighten
-    the model-less cache-read heuristic (`src/antigravity.rs:1055-1068`) so a
-    cache read alone does not claim a model-less step ran on the conversation's
-    model.
+    (deciding unknown vs zero without silently dropping priced steps when
+    `input_tokens` is present).
 - **Project-level `CLAUDE_CODE_USE_*` price catalog** ([#260](https://github.com/kixel-ai/token-max/pull/260)):
   `src/discovery.rs:2918-2931` resolves `profile.provider` from user/managed/env
   only, and `src/reader.rs:3180-3203` ignores project-level `CLAUDE_CODE_USE_*`

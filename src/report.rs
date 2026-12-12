@@ -14517,6 +14517,73 @@ pub(crate) mod tests {
         (report, file.to_string_lossy().into_owned())
     }
 
+    /// Doctor's line names a managed lock as the owner, and the card offers no user edit it
+    /// would override; with a managed source token-max can't read, both are unknown.
+    #[test]
+    fn a_managed_effort_lock_owns_the_line_and_withholds_the_cards_edit() {
+        let w = Workspace::new();
+        let transcript = std::fs::read_to_string(crate::test_support::fixture_path("claude.jsonl"))
+            .unwrap()
+            .replace(r#""version":"2.1.314""#, r#""version":"2.1.340""#);
+        std::fs::write(w.claude.join("projects/project/main.jsonl"), transcript).unwrap();
+        std::fs::write(
+            w.claude.join("settings.json"),
+            r#"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}}"#,
+        )
+        .unwrap();
+        let managed = w.managed_settings_file();
+        std::fs::write(&managed, r#"{"lockedEffortLevel":"low"}"#).unwrap();
+        let mut options = w.scan_options();
+        options.discovery.claude_dirs = vec![w.claude.to_string_lossy().into_owned()];
+        let report = || {
+            analyze(AnalyzeOptions {
+                scan: scan(&options).unwrap(),
+                catalog: &prices(),
+                since: None,
+                now: instant("2026-11-02T00:00:00Z"),
+                max_cost_per_use_usd: 1.0,
+                reading: None,
+            })
+            .unwrap()
+        };
+        let locked = report();
+        let lock = format!("{}:lockedEffortLevel", managed.to_string_lossy());
+        let line = report_line(&text(&locked, None, true), "Main-session effort");
+        assert!(line.head.contains("low"), "{line:?}");
+        // The report shows a path under the real home from `~`, as a CI runner's temp dir is.
+        let home = std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned());
+        let shown = crate::doctor::home_in(&lock, home.as_deref());
+        assert!(line.evidence.contains(&shown), "{line:?}");
+        let card = named(&locked, "Main-session default").unwrap();
+        let Some(How::Manual { step, reason }) = card.how else {
+            panic!("the lock is changed by hand: {:?}", card.how)
+        };
+        assert_eq!(step, format!("set {lock} to medium"));
+        assert!(reason.contains(&lock), "{reason}");
+        // A drop-in directory token-max doesn't read may lock it too.
+        std::fs::create_dir_all(w.home.join("managed-settings.d")).unwrap();
+        std::fs::write(w.home.join("managed-settings.d/policy.json"), "{}").unwrap();
+        let unknown = report();
+        let line = report_line(&text(&unknown, None, true), "Main-session effort");
+        assert!(line.evidence.contains("managed-settings.d"), "{line:?}");
+        assert!(named(&unknown, "Main-session default").is_none());
+        // A model that takes no level is known, but the pick it would switch to may be locked,
+        // so the switch is by hand.
+        let haiku = std::fs::read_to_string(w.claude.join("projects/project/main.jsonl"))
+            .unwrap()
+            .replace("claude-opus-5-5", "claude-haiku-4-5");
+        std::fs::write(w.claude.join("projects/project/main.jsonl"), haiku).unwrap();
+        let card = named(&report(), "Main-session default").unwrap();
+        let Some(How::Manual { step, reason }) = card.how else {
+            panic!("the pick's level may be locked: {:?}", card.how)
+        };
+        assert!(
+            step.starts_with("check whether a managed policy sets lockedEffortLevel"),
+            "{step}"
+        );
+        assert!(reason.contains("managed-settings.d"), "{reason}");
+    }
+
     /// The synthetic report with `settings`, the profile's billing answered as `billing`.
     fn answered_report(settings: &str, billing: Billing) -> Report {
         let w = Workspace::new();

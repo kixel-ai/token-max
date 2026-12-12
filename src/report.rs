@@ -2738,7 +2738,7 @@ fn explore_item(c: &SubagentCost, profile: &str, out: &Out<'_>) -> Option<Item> 
             " for some runs"
         };
         text += &format!(
-            " Agent settings are unresolved{scope} ({}), so whether CLAUDE_CODE_SUBAGENT_MODEL_FORCE would drop an agent file's model is unknown, and the tip is not offered{}.",
+            " Agent settings are unresolved{scope} ({}), so whether an agent file's model would apply is unknown, and the tip is not offered{}.",
             r.unresolved
                 .iter()
                 .map(|why| out.home_in(why))

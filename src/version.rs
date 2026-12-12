@@ -44,7 +44,9 @@ pub(crate) fn installs<'a>(
     requests: impl IntoIterator<Item = &'a Request>,
     sessions: &crate::sessions::Sessions,
 ) -> Vec<Install<'a>> {
-    latest_runs(members, requests, sessions)
+    // A request whose owner T3 could not settle may have run another install's binary.
+    let settled = requests.into_iter().filter(|r| !crate::t3::unsettled(r));
+    latest_runs(members, settled, sessions)
         .into_iter()
         .map(|run| Install {
             profile: run.profile,
@@ -75,11 +77,9 @@ pub(crate) fn latest_runs<'a>(
         Harness::OpenCode => (sessions.created(&r.session), r.time),
         _ => (None, r.time),
     };
-    // A request whose owner T3 could not settle may have run another install's binary.
     let requests: Vec<&Request> = requests
         .into_iter()
         .filter(|r| members.iter().any(|p| r.profiles.contains(&p.id)))
-        .filter(|r| !crate::t3::unsettled(r))
         .collect();
     // A request that recorded no client, such as one before Claude Code recorded it, takes
     // the one client the rest of its session recorded; None marks a session with several.

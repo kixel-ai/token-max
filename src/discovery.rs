@@ -712,7 +712,7 @@ struct TtlSources<'a> {
     billing: Option<Billing>,
 }
 
-fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
+fn ttl_controls(sources: &TtlSources) -> (PerBucket<TtlControl>, Option<&'static str>) {
     let TtlSources {
         config,
         env,
@@ -735,6 +735,7 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
         format!("{source}:{key}")
     };
     let environment = scoped_environment(scopes, env);
+    let provider = claude_provider(&environment);
     let is = |key: &str| environment.is(key, "1");
     let env_owner = |key: &str| {
         environment
@@ -775,7 +776,7 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
         } else if subagent {
             value = Some(Ttl::FiveMinutes);
             reason = "documented default; agent frontmatter and server helpers may override";
-        } else if claude_provider(&environment).is_some() {
+        } else if provider.is_some() {
             value = Some(Ttl::FiveMinutes);
             reason = "explicit cloud-provider billing default";
         } else if let Some(billing) = billing {
@@ -794,10 +795,13 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
             varies: false,
         }
     };
-    PerBucket {
-        main: bucket(false),
-        subagent: bucket(true),
-    }
+    (
+        PerBucket {
+            main: bucket(false),
+            subagent: bucket(true),
+        },
+        provider.map(|p| p.pricing),
+    )
 }
 
 /// An answered billing default holds only where every recorded project defaults the same way.
@@ -834,6 +838,10 @@ fn unanswer_mixed_defaults(profile: &mut Profile) {
     profile.billing = None;
 }
 
+/// Price catalog by profile and working directory. An explicit None selects the
+/// public API even if the profile selects a cloud provider elsewhere.
+pub(crate) type ProjectProviders = IndexMap<String, IndexMap<String, Option<&'static str>>>;
+
 /// Each existing recorded directory's cache TTLs for a Claude profile under `env`: the user,
 /// project, local and managed settings Claude Code reads there. Subagents count, since they
 /// read the same files. A missing directory runs nothing more, so it decides no current value.
@@ -844,6 +852,7 @@ fn directory_ttls(
     profile: &mut Profile,
     env: &Env,
     requests: &[Request],
+    providers: &mut ProjectProviders,
     known: IndexMap<String, PerBucket<TtlControl>>,
 ) -> Result<IndexMap<String, PerBucket<TtlControl>>, ScanError> {
     let mut result = known;
@@ -896,7 +905,7 @@ fn directory_ttls(
             },
         ];
         let config = merged(&[&user, &project, &legacy, &local, &managed]);
-        let ttl = ttl_controls(&TtlSources {
+        let (ttl, provider) = ttl_controls(&TtlSources {
             config: &config,
             env,
             file: &profile.settings_file,
@@ -905,6 +914,10 @@ fn directory_ttls(
             scopes: Some(&scopes),
             billing: profile.billing,
         });
+        providers
+            .entry(profile.id.clone())
+            .or_default()
+            .insert(cwd.to_string(), provider);
         result.insert(cwd.to_string(), ttl);
     }
     Ok(result)
@@ -1625,7 +1638,8 @@ pub fn discover_claude_controls(
     options: &DiscoveryOptions,
     profiles: &mut [Profile],
     requests: &[Request],
-) -> Result<(), ScanError> {
+) -> Result<ProjectProviders, ScanError> {
+    let mut providers = ProjectProviders::default();
     let env = &options.env;
     let empty = Env::default();
     let default_root = join(&[&options.home, ".claude"]);
@@ -1798,7 +1812,7 @@ pub fn discover_claude_controls(
             }
             let config = merged(&[&user, &project, &legacy, &local, &managed]);
             read.push(cwd);
-            idle.ttl = Some(ttl_controls(&TtlSources {
+            let (ttl, provider) = ttl_controls(&TtlSources {
                 config: &config,
                 env: local_env,
                 file: &profile.settings_file,
@@ -1806,7 +1820,12 @@ pub fn discover_claude_controls(
                 managed_file,
                 scopes: Some(&scopes),
                 billing: profile.billing,
-            }));
+            });
+            providers
+                .entry(profile.id.clone())
+                .or_default()
+                .insert(cwd.to_string(), provider);
+            idle.ttl = Some(ttl);
             idle.compaction = Some(compaction_controls(&CompactionSources {
                 harness: Harness::Claude,
                 user: &user,
@@ -1834,7 +1853,8 @@ pub fn discover_claude_controls(
                 Some((cwd.to_string(), idle.ttl.clone()?))
             })
             .collect();
-        profile.ttl_directories = directory_ttls(options, profile, local_env, requests, known)?;
+        profile.ttl_directories =
+            directory_ttls(options, profile, local_env, requests, &mut providers, known)?;
         profile.outranking_files = outranking;
         // /cd reapplies the new env over the old one; removed keys can survive it.
         let mut session_cwds = crate::collections::HashMap::default();
@@ -1884,7 +1904,14 @@ pub fn discover_claude_controls(
             .to_string();
         let (instance, environment) = (t3.instance.clone(), t3.environment.clone());
         let env = &env;
-        let ttls = directory_ttls(options, profile, env, requests, IndexMap::default())?;
+        let ttls = directory_ttls(
+            options,
+            profile,
+            env,
+            requests,
+            &mut providers,
+            IndexMap::default(),
+        )?;
         profile.ttl_directories = ttls.clone();
         if !inherited {
             continue;
@@ -1972,7 +1999,7 @@ pub fn discover_claude_controls(
         }
         profile.idle_directories = Some(directories_controls);
     }
-    Ok(())
+    Ok(providers)
 }
 
 /// Codex keys that let a profile or project file change speed, model or gates.
@@ -3139,7 +3166,7 @@ pub(crate) fn profile(
     let billing = (claude && provider.is_none())
         .then(|| options.billing.get(&canonical).copied())
         .flatten();
-    let ttl = ttl_controls(&TtlSources {
+    let (ttl, _) = ttl_controls(&TtlSources {
         config,
         env: local_env,
         file: &settings_file,

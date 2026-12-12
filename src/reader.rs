@@ -2847,22 +2847,34 @@ fn fill_part(part: &mut BillingPart, other: &BillingPart, harness: Harness) {
     }
 }
 
-/// The profiles among `all` that a history is shared by.
-fn sharing<'a>(all: &'a [Profile], ids: &[String]) -> Vec<&'a Profile> {
-    all.iter().filter(|p| ids.contains(&p.id)).collect()
-}
-
-/// The single provider these profiles agree on, if they agree, or else the price catalog they
-/// share, such as Anthropic's API and Claude Platform on AWS.
-fn agreed(profiles: &[&Profile]) -> Option<Option<String>> {
-    let first = profiles.first()?;
-    if profiles.iter().all(|p| p.provider == first.provider) {
-        return Some(first.provider.clone());
+/// Profiles sharing a transcript must agree on its directory's catalog. An
+/// implicit Anthropic API and an explicit Anthropic route share prices.
+fn agreed<'a>(
+    profiles: &'a [Profile],
+    ids: &[String],
+    cwd: Option<&str>,
+    projects: &crate::discovery::ProjectProviders,
+) -> Option<Option<&'a str>> {
+    let mut matching = profiles.iter().filter(|p| ids.contains(&p.id));
+    let provider = |p: &'a Profile| {
+        cwd.and_then(|dir| projects.get(&p.id)?.get(dir))
+            .copied()
+            .unwrap_or(p.provider.as_deref())
+    };
+    let first = matching.next()?;
+    let mut choice = provider(first);
+    for p in matching {
+        let other = provider(p);
+        if choice != other {
+            if first.harness != Harness::Claude
+                || choice.unwrap_or("anthropic") != other.unwrap_or("anthropic")
+            {
+                return None;
+            }
+            choice = Some("anthropic");
+        }
     }
-    profiles
-        .iter()
-        .all(|p| p.catalog() == first.catalog())
-        .then(|| first.catalog().map(String::from))
+    Some(choice)
 }
 
 pub(crate) fn now() -> Millis {
@@ -3183,63 +3195,13 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         if matches!(r.source.as_deref(), Some("compact" | "compaction")) {
             r.mark_compaction(true);
         }
-        if r.provider.is_none()
-            && let Some(Some(provider)) = agreed(&sharing(&profiles, &r.profiles))
-        {
-            r.provider = Some(strings.text(&provider));
-            r.issues.push(
-                strings.text("provider inferred from current profile settings applied to history"),
-            );
-        }
-        if r.harness == Harness::Claude && r.provider.is_none() {
-            if sharing(&profiles, &r.profiles)
-                .iter()
-                .all(|p| p.provider.is_none())
-            {
-                r.provider = Some(strings.text("anthropic"));
-                r.issues.push(
-                    strings
-                        .text("public Anthropic API equivalent; historical endpoint not recorded"),
-                );
-            } else {
-                r.issues.push(strings.text(
-                    "shared history has conflicting current provider conditions; historical endpoint unknown",
-                ));
-            }
-        }
         r.locations.shrink_to_fit();
-        strings.meta(&mut r.meta);
     }
-    // The provider an event's pricing is filled with depends only on its shared fields, so
-    // fill each shared copy once. Each entry keeps its source alive, so no other copy can
-    // reuse the address it is keyed by.
-    let mut filled: HashMap<usize, (Arc<EventMeta>, Arc<EventMeta>)> = HashMap::default();
     for e in &mut events {
         if let Some(reference) = e.request.as_deref().and_then(|r| r.strip_prefix("ref:")) {
             e.request = ref_to_request.get(reference).cloned();
         }
-        if e.harness == Harness::Claude
-            && let Some(pricing) = &e.pricing
-            && pricing.provider.is_none()
-            && let Some(provider) = agreed(&sharing(&profiles, &e.profiles))
-        {
-            let (_, shared) = filled
-                .entry(Arc::as_ptr(&e.meta) as usize)
-                .or_insert_with(|| {
-                    let provider = provider.unwrap_or_else(|| "anthropic".into());
-                    let mut meta = (*e.meta).clone();
-                    meta.pricing = Some(Arc::new(Pricing {
-                        provider: Some(strings.text(&provider)),
-                        ..(**pricing).clone()
-                    }));
-                    let mut shared = Arc::new(meta);
-                    strings.event_meta(&mut shared);
-                    (e.meta.clone(), shared)
-                });
-            e.meta = shared.clone();
-        }
     }
-    drop(filled);
     attribute_idle(&mut events, &event_ids, &compact_parents, &notice_parents);
     drop((
         event_ids,
@@ -3257,7 +3219,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     // Request IDs are a harness name and a hex digest, where byte order is locale order.
     requests.sort_by_cached_key(|r| (r.time, r.id.clone()));
     events.sort_by_cached_key(|e| e.time);
-    discover_claude_controls(&options.discovery, &mut profiles, &requests)?;
+    let projects = discover_claude_controls(&options.discovery, &mut profiles, &requests)?;
     discover_codex_controls(&options.discovery, &mut profiles, &requests)?;
     crate::subagents::discover(&options.discovery, &mut profiles, &requests, &earlier)?;
     // T3's database is read by the sessions the transcripts name, so only after them.
@@ -3275,6 +3237,57 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         &snapshot_finished_at,
         since,
     );
+    // Resolve the catalog only after T3 has narrowed the possible owners.
+    for r in &mut requests {
+        if r.provider.is_some() {
+            continue;
+        }
+        let (provider, issue) = match agreed(&profiles, &r.profiles, r.cwd.as_deref(), &projects) {
+            Some(Some(p)) => (
+                Some(p),
+                "provider inferred from current profile settings applied to history",
+            ),
+            Some(None) if r.harness == Harness::Claude => (
+                Some("anthropic"),
+                "public Anthropic API equivalent; historical endpoint not recorded",
+            ),
+            None if r.harness == Harness::Claude => (
+                None,
+                "shared history has conflicting current provider conditions; historical endpoint unknown",
+            ),
+            _ => continue,
+        };
+        r.provider = provider.map(|p| strings.text(p));
+        r.issues.push(strings.text(issue));
+        strings.meta(&mut r.meta);
+    }
+    // The provider an event's pricing is filled with depends only on its shared fields, so
+    // fill each shared copy once. Each entry keeps its source alive, so no other copy can
+    // reuse the address it is keyed by.
+    let mut filled: HashMap<usize, (Arc<EventMeta>, Arc<EventMeta>)> = HashMap::default();
+    for e in &mut events {
+        if e.harness == Harness::Claude
+            && let Some(pricing) = &e.pricing
+            && pricing.provider.is_none()
+            && let Some(provider) = agreed(&profiles, &e.profiles, e.cwd.as_deref(), &projects)
+        {
+            let (_, shared) = filled
+                .entry(Arc::as_ptr(&e.meta) as usize)
+                .or_insert_with(|| {
+                    let provider = provider.unwrap_or("anthropic");
+                    let mut meta = (*e.meta).clone();
+                    meta.pricing = Some(Arc::new(Pricing {
+                        provider: Some(strings.text(provider)),
+                        ..(**pricing).clone()
+                    }));
+                    let mut shared = Arc::new(meta);
+                    strings.event_meta(&mut shared);
+                    (e.meta.clone(), shared)
+                });
+            e.meta = shared.clone();
+        }
+    }
+    drop(filled);
     if let Some(reading) = &options.reading {
         reading.step(None);
         // Linking request records can move a request's time or profiles, and T3 can move a
@@ -3293,7 +3306,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     )?;
     crate::discovery::discover_latest_codex_controls(&options.discovery, &mut profiles, &requests)?;
     crate::discovery::discover_instructions(&mut profiles, &requests, window)?;
-    // What T3 changed holds its own copy of the shared fields; share them again.
+    // Share the fields linked records, provider inference and T3 attribution changed.
     for r in &mut requests {
         if Arc::strong_count(&r.meta) == 1 {
             strings.meta(&mut r.meta);
@@ -4992,6 +5005,32 @@ mod tests {
             claude(thinking),
             Err("reasoning subset exceeds output".into())
         );
+    }
+
+    #[test]
+    fn a_project_selects_its_own_claude_catalog() {
+        let w = Workspace::new();
+        let project = w.home.join("project");
+        write(
+            project.join(".claude/settings.json"),
+            r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1"}}"#,
+        );
+        let mut cloud = assistant("cloud", "one");
+        cloud["cwd"] = json!(project);
+        write(
+            w.claude.join("projects/project/main.jsonl"),
+            jsonl(&[cloud, assistant("plain", "two")]),
+        );
+        let data = scan(&options(&w)).unwrap();
+        assert_eq!(data.requests.len(), 2);
+        for r in &data.requests {
+            let expected = if r.cwd.as_deref() == project.to_str() {
+                "google-vertex-anthropic"
+            } else {
+                "anthropic"
+            };
+            assert_eq!(r.provider.as_deref(), Some(expected));
+        }
     }
 
     #[test]

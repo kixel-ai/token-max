@@ -13,7 +13,7 @@ use crate::cache::{CODEX_CACHE_MILLISECONDS, observed_ttl, ttl_milliseconds};
 use crate::collections::{HashMap, HashSet, IndexMap};
 use crate::model::{
     Agent, BillingPart, EventKind, Harness, Id, Location, Millis, PartKind, Request,
-    RequestEvidence, Scan, StructuralEvent, Ttl, Usd,
+    RequestEvidence, Scan, StructuralEvent, Text, Ttl, Usd,
 };
 use crate::prices::{Catalog, prefix_spans, price_request, tier_name};
 use crate::repository::{Filter, Scope};
@@ -833,7 +833,15 @@ pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit,
                 turn
             })
             .collect();
-        misses(&turns, found, since, &native, &mut audit.cache_misses);
+        let files = scan.sessions.files(key);
+        misses(
+            &turns,
+            found,
+            since,
+            &native,
+            files,
+            &mut audit.cache_misses,
+        );
         outputs(&turns, found, since, &native, &mut results);
         let owned: Vec<&Request> = requests
             .iter()
@@ -841,6 +849,7 @@ pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit,
             .filter(|r| &**owners.of(r) == key)
             .collect();
         let named = Named {
+            files,
             session: native,
             parent: parent.map(str::to_string),
             cwd: scan.sessions.cwd(key).map(|c| c.to_string()),
@@ -932,6 +941,7 @@ fn misses(
     events: &Events,
     since: Millis,
     session: &Option<String>,
+    files: &[Text],
     found: &mut CacheMisses,
 ) {
     let mut codex_ttl = CODEX_CACHE_LIFETIME;
@@ -1041,8 +1051,7 @@ fn misses(
         }
         found.total.count(lost, cost);
         found.by_cause.entry(cause).or_default().count(lost, cost);
-        let (Some(at), Some(previous)) = (r.locations.first(), prev.request.locations.first())
-        else {
+        let (Some(at), Some(previous)) = (location(r, files), location(prev.request, files)) else {
             continue;
         };
         found.hotspots.push(Miss {
@@ -1179,8 +1188,18 @@ fn outputs<'a>(
     }
 }
 
+/// A copied request can be encountered first in another session's transcript.
+fn location<'a>(request: &'a Request, files: &[Text]) -> Option<&'a Location> {
+    request
+        .locations
+        .iter()
+        .find(|l| files.contains(&l.file))
+        .or_else(|| request.locations.first())
+}
+
 /// What a session's records name it.
-struct Named {
+struct Named<'a> {
+    files: &'a [Text],
     session: Option<String>,
     parent: Option<String>,
     cwd: Option<String>,
@@ -1198,6 +1217,7 @@ fn shape(
     named: Named,
 ) -> Shape {
     let Named {
+        files,
         session,
         parent,
         cwd,
@@ -1206,7 +1226,7 @@ fn shape(
     let harness = requests[0].harness;
     let first = requests
         .iter()
-        .find_map(|r| r.locations.first())
+        .find_map(|r| location(r, files))
         .expect("every request has a location");
     let selected: Vec<&Request> = requests
         .iter()
@@ -1303,7 +1323,7 @@ fn shape(
         at: Pointer::at(first),
         early_lines: requests
             .iter()
-            .filter_map(|r| r.locations.first())
+            .filter_map(|r| location(r, files))
             .filter(|l| l.file == first.file)
             .take(EARLY)
             .map(|l| l.line)
@@ -1611,6 +1631,17 @@ mod tests {
         fork.extend(history);
         // The fork's own request reads none of the prompt it copied.
         fork.push(codex_billed(4.0, "c", 12_000, 0));
+        let source_first = audit_of(
+            &Workspace::new(),
+            &[
+                (".codex/sessions/a-source.jsonl", source.clone()),
+                (".codex/sessions/b-fork.jsonl", fork.clone()),
+            ],
+        );
+        let miss = &source_first.cache_misses.hotspots[0];
+        assert!(miss.at.file.ends_with("b-fork.jsonl"));
+        assert_eq!(miss.previous.file, miss.at.file);
+        assert_eq!((miss.previous.line, miss.at.line), (6, 7));
         let audit = audit_of(
             &w,
             &[
@@ -1634,6 +1665,9 @@ mod tests {
             (output.session.as_deref(), output.carried_requests),
             (Some("source"), 2)
         );
+        let source = &audit.sessions.most_tool_calls[0];
+        assert!(source.at.file.ends_with("b-source.jsonl"));
+        assert_eq!(source.early_lines, [4, 6]);
         // The fork made no call of its own.
         let calls: Vec<_> = audit
             .sessions

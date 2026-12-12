@@ -483,34 +483,42 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
             names.push(name);
         }
     }
-    // A bare install writes the shell's Claude Code home and ~/.agents, which Codex, OpenCode
-    // and Antigravity read, and refuses the whole run when the copy there differs, so only a
-    // profile of theirs missing it earns one. A Claude Code home it writes rides along; a T3
-    // instance's own environment selects its home, which the shell may not. Antigravity reads
-    // a stale copy of its own before ~/.agents', so that copy is the one to replace.
-    let codex = missing.iter().any(|(_, f)| f.shared);
+    // A bare install refuses every target if the shell's Claude copy is edited.
+    // Include it only when that home also needs the skill.
+    let shared = missing.iter().any(|(_, f)| f.shared);
+    let bare = shared
+        && missing
+            .iter()
+            .any(|(p, f)| p.harness == Harness::Claude && f.default && p.t3.is_none());
     let mut dirs: Vec<&String> = vec![];
     for (p, f) in &missing {
-        let own = p.harness == Harness::Claude && !(codex && f.default && p.t3.is_none());
+        let own = p.harness == Harness::Claude && !(bare && f.default && p.t3.is_none());
         for dir in own.then_some(&p.root).into_iter().chain(&f.stale) {
             if !dirs.contains(&dir) {
                 dirs.push(dir);
             }
         }
     }
-    let named: String = dirs
+    let mut named: String = dirs
         .iter()
         .map(|dir| format!(" --claude-dir {}", arg(dir, shown(dir), home)))
         .collect();
+    if shared && !bare {
+        named.push_str(if home.is_some_and(|h| h.contains('\\')) {
+            r#" --claude-dir "$HOME\.agents""#
+        } else {
+            " --claude-dir ~/.agents"
+        });
+    }
     let mut steps = vec![];
     if !named.is_empty() {
         steps.push(format!("`token-max skill install{named}`"));
     }
-    if codex {
+    if bare {
         steps.push("`token-max skill install`".to_string());
     }
-    // With neither ~/.agents nor ~/.codex, a bare install has nowhere to put Codex's copy.
-    let agents = missing.iter().any(|(_, f)| f.shared && !f.default);
+    // Named directories must already exist. A bare install can create ~/.agents.
+    let agents = shared && (!bare || missing.iter().any(|(_, f)| f.shared && !f.default));
     // Each file once, however many profiles load it.
     let files = |pick: fn(&Found) -> &Vec<String>| {
         let mut files: Vec<String> = vec![];
@@ -547,12 +555,12 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
     match (agents, home) {
         (false, _) => {}
         (true, Some(dir)) => parts.push(format!(
-            "create {}, where {} skills",
+            "create {} if absent, where {} skills",
             shown(&Path::new(dir).join(".agents").to_string_lossy()),
             readers(&missing)
         )),
         (true, None) => parts.push(format!(
-            "create .agents in your home, where {} skills",
+            "create .agents in your home if absent, where {} skills",
             readers(&missing)
         )),
     }
@@ -726,7 +734,7 @@ mod tests {
             Some(How::Manual { step, .. }) => step,
             other => panic!("{other:?}"),
         };
-        // One harness missing it: the bare install, which writes ~/.agents for Codex.
+        // A shared install must leave Claude Code's possibly edited copy alone.
         let missing = Found {
             installed: false,
             default: true,
@@ -747,7 +755,7 @@ mod tests {
         assert!(!partial.quiet);
         let codex_only = "Missing or out of date for Codex in ~/.codex. ";
         assert!(partial.text.starts_with(codex_only));
-        assert!(step(partial).starts_with("run `token-max skill install`, or `npx "));
+        assert!(step(partial).contains("`token-max skill install --claude-dir ~/.agents`"));
         // Only Claude Code missing it, even in the shell's home: --claude-dir, since a bare
         // install also writes ~/.agents and refuses when Codex's copy there differs.
         let claude_only = item(
@@ -767,7 +775,7 @@ mod tests {
         let named =
             "run `token-max skill install --claude-dir ~/.claude`, then start a new session. ";
         assert!(step(claude_only).starts_with(named));
-        // A Claude home the shell doesn't select gets --claude-dir, beside the bare install.
+        // A Claude home the shell doesn't select gets --claude-dir, beside the shared directory.
         let work = profile("c", Harness::Claude, "/home/me/.claude-work", false, false);
         let both = item(
             &[
@@ -784,8 +792,8 @@ mod tests {
         let text =
             "Missing or out of date for Claude Code in ~/.claude-work and Codex in ~/.codex. ";
         assert!(both.text.starts_with(text), "{}", both.text);
-        let named = "run `token-max skill install --claude-dir ~/.claude-work` and `token-max skill install`, then start a new session. ";
-        assert!(step(both).starts_with(named));
+        let named = "run `token-max skill install --claude-dir ~/.claude-work --claude-dir ~/.agents`, then start a new session. ";
+        assert!(step(both).contains(named));
         // A disabled T3 instance starts no session, so it is not counted; aliases share a card.
         let mut t3 = make_t3_profile("t", "/state/claude");
         t3.skill = Some(Found {
@@ -813,8 +821,13 @@ mod tests {
         let alone = profile("e", Harness::Codex, "/srv/codex", false, false);
         let card = item(&[claude, alone], Some(&native)).unwrap();
         let create = format!(
-            "create {}, where Codex reads skills, then run `token-max skill install`, or `npx ",
-            crate::test_support::native_path("~/.agents")
+            "create {} if absent, where Codex reads skills, then run `token-max skill install --claude-dir {}`, then",
+            crate::test_support::native_path("~/.agents"),
+            if cfg!(windows) {
+                r#""$HOME\.agents""#
+            } else {
+                "~/.agents"
+            }
         );
         assert!(step(card).starts_with(&create));
     }
@@ -964,7 +977,7 @@ mod tests {
             card.text,
             "Installed for every Claude Code, Codex and OpenCode profile here: ask for /token-audit in Claude Code, $token-audit in Codex or a token audit in OpenCode."
         );
-        // Missing for Antigravity with no ~/.agents to write: create it, then a bare install.
+        // Missing for Antigravity with no ~/.agents to write: create it, then a scoped install.
         let agy = profile(
             "g",
             Harness::Antigravity,
@@ -978,7 +991,7 @@ mod tests {
         match card.how {
             Some(How::Manual { step, .. }) => assert!(
                 step.starts_with("create ")
-                    && step.contains(", where Antigravity reads skills, then run `token-max skill install`, or `npx "),
+                    && step.contains(", where Antigravity reads skills, then run `token-max skill install --claude-dir ~/.agents`, then"),
                 "{step}"
             ),
             other => panic!("{other:?}"),
@@ -1006,16 +1019,19 @@ mod tests {
             Some(How::Manual { step, .. }) => assert!(step.starts_with(unlinked), "{step}"),
             other => panic!("{other:?}"),
         }
-        // Another home with no copy still needs the bare install beside the named one, and a
+        // Another home with no copy still needs the shared directory beside the named one, and a
         // manifest's copy is updated where it is.
         let skill = stale.skill.as_mut().unwrap();
         skill.links.clear();
         skill.shared = true;
         skill.default = true;
         skill.update = vec!["/home/me/team/token-audit.md".into()];
-        let both = "replace ~/team/token-audit.md with https://github.com/kixel-ai/token-max/blob/main/skills/token-audit/SKILL.md or change the manifest that names it, then run `token-max skill install --claude-dir ~/.gemini/config` and `token-max skill install`, then";
+        let both = "then run `token-max skill install --claude-dir ~/.gemini/config --claude-dir ~/.agents`, then";
         match item(&[claude, opencode.clone(), stale], home).unwrap().how {
-            Some(How::Manual { step, .. }) => assert!(step.starts_with(both), "{step}"),
+            Some(How::Manual { step, .. }) => assert!(
+                step.contains("replace ~/team/token-audit.md") && step.contains(both),
+                "{step}"
+            ),
             other => panic!("{other:?}"),
         }
         // A host with only OpenCode names only OpenCode when it is installed.

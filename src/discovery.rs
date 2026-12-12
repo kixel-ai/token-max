@@ -2938,6 +2938,7 @@ impl Walk {
                             bytes: length,
                             device: key.0,
                             inode: key.1,
+                            times: crate::model::FileTimes::of(&info),
                             deferred_bytes: 0,
                             skipped_lines: 0,
                             unreadable: Default::default(),

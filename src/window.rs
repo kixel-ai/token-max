@@ -1032,6 +1032,12 @@ mod tests {
             .unwrap()
             .snapshots;
         put(&late, &[record("2026-11-21T00:00:00Z")]);
+        // A distinct modification time, since Windows records no change time.
+        let handle = std::fs::File::options().write(true).open(&late).unwrap();
+        handle
+            .set_modified(SystemTime::UNIX_EPOCH + PAST + Duration::from_secs(1))
+            .unwrap();
+        drop(handle);
         let since = at(WINDOWS[0]);
         let (_, hits) = select(&discovered, since, Some(&cache), SystemTime::now()).unwrap();
         assert_eq!(hits, total);

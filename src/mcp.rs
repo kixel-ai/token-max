@@ -103,7 +103,12 @@ impl Entry {
 /// Where a server that was never used, named as its tools name it, is configured for
 /// `profiles`, the profiles whose settings `control` turns it off in. None when the server
 /// has no configuration of its own, such as Codex's apps.
-pub fn definitions(server: &str, control: &Control, profiles: &[&Profile]) -> Vec<Definition> {
+pub fn definitions(
+    server: &str,
+    control: &Control,
+    profiles: &[&Profile],
+    launchers: &[&Profile],
+) -> Vec<Definition> {
     let Some(profile) = profiles.first() else {
         return vec![];
     };
@@ -172,7 +177,7 @@ pub fn definitions(server: &str, control: &Control, profiles: &[&Profile]) -> Ve
         // Each profile, or launcher with its own plugins directory, installs its own plugins,
         // and another may share this one, so the step names how to start the Claude Code whose
         // settings turn the server off.
-        let places: IndexSet<String> = profiles
+        let places: IndexSet<String> = launchers
             .iter()
             .map(|p| {
                 let app = match &p.t3 {
@@ -738,7 +743,7 @@ mod tests {
         );
         let p = claude(&w);
         let file = p.claude_config.clone().unwrap();
-        let found = definitions("docs_v2", &deny("docs_v2"), &[&p]);
+        let found = definitions("docs_v2", &deny("docs_v2"), &[&p], &[&p]);
         let entry = |path: &[&str]| {
             Definition::Entry(Entry {
                 server: "docs.v2".into(),
@@ -789,7 +794,7 @@ mod tests {
             .to_string(),
         );
         let p = claude(&w);
-        let one = |server: &str| match definitions(server, &deny(server), &[&p]).as_slice() {
+        let one = |server: &str| match definitions(server, &deny(server), &[&p], &[&p]).as_slice() {
             [one] => one.clone(),
             all => panic!("{server}: {all:?}"),
         };
@@ -826,6 +831,7 @@ mod tests {
         let step = |profiles: &[&Profile]| match definitions(
             "plugin_github_github",
             &deny("plugin_github_github"),
+            profiles,
             profiles,
         )
         .as_slice()
@@ -879,6 +885,26 @@ mod tests {
                 p.root, cache
             )
         );
+        // Only the launchers that carried the server are named, though every profile on the
+        // line still decides the rest.
+        let carried = match definitions(
+            "plugin_github_github",
+            &deny("plugin_github_github"),
+            &[&native, &t3],
+            &[&t3],
+        )
+        .as_slice()
+        {
+            [Definition::Deny(d)] => d.step.clone(),
+            all => panic!("{all:?}"),
+        };
+        assert_eq!(
+            carried,
+            format!(
+                "uninstall or disable the plugin that provides it with /plugin in the Claude Code T3 instance claudeAgent starts with CLAUDE_CONFIG_DIR set to {} and CLAUDE_CODE_PLUGIN_CACHE_DIR set to {}",
+                p.root, cache
+            )
+        );
         for server in ["plugin_a_b_c", "plugin_github", "plugin__x"] {
             assert!(
                 by_hand(server).ends_with("does not spell its name"),
@@ -898,7 +924,7 @@ mod tests {
         state["projects"] = serde_json::json!({ project.as_ref(): {} });
         write(w.home.join(".claude.json"), &state.to_string());
         for server in ["plugin_github_github", "claude_ai_Slack_2"] {
-            let found = definitions(server, &deny(server), &[&p]);
+            let found = definitions(server, &deny(server), &[&p], &[&p]);
             assert_eq!(found.len(), 2, "{found:?}");
             assert!(
                 found.iter().all(|d| matches!(
@@ -930,7 +956,7 @@ mod tests {
         // would only undo the turn-off edit that creates it.
         write(&p.settings_file, "model = \"m\"\n");
         let control = off(&["mcp_servers", "my.docs", "enabled"]);
-        let found = definitions("my_docs", &control, &[&p]);
+        let found = definitions("my_docs", &control, &[&p], &[&p]);
         let [Definition::Manual { reason, .. }] = found.as_slice() else {
             panic!("{found:?}")
         };
@@ -946,13 +972,14 @@ mod tests {
             "my_docs",
             &off(&["mcp_servers", "my.docs", "enabled"]),
             &[&p],
+            &[&p],
         );
         let [Definition::Entry(entry)] = found.as_slice() else {
             panic!("{found:?}")
         };
         assert_eq!(entry.path, ["mcp_servers", "my.docs"]);
         assert_eq!(entry.text(), r#"[mcp_servers."my.docs"]"#);
-        assert!(definitions("codex_apps", &off(&["features", "apps"]), &[&p]).is_empty());
+        assert!(definitions("codex_apps", &off(&["features", "apps"]), &[&p], &[&p]).is_empty());
 
         // A project or named profile that configures it too may rely on the user's table.
         let project = w.home.join("project/.codex/config.toml");
@@ -963,7 +990,7 @@ mod tests {
             "[mcp_servers.\"my.docs\"]\nenabled = false\n",
         );
         let control = off(&["mcp_servers", "my.docs", "enabled"]);
-        let found = definitions("my_docs", &control, &[&p]);
+        let found = definitions("my_docs", &control, &[&p], &[&p]);
         let [Definition::Manual { reason, .. }] = found.as_slice() else {
             panic!("{found:?}")
         };
@@ -973,13 +1000,13 @@ mod tests {
         let mut other = p.clone();
         p.outranking_files.clear();
         assert!(matches!(
-            definitions("my_docs", &control, &[&p, &other]).as_slice(),
+            definitions("my_docs", &control, &[&p, &other], &[&p, &other]).as_slice(),
             [Definition::Manual { .. }]
         ));
         assert!(turned_off(&[p.clone(), other.clone()]).is_empty());
         other.outranking_files.clear();
         assert!(matches!(
-            definitions("my_docs", &control, &[&p, &other]).as_slice(),
+            definitions("my_docs", &control, &[&p, &other], &[&p, &other]).as_slice(),
             [Definition::Entry(_)]
         ));
         assert_eq!(turned_off(&[p.clone(), other.clone()]).len(), 1);
@@ -989,7 +1016,7 @@ mod tests {
         write(&system, "[mcp_servers.\"my.docs\"]\ncommand = \"x\"\n");
         p.codex_system_config = Some(system.to_string_lossy().into_owned());
         assert!(matches!(
-            definitions("my_docs", &control, &[&p]).as_slice(),
+            definitions("my_docs", &control, &[&p], &[&p]).as_slice(),
             [Definition::Manual { .. }]
         ));
         assert!(turned_off(&[p.clone()]).is_empty());
@@ -999,7 +1026,7 @@ mod tests {
             "[mcp_servers.\"my.docs\"]\nenabled = false\n[profiles.work.mcp_servers.\"my.docs\"]\nenabled = true\n",
         );
         assert!(matches!(
-            definitions("my_docs", &control, &[&p]).as_slice(),
+            definitions("my_docs", &control, &[&p], &[&p]).as_slice(),
             [Definition::Manual { .. }]
         ));
         assert!(turned_off(&[p]).is_empty());
@@ -1023,7 +1050,7 @@ mod tests {
             append: false,
         };
         // Not a deniedMcpServers entry, which only Claude Code reads, in opencode.json.
-        assert_eq!(definitions("docs", &control, &[&p]), vec![]);
+        assert_eq!(definitions("docs", &control, &[&p], &[&p]), vec![]);
     }
 
     #[test]

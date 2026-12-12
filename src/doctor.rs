@@ -554,7 +554,20 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
         let (_, members) = members(&report.scan.profiles, &line.source);
         let whole = ends_at(&c.name, c.details.iter().map(|d| d.name.as_str()));
         let own = holds_its_tools(&c.name);
-        removal = crate::mcp::definitions(&c.name, control, &members)
+        // The plugin step names how to start only the Claude Code launchers that carried the
+        // server; every member still shares the file, so each counts for name collisions and
+        // version support.
+        let carried: Vec<&Profile> = members
+            .iter()
+            .copied()
+            .filter(|p| c.shares.iter().any(|s| s.profiles.contains(&p.id)))
+            .collect();
+        let launchers = if carried.is_empty() {
+            &members
+        } else {
+            &carried
+        };
+        removal = crate::mcp::definitions(&c.name, control, &members, launchers)
             .into_iter()
             .map(|d| match d {
                 Definition::Entry(entry) if !own => Definition::Manual {
@@ -1192,6 +1205,37 @@ fn effort_edit(harness: Harness, key: &str, level: &str) -> Option<Edit> {
     }
 }
 
+/// The setting and variable that set a Claude bucket's TTL.
+pub(crate) fn ttl_keys(bucket: Bucket) -> (&'static str, &'static str) {
+    match bucket {
+        Bucket::Main => ("promptCacheTtl", "CLAUDE_CODE_PROMPT_CACHE_TTL"),
+        Bucket::Subagent => (
+            "subagentPromptCacheTtl",
+            "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
+        ),
+    }
+}
+
+/// The variable that turns on 1h for both of Claude Code's buckets, below each one's own key.
+const ONE_HOUR: &str = "ENABLE_PROMPT_CACHING_1H";
+
+/// What a Claude bucket's TTL change says after naming the bucket's own key, which it writes
+/// when `owner`, the row's owner, is the 1h flag: the key outranks the flag for that bucket
+/// alone. None for another owner.
+pub(crate) fn ttl_override(bucket: Bucket, owner: &str) -> Option<String> {
+    let variable = owner.split(" (").next().unwrap_or(owner);
+    if !(variable == ONE_HOUR || variable.ends_with(&format!(":env.{ONE_HOUR}"))) {
+        return None;
+    }
+    let (bucket, other) = match bucket {
+        Bucket::Main => ("the main agent", "subagents keep"),
+        Bucket::Subagent => ("subagents", "the main agent keeps"),
+    };
+    Some(format!(
+        "which outranks {ONE_HOUR} for {bucket} only, while {other} the 1h it sets"
+    ))
+}
+
 /// The edit or step that makes a check's change in `profile`'s settings.
 pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
     let file = profile.settings_file.as_str();
@@ -1209,24 +1253,22 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                     format!("set {} to {}", t.base.owner, ttl.as_str()),
                 );
             }
-            let (key, variable) = match t.bucket {
-                Bucket::Main => ("promptCacheTtl", "CLAUDE_CODE_PROMPT_CACHE_TTL"),
-                Bucket::Subagent => (
-                    "subagentPromptCacheTtl",
-                    "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
-                ),
-            };
+            let (key, variable) = ttl_keys(t.bucket);
             let set = vec![Edit::set(key, ttl.as_str())];
+            // The 1h flag is no TTL to set to another one: the bucket's own key outranks it.
+            let step = match ttl_override(t.bucket, &t.base.owner) {
+                Some(why) => format!("set {key} to {}, {why}", ttl.as_str()),
+                None => format!("set {} to {}", t.base.owner, ttl.as_str()),
+            };
             owned(
                 &t.base.owner,
                 profile,
                 vec![
                     (key.into(), set.clone()),
-                    // The setting outranks this variable, so setting it is enough.
-                    ("env.ENABLE_PROMPT_CACHING_1H".into(), set),
+                    (format!("env.{ONE_HOUR}"), set),
                     (format!("env.{variable}"), vec![env(variable, ttl.as_str())]),
                 ],
-                format!("set {} to {}", t.base.owner, ttl.as_str()),
+                step,
             )
         }
         CheckResult::Compaction(c) => match c.base.recommended {

@@ -1078,7 +1078,13 @@ mod tests {
             .unwrap();
         drop(handle);
         let since = at(WINDOWS[0]);
-        let (_, hits) = select(&discovered, since, Some(&cache), SystemTime::now()).unwrap();
+        let (_, hits) = select(
+            &discovered,
+            Seed::Since(since),
+            Some(&cache),
+            SystemTime::now(),
+        )
+        .unwrap();
         assert_eq!(hits, total);
         assert_eq!(check(&w, &cache).1, total);
         let total = total + 1;

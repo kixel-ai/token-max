@@ -1823,22 +1823,23 @@ impl Normalizer {
         if self.keep {
             self.strings.request(&mut r);
         }
-        let id = r.id.clone();
-        self.exposure
-            .lookups
-            .replies
-            .entry(id.clone())
-            .or_insert_with(|| match dest {
-                Destination::Buffer(..) => None,
-                Destination::Stream(reader, ..) => reader.request(&id).cloned(),
-            });
         match dest {
             Destination::Buffer(_, replies) => {
+                // Even an uncached result depends on this id being new to the scan.
+                self.exposure.lookups.replies.insert(r.id.clone(), None);
                 self.effects.push(Effect::Request(r.clone()));
                 let (index, _) = add(replies, &mut self.strings, r);
                 &replies.list[index]
             }
             Destination::Stream(reader, kept, _) => {
+                let id = r.id.clone();
+                if kept.is_some() {
+                    self.exposure
+                        .lookups
+                        .replies
+                        .entry(id.clone())
+                        .or_insert_with(|| reader.request(&id).cloned());
+                }
                 self.effects.push(Effect::Request(r));
                 self.flush(reader, kept, file);
                 reader.request(&id).expect("an applied request is held")

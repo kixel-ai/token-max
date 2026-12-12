@@ -36,9 +36,8 @@ join-graph hash collision as a session match.
   transcripts), close transitively over `joins`, and let `--since` filter
   selected requests/windows within that closure so `--since 30d --session <id>`
   never scans unrelated sessions from the 30-day window and still preserves
-  cross-cutoff parent/child attribution. When the window summary cache from
-  `/quest/m0/window-summary-cache.md` is present, seed selection reads from
-  cached summaries without re-parsing unchanged history.
+  cross-cutoff parent/child attribution. Seed selection reads the cached window
+  summaries (`Store` in `src/window.rs`) without re-parsing unchanged history.
 - Filter exported rows in `sessions::export()` (`src/sessions.rs`) by exact
   native session/thread ID (scoped to the selected `--harness` set when given),
   so a 64-bit `joins` hash collision or a connected sibling/parent session
@@ -56,14 +55,6 @@ join-graph hash collision as a session match.
   result cleanly, and identical totals vs. an unfiltered scan. Update
   `docs/reference.md` and run `just check`.
 
-## Required
-
-- [Apply repeatable `--harness` filtering before scanning in `token-max sessions`](/quest/m0/sessions-prescan-harness.md) - establishes the repeatable harness set and `Job::Sessions` wire update
-
 ## Closes
 
 - [#433](https://github.com/kixel-ai/token-max/issues/433)
-
-## Related
-
-- [Cache per-transcript window summaries for `sessions --since`](/quest/m0/window-summary-cache.md) - removes full-corpus pre-scan cost when locating target session transcripts

@@ -864,7 +864,7 @@ fn plan_note(
             "https://code.claude.com/docs/en/fast-mode#requirements",
         )),
         CheckResult::Speed(_) if harness == Some(Harness::Codex) => Some((
-            "on a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here.",
+            "on a ChatGPT plan, Fast draws included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1), which can exceed the API premium priced here; credits bill at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models).",
             "https://learn.chatgpt.com/docs/pricing",
         )),
         CheckResult::Background(b)
@@ -11773,7 +11773,7 @@ pub(crate) mod tests {
         // A set TTL is the same on any plan.
         assert!(!evidence("Subagent prompt cache TTL").contains("plan"));
         assert!(evidence("Fast mode fast -> off").contains(
-            " On a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here. Set in /synthetic/second-profile/config.toml:service_tier."
+            " On a ChatGPT plan, Fast draws included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1), which can exceed the API premium priced here; credits bill at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models). Set in /synthetic/second-profile/config.toml:service_tier."
         ));
         assert!(
             evidence("Fast mode off")
@@ -11818,7 +11818,7 @@ pub(crate) mod tests {
             details.contains(&format!("\n  {PRICES_MEAN} Nothing was changed.\n")),
             "{details}"
         );
-        assert!(details.contains("\n    Plan: On a ChatGPT plan, Fast uses included usage 2.5 times as fast as Standard and Ultrafast 8 times, which can exceed the API premium priced here. https://learn.chatgpt.com/docs/pricing\n"), "{details}");
+        assert!(details.contains("\n    Plan: On a ChatGPT plan, Fast draws included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1), which can exceed the API premium priced here; credits bill at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models). https://learn.chatgpt.com/docs/pricing\n"), "{details}");
         assert!(!details.contains("subscription"));
         assert!(!summary.contains("subscription"));
     }

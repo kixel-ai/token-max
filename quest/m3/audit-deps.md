@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `deps` audit: `quest audit deps` prints what it checks, what each finding becomes, and how to plan its next run.
+Audit Cargo crates, pinned GitHub Actions, pipeline pins, Nix toolchains, and site config for outdated or vulnerable versions, plan follow-up upgrades, and update the baseline for the next run.
 
 ## Plan
 
@@ -22,9 +22,9 @@ found the Nix installer pinned to an untagged `main` commit), and whether a
 crate added since the last run turns on default features nothing uses (the m2
 run found crossterm's `derive-more` feature pulling in six unused crates).
 
-## Audit
+## Role
 
-- deps
+- advice
 
 ## Required
 

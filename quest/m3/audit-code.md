@@ -2,7 +2,7 @@
 
 ## Goal
 
-Run the `code` audit: `quest audit code` prints what it checks, what each finding becomes, and how to plan its next run.
+Audit the codebase for dead code, test-only helpers, and unnecessary complexity, plan follow-up cleanups, and update the baseline for the next run.
 
 ## Plan
 
@@ -64,9 +64,9 @@ Kept on purpose:
 - `report.rs`'s `summary` and `card` are large, but neither holds a second
   mechanism. Split them only for a reason of their own.
 
-## Audit
+## Role
 
-- code
+- advice
 
 ## Required
 

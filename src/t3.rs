@@ -132,7 +132,8 @@ pub(crate) const UNOWNED: &str = "T3 instance is disabled or its effective contr
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
-    provider_instances: IndexMap<String, Instance>,
+    /// Decoded by [`Instance::parse`] once the selected harnesses are known.
+    provider_instances: IndexMap<String, Box<RawValue>>,
     providers: IndexMap<String, Box<RawValue>>,
     idle_compaction: Option<T3IdleMode>,
     compact_idle_threads: Option<LegacyIdle>,
@@ -247,8 +248,21 @@ fn common_config(config: Option<&RawValue>) -> (Option<bool>, Vec<String>) {
     (common.enabled.as_bool(), custom_models)
 }
 
-impl<'de> Deserialize<'de> for Instance {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+/// The harness a T3 driver runs, if token-max reads it.
+fn driver_harness(driver: &str) -> Option<Harness> {
+    match driver {
+        "claudeAgent" => Some(Harness::Claude),
+        "codex" => Some(Harness::Codex),
+        "opencode" => Some(Harness::OpenCode),
+        "antigravity" => Some(Harness::Antigravity),
+        _ => None,
+    }
+}
+
+impl Instance {
+    /// Decodes a `providerInstances` entry. Only a selected Claude Code, Codex or OpenCode
+    /// instance must have a valid `enabled` and `environment`: nothing reads the others'.
+    fn parse(json: &RawValue, harnesses: Harnesses) -> serde_json::Result<Self> {
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Fields {
@@ -257,13 +271,14 @@ impl<'de> Deserialize<'de> for Instance {
             config: Option<Box<RawValue>>,
             environment: Option<Box<RawValue>>,
         }
-        let raw = Fields::deserialize(d)?;
+        let raw: Fields = serde_json::from_str(json.get())?;
         let driver = raw
             .driver
             .and_then(|v| serde_json::from_str::<String>(v.get()).ok())
             .unwrap_or_default();
         let (config_enabled, custom_models) = common_config(raw.config.as_deref());
-        if !matches!(driver.as_str(), "claudeAgent" | "codex" | "opencode") {
+        let harness = driver_harness(&driver);
+        if !harness.is_some_and(|h| h != Harness::Antigravity && harnesses.has(h)) {
             // An Antigravity instance's environment matters only for its compaction
             // threshold, so a malformed field leaves that alone unread.
             let environment = if driver == "antigravity" {
@@ -286,13 +301,11 @@ impl<'de> Deserialize<'de> for Instance {
         let enabled = raw
             .enabled
             .map(|v| serde_json::from_str(v.get()))
-            .transpose()
-            .map_err(serde::de::Error::custom)?;
+            .transpose()?;
         let environment = raw
             .environment
             .map(|v| serde_json::from_str(v.get()))
-            .transpose()
-            .map_err(serde::de::Error::custom)?
+            .transpose()?
             .unwrap_or_default();
         Ok(Self {
             driver,
@@ -688,7 +701,11 @@ pub(crate) fn discover(
                 Err(e) if e.kind() == ErrorKind::NotFound => Settings::default(),
                 Err(_) => return Err(fail("cannot read T3 settings", &file)),
             };
-        let mut instances = std::mem::take(&mut settings.provider_instances);
+        let mut instances = std::mem::take(&mut settings.provider_instances)
+            .into_iter()
+            .map(|(id, json)| Ok((id, Instance::parse(&json, options.harnesses)?)))
+            .collect::<serde_json::Result<IndexMap<_, _>>>()
+            .map_err(|_| fail("invalid T3 settings", &file))?;
         for (driver, config) in std::mem::take(&mut settings.providers) {
             let (config_enabled, custom_models) = common_config(Some(&config));
             instances.entry(driver.clone()).or_insert(Instance {
@@ -749,26 +766,26 @@ pub(crate) fn discover(
         }
         for (id, instance) in instances {
             let enabled = instance.resolved_enabled();
-            let harness = match instance.driver.as_str() {
-                "claudeAgent" => Harness::Claude,
-                "codex" => Harness::Codex,
+            let driven = driver_harness(&instance.driver);
+            // An unselected harness's instance is never looked at.
+            if driven.is_some_and(|harness| !options.harnesses.has(harness)) {
+                continue;
+            }
+            let harness = match driven {
+                Some(harness @ (Harness::Claude | Harness::Codex)) => harness,
                 // The transcript audit reads no OpenCode or Antigravity history, and names
                 // what it skipped.
-                "opencode" | "antigravity" if !options.unreplayed => {
-                    let harness = match instance.driver.as_str() {
-                        "opencode" => Harness::OpenCode,
-                        _ => Harness::Antigravity,
-                    };
+                Some(harness) if !options.unreplayed => {
                     if enabled && !state.unaudited.contains(&harness) {
                         state.unaudited.push(harness);
                     }
                     continue;
                 }
-                "opencode" | "antigravity" => {
+                Some(harness) => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    let found = if instance.driver == "opencode" {
+                    let found = if harness == Harness::OpenCode {
                         opencode_instance(options, &state.path, &id, instance, &file)?
                     } else {
                         let threshold = antigravity_override(&id, &instance, &options.env, &file);
@@ -808,7 +825,7 @@ pub(crate) fn discover(
                     }
                     continue;
                 }
-                _ => {
+                None => {
                     state.unsupported += 1;
                     state.exclusions.push(if slug(&id) && slug(&instance.driver) {format!("T3 instance {id} ({}) is unsupported; its spend is excluded",instance.driver)} else {"T3 provider instance has an unsupported identity/driver; its spend is excluded".into()});
                     continue;
@@ -5354,6 +5371,39 @@ mod tests {
     }
 
     #[test]
+    fn unselected_harnesses_t3_instances_are_never_read() {
+        use crate::test_support::opencode_database;
+        let w = Workspace::new();
+        // A database that fails any scan that opens it.
+        std::fs::write(opencode_database(&w.home), "not a database").unwrap();
+        state(
+            &w,
+            json!({"providerInstances": {
+                "opencode": {"driver": "opencode", "enabled": true},
+                "claude": {"driver": "claudeAgent", "enabled": true},
+                // Settings that fail any scan that selects Claude Code.
+                "bad": {
+                    "driver": "claudeAgent",
+                    "enabled": 42,
+                    "environment": [{"name": "CLAUDE_CONFIG_DIR", "value": 42}]
+                }
+            }}),
+        );
+        assert!(scan(&w.scan_options()).is_err());
+        let only = |harness| {
+            let mut options = w.scan_options();
+            options.discovery.harnesses = [harness].into_iter().collect();
+            options
+        };
+        let error = scan(&only(Harness::Claude)).err().unwrap();
+        assert!(error.to_string().contains("invalid T3 settings"), "{error}");
+        let scan = scan(&only(Harness::Codex)).unwrap();
+        // Native Codex and T3's built-in Codex instance alone.
+        let harnesses: Vec<Harness> = scan.profiles.iter().map(|p| p.harness).collect();
+        assert_eq!(harnesses, [Harness::Codex, Harness::Codex]);
+    }
+
+    #[test]
     fn a_t3_antigravity_instance_owns_its_private_history() {
         let w = Workspace::new();
         // The CLI's own history, beside T3's, in conversations of its own.
@@ -5423,10 +5473,11 @@ mod tests {
     fn an_antigravity_instance_reads_only_its_threshold_and_never_fails_on_it() {
         // From text, since a `Value` can't hold the lone surrogates tested below.
         let raw = |environment: &str| -> Vec<(String, Option<String>)> {
-            let instance: Instance = serde_json::from_str(&format!(
+            let json: Box<RawValue> = serde_json::from_str(&format!(
                 r#"{{"driver": "antigravity", "enabled": "false", "environment": {environment}}}"#
             ))
             .unwrap();
+            let instance = Instance::parse(&json, Harnesses::ALL).unwrap();
             instance
                 .environment
                 .into_iter()

@@ -3145,6 +3145,7 @@ mod tests {
         assert!(premium_model("gpt-5.4-mini", false));
         assert!(!premium_model("gpt-6-luna", true));
         assert!(premium_model("gpt-6.2-sol", false) && premium_model("gpt-6.2-astra", true));
+        assert!(premium_model("gpt-6.3-astra", false) && !premium_model("gpt-6.3-astra", true));
         assert!(!premium_model("gpt-6.1-sol-2026-1-02", false));
     }
 

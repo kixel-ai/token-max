@@ -124,6 +124,7 @@ impl Cache {
             write30m,
             write12h,
             reasoning: None,
+            context: None,
         }
     }
 }

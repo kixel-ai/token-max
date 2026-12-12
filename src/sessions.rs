@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collections::{HashMap, IndexMap};
-use crate::model::{Harness, Millis, Request, Scan, Text, Usd};
+use crate::model::{Harness, Harnesses, Millis, Request, Scan, Text, Usd};
 use crate::prices::{Catalog, add_costs, price_part, request_evidence, server_cost};
 use crate::reader::CodexThread;
 use crate::repository::{Address, Filter, Scope, Source};
@@ -450,8 +450,8 @@ impl<'s> Owners<'s> {
 pub struct Options<'a> {
     /// The repository evidence available on this host.
     pub filter: Filter<'a>,
-    /// Restrict the export to this harness when selected.
-    pub harness: Option<Harness>,
+    /// Restrict the export to these harnesses.
+    pub harnesses: Harnesses,
     /// Return the newest matching rows up to this limit, ordered by first request.
     pub limit: Option<usize>,
 }
@@ -474,7 +474,7 @@ pub fn export(
     for r in scan
         .requests
         .iter()
-        .filter(|r| options.harness.is_none_or(|harness| r.harness == harness))
+        .filter(|r| options.harnesses.has(r.harness))
     {
         let key = owners.of(r);
         let totals = sessions.entry(key).or_insert_with(|| Totals {

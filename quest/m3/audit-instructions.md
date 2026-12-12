@@ -18,6 +18,10 @@ Audit repository agent instructions and skill stubs against recent session evide
 
 - advice
 
+## Required
+
+- [m2](/quest/m2/README.md) - runs once per milestone
+
 ## Scheduled
 
-- 2026-12-13 - keep the date trigger used by the m2 audit
+- 2026-12-13 - minimum date floor one week after the m2 audit

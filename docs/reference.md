@@ -77,7 +77,9 @@ transcript. It reads a transcript again when the file's identity, length,
 modification time or change time changed, or the subagent metadata beside it,
 and when its
 profiles, their roots, `--since`, whether T3 Code is configured, or the
-token-max build differ. Each transcript keeps one entry, so a run with another
+token-max build differ. It compares the file as the run found it, without
+opening it again, and keeps a new entry only when the file it read still
+matched. Each transcript keeps one entry, so a run with another
 `--since` replaces it. A relative `--since`, such as `7d`, moves its bound on
 every run, so it neither uses nor keeps entries. Windows reports no change
 time, so there a same-length rewrite that restores the modification time goes

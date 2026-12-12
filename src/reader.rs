@@ -3025,10 +3025,16 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
                 }
             }
         }
+        // Stat the reading handle itself, so a replacement since discovery can't stand in.
+        let read = kept
+            .as_ref()
+            .and_then(|_| crate::evidence::Stat::of_file(records.handle(), &view));
+        drop(records);
         snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
-        // Kept only when the transcript was the same file, unchanged, before and after reading.
-        if let (Some(cache), Some(key), Some(kept)) = (&mut cache, &key, kept)
-            && crate::evidence::Key::of(snapshot, &keyed).as_ref() == Some(key)
+        // Kept only when the transcript was the same file, unchanged, from discovery through
+        // reading.
+        if let (Some(cache), Some(key), Some(kept), Some(read)) = (&mut cache, &key, kept, read)
+            && crate::evidence::Key::of(snapshot, &keyed, read) == *key
         {
             let counts = crate::evidence::Counts::of(snapshot);
             cache.store(key, &counts, &normalizer.exposure.lookups, kept);

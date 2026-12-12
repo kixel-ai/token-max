@@ -282,6 +282,7 @@ pub fn make_snapshot(profile: &str, lines: &[&str], unmatched: u64) -> Snapshot 
         bytes: 0,
         device: 0,
         inode: 0,
+        times: None,
         deferred_bytes: 0,
         skipped_lines: lines.len() as u64,
         unreadable,

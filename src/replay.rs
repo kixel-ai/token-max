@@ -1653,6 +1653,7 @@ mod tests {
             bytes: 0,
             device: 0,
             inode: 0,
+            times: None,
             deferred_bytes: 0,
             skipped_lines: 10000,
             unreadable: Default::default(),

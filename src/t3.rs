@@ -133,6 +133,12 @@ pub(crate) const OPEN_CONTROL: &str = "shared native history has unresolved T3 c
 /// The originator T3 Code gives the Codex sessions it starts.
 pub(crate) const CODEX_CLIENT: &str = "T3 Code";
 
+/// Whether `r` is from a Codex session T3 started, by its originator: no native profile's,
+/// even when no T3 instance was read, as under `--codex-dir`.
+pub(crate) fn started(r: &Request) -> bool {
+    r.harness == Harness::Codex && r.client.as_deref() == Some(CODEX_CLIENT)
+}
+
 /// Whether T3 could not settle `r`'s owner.
 pub(crate) fn unsettled(r: &Request) -> bool {
     r.issues.iter().any(|i| i.starts_with(UNSETTLED))
@@ -959,8 +965,6 @@ pub(crate) fn discover(
             };
             let key = profile_key(&state.path, &id);
             let mut profile = crate::discovery::profile(&local, harness, root.clone(), root, &key)?;
-            // The skill install reads the user's shell, not the home T3 injects.
-            profile.skill = crate::discovery::skill(options, harness, &profile.root);
             if let Some(plugins) = profile.plugins.as_mut().filter(|_| secret_plugins) {
                 plugins.dir = None;
                 plugins.cache_dir = None;

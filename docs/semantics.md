@@ -1970,8 +1970,8 @@ Explore, when it ran off Haiku, gets a `vibes` card citing Anthropic's model gui
 (checked 2026-11-14), equally verdict-free, whose agent file is a step by hand
 because the built-in's system prompt is unpublished (Claude Code's subagent
 docs, checked 2026-11-23, give only its tools). When runs in
-different projects are set by different files, the model and effort settings
-name each.
+different projects, or profiles sharing the history, are set by different files,
+the model and effort settings name each.
 
 The reader names a Claude subagent from the `agentType`, `isBuiltIn`, `isFork`,
 `model` and `effort` keys of the `agent-*.meta.json` beside its transcript, and

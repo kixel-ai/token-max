@@ -2739,7 +2739,11 @@ fn explore_item(c: &SubagentCost, profile: &str, out: &Out<'_>) -> Option<Item> 
         };
         text += &format!(
             " Agent settings are unresolved{scope} ({}), so whether CLAUDE_CODE_SUBAGENT_MODEL_FORCE would drop an agent file's model is unknown, and the tip is not offered{}.",
-            r.unresolved.join("; "),
+            r.unresolved
+                .iter()
+                .map(|why| out.home_in(why))
+                .collect::<Vec<_>>()
+                .join("; "),
             if r.missing.is_empty() {
                 ""
             } else {

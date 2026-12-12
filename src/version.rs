@@ -110,7 +110,8 @@ pub(crate) fn latest_runs<'a>(
     let mut last: Vec<(Key<'a>, &'a Request)> = Vec::new();
     for &r in &requests {
         for (i, p) in members.iter().enumerate() {
-            if !r.profiles.contains(&p.id) {
+            // A Codex session T3 started may run T3's own binary, whichever profile it names.
+            if !r.profiles.contains(&p.id) || (p.t3.is_none() && crate::t3::started(r)) {
                 continue;
             }
             let pinned = client(r).filter(|_| !interactive(p, client(r)));
@@ -459,6 +460,28 @@ mod tests {
         assert_eq!(
             listed(&super::installs(&members, &with, &Default::default())),
             listed(&installs)
+        );
+        // Nor does a later Codex session T3 started, as under `--codex-dir`, which reads no
+        // T3 instance: its originator says it is no native install's. T3's own keeps it.
+        let started = |profile: &str| {
+            let mut r = request(profile, 40, crate::t3::CODEX_CLIENT, "0.171.0");
+            r.harness = Harness::Codex;
+            r
+        };
+        let mut t3_codex = make_t3_profile("t3-codex", "/tc");
+        t3_codex.harness = Harness::Codex;
+        let with: Vec<_> = requests
+            .iter()
+            .cloned()
+            .chain([started("codex"), started("t3-codex")])
+            .collect();
+        let both = [&codex, &t3_codex];
+        assert_eq!(
+            listed(&super::installs(&both, &with, &Default::default())),
+            [
+                ("codex", true, true, Some("0.150.0")),
+                ("t3-codex", true, true, Some("0.171.0")),
+            ]
         );
         // Its own install too old, a request with no client names no pinned app.
         let held = Needs::claude(1, 242).gate(&installs[2..3]);

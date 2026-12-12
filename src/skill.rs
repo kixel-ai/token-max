@@ -278,10 +278,10 @@ pub struct Found {
 pub struct Homes<'a> {
     /// The user's home, holding `~/.agents`.
     pub user: &'a str,
-    /// The harness's home the shell selects, by its variable or the default; for a T3
-    /// instance, the one its own environment selects. For OpenCode and Antigravity, which
-    /// read `~/.agents` as Codex does, the shell's Codex home, whose presence has a bare
-    /// install write `~/.agents`.
+    /// The harness's home the shell selects, by its variable or the default, for a T3
+    /// instance too, since a bare install never reads the home T3 injects. For OpenCode and
+    /// Antigravity, which read `~/.agents` as Codex does, the shell's Codex home, whose
+    /// presence has a bare install write `~/.agents`.
     pub active: &'a str,
     /// For Antigravity, each `GEMINI_HOME` its profile was selected under, before any link
     /// is resolved; empty for the other harnesses.

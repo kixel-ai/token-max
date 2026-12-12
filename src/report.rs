@@ -11951,9 +11951,24 @@ pub(crate) mod tests {
             "{}",
             line.evidence
         );
-        let project = "/synthetic/project/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H";
-        ttl_mut(&mut report).base.owner = project.into();
-        match how(&report, ttl) {
+        // Set in a project's file or the shell, the flag still yields to the key in the
+        // profile's own file, which no settings file read sets while the flag owns the TTL.
+        for owner in [
+            "/synthetic/project/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H",
+            "ENABLE_PROMPT_CACHING_1H",
+        ] {
+            ttl_mut(&mut report).base.owner = owner.into();
+            assert_eq!(
+                how(&report, ttl),
+                set(&["promptCacheTtl"], json!("1h")),
+                "{owner}"
+            );
+        }
+        // A T3 instance may launch with settings of its own, so its step is by hand.
+        let mut t3 = report.scan.profiles[0].clone();
+        t3.t3 = crate::test_support::make_t3_profile("claudeAgent", &t3.root).t3;
+        let check = CheckResult::Ttl(ttl_mut(&mut report).clone());
+        match crate::doctor::check_how(&check, &t3) {
             How::Manual { step, .. } => {
                 assert_eq!(step, format!("set promptCacheTtl to 1h, {flag}"))
             }

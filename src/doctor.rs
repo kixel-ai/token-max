@@ -1255,8 +1255,18 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
             }
             let (key, variable) = ttl_keys(t.bucket);
             let set = vec![Edit::set(key, ttl.as_str())];
-            // The 1h flag is no TTL to set to another one: the bucket's own key outranks it.
+            // The 1h flag is no TTL to set to another one: the bucket's own key outranks it,
+            // and owning the TTL, it leaves no settings file read setting that key, so the
+            // key in the profile's own file decides wherever the flag is set. T3 may launch an
+            // instance with settings of its own, so its step is by hand.
             let step = match ttl_override(t.bucket, &t.base.owner) {
+                Some(_) if profile.t3.is_none() => {
+                    return How::Edit(Patch {
+                        file: file.into(),
+                        harness: profile.harness,
+                        edits: set,
+                    });
+                }
                 Some(why) => format!("set {key} to {}, {why}", ttl.as_str()),
                 None => format!("set {} to {}", t.base.owner, ttl.as_str()),
             };
@@ -1264,8 +1274,7 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                 &t.base.owner,
                 profile,
                 vec![
-                    (key.into(), set.clone()),
-                    (format!("env.{ONE_HOUR}"), set),
+                    (key.into(), set),
                     (format!("env.{variable}"), vec![env(variable, ttl.as_str())]),
                 ],
                 step,

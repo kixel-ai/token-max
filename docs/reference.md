@@ -1795,9 +1795,12 @@ setting.
 
 `ENABLE_PROMPT_CACHING_1H` sets 1h for the main agent and subagents alike, below
 each bucket's own `promptCacheTtl` or `subagentPromptCacheTtl`. A line it owns
-keeps naming it, and its change sets the bucket's own key instead, which
-outranks the variable for that bucket only, so the other bucket keeps its 1h;
-the line and any step by hand say so.
+keeps naming it, and its change sets the bucket's own key in the profile's
+settings file instead, wherever the variable is set, since while it owns the
+TTL no settings file read sets that key. The key outranks the variable for
+that bucket only, so the other bucket keeps its 1h, and the line says so. A
+T3 instance, which may launch with settings of its own, gets that step by
+hand.
 
 Unlinked API attempts stay in coverage. A TTL comparison may estimate input from
 matching adjacent measured requests, including growing-context retry geometry

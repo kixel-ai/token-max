@@ -2864,7 +2864,11 @@ fn agreed<'a>(
             None => Some(p.provider.as_deref()),
         }
     };
-    let first = matching.next()?;
+    // A removed T3 owner has no current profile. As in the live tally, Claude
+    // still has a public API equivalent and other harnesses keep no default.
+    let Some(first) = matching.next() else {
+        return Some(None);
+    };
     let mut choice = provider(first)?;
     for p in matching {
         let other = provider(p)?;

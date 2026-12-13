@@ -3613,6 +3613,31 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_claude_owner_keeps_public_api_pricing() {
+        let w = Workspace::new();
+        let root = state(&w, json!({}));
+        let database = db(&root);
+        seed(&database, "claudeAgent", "gone");
+        let row = json!({"type":"assistant", "uuid":"native-turn", "sessionId":"native-session",
+            "timestamp":"2026-01-01T00:00:05Z","entrypoint":"t3-code",
+            "message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1,
+                "cache_read_input_tokens":0,"cache_creation_input_tokens":0,"speed":"standard"}}});
+        write(
+            w.claude.join("projects/p/session.jsonl"),
+            format!("{row}\n"),
+        );
+        let data = scan(&w.scan_options()).unwrap();
+        let r = &data.requests[0];
+        assert_eq!(*r.profiles, [profile_key(&data.t3[0].path, "gone")]);
+        assert_eq!(r.provider.as_deref(), Some("anthropic"));
+        assert!(
+            crate::prices::price_request(&crate::test_support::prices(), r)
+                .total_usd
+                .is_some()
+        );
+    }
+
+    #[test]
     fn removed_owners_stay_billed_outside_current_checks() {
         // `gone` is no longer in settings; `elsewhere` is, but under another home.
         for (owner, removed) in [("gone", true), ("elsewhere", false)] {

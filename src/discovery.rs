@@ -1538,7 +1538,31 @@ pub fn discover_latest_claude_controls(
                 Ok(lock) => (lock, None),
                 Err(why) => (None, Some(why)),
             };
-        let mut effort = claude_effort(&scopes, &profile.settings_file, local_env, model, lock)?;
+        profile.allowlist = match &remote {
+            Ok(remote) => {
+                let remote = SettingsScope {
+                    config: remote,
+                    file: &remote_file,
+                };
+                crate::allowlist::control(&scopes, managed_file, remote)
+            }
+            Err(_) => Some(Allowlist::Unknown(format!(
+                "the admin console's settings, cached in {remote_file}, can't be read"
+            ))),
+        };
+        // A project file that can't be read may set its own allowlist.
+        if let Some(why) = &unresolved {
+            profile.allowlist = Some(Allowlist::Unknown(why.clone()));
+        }
+        // Read before effort: the list picks the version a model alias runs as.
+        let mut effort = claude_effort(&crate::effort::ClaudeInput {
+            scopes: &scopes,
+            user_file: &profile.settings_file,
+            env: local_env,
+            recorded: model,
+            lock,
+            allowlist: profile.allowlist.as_ref(),
+        })?;
         note_unsettled_model(&mut effort, profile, requests);
         // A model that takes no level has nothing a lock could set, but the pick a card
         // would switch it to may take one.
@@ -1561,22 +1585,6 @@ pub fn discover_latest_claude_controls(
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
-        profile.allowlist = match &remote {
-            Ok(remote) => {
-                let remote = SettingsScope {
-                    config: remote,
-                    file: &remote_file,
-                };
-                crate::allowlist::control(&scopes, managed_file, remote)
-            }
-            Err(_) => Some(Allowlist::Unknown(format!(
-                "the admin console's settings, cached in {remote_file}, can't be read"
-            ))),
-        };
-        // A project file that can't be read may set its own allowlist.
-        if let Some(why) = unresolved {
-            profile.allowlist = Some(Allowlist::Unknown(why));
-        }
         // Claude Code disables an advisor the allowlist blocks for the whole session.
         if advisor.blocked.is_none()
             && let (Some(model), Some(list)) = (&advisor.model, &profile.allowlist)

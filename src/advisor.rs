@@ -115,6 +115,12 @@ pub(crate) fn owner(p: &Profile) -> Option<String> {
     ))
 }
 
+/// A canonical Claude model ID's major and minor version, such as `(5, 5)` for
+/// `claude-opus-5-5`; None for an alias or another name.
+pub(crate) fn version(id: &str) -> Option<(u32, u32)> {
+    parse(id).map(|(_, version)| version)
+}
+
 /// A canonical Claude model ID's family and version, such as `("opus", (5, 5))` for
 /// `claude-opus-5-5`; None for an alias or another name.
 fn parse(id: &str) -> Option<(&str, (u32, u32))> {

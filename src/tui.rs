@@ -176,6 +176,63 @@ impl VibeRow {
     }
 }
 
+/// A host's card `item`, its `index`th, as the Vibes tab shows it: the card and each version
+/// rebuilt in `vibes`' walk, with the change `offers` makes for each; read-only with no offers.
+/// A step by hand names paths from `home`, as `vibes`' walk shows it.
+pub(crate) fn vibe_row(
+    host: usize,
+    host_label: Option<String>,
+    index: usize,
+    item: &VibeItem,
+    offers: Option<&crate::doctor::Offers>,
+    home: Option<&str>,
+) -> VibeRow {
+    let version = |item: &VibeItem, origin: Origin, after: Vec<Origin>| {
+        let change = offers
+            .and_then(|o| o.change(origin))
+            .filter(|_| !item.quiet);
+        let (offer, accepts) = match change {
+            Some(crate::doctor::Change::Offer(offer, fix)) => (Some(offer), fix.origins.clone()),
+            _ => (None, vec![]),
+        };
+        let mut item = item.clone();
+        // A version whose change the walk leaves by hand, such as one clashing with another
+        // card's, shows that step and why, which leaving prints.
+        if offer.is_none()
+            && !item.quiet
+            && let Some(fix) =
+                offers.and_then(|o| o.by_hand.iter().find(|f| f.origins.contains(&origin)))
+        {
+            item.how = Some(fix.how.clone());
+        }
+        if let Some(crate::doctor::How::Manual { step, .. }) = &mut item.how {
+            *step = crate::doctor::home_in(step, home);
+        }
+        VibeVersion {
+            after,
+            item,
+            offer,
+            accepts,
+        }
+    };
+    let mut versions = vec![version(item, Origin::Vibe(index), vec![])];
+    for (k, after) in item.after.iter().enumerate().filter(|(_, a)| a.walked()) {
+        versions.push(version(
+            &after.item,
+            Origin::Walked(index, k),
+            after.origins.clone(),
+        ));
+    }
+    VibeRow {
+        host,
+        host_label,
+        versions,
+        shown: 0,
+        checked: false,
+        read_only: offers.is_none(),
+    }
+}
+
 /// Show each card's version as `vibes`' own walk does: the first rebuilt on a change checked on
 /// an earlier card of its host, else the card as read. A card whose version changes, or that
 /// offers nothing, is unchecked, so a check always means the change its card shows.
@@ -399,7 +456,13 @@ impl App {
                     reason.clone(),
                 ));
             }
-            for fix in &walking.offers.by_hand {
+            // `vibes`' own steps are its cards' showing versions', printed from its rows.
+            for fix in walking
+                .offers
+                .by_hand
+                .iter()
+                .filter(|_| start_tab != Tab::Vibes)
+            {
                 if let How::Manual { step, reason } = &fix.how {
                     by_hand.push((
                         label.clone(),
@@ -498,6 +561,30 @@ impl App {
     /// removals each of them leaves by hand.
     fn steps_by_hand(&self, wrote: bool) -> Vec<(Option<String>, String, String, String)> {
         let mut steps = self.by_hand.clone();
+        // `vibes`' cards, each as it shows now: a version another card's check rebuilt leaves
+        // its own step, or none.
+        let rows = self
+            .vibes
+            .iter()
+            .flatten()
+            .filter(|_| self.start_vibes_only);
+        for row in rows.filter(|r| !r.read_only && r.offer().is_none()) {
+            let item = row.item();
+            // Cards sharing one edit share its step, printed once.
+            if let Some(How::Manual { step, reason }) = &item.how
+                && !item.quiet
+                && !steps
+                    .iter()
+                    .any(|(h, _, st, r)| *h == row.host_label && st == step && r == reason)
+            {
+                steps.push((
+                    row.host_label.clone(),
+                    item.name.clone(),
+                    step.clone(),
+                    reason.clone(),
+                ));
+            }
+        }
         for m in self.groups.iter().flat_map(|g| &g.members) {
             if wrote && m.checked {
                 for (step, reason) in &m.manual {

@@ -287,7 +287,6 @@ fn codex_layer(
     };
     let agents = members(config.get("agents"));
     for (slot, value, key) in [
-        (&mut controls.session, config.get("model"), "model"),
         (
             &mut controls.review,
             config.get("review_model"),
@@ -638,6 +637,17 @@ pub fn discover(
                         file: &profile.settings_file,
                     },
                 ];
+                let session = |layers: &[SettingsScope]| {
+                    crate::controls::codex_default(layers, "model").and_then(
+                        |(value, file, key)| {
+                            Some(Owned {
+                                value: label(value)?,
+                                owner: format!("{file}:{key}"),
+                            })
+                        },
+                    )
+                };
+                agents.session = session(&scopes);
                 let markers = codex_markers(&scopes, &profile.settings_file)?;
                 for cwd in existing {
                     let paths = project_directories(&cwd, &markers)?;
@@ -649,6 +659,7 @@ pub fn discover(
                     let mut scoped = agents.clone();
                     let mut scoped_roles = roles.clone();
                     let mut broken = vec![];
+                    let mut projects = Vec::new();
                     // The project root's layer first, the working directory's last.
                     for path in paths.iter().rev() {
                         let folder = join(&[path, ".codex"]);
@@ -658,13 +669,16 @@ pub fn discover(
                             Harness::Codex,
                             &mut profile.unreadable_project_files,
                         ) {
-                            Some(config) => codex_layer(
-                                &mut scoped,
-                                &mut scoped_roles,
-                                &config,
-                                &file,
-                                &folder,
-                            )?,
+                            Some(config) => {
+                                codex_layer(
+                                    &mut scoped,
+                                    &mut scoped_roles,
+                                    &config,
+                                    &file,
+                                    &folder,
+                                )?;
+                                projects.push((file, config));
+                            }
                             None => broken.push(file),
                         }
                     }
@@ -676,6 +690,13 @@ pub fn discover(
                         scoped_dirs.insert(cwd, unresolved);
                         continue;
                     }
+                    let mut layers = scopes.to_vec();
+                    layers.extend(
+                        projects
+                            .iter()
+                            .map(|(file, config)| SettingsScope { file, config }),
+                    );
+                    scoped.session = session(&layers);
                     if scoped == agents {
                         continue;
                     }
@@ -1302,10 +1323,7 @@ fn settings_text(
                 "review_model in {}",
                 owner_file(controls.review.as_ref(), &profile.settings_file)
             ),
-            format!(
-                "model_reasoning_effort in {}, shared with its session",
-                profile.settings_file
-            ),
+            "shared with its session (models.new_thread.model_reasoning_effort, else model_reasoning_effort)".into(),
         ),
         Harness::Codex => {
             let model_file = owner_file(controls.model.as_ref(), &profile.settings_file);
@@ -2429,7 +2447,7 @@ mod tests {
         );
         write(
             w.codex.join("config.toml"),
-            "review_model = \"gpt-6-luna\"\n[agents]\ndefault_subagent_model = \"gpt-6-luna\"\n[agents.checker]\ndescription = \"x\"\nconfig_file = \"roles/checker.toml\"\n",
+            "model = 'old'\nreview_model = \"gpt-6-luna\"\n[models.new_thread]\nmodel = 'new'\n[agents]\ndefault_subagent_model = \"gpt-6-luna\"\n[agents.checker]\ndescription = \"x\"\nconfig_file = \"roles/checker.toml\"\n",
         );
         write(
             w.codex.join("roles/checker.toml"),
@@ -2468,6 +2486,7 @@ mod tests {
         let agents = &codex.agents;
         assert_eq!(agents.model.as_ref().unwrap().value, "gpt-6-luna");
         assert_eq!(agents.review.as_ref().unwrap().value, "gpt-6-luna");
+        assert_eq!(agents.session.as_ref().unwrap().value, "new");
         let roles: Vec<(&str, Option<&str>, Option<&str>)> = agents
             .definitions
             .iter()

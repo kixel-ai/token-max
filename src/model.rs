@@ -481,6 +481,20 @@ impl Usage {
         Some(self.read? + self.write?)
     }
 
+    /// Reply tokens a later turn's prompt keeps: output less reasoning, which a harness
+    /// may drop from later turns, and zero where reasoning is not counted apart.
+    pub fn retained_reply(&self) -> i64 {
+        self.output
+            .zip(self.reasoning)
+            .map_or(0, |(output, reasoning)| (output - reasoning).max(0))
+    }
+
+    /// Reply tokens the same turn's next prompt keeps ahead of a tool result: the whole
+    /// output, since the visible reply, its tool calls and in-turn reasoning all stay.
+    pub fn same_turn_reply(&self) -> i64 {
+        self.output.unwrap_or(0).max(0)
+    }
+
     /// How much of the model's window the prompt filled.
     pub fn window(&self) -> Option<i64> {
         self.context.or(self.input)
@@ -1104,6 +1118,9 @@ pub struct AdvisorControl {
     /// The variable that sends requests through an LLM gateway, which must pass the advisor
     /// tool on intact.
     pub gateway: Option<String>,
+    /// Why the advisor in force is unknown, such as a cached admin-console policy that sets
+    /// one; None when the settings read decide it.
+    pub unresolved: Option<String>,
 }
 
 /// Claude Code's `availableModels` allowlist as the settings read now give it.
@@ -1259,6 +1276,8 @@ pub struct Profile {
     pub retention: Option<RetentionControl>,
     /// Codex's turn-end compaction threshold; None for Claude.
     pub turn_end: Option<TurnEndControl>,
+    /// Codex's configured Plan-mode effort, independent of the main-session check.
+    pub plan_effort: Option<Owned>,
     /// The main session's default reasoning effort.
     pub effort: Option<EffortControl>,
     /// Claude Code's advisor model; None for Codex and T3, whose threads pick their own model.
@@ -1368,6 +1387,7 @@ impl Profile {
             bash: None,
             retention: None,
             turn_end: None,
+            plan_effort: None,
             effort: None,
             advisor: None,
             allowlist: None,

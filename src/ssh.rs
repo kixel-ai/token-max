@@ -294,6 +294,7 @@ pub enum Scope {
     Sessions {
         harnesses: Harnesses,
         sessions: Option<Vec<String>>,
+        descendants: bool,
     },
     /// An audit's findings.
     Audit,
@@ -373,6 +374,15 @@ fn run_command(binary: &Binary, since: Option<Millis>, scope: &Scope) -> String 
         for harness in Vec::from(*harnesses) {
             args.extend(["--harness", harness.as_str()]);
         }
+    }
+    if matches!(
+        scope,
+        Scope::Sessions {
+            descendants: true,
+            ..
+        }
+    ) {
+        args.push("--descendants");
     }
     // Inline, so an ID that starts with a dash stays a value.
     let sessions: Vec<String> = match scope {
@@ -1118,18 +1128,29 @@ impl Connected {
                     limit,
                     harnesses,
                     sessions: targets,
+                    descendants,
                     ..
                 }),
                 Reply::Sessions(sessions),
                 None,
             ) => {
-                let unasked = |row: &sessions::Session| {
-                    !harnesses.has(row.harness)
-                        || targets.as_ref().is_some_and(|ids| {
-                            !row.session.as_ref().is_some_and(|id| ids.contains(id))
+                let unasked = if descendants {
+                    targets.as_ref().is_none_or(|ids| {
+                        sessions::trees(sessions.iter(), ids, limit).contains(&false)
+                    })
+                } else {
+                    limit.is_some_and(|n| sessions.len() > n)
+                        || sessions.iter().any(|row| {
+                            row.via.is_some()
+                                || targets.as_ref().is_some_and(|ids| {
+                                    !row.session.as_ref().is_some_and(|id| ids.contains(id))
+                                })
                         })
                 };
-                if limit.is_some_and(|limit| sessions.len() > limit) || sessions.iter().any(unasked)
+                if unasked
+                    || sessions
+                        .iter()
+                        .any(|row| !harnesses.has(row.harness) || row.host.is_some())
                 {
                     return Err(session.fail(true, |_| {
                         "token-max there sent sessions outside the requested selection".into()
@@ -1623,6 +1644,13 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             since,
             reach,
             reading: None,
+            descendants: matches!(
+                scope,
+                Scope::Sessions {
+                    descendants: true,
+                    ..
+                }
+            ),
             sessions: match &scope {
                 Scope::Sessions { sessions, .. } => sessions.clone(),
                 _ => None,
@@ -1639,12 +1667,14 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
             Job::Sessions {
                 harnesses,
                 sessions,
+                descendants,
                 ..
             } => {
                 scope
                     == Scope::Sessions {
                         harnesses: *harnesses,
                         sessions: sessions.clone(),
+                        descendants: *descendants,
                     }
             }
             Job::Audit { .. } => scope == Scope::Audit,
@@ -1664,12 +1694,14 @@ pub fn serve(since: Option<Millis>, scope: Scope) -> u8 {
                 limit,
                 remotes,
                 sessions: targets,
+                descendants,
             } => {
                 let options = sessions::Options {
                     filter: remotes.as_deref().map_or(Filter::All, Filter::Plain),
                     harnesses: *harnesses,
                     limit: *limit,
                     sessions: targets.as_deref(),
+                    descendants: *descendants,
                 };
                 let sessions = export(&scan, &request.catalog, &options)
                     .map_err(|error| error.with_kind(FailureKind::Analysis))?;

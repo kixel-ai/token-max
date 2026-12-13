@@ -3201,3 +3201,59 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     let (check, _) = unresolved(&scan(&w.scan_options()).unwrap());
     assert_eq!((check.base.current, check.unresolved), (Some(false), None));
 }
+
+#[test]
+fn background_mcp_spill_charges_only_the_read_back_to_the_server() {
+    let path = "/tmp/private-spill.output";
+    let notification = format!(
+        "<task-notification>\n<task-id>task</task-id>\n<tool-use-id>call</tool-use-id>\n<output-file>{path}</output-file>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"
+    );
+    let mut records = [
+        assistant(
+            0,
+            json!([{"type":"tool_use","id":"call","name":"mcp__docs__fetch","input":{}}]),
+        ),
+        attachment(1, json!({"type":"queued_command","prompt":notification})),
+        assistant(
+            2,
+            json!([
+                {"type":"tool_use","id":"read","name":"Read","input":{"file_path":path}},
+                {"type":"tool_use","id":"other","name":"Read","input":{"file_path":"/tmp/other.output"}}
+            ]),
+        ),
+        json!({"type":"user","timestamp":at(3),"sessionId":"session","message":{"content":[
+            {"type":"tool_result","tool_use_id":"read","content":"private-result"},
+            {"type":"tool_result","tool_use_id":"other","content":"abc"}
+        ]}}),
+        assistant(4, json!([])),
+    ];
+    for record in &mut records {
+        record["version"] = json!("2.1.346");
+    }
+    let data = transcript(Harness::Claude, &records, None).unwrap();
+    let e = &data.exposure;
+    let results: Vec<_> = e
+        .tool_results
+        .iter()
+        .map(|t| (t.name.as_str(), t.largest_characters))
+        .collect();
+    assert_eq!(results, [("mcp__docs", 14), ("Read", 3)]);
+    assert_eq!(kinds(e, InvocationKind::McpCall).len(), 1);
+    assert!(
+        e.components
+            .iter()
+            .any(|c| c.category == Category::McpResult
+                && c.targets == [target("mcp", "mcp__docs__fetch")])
+    );
+    assert!(!leaks(e, &[path, "private-result"]));
+    records[1]["sessionId"] = json!("unrelated");
+    let unrelated = transcript(Harness::Claude, &records, None).unwrap();
+    assert_eq!(unrelated.exposure.tool_results.len(), 1);
+    assert_eq!(unrelated.exposure.tool_results[0].name, "Read");
+
+    let rendered = text(&report(&data, 1.0));
+    assert!(
+        rendered.contains("anthropic/maxResultSizeChars"),
+        "{rendered}"
+    );
+}

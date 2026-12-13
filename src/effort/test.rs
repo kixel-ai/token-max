@@ -659,3 +659,61 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
         )
     );
 }
+
+#[test]
+fn codex_new_thread_fields_choose_their_owners_independently() {
+    let system = config(json!({"models":{"new_thread":{"model":"system"}}}));
+    let user = config(json!({"model":"user", "model_reasoning_effort":"low"}));
+    let project = config(
+        json!({"model":"project", "models":{"new_thread":{"model_reasoning_effort":"high"}}}),
+    );
+    let local = config(json!({"models":{"new_thread":{"model":"local"}}}));
+    let scopes = [
+        SettingsScope {
+            config: &system,
+            file: "system",
+        },
+        SettingsScope {
+            config: &user,
+            file: "user",
+        },
+        SettingsScope {
+            config: &project,
+            file: "project",
+        },
+        SettingsScope {
+            config: &local,
+            file: "local",
+        },
+    ];
+    for (layers, model, effort, model_owner, owner) in [
+        (
+            2,
+            "system",
+            "low",
+            "system:models.new_thread.model",
+            "user:model_reasoning_effort",
+        ),
+        (
+            3,
+            "system",
+            "high",
+            "system:models.new_thread.model",
+            "project:models.new_thread.model_reasoning_effort",
+        ),
+        (
+            4,
+            "local",
+            "high",
+            "local:models.new_thread.model",
+            "project:models.new_thread.model_reasoning_effort",
+        ),
+    ] {
+        let c = codex_effort(&scopes[..layers], "user", None, Some("recorded")).unwrap();
+        assert_eq!(c.model.as_deref(), Some(model));
+        assert_eq!(c.effective.as_deref(), Some(effort));
+        assert_eq!(c.model_owner, model_owner);
+        assert_eq!(c.owner, owner);
+        assert_eq!(c.picked.unwrap().owner, owner);
+    }
+}

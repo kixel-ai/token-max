@@ -127,17 +127,9 @@ fn select(
         ),
         // The IDs join like a transcript already read, so every transcript naming one is
         // read. A hash another identifier shares only reads a transcript that need not be;
-        // the export matches IDs exactly. A Claude subagent named for an ID is read too,
-        // since its records may name only its parent.
+        // the export matches IDs exactly.
         Seed::Sessions(ids) => (
-            snapshots
-                .iter()
-                .map(|s| {
-                    s.harness == Harness::Claude
-                        && crate::sessions::subagent_file_id(&s.file)
-                            .is_some_and(|id| ids.contains(&id))
-                })
-                .collect(),
+            vec![false; snapshots.len()],
             ids.iter().map(|id| HASHER.hash_one(id.as_str())).collect(),
         ),
     };
@@ -242,6 +234,12 @@ impl Summarizer {
             }
         };
         joins.clear();
+        // Nested children can name an agent whose own records carry only its parent's ID.
+        if snapshot.harness == Harness::Claude
+            && let Some(id) = crate::sessions::subagent_file_id(&snapshot.file)
+        {
+            joins.insert(HASHER.hash_one(id.as_str()));
+        }
         // Reading counts lines on the snapshot; the reader counts them again on its own.
         let mut copy = snapshot.clone();
         let read = |line: &[u8]| {

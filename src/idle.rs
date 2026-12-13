@@ -2084,6 +2084,8 @@ fn profile_checks<'a>(
             summaries.requests.insert(r);
         }
     }
+    let mut installs =
+        crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
     let profiled = Profiled {
         catalog: options.catalog,
         estimates: options.estimates,
@@ -2094,9 +2096,17 @@ fn profile_checks<'a>(
         now,
         groups,
         window_events: WindowEvents::new(events.iter().copied()),
-        calibration: compaction_samples(options.catalog, &requests, &events, options.summaries),
+        calibration: compaction_samples(
+            options.catalog,
+            &requests,
+            &events,
+            options.summaries,
+            &installs,
+        ),
         split: crate::t3::Split::new(&scan.profiles, &scan.requests, &group.ids, Some(since)),
     };
+    // Only interactive installs read the native idle toggle.
+    installs.retain(|i| i.interactive);
     let scopes = &profiled.scopes;
     let current_windows = current_windows(scopes, &main);
     let recommended_windows = recommended_windows(scopes, &main, options.windows);
@@ -2179,11 +2189,6 @@ fn profile_checks<'a>(
         // Only an interactive client compacts when idle. Its install is the same binary in
         // every project, so the owner's scope picks which toggle applies but not which
         // request shows the version.
-        let installs: Vec<_> =
-            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions)
-                .into_iter()
-                .filter(|i| i.interactive)
-                .collect();
         let gate = needs.gate(&installs);
         let unlocked = c.resolved
             && c.value.is_some()
@@ -2327,7 +2332,18 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
             ..*options
         };
         let History { requests, events } = History::new(options.scan, &group);
-        let samples = compaction_samples(options.catalog, &requests, &events, options.summaries);
+        let installs = crate::version::installs(
+            &group.members,
+            requests.iter().copied(),
+            &options.scan.sessions,
+        );
+        let samples = compaction_samples(
+            options.catalog,
+            &requests,
+            &events,
+            options.summaries,
+            &installs,
+        );
         let first = requests.iter().map(|r| r.time).min();
         let since = options.since.or(first);
         let mut groups = IndexMap::default();

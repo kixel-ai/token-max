@@ -248,6 +248,7 @@ fn analysis(
             cache: None,
             summaries: None,
             sessions: None,
+            descendants: false,
             discovery,
             since: None,
             reach: Reach::History,
@@ -1276,6 +1277,7 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
             &["--limit", "0"],
             "--limit requires a whole number above zero",
         ),
+        (&["--descendants"], "--descendants requires --session"),
         (&["--session="], "--session requires a native session ID"),
         (
             &["--session", "session a"],
@@ -1943,6 +1945,7 @@ fn explicit_windows_match_the_library_replay() {
             cache: None,
             summaries: None,
             sessions: None,
+            descendants: false,
             discovery: DiscoveryOptions {
                 home: native_path(&w.home),
                 env: Env::default(),

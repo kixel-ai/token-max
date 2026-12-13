@@ -749,7 +749,8 @@ was first seen. Attachments such as skill listings and instruction files ride in
 messages at no recorded offset, so their history bounds them instead: a
 revision the session's previous request carried lies between the end of the
 system prompt and the end of that request's content, a new or changed revision was
-appended after that request's input and its reply (output less reasoning), and
+appended after that request's input and its reply (output less reasoning, none
+where reasoning is not counted apart, as for Claude), and
 lies within this request's content, and with no usable previous request, or when the tools,
 system prompt or model's tokenizer changed since it, it lies anywhere after the
 system prompt. Claude Code marks the last message for caching, so a Claude

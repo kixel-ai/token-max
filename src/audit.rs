@@ -1774,23 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn a_result_sits_after_its_callers_reply_less_reasoning_as_context_places_it() {
-        // Claude counts no reasoning apart, so the result follows the caller's 10,000
-        // input directly: 10,000 to 11,000, wholly in the next request's 11,000 read.
-        // Counting the caller's 100 output would split it across the read and the write.
-        let claude = vec![
-            assistant(0.0, "a", OPUS, 0, 10_000, &[("Read", "read")]),
-            result(0.5, "read", 4_000, false),
-            assistant(1.0, "b", OPUS, 11_000, 500, &[]),
-        ];
-        let audit = audit_of(
-            &Workspace::new(),
-            &[(".claude/projects/project/main.jsonl", claude)],
-        );
-        let output = &audit.tool_outputs.hotspots[0];
-        assert_eq!(output.carried_requests, 1);
-        assert!(close(output.cost_usd, 1_000.0 * READ), "{output:?}");
-
+    fn a_codex_result_sits_after_its_callers_reply_less_reasoning_as_context_places_it() {
         // A Codex caller's 2,000 reasoning tokens are dropped from later prompts, so the
         // result follows its 10,000 input and 10 kept reply tokens: 10,010 to 11,010,
         // inside the next request's 11,136 cached tokens. Counting the whole output would

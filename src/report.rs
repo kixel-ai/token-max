@@ -6645,7 +6645,7 @@ fn default_note(item: &Item, rebuilt: &Item, name: &str, model: &str) -> Option<
             format!(" {change} suggests a {} advisor instead.", capitalize(pick))
         }
         // A project's file then owns the main model, so the suggestion is left by hand.
-        (Pick::Advisor(_), None) if rebuilt.value == item.value => {
+        (Pick::Advisor(_), None) if !rebuilt.value.is_empty() && rebuilt.value == item.value => {
             format!(" {change} leaves this advisor to set by hand where that project reads it.")
         }
         (Pick::Advisor(pick), None) if !rebuilt.value.is_empty() => format!(
@@ -11975,9 +11975,15 @@ pub(crate) mod tests {
         );
         // Set elsewhere, even under a path holding " (", the flag may reach profiles with
         // settings files of their own, so the key is set in each by hand, saying why.
-        for owner in [
-            "/synthetic/Work (1)/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H",
-            "ENABLE_PROMPT_CACHING_1H",
+        for (owner, set) in [
+            (
+                "/synthetic/Work (1)/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H",
+                "/synthetic/Work (1)/.claude/settings.json sets ENABLE_PROMPT_CACHING_1H outside",
+            ),
+            (
+                "ENABLE_PROMPT_CACHING_1H",
+                "ENABLE_PROMPT_CACHING_1H is set in the environment, unlike",
+            ),
         ] {
             ttl_mut(&mut report).base.owner = owner.into();
             match how(&report, ttl) {
@@ -11990,9 +11996,7 @@ pub(crate) mod tests {
                     );
                     assert_eq!(
                         reason,
-                        format!(
-                            "{owner} sets ENABLE_PROMPT_CACHING_1H outside {file}, for profiles that may each read their own settings"
-                        )
+                        format!("{set} {file}, for profiles that may each read their own settings")
                     );
                 }
                 other => panic!("{other:?}"),

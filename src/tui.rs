@@ -570,8 +570,12 @@ impl App {
             .filter(|_| self.start_vibes_only);
         for row in rows.filter(|r| !r.read_only && r.offer().is_none()) {
             let item = row.item();
+            // Cards sharing one edit share its step, printed once.
             if let Some(How::Manual { step, reason }) = &item.how
                 && !item.quiet
+                && !steps
+                    .iter()
+                    .any(|(h, _, st, r)| *h == row.host_label && st == step && r == reason)
             {
                 steps.push((
                     row.host_label.clone(),

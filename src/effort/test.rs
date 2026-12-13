@@ -176,6 +176,18 @@ fn an_alias_resolves_within_the_allowlist() {
     )
     .unwrap();
     assert_eq!(opus.model.as_deref(), Some("claude-opus-5-5"));
+    // A dated snapshot pins its version, but a prefix of the same major beside it may reach a
+    // newer one, so the permitted recorded version decides.
+    let opus = resolve_under(
+        json!({"model": "opus"}),
+        json!({}),
+        json!({}),
+        &[],
+        Some("claude-opus-5-5"),
+        Some(&list(&["claude-opus-5", "claude-opus-5-20260101"])),
+    )
+    .unwrap();
+    assert_eq!(opus.model.as_deref(), Some("claude-opus-5-5"));
     // An alias that is no family's name is judged by its family.
     let plan = resolve_under(
         json!({"model": "opusplan"}),

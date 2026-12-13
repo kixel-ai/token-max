@@ -175,26 +175,22 @@ fn alias_model(
         }
         Some(Verdict::Narrowed(entries)) => entries,
     };
-    // A family, major and minor version names one model; a dated snapshot of one is the same.
-    let exact: Vec<(String, (u32, u32))> = entries
-        .iter()
-        .filter_map(|e| {
-            let id = claude_canonical(e)?;
-            let version = crate::advisor::version(&id)?;
-            let dated = crate::controls::strip_dated(e, 8).is_some();
-            (dated || id.split('-').count() == 4).then_some((id, version))
-        })
-        .collect();
+    // A family, major and minor version names one model, as a dated snapshot does; any other
+    // entry is a version prefix, which also permits the versions that extend it.
+    let mut exact: Vec<(String, (u32, u32))> = vec![];
+    let mut prefixes: Vec<&String> = vec![];
+    for e in &entries {
+        let dated = crate::controls::strip_dated(e, 8).is_some();
+        let pinned = claude_canonical(e)
+            .filter(|id| dated || id.split('-').count() == 4)
+            .and_then(|id| crate::advisor::version(&id).map(|v| (id, v)));
+        match pinned {
+            Some(pin) => exact.push(pin),
+            None => prefixes.push(e),
+        }
+    }
     // A prefix reaches only its own major version, so the newest exact entry wins over
     // prefixes of older majors.
-    let prefixes: Vec<&String> = entries
-        .iter()
-        .filter(|e| {
-            !exact
-                .iter()
-                .any(|(id, _)| claude_canonical(e).as_ref() == Some(id))
-        })
-        .collect();
     if let Some((id, _)) = exact
         .iter()
         .max_by_key(|(_, v)| *v)

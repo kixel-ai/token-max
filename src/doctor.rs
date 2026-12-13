@@ -1274,10 +1274,14 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                         "set {key} to {} in each affected profile's settings, {why}",
                         ttl.as_str()
                     ),
-                    reason: format!(
-                        "{} sets {ONE_HOUR} outside {file}, for profiles that may each read their own settings",
-                        t.base.owner
-                    ),
+                    reason: match t.base.owner.rsplit_once(':') {
+                        Some((at, _)) => format!(
+                            "{at} sets {ONE_HOUR} outside {file}, for profiles that may each read their own settings"
+                        ),
+                        None => format!(
+                            "{ONE_HOUR} is set in the environment, unlike {file}, for profiles that may each read their own settings"
+                        ),
+                    },
                 },
             }
         }

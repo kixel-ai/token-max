@@ -79,6 +79,7 @@
             quest.packages.${system}.default
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
+          shellHook = quest.lib.mbxShellHook;
         };
       }
     );

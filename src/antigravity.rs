@@ -462,7 +462,7 @@ pub(crate) struct History {
     /// Each conversation, with its transcript.
     pub sessions: Vec<(Native, Text)>,
     /// Selected summary links without a corresponding transcript.
-    pub links: Vec<(String, String)>,
+    pub links: Vec<(String, Option<String>)>,
     pub subagents: Vec<Subagent>,
     /// Each transcript as read, with the unfinished last line it left unread.
     pub snapshots: Vec<Snapshot>,
@@ -954,8 +954,8 @@ pub(crate) fn read(
         && matches!(selection, Some((_, true)))
     {
         for id in ids {
-            if let Some(parent) = summaries.get(id).and_then(|s| s.parent.as_ref()) {
-                history.links.push((id.to_owned(), parent.clone()));
+            if let Some(summary) = summaries.get(id) {
+                history.links.push((id.to_owned(), summary.parent.clone()));
             }
         }
     }

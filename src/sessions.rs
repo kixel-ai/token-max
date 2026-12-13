@@ -227,10 +227,9 @@ impl Sessions {
     }
 
     /// Retain links through conversations whose transcripts are no longer available.
-    pub(crate) fn antigravity_links(&mut self, links: Vec<(String, String)>) {
+    pub(crate) fn antigravity_links(&mut self, links: Vec<(String, Option<String>)>) {
         for (id, parent) in links {
-            self.lineage
-                .insert((Harness::Antigravity, id), Some(parent));
+            self.lineage.insert((Harness::Antigravity, id), parent);
         }
     }
 
@@ -1949,9 +1948,14 @@ mod tests {
         assert!(!read.iter().any(|name| name == "other"));
         // A retained summary still joins the leaf after the middle transcript disappears.
         std::fs::remove_file(logs("sub-id").join("transcript.jsonl")).unwrap();
+        // The requested root also survives only in the database.
+        rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute_batch(
+            "INSERT INTO conversation_summaries VALUES ('root','','[]','','');
+             UPDATE conversation_summaries SET parent_conversation_id='root' WHERE conversation_id='main-id';"
+        ).unwrap();
         let mut options = w.scan_options();
         options.reach = crate::reader::Reach::Window;
-        options.sessions = Some(vec!["main-id".into()]);
+        options.sessions = Some(vec!["root".into()]);
         options.descendants = true;
         let tree = export(
             &scan(&options).unwrap(),

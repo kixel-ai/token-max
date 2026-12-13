@@ -316,8 +316,13 @@ fn usage_of(u: &Map<String, Value>, harness: Harness) -> Result<Usage, ScanError
             Ok(None)
         }
     };
-    let write5m = lifetime(creation, "ephemeral_5m_input_tokens", claude)?;
-    let write1h = lifetime(creation, "ephemeral_1h_input_tokens", claude)?;
+    let mut write5m = lifetime(creation, "ephemeral_5m_input_tokens", claude)?;
+    let mut write1h = lifetime(creation, "ephemeral_1h_input_tokens", claude)?;
+    // Some gateways (seen with `devin/claude-*` models) zero both lifetimes under a nonzero
+    // write total; that split was never recorded, so it is unknown rather than contradictory.
+    if write.is_some_and(|w| w > 0) && write5m == Some(0) && write1h == Some(0) {
+        (write5m, write1h) = (None, None);
+    }
     let write30m = lifetime(writes, "ttl_30m_tokens", !claude)?;
     let write12h = lifetime(writes, "ttl_12h_tokens", !claude)?;
     let input = count(u.get("input_tokens"))?;
@@ -4583,6 +4588,12 @@ mod tests {
             usage(&split, Harness::Claude).map_err(|e| e.message),
             Err("cache write lifetime counts disagree with total".into())
         );
+        let unsplit = json!({
+            "cache_creation_input_tokens": 3,
+            "cache_creation": { "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0 },
+        });
+        let u = usage(&unsplit, Harness::Claude).unwrap();
+        assert_eq!((u.write, u.write5m, u.write1h), (Some(3), None, None));
     }
 
     #[test]

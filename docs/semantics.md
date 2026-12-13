@@ -111,8 +111,11 @@ zeroing the four top-level counters but keeping `output_tokens_details`,
 `cache_creation` and `iterations`. Usage whose four counters are all zero while a
 thinking or cache-lifetime count is nonzero is read as unknown, not zero: the
 original record supplies the counts when it is on the host, and the request stays
-unpriced when it is not. Any other disagreement between a total and its subsets
-still fails the scan.
+unpriced when it is not. Gateway requests to `devin/claude-*` models (seen
+in Claude Code 2.1.346) record a nonzero `cache_creation_input_tokens` with both
+`cache_creation` lifetimes zero; that split is read as unknown, so the writes stay
+unpriced. Any other disagreement between a total and its subsets still fails the
+scan.
 
 Codex `token_usage_record.usage` is individual response usage, deduplicated by
 `response_id`. Each record is priced on the `model` it names (Codex 0.174.0 and

@@ -1757,8 +1757,10 @@ longer ones before it.
 result's, so a result's tokens are estimated as a quarter of its text's bytes:
 a string result, or the `text` of each content block. Images and other media
 count nothing, so screenshot-heavy tools are undercounted. A result sits in
-later prompts right after the request that called it, its predecessor's input
-and output, after any earlier result of the same request. Every later request
+later prompts right after the request that called it: after that request's input
+and its reply less reasoning, which a harness may drop from later prompts (none
+where reasoning is not counted apart, as for Claude), the same offset context
+gives an attachment, and after any earlier result of the same request. Every later request
 in the session carries it until a compaction is recorded or a prompt is too
 short to hold it, as after a cleared result; carrying stops there, even if the
 prompt grows past it again. A Codex fork's copy of a prompt too short to hold

@@ -46,7 +46,7 @@ pub const ASSUMPTIONS: [&str; 7] = [
     "A Claude request's cache lifetime is the one its predecessor wrote, else its own, else 5 minutes; a Codex request's is 12 hours or 30 minutes once its session wrote with that retention, else 5 minutes, the shortest OpenAI keeps a prefix.",
     "A Codex request can reuse its predecessor's prompt from 1,024 tokens, less the last 128 tokens, whose rendering changes once another message follows, rounded down to OpenAI's 128-token cache step.",
     "A tool result's tokens are estimated as a quarter of its text's bytes; images and other media count nothing.",
-    "A tool result sits in later prompts right after the request that called it, until a compaction or a prompt too short to hold it; a result whose span crosses from one price to another in a later prompt has no cost of its own, though its tool's total prices each part.",
+    "A tool result sits in later prompts right after the request that called it and its reply less reasoning (none where reasoning is not counted apart), as context places attachments, until a compaction or a prompt too short to hold it; a result whose span crosses from one price to another in a later prompt has no cost of its own, though its tool's total prices each part.",
     "A Codex session's tool errors are the commands, MCP calls and file edits Codex recorded as failed; it is null when Codex recorded none finishing.",
 ];
 
@@ -1125,12 +1125,8 @@ fn outputs<'a>(
         // the same response's later results sit after it.
         let span = calling.map(|index| {
             let caller = &turns[index];
-            let output = message(caller.request)
-                .and_then(|p| p.usage.output)
-                .unwrap_or(0);
-            let from = *placed
-                .entry(index)
-                .or_insert((caller.input + output) as f64);
+            let reply = message(caller.request).map_or(0, |p| p.usage.retained_reply());
+            let from = *placed.entry(index).or_insert((caller.input + reply) as f64);
             let to = from + tokens;
             placed.insert(index, to);
             (index, from, to)
@@ -1714,7 +1710,8 @@ mod tests {
         let w = Workspace::new();
         let records = vec![
             assistant(0.0, "a", OPUS, 0, 10_000, &[("Read", "read")]),
-            // 1,000 tokens, after the caller's 10,000 and its 100 output: 10,100 to 11,100.
+            // 1,000 tokens, right after the caller's 10,000: Claude counts no reasoning
+            // apart, so none of its output is taken to stay. 10,000 to 11,000.
             result(0.5, "read", 4_000, false),
             // Read to 10,500 and written past it, so the result spans two prices.
             assistant(1.0, "b", OPUS, 10_500, 1_200, &[]),
@@ -1740,7 +1737,7 @@ mod tests {
         assert_eq!(output.error, Some(false));
         assert_eq!((output.call.as_ref().unwrap().line, output.at.line), (1, 2));
         let read = &t.by_tool[0];
-        let usd = 400.0 * READ + 600.0 * WRITE + 1_000.0 * READ;
+        let usd = 500.0 * READ + 500.0 * WRITE + 1_000.0 * READ;
         // The priced carriers' charges stay, beside the unpriced one.
         assert!(close(Some(read.cost_usd), usd), "{read:?}");
         assert_eq!(
@@ -1761,9 +1758,9 @@ mod tests {
                 10_000,
                 &[("Read", "one"), ("Read", "two")],
             ),
-            // 10,100 to 11,100, before the window.
+            // 10,000 to 11,000, before the window.
             result(0.5, "one", 4_000, false),
-            // 11,100 to 12,100, in it.
+            // 11,000 to 12,000, in it.
             result(1.5, "two", 4_000, false),
             // Read to 11,000, so the second result sits wholly in the write.
             assistant(2.0, "b", OPUS, 11_000, 1_200, &[]),
@@ -1774,6 +1771,56 @@ mod tests {
         assert_eq!(output.len(), 1, "{output:?}");
         assert_eq!((output[0].at.line, output[0].carried_requests), (3, 1));
         assert!(close(output[0].cost_usd, 1_000.0 * WRITE), "{output:?}");
+    }
+
+    #[test]
+    fn a_result_sits_after_its_callers_reply_less_reasoning_as_context_places_it() {
+        // Claude counts no reasoning apart, so the result follows the caller's 10,000
+        // input directly: 10,000 to 11,000, wholly in the next request's 11,000 read.
+        // Counting the caller's 100 output would split it across the read and the write.
+        let claude = vec![
+            assistant(0.0, "a", OPUS, 0, 10_000, &[("Read", "read")]),
+            result(0.5, "read", 4_000, false),
+            assistant(1.0, "b", OPUS, 11_000, 500, &[]),
+        ];
+        let audit = audit_of(
+            &Workspace::new(),
+            &[(".claude/projects/project/main.jsonl", claude)],
+        );
+        let output = &audit.tool_outputs.hotspots[0];
+        assert_eq!(output.carried_requests, 1);
+        assert!(close(output.cost_usd, 1_000.0 * READ), "{output:?}");
+
+        // A Codex caller's 2,000 reasoning tokens are dropped from later prompts, so the
+        // result follows its 10,000 input and 10 kept reply tokens: 10,010 to 11,010,
+        // inside the next request's 11,136 cached tokens. Counting the whole output would
+        // place it past that prompt's 11,200 tokens, which then could not hold it.
+        let usage = |minute: f64, id: &str, input: i64, cached: i64, reasoning: i64| {
+            json!({
+                "type": "token_usage_record",
+                "timestamp": at(minute),
+                "payload": {
+                    "response_id": id,
+                    "turn_id": "turn",
+                    "usage": {"input_tokens": input, "output_tokens": 10 + reasoning, "cached_input_tokens": cached, "reasoning_output_tokens": reasoning},
+                },
+            })
+        };
+        let codex = vec![
+            codex_meta("thread", None),
+            codex_turn("gpt-5.4"),
+            json!({"type": "response_item", "timestamp": at(0.9), "payload": {"type": "function_call", "call_id": "call", "name": "exec", "arguments": "SYNTHETIC_PRIVATE_INPUT"}}),
+            usage(1.0, "a", 10_000, 0, 2_000),
+            json!({"type": "response_item", "timestamp": at(1.6), "payload": {"type": "function_call_output", "call_id": "call", "output": format!("SYNTHETIC_PRIVATE_OUTPUT{}", "x".repeat(3_976))}}),
+            usage(2.0, "b", 11_200, 11_136, 0),
+        ];
+        let audit = audit_of(
+            &Workspace::new(),
+            &[(".codex/sessions/rollout.jsonl", codex)],
+        );
+        let output = &audit.tool_outputs.hotspots[0];
+        assert_eq!(output.carried_requests, 1, "{output:?}");
+        assert!(close(output.cost_usd, 1_000.0 * 0.25e-6), "{output:?}");
     }
 
     #[test]

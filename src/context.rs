@@ -9,7 +9,7 @@ use crate::exposure::{MEMORY_OUTPUT, NAMESPACE_DESCRIPTION, UNMAPPED_DELTA, code
 use crate::model::{
     Calibration, Category, Component, ContextCost, ContextKind, Control, ControlValue,
     ExposureScan, Harness, Invocation, InvocationKind, InvocationStatus, Linkage, Millis, Profile,
-    Request, ResultTotals, Snapshot, Text, Usd, Verdict, Via,
+    Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
 };
 use crate::prices::{Catalog, Sample, conditional_tier, prefix_spans, pricing_assumptions};
 use crate::safe::identity;
@@ -1402,10 +1402,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             Prior {
                 input: end,
                 content_end,
-                reply: u
-                    .and_then(|u| Some(u.output? - u.reasoning?))
-                    .unwrap_or(0)
-                    .max(0),
+                reply: u.map_or(0, Usage::retained_reply),
                 keys: parts
                     .iter()
                     .filter_map(|x| match x.history {
@@ -1983,7 +1980,7 @@ mod tests {
     use crate::exposure::calibrate;
     use crate::model::{
         Exposure, ExposureView, Ids, Invocation, Margin, Owner, Scope, Size, TextCoverage,
-        ToolCalls, ToolResults, Usage, Via,
+        ToolCalls, ToolResults, Via,
     };
     use crate::test_support::{make_request, make_snapshot, prices};
 

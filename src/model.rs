@@ -481,6 +481,14 @@ impl Usage {
         Some(self.read? + self.write?)
     }
 
+    /// Reply tokens that stay in the conversation: output less reasoning, which a harness
+    /// may drop from later prompts, and zero where reasoning is not counted apart.
+    pub fn retained_reply(&self) -> i64 {
+        self.output
+            .zip(self.reasoning)
+            .map_or(0, |(output, reasoning)| (output - reasoning).max(0))
+    }
+
     /// How much of the model's window the prompt filled.
     pub fn window(&self) -> Option<i64> {
         self.context.or(self.input)

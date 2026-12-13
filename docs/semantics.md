@@ -1408,7 +1408,9 @@ and parent IDs leave SQLite.
 pairs on the maintainer's host (2026-11-27), 931 read exactly the previous
 request's input plus cache reads, plus one, from the cache, and none read
 more, so `cache_read_tokens` is added back to match the other harnesses'
-usage. `output_tokens` already counts thinking: it exceeds the visible reply
+usage. Without `cache_read_tokens` the request keeps its output, but total
+input and cache cost stay unknown. A malformed tool list or argument leaves
+the step's usage intact. `output_tokens` already counts thinking: it exceeds the visible reply
 and tool calls on every request, and for all 100 requests of one conversation,
 Antigravity's own per-request metadata (`gen_metadata` in the conversation's
 database) splits it into reply and thinking tokens that sum to it. Gemini's implicit
@@ -1458,7 +1460,8 @@ plugin is counted by the servers, skills and rules it bundles. Each step's
 `tool_calls` give only their names, and a `read_file` call its `Path`, which
 Antigravity records as JSON text and which is kept only when it names a
 Markdown file. A call named `mcp_<server>_<tool>` is credited to the one server
-whose name it starts with; when two could own it, such as `a` and `a_b` for
+whose name it starts with unless that server's cached tools exclude it.
+When two could own it, such as `a` and `a_b` for
 `mcp_a_b_x`, it goes to the one whose cached tools include it, else to
 neither. A server turned off still competes for its tools' names, so its calls
 aren't credited to another, though they credit nothing; one setting turning a

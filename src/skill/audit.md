@@ -27,7 +27,7 @@ Add `--ssh HOST` when a pointer names a host. For a local pointer, pass the same
 
 Look at, in order of cost:
 
-- each `cacheMisses` hotspot, from its `previous` line to its `at` line; for a Codex hotspot, start a few dozen lines before `previous`, since Codex records a response's tool calls before its usage;
+- each `cacheMisses` hotspot, from its `previous` line to its `at` line when both name the same file. When `previous.file != at.file`, slice a separate window around each pointer in its own file. For a Codex hotspot, start a few dozen lines before `previous`, since Codex records a response's tool calls before its usage;
 - each `toolOutputs` hotspot's `call` and `at` lines;
 - a window around the `streak.at` of the `longestStreaks` sessions, and around the `errorLines` of the `mostToolErrors` sessions;
 - the `earlyLines` of the `costliest` and `largestStart` sessions, starting a few lines before the first, where the opening user message sits, for what each had to discover before working.

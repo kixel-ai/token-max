@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::Env;
@@ -570,7 +570,7 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
 
 /// One transcript step, by the fields token-max reads; its text is skipped unread.
 #[derive(Deserialize)]
-struct Step {
+struct Step<'a> {
     #[serde(rename = "type")]
     kind: Option<String>,
     step_index: Option<u64>,
@@ -579,22 +579,24 @@ struct Step {
     input_tokens: Option<Value>,
     cache_read_tokens: Option<Value>,
     output_tokens: Option<Value>,
-    tool_calls: Option<Vec<StepCall>>,
+    #[serde(borrow)]
+    tool_calls: Option<&'a RawValue>,
 }
 
 /// One tool call in a step, by its name and the file it reads; its other arguments are
 /// skipped unread.
 #[derive(Deserialize)]
-struct StepCall {
-    name: Option<Value>,
-    args: Option<CallArgs>,
+struct StepCall<'a> {
+    name: Option<String>,
+    #[serde(borrow)]
+    args: Option<&'a RawValue>,
 }
 
 /// The one argument read: the file `read_file` reads.
 #[derive(Deserialize)]
 struct CallArgs {
     #[serde(rename = "Path")]
-    path: Option<Value>,
+    path: Option<String>,
 }
 
 /// The tool that reads a file, which is how Antigravity loads a skill's `SKILL.md` and a rule
@@ -1009,18 +1011,27 @@ fn read_transcript(
         if let Some(time) = time {
             created = Some(created.map_or(time, |c| c.min(time)));
         }
-        for call in step.tool_calls.iter().flatten() {
-            // A name the model wrote that is no identifier names no feature.
-            let Some(tool) = call.name.as_ref().and_then(label) else {
+        // Borrow the raw fields so a malformed call or argument cannot discard
+        // its siblings or the step's usage. Never materialize the argument map.
+        let calls = step
+            .tool_calls
+            .and_then(|v| serde_json::from_str::<Vec<&RawValue>>(v.get()).ok());
+        for raw in calls.into_iter().flatten() {
+            if !raw.get().starts_with('{') {
+                continue;
+            }
+            let Ok(call) = serde_json::from_str::<StepCall>(raw.get()) else {
+                continue;
+            };
+            let Some(tool) = call.name.and_then(|s| label(&Value::String(s))) else {
                 continue;
             };
             let read = call
                 .args
-                .as_ref()
-                .filter(|_| tool == READ_FILE)
-                .and_then(|a| a.path.as_ref()?.as_str())
+                .filter(|v| tool == READ_FILE && v.get().starts_with('{'))
+                .and_then(|v| serde_json::from_str::<CallArgs>(v.get()).ok()?.path)
                 // Antigravity records each argument as JSON text, such as `"\"/a/SKILL.md\""`.
-                .map(|p| serde_json::from_str::<String>(p).unwrap_or_else(|_| p.into()))
+                .map(|p| serde_json::from_str::<String>(&p).unwrap_or(p))
                 // Only a Markdown file can be a skill or rule file.
                 .filter(|p| p.ends_with(".md"));
             history.calls.push(Call {
@@ -1041,6 +1052,10 @@ fn read_transcript(
             .and_then(|m| label(&Value::from(m)))
             .map(|m| split_model(&m));
         let mut meta = shared.clone();
+        if input.is_some() && read.is_none() {
+            meta.issues
+                .push("cache_read_tokens missing; total input and cache cost unknown".into());
+        }
         let model = match recorded {
             Some((model, effort)) => {
                 only = match only {
@@ -2159,7 +2174,10 @@ fn server_of<'a>(
         })
         .collect();
     match owners.as_slice() {
-        [(server, _)] => Some(server),
+        [(server, own)] => cached
+            .get(*server)
+            .is_none_or(|tools| tools.contains(*own))
+            .then_some(server),
         _ => {
             let mut sure = owners
                 .iter()
@@ -2190,7 +2208,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
 
 /// The `SKILL.md` files Antigravity loads for the user skill `name` in every conversation of
 /// `at`'s root: those its `GEMINI_HOME`s, their plugins and the root offer, else
-/// `~/.agents/skills`'.
+/// `~/.agents/skills` and `~/.agent/skills`.
 pub(crate) fn user_skill(at: &Inventory<'_>, name: &str) -> Result<Vec<String>, ScanError> {
     let found = global(at)?.found;
     Ok(found
@@ -2244,18 +2262,20 @@ fn global<'a>(at: &Inventory<'a>) -> Result<Finder<'a>, ScanError> {
     }
     // The user's cross-tool skills, unless the Gemini directory or the root, which is all that was
     // read so far, offers one by the name, wherever its manifest lists it from.
-    let shared = join(&[at.user_home, ".agents", "skills"]);
     let place = Place {
         base: at.user_home,
         fallback: None,
         bound: None,
         user_home: at.user_home,
     };
-    for item in items(Kind::Skill, &shared, None, &place)? {
-        if let Item::Skill { name, .. } = &item
-            && !finder.found.skills.contains_key(name)
-        {
-            finder.add(item, None, &mut vec![])?;
+    for dir in [".agents", ".agent"] {
+        let shared = join(&[at.user_home, dir, "skills"]);
+        for item in items(Kind::Skill, &shared, None, &place)? {
+            if let Item::Skill { name, .. } = &item
+                && !finder.found.skills.contains_key(name)
+            {
+                finder.add(item, None, &mut vec![])?;
+            }
         }
     }
     Ok(finder)
@@ -2267,7 +2287,7 @@ fn global<'a>(at: &Inventory<'a>) -> Result<Finder<'a>, ScanError> {
 /// Servers are those the config's `mcp_config.json` and each enabled plugin's declare, and
 /// those whose tools Antigravity cached under the root's `mcp/`, as the server T3 Code
 /// supplies is. Skills, rule files and plugins are those in the Gemini directory and its `config`,
-/// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
+/// the root's built-in ones, `~/.agents/skills`, `~/.agent/skills`, each enabled plugin's, and each customization
 /// root and manifest in each directory from a conversation's workspace up to its repository's
 /// root, with the rule files `GEMINI.md` and `AGENTS.md` there. Beside them, each custom
 /// agent file found the same way, with the model tier its frontmatter names, those a
@@ -2818,6 +2838,47 @@ mod tests {
     }
 
     #[test]
+    fn malformed_calls_and_absent_cache_counts_keep_the_step() {
+        let w = crate::test_support::Workspace::new();
+        let root = w.home.join(".gemini").join(CLI);
+        let dir = root.join("brain/odd/.system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        std::fs::write(&file,concat!(
+            r#"{"model":"gemini-4-neon-high","input_tokens":10,"cache_read_tokens":0,"output_tokens":5,"tool_calls":{}}"#, "\n",
+            r#"{"model":"gemini-4-neon-high","input_tokens":10,"output_tokens":5,"tool_calls":[42,{"name":"mcp_docs_search","args":"unknown"},{"name":"read_file","args":{"Path":"/a.md","Other":"SYNTHETIC_PRIVATE"}}]}"#, "\n"
+        )).unwrap();
+        let history = read(
+            &root.to_string_lossy(),
+            &[file.to_string_lossy().into_owned()],
+            &["p".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(history.requests.len(), 2);
+        assert_eq!(history.calls.len(), 2);
+        assert_eq!(history.calls[1].read.as_deref(), Some("/a.md"));
+        let catalog = crate::test_support::prices();
+        assert!(
+            crate::prices::price_request(&catalog, &history.requests[0])
+                .total_usd
+                .is_some()
+        );
+        let missing = &history.requests[1];
+        assert_eq!(missing.parts[0].usage.read, None);
+        assert!(
+            missing
+                .issues
+                .iter()
+                .any(|i| i.contains("cache_read_tokens"))
+        );
+        assert_eq!(
+            crate::prices::price_request(&catalog, missing).total_usd,
+            None
+        );
+    }
+
+    #[test]
     fn claude_and_gpt_oss_requests_are_priced_at_google_clouds_catalog() {
         let w = crate::test_support::Workspace::new();
         let root = w.home.join(".gemini").join(CLI);
@@ -3094,6 +3155,7 @@ mod tests {
                 json!([
                     {"name": "mcp_docs_search", "args": {"Query": "SYNTHETIC_PRIVATE"}},
                     {"name": "mcp_t3-code_thread_list", "args": {}},
+                    {"name": "mcp_t3-code_other", "args": {}},
                     // `a` and `a_b` could both own these; only `a_b` cached `y`.
                     {"name": "mcp_a_b_x", "args": {}},
                     {"name": "mcp_a_b_y", "args": {}},
@@ -3132,6 +3194,9 @@ mod tests {
         let w = crate::test_support::Workspace::new();
         let (root, home, sub) = customized(&w);
         let user_home = w.home.to_string_lossy().into_owned();
+        let legacy = w.home.join(".agent/skills/legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("SKILL.md"), "x").unwrap();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
         let history = read(&root, &files, &ids, true).unwrap();
@@ -3164,6 +3229,7 @@ mod tests {
         assert_eq!(get(ContextKind::McpServer, "a_b").0, 1);
         // T3's server is known only by the tools Antigravity cached.
         assert_eq!(get(ContextKind::McpServer, "t3-code"), (1, vec![]));
+        assert_eq!(get(ContextKind::Skill, "legacy").0, 0);
         assert_eq!(get(ContextKind::Skill, "guide").0, 1);
         assert_eq!(get(ContextKind::Skill, "notes").0, 0);
         assert_eq!(

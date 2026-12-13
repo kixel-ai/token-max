@@ -455,17 +455,24 @@ fn glob(pattern: &str, text: &str) -> Option<bool> {
 /// The longest permission pattern or name matched, in bytes; any real one is far shorter.
 const MAX_GLOB: usize = 4096;
 
-/// Whether a rule after the one a change appends to `file`'s `permissions` could allow a
-/// skill again: an agent's own rules, which OpenCode appends after the global ones, or a
-/// layer `layers` reads after `file`. A skill switch is then left to the person.
-pub(crate) fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
-    let agents = layers.iter().any(|layer| agents_reallow(&layer.config));
-    let later = layers
+/// Without a global file yet, every loaded layer comes from OPENCODE_CONFIG.
+fn later_layers<'a>(layers: &'a [Layer], file: &str) -> &'a [Layer] {
+    let start = layers
         .iter()
-        .skip_while(|l| l.file != file)
-        .skip(1)
-        .any(|l| reallows(&l.config));
-    agents || later
+        .position(|l| l.file == file)
+        .map_or(0, |i| i + 1);
+    &layers[start..]
+}
+
+/// Appending to an empty file would shadow an inherited list. A later list would
+/// replace the edit altogether, and an agent's own rules can allow the skill again.
+fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
+    layers.iter().any(|l| agents_reallow(&l.config))
+        || layers
+            .iter()
+            .rev()
+            .find(|l| l.config.contains_key(RULES))
+            .is_some_and(|l| l.file != file)
 }
 
 /// Whether a list of `permissions` holds a skill rule that is not a denial.
@@ -482,10 +489,9 @@ fn agents_reallow(config: &Map<String, Value>) -> bool {
     })
 }
 
-/// Whether a config read after the global ones, such as a project's, has a rule that
-/// could allow a skill the global file denies.
+/// A project list replaces the global one, even if it names no skills.
 pub(crate) fn reallows(config: &Map<String, Value>) -> bool {
-    allows(config.get(RULES)) || agents_reallow(config)
+    config.contains_key(RULES) || agents_reallow(config)
 }
 
 /// An OpenCode config with `edits` applied and the keys at `removals` deleted, keeping its
@@ -968,10 +974,8 @@ pub(crate) fn profile(
         .find(|l| l.file == settings_file)
         .map_or_else(Map::new, |l| l.config.clone());
     // `OPENCODE_CONFIG`'s file, which overrides the global one changes are written to.
-    let outranking_files = layers
+    let outranking_files = later_layers(&layers, &settings_file)
         .iter()
-        .skip_while(|l| l.file != settings_file)
-        .skip(1)
         .filter(|l| !l.config.is_empty())
         .map(|l| l.file.clone())
         .collect();
@@ -1133,7 +1137,7 @@ fn unreadable(file: &str, error: rusqlite::Error) -> ScanError {
     crate::discovery::error(reason, file, 0)
 }
 
-/// A token count or time: a non-negative integer no larger than 2^53 - 1; None when absent.
+/// A token count or time: a non-negative integer no larger than 2^53 - 1; None when absent or out of range.
 fn number(row: &Row, index: usize) -> rusqlite::Result<Option<i64>> {
     use rusqlite::types::Value as Sql;
     match row.get::<_, Sql>(index)? {
@@ -1144,6 +1148,8 @@ fn number(row: &Row, index: usize) -> rusqlite::Result<Option<i64>> {
         {
             Ok(Some(f as i64))
         }
+        // A bad count leaves just that component unknown, like an absent one.
+        Sql::Integer(_) | Sql::Real(_) => Ok(None),
         _ => Err(rusqlite::Error::FromSqlConversionFailure(
             index,
             rusqlite::types::Type::Text,
@@ -1813,6 +1819,48 @@ mod tests {
         let rules = skill_rules(Some(&rules));
         assert_eq!(rules.len(), 2);
         assert_eq!(effect(&rules, "s"), None);
+    }
+
+    #[test]
+    fn invalid_counts_leave_other_database_steps_priced() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        Connection::open(&file).unwrap().execute(
+            "UPDATE session_message SET data = json_set(data, '$.tokens.input', 9007199254740992) WHERE id = 'msg_1'", []).unwrap();
+        let history = read(&text(&file), &["p".into()]).unwrap();
+        assert_eq!(history.requests.len(), 3);
+        assert_eq!(history.requests[0].parts[0].usage.input, None);
+        assert!(history.requests[1].parts[0].usage.input.is_some());
+    }
+
+    #[test]
+    fn skill_edits_respect_permissions_outside_the_target_file() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let dir = w.home.join(".config/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut options = w.scan_options().discovery;
+        let load = |o| profile(o, root.clone(), root.clone(), "k", &Inline::SHELL).unwrap();
+        let custom = w.home.join("custom.json");
+        std::fs::write(
+            &custom,
+            r#"{"permissions":[{"action":"skill","resource":"*","effect":"allow"}]}"#,
+        )
+        .unwrap();
+        options.env.insert("OPENCODE_CONFIG".into(), text(&custom));
+        let p = load(&options);
+        assert_eq!(p.outranking_files, [text(&custom)]);
+        assert!(p.settings.contains_key(REALLOWED));
+        let options = w.scan_options().discovery;
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"permissions":[{"action":"bash","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("opencode.json"), "{}").unwrap();
+        assert!(load(&options).settings.contains_key(REALLOWED));
     }
 
     #[test]
@@ -2876,7 +2924,7 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(
             repo.join("opencode.json"),
-            r#"{"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
+            r#"{"permissions":[{"action":"bash","effect":"deny"}],"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
         )
         .unwrap();
         let db = Connection::open(&file).unwrap();
@@ -2944,6 +2992,7 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["docs_x", "kept"]);
+        assert!(profile.settings.contains_key(REALLOWED));
         let calls: Vec<(&str, u64)> = scan
             .exposure
             .tool_calls

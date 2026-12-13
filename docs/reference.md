@@ -515,7 +515,9 @@ rule appended to `permissions` when a global file orders its permissions there,
 since the last matching rule wins, and with `permission.skill.<id> = "deny"`
 otherwise. When a rule OpenCode reads later could allow the skill again, an
 agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
-sessions ran in, the skill's line offers no switch. An MCP server is turned off with `disabled: true` under
+sessions ran in, the skill's line offers no switch. The same applies when
+editing the global file would shadow another file's permissions list, or a
+later list would replace the edit. An MCP server is turned off with `disabled: true` under
 `mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
 the shape its file declares it; a file may mix both, and `mcp.servers` wins a
 name both declare. That switch is the whole offer: the walk offers no removal or
@@ -584,8 +586,8 @@ them:
 - The Gemini directory, `~/.gemini` or a T3 instance's `--gemini-dir`:
   `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
   is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
-  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
-  the user's cross-tool skills, unless the Gemini directory or the profile offers a
+  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills` followed by
+  the legacy `~/.agent/skills`, the user's cross-tool skills, unless the Gemini directory or the profile offers a
   skill of that name, wherever its manifest lists it from.
 - Each directory from a conversation's workspace up to its repository's root:
   `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
@@ -619,7 +621,8 @@ rather than loading on use, among its `enabledTools` when it lists them.
 
 A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
 Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
-Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
+Code's `t3-code` is. When a server has a tool cache, the call must match a
+tool in it. A skill's uses are `read_file` calls on its `SKILL.md`. An
 `always_on` rule file's uses are the window's conversations it applies to now,
 every one for the Gemini directory's and its plugins' and those in the
 workspace for a workspace's, with no date, since the file's history is not
@@ -1142,7 +1145,11 @@ So does where its requests went, which sets their prices:
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`,
 `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_ANTHROPIC_AWS` and
 `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, from the shell or a settings file's `env`, and
-Codex's `model_provider` and `model_providers`.
+Codex's `model_provider` and `model_providers`. Claude Code pricing applies
+the current project and local overrides for each recorded working directory,
+with managed settings taking precedence. Unreadable project settings or a
+project provider override under unresolved T3 settings leave the catalog
+unknown. The historical endpoint is unknown.
 Each MCP server a Codex file declares stays declared, without its `enabled`,
 `enabled_tools` or `disabled_tools`, since a server is something installed
 rather than a setting's value. A T3 thread's model selection is T3's default,
@@ -1781,15 +1788,11 @@ whose earlier release's copy Antigravity loads in a `skills/token-audit`
 directory, quoted when its path needs it. Such a copy that is a link is named
 for removal first, since the install never writes through a link. One a
 manifest names elsewhere is to be replaced where it is, or the manifest
-changed, since others may read it. A bare `token-max skill install` joins it
-only when Codex or OpenCode is missing the skill, or an Antigravity home loads
-none or loads `~/.agents/skills/token-audit/SKILL.md`'s earlier copy, since a bare install also writes `~/.agents` and refuses the whole run
-when the copy there differs; the shell's own Claude Code home then rides along
-with it rather than being named, but a T3 instance's never does. When no home
-needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's, a
-T3 instance's, or one a directory flag selected, the step first creates
-`~/.agents`, which a bare install then writes. A host with only OpenCode or
+changed, since others may read it. When Codex, OpenCode or Antigravity
+needs the shared copy, the card names `--claude-dir ~/.agents` and asks to
+create that directory if absent. This leaves an edited Claude Code copy alone.
+When the shell's Claude Code home also needs the skill, a bare install covers
+both. When no home needs naming, the card also offers `npx skills add`. A host with only OpenCode or
 Antigravity gets the card too: the audit reads only Claude Code's and Codex's
 transcripts, but the skill there can audit them on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every

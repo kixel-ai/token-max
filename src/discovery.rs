@@ -1634,6 +1634,10 @@ pub fn discover_latest_claude_controls(
             }
             effort.unresolved.get_or_insert(why);
         }
+        // A cached main model leaves the one an advisor would rank against unknown.
+        if cached_policy_sets(&remote, &remote_file, &["model"], &["ANTHROPIC_MODEL"]).is_some() {
+            effort.model = None;
+        }
         if let Some(why) = &unresolved {
             memory.unresolved = Some(why.clone());
             effort.unresolved = Some(why.clone());
@@ -1642,6 +1646,7 @@ pub fn discover_latest_claude_controls(
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
+        advisor.unresolved = cached_policy_sets(&remote, &remote_file, &["advisorModel"], &[]);
         // Claude Code disables an advisor the allowlist blocks for the whole session.
         if advisor.blocked.is_none()
             && let (Some(model), Some(list)) = (&advisor.model, &profile.allowlist)
@@ -6026,9 +6031,9 @@ mod tests {
         let remote = join(&[&root, "remote-settings.json"]);
         let mut requests = [request(claude(&data), None)];
         requests[0].version = Some("2.1.340".into());
-        let mut resolve = || {
+        let resolve = |data: &mut Discovery| {
             discover_latest_claude_controls(&options(&w), &mut data.profiles, &requests).unwrap();
-            let p = claude(&data);
+            let p = claude(data);
             let effort = p.effort.clone().unwrap();
             let advisor = p.advisor.clone().unwrap();
             let memory = p.memory.clone().unwrap();
@@ -6057,12 +6062,12 @@ mod tests {
                 Some(cache) => write(&remote, cache),
                 None => assert!(!Path::new(&remote).exists()),
             }
-            let owners = resolve();
+            let owners = resolve(&mut data);
             assert_eq!(from_managed(&owners), expected, "{cache:?}: {owners:?}");
         }
         // A cache that delivers any policy replaces it everywhere, T3's memory included.
         write(&remote, r#"{"cleanupPeriodDays":30}"#);
-        let owners = resolve();
+        let owners = resolve(&mut data);
         assert_eq!(from_managed(&owners), [false; 5], "{owners:?}");
         let t3 = |options: &DiscoveryOptions| {
             profile(options, Harness::Claude, root.clone(), root.clone(), "t3")
@@ -6076,17 +6081,26 @@ mod tests {
         // A cache that sets what a control reads leaves it unknown, since it may be stale.
         write(
             &remote,
-            r#"{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+            r#"{"autoMemoryEnabled":true,"advisorModel":"fable","env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
         );
-        resolve();
-        let p = claude(&data);
         let unknown = |why: &Option<String>| {
             why.as_ref()
                 .is_some_and(|w| w.contains(&remote) && w.contains("may be stale"))
         };
+        let unknown_advisor = |p: &Profile| unknown(&p.advisor.as_ref().unwrap().unresolved);
+        resolve(&mut data);
+        let p = claude(&data);
+        assert!(unknown_advisor(p), "{p:?}");
+        // The main model an advisor ranks against stays known unless the cache sets it.
+        assert!(p.effort.as_ref().unwrap().model.is_some(), "{p:?}");
         assert!(unknown(&p.memory.as_ref().unwrap().unresolved), "{p:?}");
         assert!(unknown(&p.effort.as_ref().unwrap().unresolved), "{p:?}");
         assert!(unknown(&t3(&options(&w)).unresolved));
+        write(&remote, r#"{"env":{"ANTHROPIC_MODEL":"opus"}}"#);
+        resolve(&mut data);
+        let p = claude(&data);
+        assert_eq!(p.effort.as_ref().unwrap().model, None, "{p:?}");
+        assert!(!unknown_advisor(p), "{p:?}");
     }
 
     #[test]

@@ -1104,6 +1104,9 @@ pub struct AdvisorControl {
     /// The variable that sends requests through an LLM gateway, which must pass the advisor
     /// tool on intact.
     pub gateway: Option<String>,
+    /// Why the advisor in force is unknown, such as a cached admin-console policy that sets
+    /// one; None when the settings read decide it.
+    pub unresolved: Option<String>,
 }
 
 /// Claude Code's `availableModels` allowlist as the settings read now give it.

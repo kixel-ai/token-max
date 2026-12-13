@@ -6446,6 +6446,9 @@ fn advisor_item(
     };
     let quiet = |text: String| (String::new(), text, None, true);
     let (value, text, how, quiet) = match (&control.model, &control.blocked, main) {
+        _ if let Some(why) = &control.unresolved => quiet(format!(
+            "No advisor is suggested: the advisor in force is unknown, since {why}.{recorded}"
+        )),
         (Some(m), Some(b), _) => (
             String::new(),
             format!("Set to {m} in {file}, but none would load from these settings: {b}.{calls}"),
@@ -13703,6 +13706,7 @@ pub(crate) mod tests {
                 owner: format!("{file}:advisorModel"),
                 blocked: blocked.map(Into::into),
                 gateway: None,
+                unresolved: None,
             });
             p.effort = Some(crate::model::EffortControl {
                 model: main.map(Into::into),
@@ -14024,6 +14028,7 @@ pub(crate) mod tests {
                 owner: format!("{file}:advisorModel"),
                 blocked: None,
                 gateway: None,
+                unresolved: None,
             });
             p.effort = Some(EffortControl {
                 model: Some("claude-sonnet-5-5".into()),
@@ -14212,6 +14217,7 @@ pub(crate) mod tests {
             owner: format!("{file}:advisorModel"),
             blocked: None,
             gateway: None,
+            unresolved: None,
         });
         p.effort = Some(EffortControl {
             model: Some("claude-sonnet-5-5".into()),
@@ -14251,6 +14257,27 @@ pub(crate) mod tests {
             .iter()
             .find(|c| c.name.ends_with(&format!("[{file}]")))
             .unwrap_or_else(|| panic!("no advisor card for {file}: {cards:#?}"))
+    }
+
+    #[test]
+    fn an_advisor_a_cached_policy_may_set_is_not_suggested() {
+        let file = format!("{ROOT}/settings.json");
+        let mut report = shared_main(None, "claude-sonnet-5-5");
+        report.scan.profiles[0].advisor.as_mut().unwrap().unresolved =
+            Some("the admin console's cache sets advisorModel".into());
+        let advice = advice(&report, ReportOptions::default());
+        let cards: Vec<Item> = advice
+            .into_iter()
+            .filter(|i| i.name.starts_with("Advisor model"))
+            .collect();
+        let card = advisor_in(&cards, &file);
+        assert!(card.how.is_none() && card.quiet, "{card:#?}");
+        assert!(
+            card.text
+                .contains("unknown, since the admin console's cache sets advisorModel"),
+            "{}",
+            card.text
+        );
     }
 
     #[test]

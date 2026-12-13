@@ -1081,7 +1081,9 @@ or `env.CLAUDE_CODE_DISABLE_AUTO_MEMORY` leaves memory unresolved, and one
 that sets `model`, `effortLevel`, `maxEffortLevel`, `modelSettings`,
 `env.ANTHROPIC_MODEL` or `env.CLAUDE_CODE_EFFORT_LEVEL` leaves the
 main-session effort unresolved, since that policy outranks every file but the
-cache may be stale. A T3 instance's memory, read from its user and managed
+cache may be stale. A cached `advisorModel` leaves the advisor in force
+unknown, and a cached `model` or `env.ANTHROPIC_MODEL` leaves the main model an
+advisor ranks against unknown, so the Advisor model card suggests none. A T3 instance's memory, read from its user and managed
 files, follows the same rule. A request T3 left open between
 the line's profiles and an owner off the line may have run under that owner's
 switch, so the line's setting is unresolved and it gets no verdict. The project's

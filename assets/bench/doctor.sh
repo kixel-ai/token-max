@@ -7,7 +7,8 @@
 #   assets/bench/doctor.sh run DIR BIN [cold|unchanged|append]...
 #
 # freeze reflinks ~/.claude, ~/.claude.json, ~/.codex (without worktrees or credentials),
-# OpenCode's data and T3's statev2.sqlite into DIR/home, checkpoints the T3 copy, pins the
+# OpenCode's data and, where present, T3's statev2.sqlite into DIR/home, checkpoints the T3
+# copy, refuses T3 settings that point a provider outside ~, pins the
 # price catalog this checkout bundles, and cuts the last 20 lines off TRANSCRIPT (by default
 # the newest Claude transcript over 1 MB) into DIR/tail, so `append` can restore them. It
 # refuses a transcript that resolves outside DIR/home, so a symlink can never let it cut a live
@@ -36,12 +37,26 @@ freeze() {
     local dir transcript="${2:-}"
     dir="$(realpath -m "$1")"
     [ ! -e "$dir" ] || {
-        echo "freeze: $dir exists" >&2; exit 1
+        echo "freeze: $dir exists" >&2
+        exit 1
     }
-    mkdir -p "$dir/home/.t3/userdata" "$dir/home/.local/share"
-    date -u '+%F %T' >"$dir/clock"
-    # Copy what a symlinked ~/.claude points at, never the link itself.
+    if [ -e ~/.t3/userdata/statev2.sqlite ] && [ -e ~/.t3/userdata/settings.json ]; then
+        # T3 settings can point a provider at a history home outside the copy, which doctor
+        # would then read live: only an empty or home-relative homePath stays inside it.
+        nix shell nixpkgs#jq --command jq -e '[.providerInstances // {} | .[] | objects
+            | (.config.homePath? | strings | gsub("^\\s+|\\s+$"; "")
+                | select(. != "" and . != "~" and (startswith("~/") | not))),
+              (.environment? | arrays | .[] | .name?
+                | select(. == "CODEX_HOME" or . == "CLAUDE_CONFIG_DIR"))] == []' \
+            ~/.t3/userdata/settings.json >/dev/null || {
+            echo "freeze: T3 settings point a provider's history outside ~ (homePath, CODEX_HOME or CLAUDE_CONFIG_DIR)" >&2
+            exit 1
+        }
+    fi
+    mkdir -p "$dir/home/.local/share"
+    # Copy what a symlinked ~/.claude points at, never the link itself, and leave its login out.
     cp -a --reflink=always "$(realpath -e ~/.claude)" "$dir/home/.claude"
+    rm -f "$dir/home/.claude/.credentials.json"
     [ ! -e ~/.claude.json ] || cp -a --reflink=always ~/.claude.json "$dir/home/"
     mkdir "$dir/home/.codex"
     for entry in ~/.codex/* ~/.codex/.[!.]*; do
@@ -49,12 +64,18 @@ freeze() {
         [ -e "$entry" ] && cp -a --reflink=always "$entry" "$dir/home/.codex/"
     done
     [ ! -d ~/.local/share/opencode ] || cp -a --reflink=always ~/.local/share/opencode "$dir/home/.local/share/"
-    for file in ~/.t3/userdata/statev2.sqlite*; do
-        cp -a --reflink=always "$file" "$dir/home/.t3/userdata/"
-    done
-    cp -a ~/.t3/userdata/settings.json "$dir/home/.t3/userdata/" 2>/dev/null || true
-    nix shell nixpkgs#sqlite --command sqlite3 "$dir/home/.t3/userdata/statev2.sqlite" \
-        'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null
+    if [ -e ~/.t3/userdata/statev2.sqlite ]; then
+        mkdir -p "$dir/home/.t3/userdata"
+        [ ! -e ~/.t3/userdata/settings.json ] ||
+            cp -a ~/.t3/userdata/settings.json "$dir/home/.t3/userdata/"
+        for file in ~/.t3/userdata/statev2.sqlite*; do
+            cp -a --reflink=always "$file" "$dir/home/.t3/userdata/"
+        done
+        nix shell nixpkgs#sqlite --command sqlite3 "$dir/home/.t3/userdata/statev2.sqlite" \
+            'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null
+    fi
+    # After the copies, so every copied file predates the frozen clock.
+    date -u '+%F %T' >"$dir/clock"
     cp src/prices/models.json "$dir/prices.json"
     if [ -z "$transcript" ]; then
         transcript="$(find "$dir/home/.claude/projects" -name '*.jsonl' -size +1M -printf '%T@ %p\n' |
@@ -63,12 +84,14 @@ freeze() {
         transcript="$dir/home/${transcript#"$HOME"/}"
     fi
     [ -f "$transcript" ] || {
-        echo "freeze: no transcript to grow" >&2; exit 1
+        echo "freeze: no transcript to grow" >&2
+        exit 1
     }
     transcript="$(inside "$dir" "$transcript")"
     tail -n 20 "$transcript" >"$dir/tail"
     echo $(($(stat -c %s "$transcript") - $(stat -c %s "$dir/tail"))) >"$dir/length"
     echo "$transcript" >"$dir/transcript"
+    touch -r "$transcript" "$dir/mtime"
     trim "$dir" "$transcript"
     du -sh --apparent-size "$dir/home" | cut -f1
 }
@@ -107,11 +130,13 @@ inside() {
     esac
 }
 
-# Cut the restored tail off the grown transcript again.
+# Cut the restored tail off the grown transcript again, as it was at freeze.
 trim() {
     local file
     file="$(inside "$1" "$2")" || exit 1
     truncate -s "$(cat "$1/length")" "$file"
+    # Restore its frozen-time mtime: doctor caches only transcripts settled before its clock.
+    touch -m -r "$1/mtime" "$file"
 }
 
 run() {
@@ -169,6 +194,7 @@ case "${1:-}" in
         run "$@"
         ;;
     *)
-        sed -n '2,28p' "$0" >&2; exit 2
+        sed -n '2,29p' "$0" >&2
+        exit 2
         ;;
 esac

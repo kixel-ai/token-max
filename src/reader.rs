@@ -1839,31 +1839,38 @@ impl Normalizer {
         &mut self,
         dest: &'r mut Destination<'_, '_>,
         file: &Text,
-        mut r: Request,
+        r: Request,
     ) -> &'r Request {
+        let id = r.id.clone();
+        self.stage(dest, r);
+        match dest {
+            Destination::Buffer(_, replies) => &replies.list[replies.ids[&id]],
+            Destination::Stream(reader, kept, _) => {
+                self.flush(reader, kept, file);
+                reader.request(&id).expect("an applied request is held")
+            }
+        }
+    }
+
+    /// Queue a request a later reply in this transcript can merge into, recording what the
+    /// scan held under its id before this transcript's own copies reached it.
+    fn stage(&mut self, dest: &mut Destination<'_, '_>, mut r: Request) {
         if self.keep {
             self.strings.request(&mut r);
         }
+        let prior = self.exposure.lookups.replies.entry(r.id.clone());
         match dest {
             Destination::Buffer(_, replies) => {
                 // Even an uncached result depends on this id being new to the scan.
-                self.exposure.lookups.replies.insert(r.id.clone(), None);
+                prior.or_insert(None);
                 self.effects.push(Effect::Request(r.clone()));
-                let (index, _) = add(replies, &mut self.strings, r);
-                &replies.list[index]
+                add(replies, &mut self.strings, r);
             }
             Destination::Stream(reader, kept, _) => {
-                let id = r.id.clone();
                 if kept.is_some() {
-                    self.exposure
-                        .lookups
-                        .replies
-                        .entry(id.clone())
-                        .or_insert_with(|| reader.request(&id).cloned());
+                    prior.or_insert_with(|| reader.request(&r.id).cloned());
                 }
                 self.effects.push(Effect::Request(r));
-                self.flush(reader, kept, file);
-                reader.request(&id).expect("an applied request is held")
             }
         }
     }
@@ -1973,14 +1980,8 @@ impl Normalizer {
             r.evidence = RequestEvidence::Unknown;
             r.issues
                 .push("pre-window record is invalid; cache predecessor remains unknown".into());
-            // A later reply in this transcript can share the id and merges into this copy.
-            if self.keep {
-                self.strings.request(&mut r);
-            }
-            if let Destination::Buffer(_, replies) = dest {
-                add(replies, &mut self.strings, r.clone());
-            }
-            self.effects.push(Effect::Request(r));
+            // A later reply naming this record's location shares its id.
+            self.stage(dest, r);
         }
         self.effects.push(Effect::Session(Record {
             session: file.context.session.clone(),

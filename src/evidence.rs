@@ -501,11 +501,12 @@ pub(crate) struct Cache {
     )>,
 }
 
-/// Readers handle both cache hits and misses. Two can keep up with applying decoded
-/// entries, and a third absorbs slow reads.
+/// Readers decode cache hits and parse misses. On a repeat scan two keep up with applying
+/// decoded entries and a third absorbs slow reads; a cold scan's parsing is slower than
+/// applying, so there the scan waits on all three, a count kept from the hit-only reader.
 const READERS: usize = 3;
 
-/// How many entries each reader holds decoded ahead of the scan, besides the one it is reading.
+/// How many results each reader holds ahead of the scan, besides the one it is reading.
 const AHEAD: usize = 1;
 
 /// Reads and decodes one cache entry after another on one thread.

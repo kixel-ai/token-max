@@ -188,25 +188,23 @@ fn a_later_reply_merges_into_an_invalid_pre_window_records_fallback() {
     let file = w.claude.join("projects/project/a.jsonl");
     put(&file, "", 0);
     let fixture = lines("claude.jsonl");
-    // A reply recording the invalid line 2's location as its id shares that line's fallback
-    // id, whose model is the one line 1 set.
-    let line = format!("{}:2", std::fs::canonicalize(&file).unwrap().display());
-    let earlier = fixture
-        .lines()
-        .nth(3)
-        .unwrap()
-        .replace("2026-11-01T00:10:00Z", "2026-10-31T00:00:00Z");
-    let reply = fixture
-        .lines()
-        .nth(3)
-        .unwrap()
-        .replace("message-b", &line)
-        .replace("claude-opus-5-5", "claude-sonnet-5-5");
-    let boundary = fixture.lines().nth(4).unwrap();
+    let record = |n| serde_json::from_str::<serde_json::Value>(fixture.lines().nth(n).unwrap());
+    // A reply naming the invalid line 2's location as its id shares that line's fallback id,
+    // whose model is the one line 1 set. Resolved as discovery resolves the file.
+    let line = format!(
+        "{}:2",
+        crate::discovery::realpath(&file.to_string_lossy()).unwrap()
+    );
+    let mut earlier = record(3).unwrap();
+    earlier["timestamp"] = "2026-10-31T00:00:00Z".into();
     let invalid = serde_json::json!({
-        "type": "assistant", "sessionId": "session-a", "timestamp": "2026-10-31T00:00:00Z",
+        "type": "assistant", "sessionId": "session-a", "timestamp": "2026-10-31T00:00:01Z",
         "message": {"model": "claude-opus-5-5"},
     });
+    let mut reply = record(3).unwrap();
+    reply["message"]["id"] = line.clone().into();
+    reply["message"]["model"] = "claude-sonnet-5-5".into();
+    let boundary = record(4).unwrap();
     put(
         &file,
         &format!("{earlier}\n{invalid}\n{reply}\n{boundary}\n"),
@@ -215,20 +213,30 @@ fn a_later_reply_merges_into_an_invalid_pre_window_records_fallback() {
     let mut options = w.scan_options();
     options.reach = Reach::Replay;
     options.since = timestamp(&serde_json::json!("2026-11-01T00:00:00Z"));
-    let streamed = timeless(scan_with_limit(&options, 0).unwrap());
+    let mut read = |dir: &str, limit| {
+        options.cache = Some(w.home.join(dir));
+        let data = timeless(scan_with_limit(&options, limit).unwrap());
+        let entries = std::fs::read_dir(w.home.join(dir))
+            .unwrap()
+            .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        (data, entries)
+    };
+    let (streamed, expected) = read("serial", 0);
     let fallback = format!("claude:{}", crate::safe::identity(&line));
-    assert_eq!(
-        streamed
-            .requests
-            .iter()
-            .filter(|r| *r.id == *fallback)
-            .count(),
-        1
-    );
+    let copies = streamed.requests.iter().filter(|r| *r.id == *fallback);
+    assert_eq!(copies.count(), 1);
     let compaction = |scan: &Scan| {
         let event = scan.events.iter().find(|e| e.kind == EventKind::Compaction);
         event.unwrap().pricing.as_ref().unwrap().model.clone()
     };
     assert_eq!(compaction(&streamed).as_deref(), Some("claude-opus-5-5"));
-    assert!(timeless(scan(&options).unwrap()) == streamed);
+    let (speculated, actual) = read("parallel", SPECULATE_BYTES);
+    assert!(speculated == streamed);
+    assert_eq!(expected.len(), 1);
+    assert!(expected == actual, "cache entries differ");
+    // The fallback is this transcript's own, so its entry holds on the next scan.
+    evidence::HITS.with(|h| h.set(0));
+    assert!(read("serial", 0).0 == streamed);
+    assert_eq!(evidence::HITS.with(|h| h.get()), 1);
 }

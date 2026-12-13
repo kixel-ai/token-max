@@ -4,8 +4,8 @@
 
 `cargo test --test cli` on macOS stops failing intermittently with a spawned
 `token-max` child "ended by signal: 9 (SIGKILL)" and empty stderr. Found on
-[#454](https://github.com/kixel-ai/token-max/pull/454): about 1 run in 4 on
-both that PR's head and `main` at `5a1118bd`, hitting a different test each
+[#454](https://github.com/kixel-ai/token-max/pull/454): intermittently on that
+PR's head and in 1 of 7 runs on `main` at `5a1118bd`, hitting a different test each
 time (`doctor`, `audit slice`, `audit`), with no DiagnosticReports crash log
 and no harness timeout that kills children. Fix the root cause rather than
 retrying the spawn.

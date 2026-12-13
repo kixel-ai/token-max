@@ -795,7 +795,11 @@ settings, has no setting to change and prices no row; it stays in the bill.
 
 Tool results are `ContextKind::ToolOutput` rows, one per tool and one per MCP server. A
 result stays in the conversation until it compacts: output the previous request
-held is carried, and output beyond it is new, under the bounds above. A result
+held is carried, and output beyond it is new, under the bounds above, except
+that new output follows the previous request's input and its whole output rather
+than its reply less reasoning: a result returns within its caller's turn, which
+keeps the caller's reply, tool calls and reasoning, whereas a later turn may drop
+reasoning ahead of an attachment. A result
 that is not plain text, such as an image, leaves its row unpriced for that
 request. The report counts results in the window and the characters of the
 largest one. The report lists each beside the cap that limits it:
@@ -1759,9 +1763,10 @@ result's, so a result's tokens are estimated as a quarter of its text's bytes:
 a string result, or the `text` of each content block. Images and other media
 count nothing, so screenshot-heavy tools are undercounted. A result sits in
 later prompts right after the request that called it: after that request's input
-and its reply less reasoning, which a harness may drop from later prompts (none
-where reasoning is not counted apart, as for Claude), the same offset context
-gives an attachment, and after any earlier result of the same request. Every later request
+and its whole output, since the result returns within the caller's turn, whose
+visible reply, tool calls and reasoning (Claude's thinking during a tool loop,
+OpenAI's in-turn reasoning items) all stay in the next prompt, the same offset
+context gives a new result, and after any earlier result of the same request. Every later request
 in the session carries it until a compaction is recorded or a prompt is too
 short to hold it, as after a cleared result; carrying stops there, even if the
 prompt grows past it again. A Codex fork's copy of a prompt too short to hold

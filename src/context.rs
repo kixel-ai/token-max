@@ -965,9 +965,10 @@ struct Prior<'a> {
     input: Option<i64>,
     /// Where the content it carried ends.
     content_end: Option<i64>,
-    /// Reply tokens that stay in the conversation: output less reasoning, which a
-    /// harness may drop, and zero where reasoning is not counted apart.
+    /// Reply tokens a later turn keeps ahead of new attachments (`Usage::retained_reply`).
     reply: i64,
+    /// Reply tokens a same-turn tool result follows (`Usage::same_turn_reply`).
+    same_turn: i64,
     keys: HashSet<(&'a str, usize)>,
     /// The tokenizer and the leading tools and system prompt by revision.
     prefix: (String, Vec<&'a Text>),
@@ -1403,6 +1404,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 input: end,
                 content_end,
                 reply: u.map_or(0, Usage::retained_reply),
+                same_turn: u.map_or(0, Usage::same_turn_reply),
                 keys: parts
                     .iter()
                     .filter_map(|x| match x.history {
@@ -1493,8 +1495,16 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     History::New => false,
                 });
                 let from = match (known, carried) {
-                    // New content follows the previous request and its reply.
-                    (Some((input, prior)), None) => (input + prior.reply) as f64,
+                    // New content follows the previous request and its reply; a new tool
+                    // result returns within the caller's turn, after its whole output.
+                    (Some((input, prior)), None) => {
+                        let reply = if piece.output {
+                            prior.same_turn
+                        } else {
+                            prior.reply
+                        };
+                        (input + reply) as f64
+                    }
                     _ => prefix_end,
                 };
                 let extent = piece
@@ -3013,7 +3023,7 @@ mod tests {
         // One token per character: each request's complete text equals its input.
         let mut exposures = vec![
             exposure("r1", &[], 0, 1500),
-            exposure("r2", &[], 0, 1800),
+            exposure("r2", &[], 0, 1810),
             exposure("r3", &[], 0, 500),
             exposure("r4", &[], 0, 600),
         ];
@@ -3042,8 +3052,8 @@ mod tests {
             // New output follows the empty prefix, all inside the 1h writes.
             request("r1", 1, 0, 1500, 0),
             // Carried output lies within the previous 1,500 tokens, all cached reads;
-            // the new output follows them, inside the 1h writes.
-            request("r2", 2, 1500, 300, 0),
+            // the new output follows them and r1's 10-token reply, inside the 1h writes.
+            request("r2", 2, 1500, 310, 0),
             // After a compaction the previous input no longer bounds anything, but
             // every position is ordinary input.
             request("r3", 3, 0, 0, 500),
@@ -3067,6 +3077,52 @@ mod tests {
             (read.requests, read.priced, read.estimated_usd),
             (1, 0, None)
         );
+    }
+
+    #[test]
+    fn a_new_claude_tool_result_follows_its_callers_whole_reply() {
+        // One token per character. The caller's 100 output tokens (Claude counts no
+        // reasoning apart) stay in the next prompt, so the new 300 sit at 1,600 to
+        // 1,900, wholly in the 1h writes; after the input alone they would straddle
+        // the cached reads and stay unpriced.
+        let mut exposures = vec![exposure("r1", &[], 0, 1500), exposure("r2", &[], 0, 1900)];
+        exposures[0].results = held(1, &[("Bash", 1000, false)]);
+        exposures[1].results = held(1, &[("Bash", 1300, false)]);
+        let scan = ExposureScan {
+            requests: exposures,
+            ..ExposureScan::default()
+        };
+        let mut caller = request("r1", 1, 0, 1500, 0);
+        caller.parts[0].usage.output = Some(100);
+        let requests = vec![caller, request("r2", 2, 1600, 300, 0)];
+        let bash = row(&costs(&scan, &requests, 1.0), "Bash").clone();
+        assert_eq!((bash.requests, bash.priced), (2, 2), "{bash:?}");
+        assert!(close(
+            bash.cost_usd.to_f64(),
+            1000.0 * WRITE1H + 1000.0 * READ + 300.0 * WRITE1H
+        ));
+    }
+
+    #[test]
+    fn a_new_codex_tool_result_follows_its_callers_reasoning() {
+        // A quarter token per character: 300 tokens of new output. The caller's 100
+        // output tokens, 60 of them in-turn reasoning, stay in the next prompt, so the
+        // result starts at 1,100, past the 1,080 cached reads. Output less reasoning
+        // would start it at 1,040, straddling the reads and leaving it unpriced.
+        let mut result = chronological("r2", &[]);
+        result.results = held(1, &[("exec", 1200, false)]);
+        let scan = ExposureScan {
+            requests: vec![chronological("r1", &[]), result],
+            ..ExposureScan::default()
+        };
+        let at = |id, time, input, read| Request {
+            time,
+            ..codex(id, "gpt-6.1-sol", input, read, Some(0))
+        };
+        let requests = [at("r1", 1, 1000, 0), at("r2", 2, 1500, 1080)];
+        let exec = row(&costs(&scan, &requests, 1.0), "exec").clone();
+        assert_eq!((exec.requests, exec.priced), (1, 1), "{exec:?}");
+        assert!(close(exec.cost_usd.to_f64(), 300.0 * 2e-6));
     }
 
     /// A standard-tier Codex request on `model` that read `read` of its `input` tokens.

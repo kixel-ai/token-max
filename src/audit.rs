@@ -46,7 +46,7 @@ pub const ASSUMPTIONS: [&str; 7] = [
     "A Claude request's cache lifetime is the one its predecessor wrote, else its own, else 5 minutes; a Codex request's is 12 hours or 30 minutes once its session wrote with that retention, else 5 minutes, the shortest OpenAI keeps a prefix.",
     "A Codex request can reuse its predecessor's prompt from 1,024 tokens, less the last 128 tokens, whose rendering changes once another message follows, rounded down to OpenAI's 128-token cache step.",
     "A tool result's tokens are estimated as a quarter of its text's bytes; images and other media count nothing.",
-    "A tool result sits in later prompts right after the request that called it and its reply less reasoning (none where reasoning is not counted apart), as context places attachments, until a compaction or a prompt too short to hold it; a result whose span crosses from one price to another in a later prompt has no cost of its own, though its tool's total prices each part.",
+    "A tool result sits in later prompts right after the request that called it and its whole output, reasoning included, which the same turn keeps, as context places it, until a compaction or a prompt too short to hold it; a result whose span crosses from one price to another in a later prompt has no cost of its own, though its tool's total prices each part.",
     "A Codex session's tool errors are the commands, MCP calls and file edits Codex recorded as failed; it is null when Codex recorded none finishing.",
 ];
 
@@ -1125,7 +1125,7 @@ fn outputs<'a>(
         // the same response's later results sit after it.
         let span = calling.map(|index| {
             let caller = &turns[index];
-            let reply = message(caller.request).map_or(0, |p| p.usage.retained_reply());
+            let reply = message(caller.request).map_or(0, |p| p.usage.same_turn_reply());
             let from = *placed.entry(index).or_insert((caller.input + reply) as f64);
             let to = from + tokens;
             placed.insert(index, to);
@@ -1710,8 +1710,8 @@ mod tests {
         let w = Workspace::new();
         let records = vec![
             assistant(0.0, "a", OPUS, 0, 10_000, &[("Read", "read")]),
-            // 1,000 tokens, right after the caller's 10,000: Claude counts no reasoning
-            // apart, so none of its output is taken to stay. 10,000 to 11,000.
+            // 1,000 tokens, after the caller's 10,000 and its whole 100-token reply, which
+            // stays in the same turn's next prompt: 10,100 to 11,100.
             result(0.5, "read", 4_000, false),
             // Read to 10,500 and written past it, so the result spans two prices.
             assistant(1.0, "b", OPUS, 10_500, 1_200, &[]),
@@ -1737,7 +1737,7 @@ mod tests {
         assert_eq!(output.error, Some(false));
         assert_eq!((output.call.as_ref().unwrap().line, output.at.line), (1, 2));
         let read = &t.by_tool[0];
-        let usd = 500.0 * READ + 500.0 * WRITE + 1_000.0 * READ;
+        let usd = 400.0 * READ + 600.0 * WRITE + 1_000.0 * READ;
         // The priced carriers' charges stay, beside the unpriced one.
         assert!(close(Some(read.cost_usd), usd), "{read:?}");
         assert_eq!(
@@ -1758,9 +1758,9 @@ mod tests {
                 10_000,
                 &[("Read", "one"), ("Read", "two")],
             ),
-            // 10,000 to 11,000, before the window.
+            // 10,100 to 11,100, before the window.
             result(0.5, "one", 4_000, false),
-            // 11,000 to 12,000, in it.
+            // 11,100 to 12,100, in it.
             result(1.5, "two", 4_000, false),
             // Read to 11,000, so the second result sits wholly in the write.
             assistant(2.0, "b", OPUS, 11_000, 1_200, &[]),
@@ -1774,11 +1774,11 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_result_sits_after_its_callers_reply_less_reasoning_as_context_places_it() {
-        // A Codex caller's 2,000 reasoning tokens are dropped from later prompts, so the
-        // result follows its 10,000 input and 10 kept reply tokens: 10,010 to 11,010,
-        // inside the next request's 11,136 cached tokens. Counting the whole output would
-        // place it past that prompt's 11,200 tokens, which then could not hold it.
+    fn a_codex_result_sits_after_its_callers_whole_output_reasoning_included() {
+        // A Codex caller's 2,000 in-turn reasoning tokens stay in the same turn's next
+        // prompt, so the result follows its 10,000 input and 2,010 output: 12,010 to
+        // 13,010, past the next request's 11,520 cached tokens, at the ordinary input
+        // price. Output less reasoning would place it at 10,010, inside the reads.
         let usage = |minute: f64, id: &str, input: i64, cached: i64, reasoning: i64| {
             json!({
                 "type": "token_usage_record",
@@ -1796,7 +1796,7 @@ mod tests {
             json!({"type": "response_item", "timestamp": at(0.9), "payload": {"type": "function_call", "call_id": "call", "name": "exec", "arguments": "SYNTHETIC_PRIVATE_INPUT"}}),
             usage(1.0, "a", 10_000, 0, 2_000),
             json!({"type": "response_item", "timestamp": at(1.6), "payload": {"type": "function_call_output", "call_id": "call", "output": format!("SYNTHETIC_PRIVATE_OUTPUT{}", "x".repeat(3_976))}}),
-            usage(2.0, "b", 11_200, 11_136, 0),
+            usage(2.0, "b", 14_000, 11_520, 0),
         ];
         let audit = audit_of(
             &Workspace::new(),
@@ -1804,7 +1804,7 @@ mod tests {
         );
         let output = &audit.tool_outputs.hotspots[0];
         assert_eq!(output.carried_requests, 1, "{output:?}");
-        assert!(close(output.cost_usd, 1_000.0 * 0.25e-6), "{output:?}");
+        assert!(close(output.cost_usd, 1_000.0 * 2.5e-6), "{output:?}");
     }
 
     #[test]

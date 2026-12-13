@@ -11,7 +11,7 @@ use crate::controls::{
     CLAUDE_PROVIDERS, CompactionSources, Env, SettingsScope, TURN_END_KEY, bash_cap_control,
     claude_background, claude_background_env, claude_inbound, claude_memory, claude_provider,
     codex_background, codex_memory, compaction_controls, highest, idle_controls, js_string,
-    members, retention_control, scoped_environment, speed_controls,
+    members, new_thread, retention_control, scoped_environment, speed_controls,
 };
 use crate::effort::{claude_effort, codex_catalog, codex_effort, latest_model};
 use crate::model::{
@@ -160,8 +160,9 @@ impl DiscoveryOptions {
                 off.extend(allowlists(&system));
                 (&self.codex_system_config_file, off)
             }
-            // token-max reads no OpenCode or Antigravity policy file.
-            Harness::OpenCode | Harness::Antigravity => return Ok(vec![]),
+            Harness::OpenCode | Harness::Antigravity => {
+                unreachable!("only Claude and Codex use discovery's profile switches")
+            }
         };
         Ok(off.into_iter().map(|k| (file.clone(), k)).collect())
     }
@@ -185,8 +186,9 @@ impl DiscoveryOptions {
                 found.extend(allowlists(&config));
                 found
             }
-            Harness::OpenCode => crate::opencode::switched_off(&config),
-            Harness::Antigravity => vec![],
+            Harness::OpenCode | Harness::Antigravity => {
+                unreachable!("only Claude and Codex use discovery's profile switches")
+            }
         };
         self.pretend_switches_on(harness, on, file, found)
     }
@@ -626,10 +628,61 @@ fn managed_preferences_paths(os: &str) -> Vec<String> {
     paths
 }
 
+/// The admin console's settings Claude Code caches in a profile's root, and that file.
+/// The cache may be mid-write, so one that can't be read is kept as an error, not a failure.
+fn remote_policy(root: &str) -> (String, Result<Map<String, Value>, ScanError>) {
+    let file = join(&[root, "remote-settings.json"]);
+    let remote = settings(&file, Harness::Claude);
+    (file, remote)
+}
+
+/// Whether the managed file is Claude Code's managed source: it takes one, and a nonempty
+/// admin-console cache replaces the file, whose keys then apply nowhere. A cache that can't
+/// be read leaves the file in place, and the readers that need it say why they're unknown.
+fn managed_in_force(remote: &Result<Map<String, Value>, ScanError>) -> bool {
+    !matches!(remote, Ok(remote) if !remote.is_empty())
+}
+
+/// Why a control is unknown when the admin console's cache sets one of `keys` or `env`
+/// `variables` it resolves: that policy outranks every file, but the cache may be stale.
+fn cached_policy_sets(
+    remote: &Result<Map<String, Value>, ScanError>,
+    file: &str,
+    keys: &[&str],
+    variables: &[&str],
+) -> Option<String> {
+    let remote = remote.as_ref().ok()?;
+    let env = members(remote.get("env"));
+    let key = keys
+        .iter()
+        .find(|k| remote.get(**k).is_some_and(|v| !v.is_null()))
+        .map(|k| k.to_string())
+        .or_else(|| {
+            variables
+                .iter()
+                .find(|v| env.contains_key(**v))
+                .map(|v| format!("env.{v}"))
+        })?;
+    Some(format!(
+        "the admin console's settings, cached in {file}, set {key}, which token-max doesn't resolve, since the cache may be stale"
+    ))
+}
+
+/// The settings and variables Claude's auto memory reads.
+const MEMORY_KEYS: (&[&str], &[&str]) =
+    (&["autoMemoryEnabled"], &["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]);
+
+/// The settings and variables Claude's main-session model and effort read.
+const EFFORT_KEYS: (&[&str], &[&str]) = (
+    &["model", "effortLevel", "maxEffortLevel", "modelSettings"],
+    &["ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"],
+);
+
 /// Settle whether Claude Code's managed `lockedEffortLevel` decides a profile's effort:
 /// None when no managed source in force sets it or the latest session's Claude Code
 /// predates it, the managed file's lock when that file is the source in force, and why it
 /// is unknown when a source token-max can't read, or a cache that may be stale, may set it.
+/// A nonempty cache without the lock is taken as in force, as it is for every other reader.
 ///
 /// Claude Code takes most managed keys from the first source that delivers any policy:
 /// the admin console's settings, cached in `remote-settings.json`, then an MDM profile,
@@ -651,9 +704,9 @@ fn effort_lock<'a>(
         Ok(remote) if remote.contains_key(LOCK_KEY) => unread.push(format!(
             "the admin console's settings, cached in {remote_file}, set {LOCK_KEY}, and the cache may be stale"
         )),
-        Ok(remote) if !remote.is_empty() && managed.contains_key(LOCK_KEY) => unread.push(format!(
-            "the admin console's settings, cached in {remote_file}, outrank {managed_file}:{LOCK_KEY} while they apply, and the cache may be stale"
-        )),
+        // A nonempty cache is the one managed source in force, so neither the managed file
+        // nor the sources it outranks set the lock.
+        Ok(remote) if !remote.is_empty() => return Ok(None),
         Ok(_) => {}
     }
     let drop_ins = std::path::Path::new(managed_file).with_file_name("managed-settings.d");
@@ -1471,7 +1524,7 @@ fn claude_project_configs(
 
 /// Resolve each native Claude profile's auto memory, main-session effort, advisor and model
 /// allowlist at its latest main-session request's directory; without an existing one, the
-/// user and managed files decide. It runs once T3 has attributed requests, so a T3 thread that shares the
+/// user and managed files decide. A nonempty admin-console cache replaces the managed file. It runs once T3 has attributed requests, so a T3 thread that shares the
 /// profile's history never decides them, nor does a request whose owner T3 can't settle.
 pub fn discover_latest_claude_controls(
     options: &DiscoveryOptions,
@@ -1511,6 +1564,8 @@ pub fn discover_latest_claude_controls(
             },
             None => (vec![], None),
         };
+        let (remote_file, remote) = remote_policy(&profile.root);
+        let managed_applies = managed_in_force(&remote);
         let scopes: Vec<SettingsScope> = std::iter::once(SettingsScope {
             config: &user,
             file: &profile.settings_file,
@@ -1520,7 +1575,7 @@ pub fn discover_latest_claude_controls(
                 .iter()
                 .map(|(file, config)| SettingsScope { config, file }),
         )
-        .chain(std::iter::once(SettingsScope {
+        .chain(managed_applies.then_some(SettingsScope {
             config: &managed,
             file: managed_file,
         }))
@@ -1529,10 +1584,7 @@ pub fn discover_latest_claude_controls(
             directory: directory.map(Into::into),
             ..claude_memory(&scopes, local_env)?
         };
-        // Claude Code's own cache, which may be mid-write, decides only the lock and the
-        // allowlist, so one that can't be read leaves them unknown rather than failing the scan.
-        let remote_file = join(&[&profile.root, "remote-settings.json"]);
-        let remote = settings(&remote_file, Harness::Claude);
+        memory.unresolved = cached_policy_sets(&remote, &remote_file, MEMORY_KEYS.0, MEMORY_KEYS.1);
         let (lock, lock_unknown) =
             match effort_lock(options, &managed, &remote, &remote_file, version) {
                 Ok(lock) => (lock, None),
@@ -1577,6 +1629,17 @@ pub fn discover_latest_claude_controls(
             }
             lock_unknown(&mut effort);
         }
+        // A cached model, level or cap may replace both the line's and the pick's.
+        if let Some(why) = cached_policy_sets(&remote, &remote_file, EFFORT_KEYS.0, EFFORT_KEYS.1) {
+            if let Some(picked) = effort.picked.as_deref_mut() {
+                picked.unresolved.get_or_insert_with(|| why.clone());
+            }
+            effort.unresolved.get_or_insert(why);
+        }
+        // A cached main model leaves the one an advisor would rank against unknown.
+        if cached_policy_sets(&remote, &remote_file, &["model"], &["ANTHROPIC_MODEL"]).is_some() {
+            effort.model = None;
+        }
         if let Some(why) = &unresolved {
             memory.unresolved = Some(why.clone());
             effort.unresolved = Some(why.clone());
@@ -1585,6 +1648,7 @@ pub fn discover_latest_claude_controls(
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
+        advisor.unresolved = cached_policy_sets(&remote, &remote_file, &["advisorModel"], &[]);
         // Claude Code disables an advisor the allowlist blocks for the whole session.
         if advisor.blocked.is_none()
             && let (Some(model), Some(list)) = (&advisor.model, &profile.allowlist)
@@ -2031,8 +2095,13 @@ pub fn discover_claude_controls(
     Ok(providers)
 }
 
-/// Codex keys that let a profile or project file change speed, model or gates.
-const CODEX_SPEED_KEYS: [&str; 4] = ["model", "model_provider", "service_tier", "features"];
+/// Whether a profile or project file can change speed, model or gates.
+fn sets_codex_speed(config: &Map<String, Value>) -> bool {
+    new_thread(config).contains_key("model")
+        || ["model", "model_provider", "service_tier", "features"]
+            .iter()
+            .any(|key| config.contains_key(*key))
+}
 
 /// Codex's project root markers from its system and user settings, `.git` by default.
 pub(crate) fn codex_markers(
@@ -2208,7 +2277,7 @@ pub fn discover_codex_controls(
                     &file,
                     &mut profile.unreadable_project_files,
                 )?;
-                let overrides = CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k));
+                let overrides = sets_codex_speed(&config);
                 let known = profile
                     .speed_directories
                     .as_ref()
@@ -2371,8 +2440,9 @@ struct Selected {
     memory: Vec<String>,
     /// Why memories are unresolved when one does.
     memory_reason: Option<&'static str>,
-    /// Entries that set the model or its effort.
-    effort: Vec<String>,
+    /// Named profiles and whether they set the model or its effort. Even selecting
+    /// a profile without either setting bypasses the new-thread table.
+    effort: Vec<(String, bool)>,
     /// Whether one sets the project root markers or trusted projects.
     markers: bool,
 }
@@ -2389,10 +2459,14 @@ fn codex_selected(
         .then(|| profile.settings_file.clone())
         .into_iter()
         .collect();
-    let mut effort: Vec<String> = named
+    let mut effort: Vec<_> = named
         .iter()
-        .filter(|(_, p)| sets_codex_effort(members(Some(p))))
-        .map(|(name, _)| format!("{}:profiles.{name}", profile.settings_file))
+        .map(|(name, p)| {
+            (
+                format!("{}:profiles.{name}", profile.settings_file),
+                sets_codex_effort(members(Some(p))),
+            )
+        })
         .collect();
     let mut markers = false;
     for name in named_profile_files(options, &profile.root)? {
@@ -2401,9 +2475,7 @@ fn codex_selected(
         if sets_codex_memory(&config) {
             memory.push(file.clone());
         }
-        if sets_codex_effort(&config) {
-            effort.push(file);
-        }
+        effort.push((file, sets_codex_effort(&config)));
         markers |= config.contains_key("project_root_markers") || config.contains_key("projects");
     }
     Ok(Selected {
@@ -2451,19 +2523,15 @@ pub fn discover_latest_codex_controls(
             || user.contains_key("profile")
             || !members(user.get("profiles")).is_empty();
         let catalog = codex_catalog(&profile.root);
-        let mut effort = codex_effort(
-            &base_scopes,
-            &profile.settings_file,
-            catalog.as_ref(),
-            model,
-        )?;
-        let mut effort_files = selected.effort.clone();
+        let mut effort_files = Vec::new();
+        let mut layers = Vec::new();
+        let mut trusted = base_scopes.to_vec();
+        let mut broken_why = None;
         if let Some(cwd) = directory {
             let markers = codex_markers(&base_scopes, &profile.settings_file)?;
             let paths = project_directories(cwd, &markers)?;
             let root = paths.last().expect("cwd is included");
             let trust = codex_trust(&base_scopes, cwd, root);
-            let mut layers = Vec::new();
             let mut broken = vec![];
             for path in &paths {
                 if trust == Some("untrusted") {
@@ -2479,31 +2547,21 @@ pub fn discover_latest_codex_controls(
                     None => broken.push(file),
                 }
             }
-            let mut scopes = base_scopes.to_vec();
-            if trust != Some("untrusted") {
-                scopes.extend(
+            // Codex reads a project's config only once the project is trusted.
+            if trust == Some("trusted") {
+                trusted.extend(
                     layers
                         .iter()
                         .rev()
                         .map(|(file, config)| SettingsScope { config, file }),
                 );
             }
-            // Codex reads a project's config only once the project is trusted.
-            let trusted = if trust == Some("trusted") {
-                &scopes[..]
-            } else {
-                &base_scopes[..]
-            };
             let untrusted: Vec<String> = layers
                 .iter()
                 .filter(|(_, config)| trust.is_none() && sets_codex_memory(config))
                 .map(|(file, _)| file.clone())
                 .collect();
-            effort = codex_effort(trusted, &profile.settings_file, catalog.as_ref(), model)?;
-            let broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
-            if let Some(why) = &broken_why {
-                effort.unresolved = Some(why.clone());
-            }
+            broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
             effort_files.extend(
                 layers
                     .iter()
@@ -2570,13 +2628,27 @@ pub fn discover_latest_codex_controls(
                 unresolved: (!reasons.is_empty()).then(|| reasons.join("; ")),
                 overrides,
                 stored: codex_memory_stored(&profile.root),
-                ..codex_memory(trusted, &profile.settings_file)?
+                ..codex_memory(&trusted, &profile.settings_file)?
             });
         }
+        profile.plan_effort = plan_effort(&trusted)?;
+        let mut effort = codex_effort(&trusted, &profile.settings_file, catalog.as_ref(), model)?;
+        if broken_why.is_some() {
+            effort.unresolved = broken_why;
+        }
+        let has_new_thread = trusted
+            .iter()
+            .any(|s| sets_model_or_effort(new_thread(s.config)));
         note_unsettled_model(&mut effort, profile, requests);
+        effort_files.extend(
+            selected
+                .effort
+                .into_iter()
+                .filter_map(|(file, sets)| (sets || has_new_thread).then_some(file)),
+        );
         if !effort_files.is_empty() && effort.unresolved.is_none() {
             effort.unresolved = Some(format!(
-                "{} can set the model or model_reasoning_effort for some runs, and which applied is not recorded",
+                "{} can change the model or model_reasoning_effort for some runs, and which applied is not recorded",
                 effort_files.join(", ")
             ));
         }
@@ -2637,13 +2709,9 @@ fn pretend_t3_projects_on(
                     .iter()
                     .map(|path| join(&[path, ".codex", "config.toml"]))
                     .collect(),
-                // The OpenCode reader already left a project it can't read unresolved.
-                Harness::OpenCode => match crate::opencode::project_layers(options, &cwd) {
-                    Ok(layers) => layers.into_iter().map(|layer| layer.file).collect(),
-                    Err(_) => continue,
-                },
-                // Antigravity has no switch token-max offers.
-                Harness::Antigravity => vec![],
+                Harness::OpenCode | Harness::Antigravity => {
+                    unreachable!("only Claude and Codex use discovery's profile switches")
+                }
             };
             for file in &files {
                 options.pretend_project_on(
@@ -2661,8 +2729,25 @@ fn pretend_t3_projects_on(
     Ok(())
 }
 
+/// Plan mode is a separate configured value, even when T3 selects the main effort.
+fn plan_effort(scopes: &[SettingsScope]) -> Result<Option<crate::model::Owned>, ScanError> {
+    let key = "plan_mode_reasoning_effort";
+    let Some((value, file)) = highest(scopes, key) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::model::Owned {
+        value: label(value)
+            .ok_or_else(|| crate::controls::invalid(format!("invalid {key}"), file))?,
+        owner: format!("{file}:{key}"),
+    }))
+}
+
 /// Whether a Codex config sets the model or its reasoning effort.
 fn sets_codex_effort(config: &Map<String, Value>) -> bool {
+    sets_model_or_effort(config) || sets_model_or_effort(new_thread(config))
+}
+
+fn sets_model_or_effort(config: &Map<String, Value>) -> bool {
     config.contains_key("model") || config.contains_key("model_reasoning_effort")
 }
 
@@ -2843,7 +2928,11 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
         let file = join(&[canonical, &name]);
         let config = options.settings(&file, Harness::Codex)?;
         possible.push(or_base(config.get("service_tier")));
-        if CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k)) {
+        if sets_codex_speed(&config)
+            || scopes
+                .iter()
+                .any(|s| new_thread(s.config).contains_key("model"))
+        {
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
@@ -3261,7 +3350,16 @@ pub(crate) fn profile(
         codex_background(&speed_scopes)?
     };
     let memory = if claude {
-        claude_memory(&speed_scopes, local_env)?
+        // T3 instances keep this; native profiles resolve theirs again at their latest session.
+        let (remote_file, remote) = remote_policy(&canonical);
+        let scopes = match managed_in_force(&remote) {
+            true => &speed_scopes[..],
+            false => &speed_scopes[..1],
+        };
+        MemoryControl {
+            unresolved: cached_policy_sets(&remote, &remote_file, MEMORY_KEYS.0, MEMORY_KEYS.1),
+            ..claude_memory(scopes, local_env)?
+        }
     } else {
         MemoryControl {
             stored: codex_memory_stored(&canonical),
@@ -3301,6 +3399,11 @@ pub(crate) fn profile(
         .as_ref()
         .and_then(|state| self::state(state).ok())
         .and_then(|state| updater(&state));
+    let plan_effort = if claude {
+        None
+    } else {
+        plan_effort(&speed_scopes)?
+    };
     let mut profile = Profile {
         id: identity(key),
         harness,
@@ -3319,6 +3422,7 @@ pub(crate) fn profile(
         bash,
         retention,
         turn_end,
+        plan_effort,
         effort: None,
         advisor: None,
         allowlist: None,
@@ -3959,6 +4063,75 @@ mod tests {
             built.cwd = cwd.map(|c| native_path(c).into());
             built
         }
+    }
+
+    #[test]
+    fn codex_new_thread_selection_and_trust_can_make_the_default_unknown() {
+        let w = Workspace::new();
+        let mut opts = options(&w);
+        let cwd = w.home.join("repo");
+        let project = cwd.join(".codex/config.toml");
+        let user = w.codex.join("config.toml");
+        let base = "model = 'base'\nmodel_reasoning_effort = 'low'\n";
+        write(&user, base);
+        write(&project, "[models.new_thread]\nmodel = 'project'\n");
+        let resolve = |opts: &DiscoveryOptions| {
+            let mut p = discover(opts)
+                .unwrap()
+                .profiles
+                .into_iter()
+                .find(|p| p.harness == Harness::Codex)
+                .unwrap();
+            let mut r = request(&p, Some(&cwd));
+            r.harness = Harness::Codex;
+            codex_controls(opts, std::slice::from_mut(&mut p), &[r]).unwrap();
+            p.effort.unwrap()
+        };
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains(&native_path(&project))
+        );
+        write(&project, "");
+        write(
+            w.codex.join("work.config.toml"),
+            "[models.new_thread]\nmodel_reasoning_effort = 'high'\n",
+        );
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains("work.config.toml")
+        );
+        write(
+            w.codex.join("work.config.toml"),
+            "model_provider = 'openai'\n",
+        );
+        assert_eq!(resolve(&opts).unresolved, None);
+        write(
+            &opts.codex_system_config_file,
+            "[models.new_thread]\nmodel = 'system'\nmodel_reasoning_effort = 'medium'\n",
+        );
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains("work.config.toml")
+        );
+        fs::remove_file(w.codex.join("work.config.toml")).unwrap();
+        write(
+            &user,
+            &format!(
+                "{base}[models.new_thread]\nmodel = 'user'\n[profiles.work]\nmodel_provider = 'openai'\n"
+            ),
+        );
+        assert!(resolve(&opts).unresolved.unwrap().contains("profiles.work"));
+        opts.pretend_defaults();
+        let c = resolve(&opts);
+        assert_eq!(c.unresolved, None);
+        assert_eq!(c.model.as_deref(), Some("system"));
+        assert_eq!(c.effective.as_deref(), Some("medium"));
     }
 
     #[test]
@@ -4844,7 +5017,7 @@ mod tests {
         fs::create_dir_all(root.join(".git")).unwrap();
         write(root.join(".codex/config.toml"), "service_tier=\"fast\"");
         let nearest = nested.join(".codex/config.toml");
-        write(&nearest, "service_tier=\"default\"");
+        write(&nearest, "[models.new_thread]\nmodel = 'gpt-6.2-sol'");
         let options = DiscoveryOptions {
             codex_dirs: vec![native_path(&w.codex)],
             ..options(&w)
@@ -5883,16 +6056,16 @@ mod tests {
             "{e:?}"
         );
         requests[0].version = Some("2.1.340".into());
-        // The admin console's cached settings outrank the file, but may be stale; one that
-        // locks it, with no managed file, is unknown too, as is one that can't be read.
-        for (file, cache) in [
-            (
-                r#"{"lockedEffortLevel":"low"}"#,
-                r#"{"cleanupPeriodDays":30}"#,
-            ),
-            ("{}", r#"{"lockedEffortLevel":"low"}"#),
-            ("{}", ""),
-        ] {
+        // A nonempty admin-console cache is the managed source in force, so the file's lock
+        // applies nowhere.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        // A cache that locks the level may be stale, so it is unknown, as is one that can't
+        // be read.
+        for (file, cache) in [("{}", r#"{"lockedEffortLevel":"low"}"#), ("{}", "")] {
             write(&managed, file);
             write(&remote, cache);
             let e = effort(&requests);
@@ -5901,16 +6074,16 @@ mod tests {
                 "{cache}: {e:?}"
             );
         }
-        // A cache that sets other keys, with no lock in the file, keeps the precedence.
         write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        // Drop-ins and an MDM profile, which token-max doesn't read, may set one, unless the
+        // cache outranks them.
+        let drop_in = w.home.join("managed-settings.d/10-policy.json");
+        write(&drop_in, "{}");
         assert_eq!(
             owned(&effort(&requests)),
             (Some("medium".into()), default.clone(), None)
         );
         fs::remove_file(&remote).unwrap();
-        // Drop-ins and an MDM profile, which token-max doesn't read, may set one.
-        let drop_in = w.home.join("managed-settings.d/10-policy.json");
-        write(&drop_in, "{}");
         let e = effort(&requests);
         assert!(
             e.unresolved
@@ -5945,6 +6118,91 @@ mod tests {
             owned(&effort(&requests)),
             (Some("medium".into()), default, None)
         );
+    }
+
+    #[test]
+    fn a_nonempty_admin_console_cache_drops_the_managed_file_from_every_control() {
+        let w = Workspace::new();
+        let managed = native_path(w.managed_settings_file());
+        write(
+            &managed,
+            r#"{"model":"claude-sonnet-5-5","effortLevel":"low","advisorModel":"opus","autoMemoryEnabled":false,"availableModels":["sonnet","opus"]}"#,
+        );
+        let mut data = discover(&options(&w)).unwrap();
+        let root = claude(&data).root.clone();
+        let remote = join(&[&root, "remote-settings.json"]);
+        let mut requests = [request(claude(&data), None)];
+        requests[0].version = Some("2.1.340".into());
+        let resolve = |data: &mut Discovery| {
+            discover_latest_claude_controls(&options(&w), &mut data.profiles, &requests).unwrap();
+            let p = claude(data);
+            let effort = p.effort.clone().unwrap();
+            let advisor = p.advisor.clone().unwrap();
+            let memory = p.memory.clone().unwrap();
+            let allowlist = match &p.allowlist {
+                Some(crate::model::Allowlist::Read { owners, .. }) => owners.join(" "),
+                other => format!("{other:?}"),
+            };
+            [
+                effort.model_owner,
+                effort.owner,
+                advisor.owner,
+                memory.owner,
+                allowlist,
+            ]
+        };
+        let from_managed = |owners: &[String; 5]| owners.clone().map(|o| o.starts_with(&managed));
+        // The managed file decides each while it is the managed source in force: with no
+        // cache, an empty one, or one token-max can't read.
+        // An unreadable cache leaves the allowlist unknown instead.
+        for (cache, expected) in [
+            (None, [true; 5]),
+            (Some("{}"), [true; 5]),
+            (Some(""), [true, true, true, true, false]),
+        ] {
+            match cache {
+                Some(cache) => write(&remote, cache),
+                None => assert!(!Path::new(&remote).exists()),
+            }
+            let owners = resolve(&mut data);
+            assert_eq!(from_managed(&owners), expected, "{cache:?}: {owners:?}");
+        }
+        // A cache that delivers any policy replaces it everywhere, T3's memory included.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        let owners = resolve(&mut data);
+        assert_eq!(from_managed(&owners), [false; 5], "{owners:?}");
+        let t3 = |options: &DiscoveryOptions| {
+            profile(options, Harness::Claude, root.clone(), root.clone(), "t3")
+                .unwrap()
+                .memory
+                .unwrap()
+        };
+        assert!(!t3(&options(&w)).owner.starts_with(&managed));
+        fs::remove_file(&remote).unwrap();
+        assert!(t3(&options(&w)).owner.starts_with(&managed));
+        // A cache that sets what a control reads leaves it unknown, since it may be stale.
+        write(
+            &remote,
+            r#"{"autoMemoryEnabled":true,"advisorModel":"fable","env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+        );
+        let unknown = |why: &Option<String>| {
+            why.as_ref()
+                .is_some_and(|w| w.contains(&remote) && w.contains("may be stale"))
+        };
+        let unknown_advisor = |p: &Profile| unknown(&p.advisor.as_ref().unwrap().unresolved);
+        resolve(&mut data);
+        let p = claude(&data);
+        assert!(unknown_advisor(p), "{p:?}");
+        // The main model an advisor ranks against stays known unless the cache sets it.
+        assert!(p.effort.as_ref().unwrap().model.is_some(), "{p:?}");
+        assert!(unknown(&p.memory.as_ref().unwrap().unresolved), "{p:?}");
+        assert!(unknown(&p.effort.as_ref().unwrap().unresolved), "{p:?}");
+        assert!(unknown(&t3(&options(&w)).unresolved));
+        write(&remote, r#"{"env":{"ANTHROPIC_MODEL":"opus"}}"#);
+        resolve(&mut data);
+        let p = claude(&data);
+        assert_eq!(p.effort.as_ref().unwrap().model, None, "{p:?}");
+        assert!(!unknown_advisor(p), "{p:?}");
     }
 
     #[test]
@@ -6117,12 +6375,14 @@ mod tests {
     fn only_a_codex_profiles_own_settled_latest_request_decides_its_controls() {
         let w = Workspace::new();
         let (mine, theirs) = (w.home.join("mine"), w.home.join("theirs"));
-        let mut user = String::new();
+        let mut user = String::from("plan_mode_reasoning_effort = 'low'\n");
         for (dir, memories) in [(&mine, "true"), (&theirs, "false")] {
             fs::create_dir_all(dir.join(".git")).unwrap();
             write(
                 dir.join(".codex/config.toml"),
-                &format!("[features]\nmemories = {memories}\n"),
+                &format!(
+                    "plan_mode_reasoning_effort = 'high'\n[features]\nmemories = {memories}\n"
+                ),
             );
             user += &format!(
                 // A TOML literal key: a Windows path's backslashes are not escapes there.
@@ -6179,6 +6439,15 @@ mod tests {
             Some(native_path(&mine).as_str())
         );
         assert!(memory.value);
+        let plan = native(&data).plan_effort.unwrap();
+        assert_eq!(plan.value, "high");
+        assert_eq!(
+            plan.owner,
+            format!(
+                "{}:plan_mode_reasoning_effort",
+                native_path(mine.join(".codex/config.toml"))
+            )
+        );
         let effort = native(&data).effort.unwrap();
         assert_eq!(
             effort.model,

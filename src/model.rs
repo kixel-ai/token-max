@@ -481,6 +481,20 @@ impl Usage {
         Some(self.read? + self.write?)
     }
 
+    /// Reply tokens a later turn's prompt keeps: output less reasoning, which a harness
+    /// may drop from later turns, and zero where reasoning is not counted apart.
+    pub fn retained_reply(&self) -> i64 {
+        self.output
+            .zip(self.reasoning)
+            .map_or(0, |(output, reasoning)| (output - reasoning).max(0))
+    }
+
+    /// Reply tokens the same turn's next prompt keeps ahead of a tool result: the whole
+    /// output, since the visible reply, its tool calls and in-turn reasoning all stay.
+    pub fn same_turn_reply(&self) -> i64 {
+        self.output.unwrap_or(0).max(0)
+    }
+
     /// How much of the model's window the prompt filled.
     pub fn window(&self) -> Option<i64> {
         self.context.or(self.input)
@@ -1104,6 +1118,9 @@ pub struct AdvisorControl {
     /// The variable that sends requests through an LLM gateway, which must pass the advisor
     /// tool on intact.
     pub gateway: Option<String>,
+    /// Why the advisor in force is unknown, such as a cached admin-console policy that sets
+    /// one; None when the settings read decide it.
+    pub unresolved: Option<String>,
 }
 
 /// Claude Code's `availableModels` allowlist as the settings read now give it.
@@ -1259,6 +1276,8 @@ pub struct Profile {
     pub retention: Option<RetentionControl>,
     /// Codex's turn-end compaction threshold; None for Claude.
     pub turn_end: Option<TurnEndControl>,
+    /// Codex's configured Plan-mode effort, independent of the main-session check.
+    pub plan_effort: Option<Owned>,
     /// The main session's default reasoning effort.
     pub effort: Option<EffortControl>,
     /// Claude Code's advisor model; None for Codex and T3, whose threads pick their own model.
@@ -1330,7 +1349,75 @@ pub struct Profile {
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
 }
 
+/// Files and identity discovered for one harness installation.
+pub(crate) struct ProfileSource {
+    pub id: String,
+    pub harness: Harness,
+    pub root: String,
+    pub alias: String,
+    pub histories: Vec<String>,
+    pub settings_file: String,
+}
+
 impl Profile {
+    /// Start with a single cache lifetime for all agents and no other optional controls.
+    pub(crate) fn new(
+        source: ProfileSource,
+        ttl: TtlControl,
+        compaction: CompactionControls,
+    ) -> Self {
+        Self {
+            id: source.id,
+            harness: source.harness,
+            root: source.root,
+            aliases: vec![source.alias],
+            histories: source.histories,
+            settings_file: source.settings_file,
+            ttl: PerBucket {
+                main: ttl.clone(),
+                subagent: ttl,
+            },
+            provider: None,
+            billing: None,
+            settings: Default::default(),
+            mcp_servers: vec![],
+            compaction,
+            idle: None,
+            speed: None,
+            bash: None,
+            retention: None,
+            turn_end: None,
+            plan_effort: None,
+            effort: None,
+            advisor: None,
+            allowlist: None,
+            project_files: vec![],
+            speed_directories: None,
+            idle_directories: None,
+            background: vec![],
+            background_directories: IndexMap::default(),
+            background_requests: IndexMap::default(),
+            memory: None,
+            inbound: None,
+            t3: None,
+            plugins: None,
+            skill: None,
+            agents: AgentControls::default(),
+            instruction_budget_file: None,
+            instruction_budget_unresolved: None,
+            outranking_files: vec![],
+            unreadable_project_files: vec![],
+            ttl_directories: IndexMap::default(),
+            claude_config: None,
+            updater: None,
+            codex_system_config: None,
+            switched_off: vec![],
+            pretended_on: vec![],
+            policy_off: vec![],
+            cache_stack: None,
+        }
+    }
+
     /// The price catalog its requests use when they record none: a Claude profile on
     /// Anthropic's own API prices at `anthropic`, like one on Claude Platform on AWS.
     pub fn catalog(&self) -> Option<&str> {

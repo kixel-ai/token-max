@@ -1077,6 +1077,12 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
             (format!("{file}:model"), Some(Edit::set("model", model)))
         } else if names(owner, file, "model") {
             (named.to_string(), Some(Edit::set("model", model)))
+        } else if profile.harness == Harness::Codex && names(owner, file, "models.new_thread.model")
+        {
+            (
+                named.to_string(),
+                Some(Edit::set("models.new_thread.model", model)),
+            )
         } else if profile.harness == Harness::Claude && names(owner, file, "env.ANTHROPIC_MODEL") {
             (owner.to_string(), Some(env("ANTHROPIC_MODEL", model)))
         } else {
@@ -1193,7 +1199,11 @@ fn effort_edit(harness: Harness, key: &str, level: &str) -> Option<Edit> {
                 "effortLevel".into(),
             ]))
         }
-        Harness::Codex => (key == "model_reasoning_effort").then(|| set(vec![key.into()])),
+        Harness::Codex => matches!(
+            key,
+            "model_reasoning_effort" | "models.new_thread.model_reasoning_effort"
+        )
+        .then(|| Edit::set(key, level)),
         Harness::OpenCode | Harness::Antigravity => None,
     }
 }
@@ -7930,6 +7940,26 @@ mod tests {
             (after.model.as_deref(), after.effective.as_deref()),
             (Some("gpt-6.2-sol"), Some("high"))
         );
+        assert_eq!(default_how(&after, &codex), None);
+        let shadowed = "model = 'old'\nmodel_reasoning_effort = 'low'\n";
+        std::fs::write(&file, format!("{shadowed}[models.new_thread]\nmodel = 'gpt-6.1-sol'\nmodel_reasoning_effort = 'ultra'\n")).unwrap();
+        let control = default_in(&file, Harness::Codex, &[]);
+        let mut managed = codex.clone();
+        managed.settings_file = "/other/config.toml".into();
+        let Some(How::Manual { step, reason }) = default_how(&control, &managed) else {
+            panic!("a system new-thread default needs a manual step")
+        };
+        assert!(step.contains(&format!("{file}:models.new_thread.model_reasoning_effort")));
+        assert!(reason.contains(&format!("{file}:models.new_thread.model")));
+        accept(default_how(&control, &codex).unwrap());
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with(shadowed)
+        );
+        let after = default_in(&file, Harness::Codex, &[]);
+        assert_eq!(after.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(after.effective.as_deref(), Some("high"));
         assert_eq!(default_how(&after, &codex), None);
         // Codex's built-in OpenAI provider, named, still takes the edit; another is by hand.
         for (provider, edited) in [("openai", true), ("azure", false)] {

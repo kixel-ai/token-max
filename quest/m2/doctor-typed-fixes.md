@@ -13,6 +13,4 @@ Non-goals: changing `doctor` UX copy, recommendation logic, settings edit behavi
 - Keep all rendered text, interactive prompts, `--plain` output, and JSON/exit-code behavior byte-identical.
 - **Verification:** unit tests covering managed/user/project/environment/T3 owner matching without string parsing, and the existing `just check` and `cli` tests passing with unchanged output.
 
-## Required
-
-- [Codex new thread and plan effort](/quest/m1/codex-new-thread-and-plan-effort.md) - also edits the effort owners and `src/doctor.rs`, so this retypes them after it lands
+[kixel-ai/token-max#475](https://github.com/kixel-ai/token-max/pull/475) landed the Codex new-thread and Plan-mode effort-owner edits in `src/doctor.rs`, so the typed owner covers those owners too.

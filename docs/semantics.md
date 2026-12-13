@@ -471,7 +471,18 @@ model/provider/agent/tier/speed/geography cohort. Its resumed cache prefix uses 
 median first post-boundary prefix, which can contain instructions, retained items
 and new context. Window, idle and T3 replays share this calibration; idle and T3 also
 match the client and its version, and a boundary recorded more than once calibrates
-from its last record. Added passes require linked billed summary output. Claude `postTokens` remains
+from its last record. Added passes require linked billed summary output.
+
+[Claude Code 2.1.341](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21341)
+removed the draft pass. When every install sharing the window setting last ran
+2.1.341 or later, window replay prefers direct summaries within each matching
+cohort, including for resumed prefixes and sensitivity estimates. The billed
+summary request supplies the version, or the boundary if the request has none.
+A cohort with only older dated samples uses them with an explicit assumption.
+Unknown versions cannot establish either group. Older or unresolved installs
+keep the pooled calibration. Observed charges stay in the baseline throughout.
+
+Claude `postTokens` remains
 a proxy only for unmatched observed charges in the baseline; it cannot
 establish output size for calibrating additional passes. Disagreeing summary-model
 attribution leaves the affected comparison unpriced. The new prefix is cold on the resumed
@@ -749,7 +760,8 @@ was first seen. Attachments such as skill listings and instruction files ride in
 messages at no recorded offset, so their history bounds them instead: a
 revision the session's previous request carried lies between the end of the
 system prompt and the end of that request's content, a new or changed revision was
-appended after that request's input and its reply (output less reasoning), and
+appended after that request's input and its reply (output less reasoning, none
+where reasoning is not counted apart, as for Claude), and
 lies within this request's content, and with no usable previous request, or when the tools,
 system prompt or model's tokenizer changed since it, it lies anywhere after the
 system prompt. Claude Code marks the last message for caching, so a Claude
@@ -794,13 +806,24 @@ settings, has no setting to change and prices no row; it stays in the bill.
 
 Tool results are `ContextKind::ToolOutput` rows, one per tool and one per MCP server. A
 result stays in the conversation until it compacts: output the previous request
-held is carried, and output beyond it is new, under the bounds above. A result
+held is carried, and output beyond it is new, under the bounds above, except
+that new output follows the previous request's input and its whole output rather
+than its reply less reasoning: a result returns within its caller's turn, which
+keeps the caller's reply, tool calls and reasoning, whereas a later turn may drop
+reasoning ahead of an attachment. A result
 that is not plain text, such as an image, leaves its row unpriced for that
 request. The report counts results in the window and the characters of the
 largest one. The report lists each beside the cap that limits it:
 `bashOutputMaxChars` or `BASH_MAX_OUTPUT_LENGTH` for Claude's Bash (about 30,000
 characters when unset), `MAX_MCP_OUTPUT_TOKENS` for Claude MCP servers (25,000
-tokens when unset), and `tool_output_token_limit` for Codex. No cap change is
+tokens when unset), and `tool_output_token_limit` for Codex.
+Since [Claude Code 2.1.346](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21346),
+background MCP results over 50,000 characters spill to disk unless the tool
+raises `anthropic/maxResultSizeChars`. A completed task notification that links
+an MCP call ID to an output file lets replay attribute a later `Read` of that
+path in the same session to the tool and its server. Only the returned content
+counts. Replay compares path digests, never opens the file and counts no extra
+MCP call. Without that link the output stays with `Read`. No cap change is
 recommended: a lower cap leaves the model to read the rest back, which
 transcripts cannot price. Each context row carries its `harness`.
 
@@ -1072,7 +1095,19 @@ memory is on, as every other check reads today's settings. It is resolved at the
 working directory of the profile's latest main-agent request, where the user
 worked most recently, once T3 has attributed requests, so a T3 thread sharing
 the history never decides it, nor does a request whose owner T3 can't settle;
-without one, the user and managed files decide. A request T3 left open between
+without one, the user and managed files decide. Claude Code takes one managed
+source, so a nonempty admin-console cache (`remote-settings.json` in the
+profile's root) replaces the managed file, which then decides neither memory
+nor the effort, advisor and allowlist read beside it; a cache that can't be
+read leaves the managed file in place. A cache that sets `autoMemoryEnabled`
+or `env.CLAUDE_CODE_DISABLE_AUTO_MEMORY` leaves memory unresolved, and one
+that sets `model`, `effortLevel`, `maxEffortLevel`, `modelSettings`,
+`env.ANTHROPIC_MODEL` or `env.CLAUDE_CODE_EFFORT_LEVEL` leaves the
+main-session effort unresolved, since that policy outranks every file but the
+cache may be stale. A cached `advisorModel` leaves the advisor in force
+unknown, and a cached `model` or `env.ANTHROPIC_MODEL` leaves the main model an
+advisor ranks against unknown, so the Advisor model card suggests none. A T3 instance's memory, read from its user and managed
+files, follows the same rule. A request T3 left open between
 the line's profiles and an owner off the line may have run under that owner's
 switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
@@ -1271,7 +1306,9 @@ unresolved, with no verdict. Only active-profile shell environment
 is applied. The tool observes local files, not live session toggles, CLI
 `--settings`, server policy or availability checks. Codex gates default on in
 current documented versions; fast/priority and ultrafast use independent gates.
-Its local system/user files and requirements are inspected. Legacy
+Its local system/user files and requirements are inspected. Premium support
+uses the saved new-thread model before the top-level model. A project setting
+either model can make support uncertain. Legacy
 `profile`/`profiles` configuration is version-dependent (removed in 0.134.0);
 new `NAME.config.toml` files require an unobserved `--profile` selection. Those
 scopes and project trust/launch selection stay advisory when unresolved.
@@ -1757,8 +1794,11 @@ longer ones before it.
 result's, so a result's tokens are estimated as a quarter of its text's bytes:
 a string result, or the `text` of each content block. Images and other media
 count nothing, so screenshot-heavy tools are undercounted. A result sits in
-later prompts right after the request that called it, its predecessor's input
-and output, after any earlier result of the same request. Every later request
+later prompts right after the request that called it: after that request's input
+and its whole output, since the result returns within the caller's turn, whose
+visible reply, tool calls and reasoning (Claude's thinking during a tool loop,
+OpenAI's in-turn reasoning items) all stay in the next prompt, the same offset
+context gives a new result, and after any earlier result of the same request. Every later request
 in the session carries it until a compaction is recorded or a prompt is too
 short to hold it, as after a cleared result; carrying stops there, even if the
 prompt grows past it again. A Codex fork's copy of a prompt too short to hold
@@ -1855,7 +1895,8 @@ Sources, checked 2026-11-08:
 The `main-effort` check resolves each line's main-session default effort
 from today's settings, read where auto memory's are: at the latest main-session
 request's working directory, or from the user and managed files when none is
-recorded. The model is `ANTHROPIC_MODEL` or the highest settings file's
+recorded, the managed file only when no admin-console cache replaces it (see
+[Auto memory](#auto-memory)). The model is `ANTHROPIC_MODEL` or the highest settings file's
 `model` for Claude, or the highest config layer's `model` for Codex, else the
 model the latest main session ran most, which a null Claude `model` also falls
 back to, its owner marked as such. A Claude alias such as `opus` resolves
@@ -1909,10 +1950,12 @@ HKLM registry value, then the managed file merged with `managed-settings.d`. A
 missing managed file doesn't prove no lock applies, so the lock decides the
 line only when the latest settled main-session request recorded 2.1.340 or
 later, the managed file sets it, and the admin console's cache,
-`remote-settings.json` in the profile's root, delivers no policy. The level is
+`remote-settings.json` in the profile's root, delivers no policy. A cache that
+delivers any policy but no lock is taken as in force, as it is for the model,
+effort and allowlist, so no lock applies. The level is
 unknown, and the `Main-session default` card withheld, when the cache sets the
-lock (it may be stale), delivers any policy beside a lock in the managed file,
-or can't be read; when a `managed-settings.d` JSON file or a macOS
+lock (it may be stale) or can't be read; when, with no cache policy, a
+`managed-settings.d` JSON file or a macOS
 `com.anthropic.claudecode` managed preferences file exists, since token-max
 reads neither; or when a lock may apply and the version isn't recorded. A
 model that takes no level, such as Haiku 4.5, keeps its line, but the card's
@@ -1922,16 +1965,26 @@ registry is not read, so an HKLM or HKCU lock there goes unseen: the line shows
 the level the lock replaces, and the card still offers an edit the lock
 overrides, as the model-allowlist cards do for a registry list.
 
-Codex takes `model_reasoning_effort` from the highest config layer Codex reads
-(system, user, then trusted project layers), else the model's
-`default_reasoning_level` in its cached model catalog, `models_cache.json` in
-the Codex home; the default is unknown when the catalog cannot be read or does
-not list the model. A named profile file or legacy `[profiles.NAME]` table
-that sets `model` or `model_reasoning_effort`, a project layer of unrecorded
-trust that does, or, when a named profile can change project roots or trust,
-any `.codex/config.toml` above the directory that does, makes the line
-unknown, since history does not record which applied. T3 picks the model and effort for each thread, so its lines are
-unknown.
+For new local Codex threads, the line shows the [saved default](https://developers.openai.com/codex/config-file/config-reference/).
+For each of `model` and `model_reasoning_effort` independently, the highest
+layer setting it under `[models.new_thread]` wins (system, user, then trusted
+project layers in increasing order). Only a field absent from that table
+across all layers falls back to its highest top-level setting. For example,
+a system new-thread model beats a top-level project model, while the project
+can still set the effort. With no configured model the recorded model stands
+in. With no configured effort the model's `default_reasoning_level` in
+`models_cache.json` in the Codex home applies. An unreadable catalog or
+missing model then leaves the effort unknown.
+
+Per-run CLI overrides can bypass the table. The scan neither observes those
+arguments nor infers them from recorded models. A named profile file or legacy
+`[profiles.NAME]` makes the line unknown if it sets either field or selection
+alone could bypass a new-thread field. So does a project layer of unknown
+trust setting either field, or, when a named profile can change project roots
+or trust, any such layer above the directory. T3's thread selection stays
+unknown. Details show each profile's configured `plan_mode_reasoning_effort`
+and its owner separately. History does not identify Plan-mode turns for
+separate pricing, so this setting changes no main-effort verdict or grouping.
 
 Antigravity saves one default for both, `model` in the CLI's `settings.json`,
 which `/model` and `/effort` write as the model's label, such as
@@ -2008,7 +2061,8 @@ Claude Code 2.1.198. Forks always run on the main model. Codex 0.167 applies an
 agent role file's `model`, then the `spawn_agent` call's `model`, then
 `[agents] default_subagent_model`, then the parent thread's model; a review uses
 `review_model`, else its parent's model, or the configured session model when
-no parent is recorded. A Codex subagent's parent is the
+the parent model is unrecorded. That fallback uses the same new-thread model
+precedence at the review's directory. A Codex subagent's parent is the
 thread its `session_meta` names: the spawning thread, or for a review its root
 `session_id`. Efforts follow the same order with
 Claude's `effort:` and `CLAUDE_CODE_SUBAGENT_EFFORT`, and Codex's
@@ -2115,7 +2169,7 @@ and the sources.
 ## Advisor model
 
 `Profile.advisor` is resolved where `Profile.effort` is: the user and managed
-settings, plus the project and local files of the profile's latest
+settings (the managed file only when no admin-console cache replaces it), plus the project and local files of the profile's latest
 main-session request's directory once T3 has attributed requests, with the active profile's shell environment, settings
 `env` overriding it. `advisorModel` comes from the highest scope that sets it;
 a null there sets no advisor, as a settings merge does, a non-string or a

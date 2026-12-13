@@ -97,6 +97,7 @@ pub fn control(scopes: &[SettingsScope], env: &Env, user_file: &str) -> AdvisorC
         owner,
         blocked,
         gateway,
+        unresolved: None,
     }
 }
 
@@ -664,6 +665,7 @@ mod tests {
                 owner: "/synthetic/claude/settings.json:advisorModel".into(),
                 blocked: None,
                 gateway: None,
+                unresolved: None,
             });
             p.effort = Some(EffortControl {
                 model: Some(main.into()),
@@ -796,6 +798,7 @@ mod tests {
                 owner: format!("{root}/settings.json:advisorModel"),
                 blocked: None,
                 gateway: None,
+                unresolved: None,
             });
             p
         };
@@ -856,6 +859,7 @@ mod tests {
             owner: "/synthetic/claude/settings.json:advisorModel".into(),
             blocked: None,
             gateway: None,
+            unresolved: None,
         });
         let catalog = prices();
         let advisor = |input: i64, output: Option<i64>| {

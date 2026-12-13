@@ -13,7 +13,6 @@
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value, value::RawValue};
 
@@ -23,8 +22,8 @@ use crate::discovery::{absent, error, join};
 use crate::model::{
     Agent, AgentControls, AgentDefinition, AgyCompaction, Api, BillingPart, CompactionControls,
     ContextKind, EffortControl, EventKind, EventMeta, Few, Harness, IdleAttribution, Location,
-    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot,
-    StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
+    Millis, Origin, PartKind, Profile, ProfileSource, Request, RequestEvidence, RequestMeta,
+    Snapshot, StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, count, digest, file_path, identity, label, parse_instant};
 use crate::sessions::Native;
@@ -396,61 +395,23 @@ pub(crate) fn profile(
     threshold: Override<'_>,
 ) -> Result<Profile, ScanError> {
     let histories = transcripts(&canonical)?;
-    let unset = |reason: &str| TtlControl {
-        value: None,
-        owner: String::new(),
-        reason: reason.into(),
-        varies: false,
-    };
-    Ok(Profile {
-        id: identity(key),
-        harness: Harness::Antigravity,
-        settings_file: join(&[&canonical, "settings.json"]),
-        root: canonical,
-        aliases: vec![alias],
-        histories,
-        ttl: PerBucket {
-            main: unset("Antigravity's cache lifetime is not replayed"),
-            subagent: unset("Antigravity's cache lifetime is not replayed"),
+    Ok(Profile::new(
+        ProfileSource {
+            id: identity(key),
+            harness: Harness::Antigravity,
+            settings_file: join(&[&canonical, "settings.json"]),
+            root: canonical,
+            alias,
+            histories,
         },
-        provider: None,
-        billing: None,
-        settings: Default::default(),
-        mcp_servers: vec![],
-        compaction: compaction(threshold),
-        idle: None,
-        speed: None,
-        bash: None,
-        retention: None,
-        turn_end: None,
-        effort: None,
-        advisor: None,
-        allowlist: None,
-        project_files: vec![],
-        speed_directories: None,
-        idle_directories: None,
-        background: vec![],
-        background_directories: IndexMap::default(),
-        background_requests: IndexMap::default(),
-        memory: None,
-        inbound: None,
-        t3: None,
-        plugins: None,
-        skill: None,
-        agents: AgentControls::default(),
-        instruction_budget_file: None,
-        instruction_budget_unresolved: None,
-        outranking_files: vec![],
-        unreadable_project_files: vec![],
-        ttl_directories: IndexMap::default(),
-        claude_config: None,
-        updater: None,
-        codex_system_config: None,
-        switched_off: vec![],
-        pretended_on: vec![],
-        policy_off: vec![],
-        cache_stack: None,
-    })
+        TtlControl {
+            value: None,
+            owner: String::new(),
+            reason: "Antigravity's cache lifetime is not replayed".into(),
+            varies: false,
+        },
+        compaction(threshold),
+    ))
 }
 
 /// One root's requests, conversations and subagents, ready for the reader.
@@ -461,6 +422,8 @@ pub(crate) struct History {
     pub events: Vec<StructuralEvent>,
     /// Each conversation, with its transcript.
     pub sessions: Vec<(Native, Text)>,
+    /// Selected summary links without a corresponding transcript.
+    pub links: Vec<(String, Option<String>)>,
     pub subagents: Vec<Subagent>,
     /// Each transcript as read, with the unfinished last line it left unread.
     pub snapshots: Vec<Snapshot>,
@@ -487,23 +450,6 @@ struct Summary {
     agent: Option<String>,
 }
 
-/// Why the summaries could not be read, without their contents.
-fn unreadable(file: &str, e: rusqlite::Error) -> ScanError {
-    let reason = match e {
-        rusqlite::Error::SqliteFailure(e, _)
-            if matches!(
-                e.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) =>
-        {
-            "Antigravity conversation summaries are locked"
-        }
-        rusqlite::Error::SqliteFailure(_, _) => "cannot read Antigravity conversation summaries",
-        _ => "unexpected Antigravity conversation summaries shape",
-    };
-    error(reason, file, 0)
-}
-
 /// Each conversation's workspace, parent and agent, by conversation ID; empty when the root
 /// keeps no summaries.
 fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
@@ -519,39 +465,28 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
             ));
         }
     }
-    let fail = |e| unreadable(&file, e);
-    let mut db = Connection::open_with_flags(
-        &file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(fail)?;
-    // Antigravity writes while it runs; a reader waits out a write briefly, then fails loud.
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(fail)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .map_err(fail)?;
-    let tx = db.transaction().map_err(fail)?;
-    let mut found = HashMap::default();
-    {
+    crate::sqlite::Store::Antigravity.read(&file, |tx| {
+        if !crate::sqlite::has_table(tx, "conversation_summaries")? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut found = HashMap::default();
         // Titles, previews and summaries stay in SQLite.
-        let mut statement = tx
-            .prepare(
-                "SELECT conversation_id, workspace_uris, agent_name, parent_conversation_id
+        let mut statement = tx.prepare(
+            "SELECT conversation_id, workspace_uris, agent_name, parent_conversation_id
                  FROM conversation_summaries",
-            )
-            .map_err(fail)?;
-        let mut rows = statement.query([]).map_err(fail)?;
-        while let Some(row) = rows.next().map_err(fail)? {
-            let Some(id) = row.get::<_, Option<String>>(0).map_err(fail)? else {
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = row.get::<_, Option<String>>(0)? else {
                 continue;
             };
-            let uris: Option<String> = row.get(1).map_err(fail)?;
+            let uris: Option<String> = row.get(1)?;
             let cwd = uris
                 .and_then(|u| serde_json::from_str::<Vec<String>>(&u).ok())
                 .and_then(|u| u.first().and_then(|u| file_path(u)))
                 .map(Text::from);
-            let name = |index| -> Result<Option<String>, ScanError> {
-                let text: Option<String> = row.get(index).map_err(fail)?;
+            let name = |index| -> rusqlite::Result<Option<String>> {
+                let text: Option<String> = row.get(index)?;
                 Ok(text.and_then(|t| label(&Value::from(t))))
             };
             found.insert(
@@ -563,9 +498,8 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
                 },
             );
         }
-    }
-    tx.rollback().map_err(fail)?;
-    Ok(found)
+        Ok(found)
+    })
 }
 
 /// One transcript step, by the fields token-max reads; its text is skipped unread.
@@ -863,8 +797,22 @@ pub(crate) fn read(
     files: &[String],
     profiles: &[String],
     versions: bool,
+    selection: Option<(&[String], bool)>,
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
+    let mut wanted = selection.map(|(ids, descendants)| {
+        let roots = ids.iter().map(String::as_str);
+        if descendants {
+            crate::sessions::closure(
+                roots,
+                summaries
+                    .iter()
+                    .filter_map(|(id, s)| Some((s.parent.as_deref()?, id.as_str()))),
+            )
+        } else {
+            roots.collect()
+        }
+    });
     // Only a report weighs versions, so a session export reads no run log.
     let newest = if versions { newest_run(root)? } else { None };
     let profiles: crate::model::Profiles = profiles.into();
@@ -876,6 +824,9 @@ pub(crate) fn read(
         let Some(id) = conversation(file) else {
             return Err(error("unexpected Antigravity transcript path", file, 0));
         };
+        if wanted.as_mut().is_some_and(|ids| !ids.remove(id)) {
+            continue;
+        }
         let summary = summaries.get(id);
         let key: Text = identity(id).into();
         let parent = summary.and_then(|s| s.parent.clone());
@@ -930,6 +881,15 @@ pub(crate) fn read(
             created: created.unwrap_or(0),
         };
         history.sessions.push((native, file.as_str().into()));
+    }
+    if let Some(ids) = wanted
+        && matches!(selection, Some((_, true)))
+    {
+        for id in ids {
+            if let Some(summary) = summaries.get(id) {
+                history.links.push((id.to_owned(), summary.parent.clone()));
+            }
+        }
     }
     Ok(history)
 }
@@ -2520,6 +2480,9 @@ pub(crate) fn features(
 mod skill_packages_test;
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2772,6 +2735,7 @@ mod tests {
             &profile.histories,
             std::slice::from_ref(&profile.id),
             true,
+            None,
         )
         .unwrap();
         (root, history)
@@ -2853,6 +2817,7 @@ mod tests {
             &[file.to_string_lossy().into_owned()],
             &["p".into()],
             false,
+            None,
         )
         .unwrap();
         assert_eq!(history.requests.len(), 2);
@@ -2904,7 +2869,7 @@ mod tests {
         std::fs::write(&file, lines.concat()).unwrap();
         let root = root.to_string_lossy().into_owned();
         let files = [file.to_string_lossy().into_owned()];
-        let history = read(&root, &files, &["key".into()], true).unwrap();
+        let history = read(&root, &files, &["key".into()], true, None).unwrap();
         let catalog = crate::test_support::prices();
         let cost = |r: &Request| crate::prices::price_request(&catalog, r).total_usd;
         let [claude, checkpoint, oss, opus] = &history.requests[..] else {
@@ -3019,7 +2984,7 @@ mod tests {
             std::fs::write(file(id), text).unwrap();
         }
         let files: Vec<String> = ids.into_iter().map(file).collect();
-        let history = read(&root, &files, &["p".into()], true).unwrap();
+        let history = read(&root, &files, &["p".into()], true, None).unwrap();
         let unknown: Vec<&Request> = history
             .requests
             .iter()
@@ -3199,7 +3164,7 @@ mod tests {
         std::fs::write(legacy.join("SKILL.md"), "x").unwrap();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
-        let history = read(&root, &files, &ids, true).unwrap();
+        let history = read(&root, &files, &ids, true, None).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let found = |since, defaults| {
             let at = Inventory {
@@ -3550,7 +3515,7 @@ mod tests {
         write(&[&config, "plugins", "kit", "plugin.json"], "{");
 
         let ids = vec!["p".to_string()];
-        let history = read(&root, &transcripts(&root).unwrap(), &ids, true).unwrap();
+        let history = read(&root, &transcripts(&root).unwrap(), &ids, true, None).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let at = Inventory {
             root: &root,
@@ -3917,28 +3882,56 @@ mod tests {
         ]);
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{text}{{\"type\":\"PLANNER_RES")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let history = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(history.requests.len(), 3);
         // Left for a later read, it leaves the conversation's export incomplete.
         let deferred = "{\"type\":\"PLANNER_RES".len() as u64;
         assert_eq!(history.snapshots[0].deferred_bytes, deferred);
         // A copied transcript's complete last record may lack its newline.
         std::fs::write(&file, text.trim_end()).unwrap();
-        let copied = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let copied = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(copied.requests.len(), 3);
         let s = &copied.snapshots[0];
         assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 0));
         // A finished line that doesn't parse, last or not, is skipped and the rest kept.
         for text in [format!("{text}{{\"type\":\n"), format!("{{\"type\":{text}")] {
             std::fs::write(&file, text).unwrap();
-            let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+            let history = read(
+                &root,
+                std::slice::from_ref(&file),
+                &["p".into()],
+                true,
+                None,
+            )
+            .unwrap();
             assert_eq!(history.requests.len(), 3);
             let s = &history.snapshots[0];
             assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 1));
         }
         // A blank line is no record, and nothing is skipped.
         std::fs::write(&file, format!("\n{text}")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let history = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(history.requests.len(), 3);
         assert_eq!(history.snapshots[0].skipped_lines, 0);
         // A record that parses but counts tokens in no whole number fails the read at its line,
@@ -3951,7 +3944,14 @@ mod tests {
                 1,
             );
             std::fs::write(&file, bad).unwrap();
-            let error = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap_err();
+            let error = read(
+                &root,
+                std::slice::from_ref(&file),
+                &["p".into()],
+                true,
+                None,
+            )
+            .unwrap_err();
             assert_eq!(error.message, "invalid Antigravity token count", "{count}");
             assert_eq!(error.location.unwrap().line, 2, "{count}");
         }

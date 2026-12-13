@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::Transaction;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value, value::RawValue};
@@ -839,13 +839,19 @@ pub(crate) fn discover(
                             profiles.push(profile);
                         }
                         Err(exclusion) => {
-                            if exclusion.missing && enabled && named.contains(&id) {
-                                state.missing += 1;
-                            }
-                            if exclusion.unsupported {
-                                state.unsupported += 1;
-                            }
-                            state.exclusions.push(exclusion.reason);
+                            let reason = match exclusion {
+                                Excluded::Missing(reason) => {
+                                    if enabled && named.contains(&id) {
+                                        state.missing += 1;
+                                    }
+                                    reason
+                                }
+                                Excluded::Unsupported(reason) => {
+                                    state.unsupported += 1;
+                                    reason
+                                }
+                            };
+                            state.exclusions.push(reason);
                         }
                     }
                     continue;
@@ -1113,12 +1119,9 @@ pub(crate) fn discover(
 }
 
 /// Why a T3 OpenCode or Antigravity instance has no profile.
-struct Excluded {
-    reason: String,
-    /// Its data directory does not exist.
-    missing: bool,
-    /// Its history is somewhere token-max does not read.
-    unsupported: bool,
+enum Excluded {
+    Missing(String),
+    Unsupported(String),
 }
 
 /// A T3 OpenCode or Antigravity instance's profile, before its T3 side is filled in, with the
@@ -1129,14 +1132,10 @@ type SideProfile = Result<(Profile, Vec<String>), Excluded>;
 fn instance_root(id: &str, native_root: &Path) -> Result<Result<String, Excluded>, ScanError> {
     match crate::discovery::realpath(&native_root.to_string_lossy()) {
         Ok(root) => Ok(Ok(root)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(Excluded {
-            reason: format!(
-                "T3 instance {id}: native history home {} is missing",
-                native_root.display()
-            ),
-            missing: true,
-            unsupported: false,
-        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(Excluded::Missing(format!(
+            "T3 instance {id}: native history home {} is missing",
+            native_root.display()
+        )))),
         Err(_) => Err(fail("cannot inspect T3 provider home", native_root)),
     }
 }
@@ -1163,13 +1162,9 @@ fn opencode_instance(
         .map_err(|_| fail("invalid supported T3 provider controls", file))?
         .unwrap_or_default();
     if !config.server_url.trim().is_empty() {
-        return Ok(Err(Excluded {
-            reason: format!(
-                "T3 instance {id} connects to an OpenCode server at its serverUrl, whose history token-max does not read; its spend is excluded"
-            ),
-            missing: false,
-            unsupported: true,
-        }));
+        return Ok(Err(Excluded::Unsupported(format!(
+            "T3 instance {id} connects to an OpenCode server at its serverUrl, whose history token-max does not read; its spend is excluded"
+        ))));
     }
     let mut env = options.env.clone();
     // The server T3 spawns reads inline config from the instance's environment only, so this
@@ -1199,14 +1194,10 @@ fn opencode_instance(
             continue;
         }
         let Some(value) = entry.value else {
-            return Ok(Err(Excluded {
-                reason: format!(
-                    "T3 instance {id} sets {} to a secret value, so its OpenCode history is not located; its spend is excluded",
-                    entry.name
-                ),
-                missing: false,
-                unsupported: true,
-            }));
+            return Ok(Err(Excluded::Unsupported(format!(
+                "T3 instance {id} sets {} to a secret value, so its OpenCode history is not located; its spend is excluded",
+                entry.name
+            ))));
         };
         own_environment.push(entry.name.clone());
         env.insert(entry.name, value);
@@ -1792,8 +1783,11 @@ enum Unavailable {
 impl From<rusqlite::Error> for Unavailable {
     fn from(e: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode::*;
-        // SQLite messages name codes, tables and columns, never row values.
-        let detail = e.to_string();
+        // Only the typed code is independent of database contents.
+        let detail = e.sqlite_error_code().map_or_else(
+            || "unexpected value shape".into(),
+            |code| format!("{code:?}"),
+        );
         match e.sqlite_error_code() {
             Some(TooBig | OutOfMemory) => Self::Budget(detail),
             Some(
@@ -2056,12 +2050,7 @@ fn metadata(
         "orchestration_v2_projection_turn_items",
         "orchestration_v2_projection_metadata",
     ] {
-        let valid: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
-            [table],
-            |r| r.get(0),
-        )?;
-        if !valid {
+        if !crate::sqlite::has_table(tx, table)? {
             return Err(Unavailable::Schema(format!("no table {table}")));
         }
     }
@@ -2532,33 +2521,23 @@ pub(crate) fn enrich(
             continue;
         }
         state.snapshot_started_at = Some(iso(crate::reader::now()));
-        let data = (|| {
-            let mut db = Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            db.busy_timeout(std::time::Duration::ZERO)?;
-            db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, VALUE_BOUND)?;
-            // Keep hot index pages and the current thread's events between queries.
-            // A negative cache_size is a KiB target, independent of the initial page size.
-            db.execute_batch(
-                "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-32768;",
-            )?;
-            let tx = db.transaction()?;
-            let relevant: Vec<&NativeRequest> = projections
-                .iter()
-                .filter(|r| {
-                    r.profiles.iter().any(|id| {
-                        profiles.iter().any(|p| {
-                            &p.id == id && p.t3.as_ref().is_some_and(|t| t.state == state.path)
+        let data =
+            crate::sqlite::snapshot(&path, std::time::Duration::ZERO, Some(VALUE_BOUND), |tx| {
+                // Keep hot index pages and the current thread's events between queries.
+                // A negative cache_size is a KiB target, independent of the initial page size.
+                tx.execute_batch("PRAGMA cache_size=-32768;")?;
+                let relevant: Vec<&NativeRequest> = projections
+                    .iter()
+                    .filter(|r| {
+                        r.profiles.iter().any(|id| {
+                            profiles.iter().any(|p| {
+                                &p.id == id && p.t3.as_ref().is_some_and(|t| t.state == state.path)
+                            })
                         })
                     })
-                })
-                .collect();
-            let result = metadata(&tx, &relevant, bound, since)?;
-            tx.rollback()?;
-            Ok::<_, Unavailable>(result)
-        })();
+                    .collect();
+                metadata(tx, &relevant, bound, since)
+            });
         state.snapshot_finished_at = Some(iso(crate::reader::now()));
         let data = match data {
             Ok(data) => {
@@ -3176,12 +3155,15 @@ pub(crate) fn stand_ins(
 }
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::reader::scan;
     use crate::safe::timestamp;
     use crate::test_support::{Workspace, make_request};
-    use rusqlite::params;
+    use rusqlite::{Connection, OpenFlags, params};
     use serde_json::json;
 
     fn write(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
@@ -3905,6 +3887,12 @@ mod tests {
             }}),
         );
         let mut options = w.scan_options().discovery;
+        fs::write(alternate.join("config.toml"), "plan_mode_reasoning_effort = 'low'\n[models.new_thread]\nmodel = 'native'\nmodel_reasoning_effort = 'high'\n").unwrap();
+        let mut configured = vec![];
+        discover(&options, &mut configured).unwrap();
+        let codex = t3_profile(&configured, "codex");
+        assert_eq!(codex.plan_effort.as_ref().unwrap().value, "low");
+        assert!(codex.effort.as_ref().unwrap().unresolved.is_some());
         options.pretend_defaults();
         let mut profiles = vec![];
         discover(&options, &mut profiles).unwrap();
@@ -3915,6 +3903,7 @@ mod tests {
                 .unwrap()
         };
         let codex = instance("codex");
+        assert_eq!(codex.plan_effort, None);
         // The variable that chose its home stays.
         assert_eq!(
             codex.root,

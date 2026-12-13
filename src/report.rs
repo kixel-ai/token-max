@@ -3180,6 +3180,23 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             );
             out.field("Default", &or_unknown(c.level.as_deref()));
             out.field("Runs at", &or_unknown(c.effective.as_deref()));
+            for id in r.profiles {
+                if let Some(plan) = out
+                    .profiles
+                    .get(id.as_str())
+                    .and_then(|p| p.plan_effort.as_ref())
+                {
+                    out.field(
+                        "Plan mode",
+                        &format!(
+                            "{} configured {} ({})",
+                            out.profile_name(id),
+                            plan.value,
+                            out.home_in(&plan.owner)
+                        ),
+                    );
+                }
+            }
             if let Some(why) = &c.lowered {
                 out.field("Lowered", &out.home_in(why));
             }
@@ -4798,6 +4815,7 @@ struct Cap {
 const BASH_OUTPUT_DEFAULT: &str = "30,000 chars";
 /// Claude Code's MCP output cap when `MAX_MCP_OUTPUT_TOKENS` is unset.
 const MCP_OUTPUT_DEFAULT: &str = "25,000 tokens";
+const MCP_SPILL: &str = "Since Claude Code 2.1.346, background MCP results over 50,000 characters spill to disk unless the tool raises anthropic/maxResultSizeChars";
 
 /// The setting that caps how much of one tool's output stays in context, and its current value.
 fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
@@ -6366,6 +6384,10 @@ fn advisor_row(u: &AdvisorUse, control: Option<&AdvisorControl>, out: &Out<'_>) 
             let control = control.expect("a settings line has its control");
             row.value = control.model.clone().unwrap_or_else(|| "none".into());
             let set = match (&control.model, &control.blocked) {
+                _ if let Some(why) = &control.unresolved => {
+                    row.value = "unknown".into();
+                    format!("The advisor in force is unknown, since {why}.")
+                }
                 (Some(m), None) => format!("Set to {m}."),
                 (Some(m), Some(b)) => {
                     format!("Set to {m}, but none would load from these settings: {b}.")
@@ -6461,6 +6483,9 @@ fn advisor_item(
     let quiet = |text: String| (String::new(), text, None, true);
     // The advised model, which the card offers in place of none; empty when it advises none.
     let (target, text, how, quiet) = match (&control.model, &control.blocked, main) {
+        _ if let Some(why) = &control.unresolved => quiet(format!(
+            "No advisor is suggested: the advisor in force is unknown, since {why}.{recorded}"
+        )),
         (Some(m), Some(b), _) => (
             String::new(),
             format!("Set to {m} in {file}, but none would load from these settings: {b}.{calls}"),
@@ -8277,6 +8302,13 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     _ => unknown(),
                 };
+                if r.assumptions
+                    .iter()
+                    .any(|a| a == crate::compaction::DRAFT_ASSUMPTION)
+                {
+                    text.push(' ');
+                    text.push_str(crate::compaction::DRAFT_ASSUMPTION);
+                }
                 text
             }
             CheckResult::TurnEnd(c) => {
@@ -9308,6 +9340,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     cap.text
                 );
+                if cap.key == "env.MAX_MCP_OUTPUT_TOKENS" {
+                    let _ = write!(
+                        row.evidence,
+                        " {MCP_SPILL}. Result sizes include reads of saved output."
+                    );
+                }
                 row
             }
             None => {
@@ -12486,6 +12524,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn codex_new_thread_plan_details_keep_one_main_effort_line() {
+        let mut report = bare();
+        let p = &mut report.scan.profiles[0];
+        p.harness = Harness::Codex;
+        let config = serde_json::json!({"model":"gpt-6.2-sol","model_reasoning_effort":"high"});
+        p.effort = Some(
+            crate::effort::codex_effort(
+                &[crate::controls::SettingsScope {
+                    config: config.as_object().unwrap(),
+                    file: "/shared/config.toml",
+                }],
+                &p.settings_file,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut other = p.clone();
+        other.id = "other".into();
+        other.root = "/other".into();
+        report.scan.profiles.push(other);
+        let checks = |report: &Report| {
+            crate::effort::effort_checks(&crate::effort::EffortInput {
+                scan: &report.scan,
+                catalog: &prices(),
+                since: None,
+                now: NOV1 + DAY_MS,
+            })
+        };
+        let before = checks(&report);
+        for (p, level) in report.scan.profiles.iter_mut().zip(["low", "xhigh"]) {
+            p.plan_effort = Some(crate::model::Owned {
+                value: level.into(),
+                owner: format!("/{level}/config.toml:plan_mode_reasoning_effort"),
+            });
+        }
+        let after = checks(&report);
+        assert_eq!(after.len(), 1);
+        assert_eq!(before, after);
+        report.checks = after.into_iter().map(CheckResult::Effort).collect();
+        let details = text(&report, None, true);
+        for level in ["low", "xhigh"] {
+            assert!(
+                details.contains(&format!(
+                    "{level} (/{level}/config.toml:plan_mode_reasoning_effort)"
+                )),
+                "{details}"
+            );
+        }
+    }
+
+    #[test]
     fn effort_lines_are_costs_and_vibes_suggests_the_maintainers_pick_with_the_guidance() {
         use crate::doctor::{Edit, Op, fixes};
         use crate::effort::{EffortInput, effort_checks};
@@ -13227,7 +13317,7 @@ pub(crate) mod tests {
                     "unknown".into(),
                     "MCP output 50,000 tokens costs $6 <1%".into(),
                     format!(
-                        "{cap} Its largest result was 900 characters. MAX_MCP_OUTPUT_TOKENS is 50,000 tokens."
+                        "{cap} Its largest result was 900 characters. MAX_MCP_OUTPUT_TOKENS is 50,000 tokens. Since Claude Code 2.1.346, background MCP results over 50,000 characters spill to disk unless the tool raises anthropic/maxResultSizeChars. Result sizes include reads of saved output."
                     )
                 ),
             ]
@@ -13795,6 +13885,7 @@ pub(crate) mod tests {
                 owner: format!("{file}:advisorModel"),
                 blocked: blocked.map(Into::into),
                 gateway: None,
+                unresolved: None,
             });
             p.effort = Some(crate::model::EffortControl {
                 model: main.map(Into::into),
@@ -14116,6 +14207,7 @@ pub(crate) mod tests {
                 owner: format!("{file}:advisorModel"),
                 blocked: None,
                 gateway: None,
+                unresolved: None,
             });
             p.effort = Some(EffortControl {
                 model: Some("claude-sonnet-5-5".into()),
@@ -14304,6 +14396,7 @@ pub(crate) mod tests {
             owner: format!("{file}:advisorModel"),
             blocked: None,
             gateway: None,
+            unresolved: None,
         });
         p.effort = Some(EffortControl {
             model: Some("claude-sonnet-5-5".into()),
@@ -14343,6 +14436,48 @@ pub(crate) mod tests {
             .iter()
             .find(|c| c.name.ends_with(&format!("[{file}]")))
             .unwrap_or_else(|| panic!("no advisor card for {file}: {cards:#?}"))
+    }
+
+    #[test]
+    fn an_advisor_a_cached_policy_may_set_is_not_suggested() {
+        let file = format!("{ROOT}/settings.json");
+        let mut report = shared_main(None, "claude-sonnet-5-5");
+        report.scan.profiles[0].advisor.as_mut().unwrap().unresolved =
+            Some("the admin console's cache sets advisorModel".into());
+        let advice = advice(&report, ReportOptions::default());
+        let cards: Vec<Item> = advice
+            .into_iter()
+            .filter(|i| i.name.starts_with("Advisor model"))
+            .collect();
+        let card = advisor_in(&cards, &file);
+        assert!(card.how.is_none() && card.quiet, "{card:#?}");
+        // doctor's line agrees.
+        report.advisor = vec![AdvisorUse {
+            profiles: vec![report.scan.profiles[0].id.clone()],
+            line: AdvisorLine::Settings,
+            requests: 1,
+            calls: 1,
+            models: vec![],
+            cost: Cost::default(),
+            estimate: None,
+            shared: 0,
+        }];
+        let details = text(&report, None, true);
+        let line = report_lines(&details)
+            .into_iter()
+            .find(|l| l.head.starts_with("Advisor model"))
+            .unwrap_or_else(|| panic!("{details}"));
+        assert!(
+            line.evidence.contains("The advisor in force is unknown"),
+            "{}",
+            line.evidence
+        );
+        assert!(
+            card.text
+                .contains("unknown, since the admin console's cache sets advisorModel"),
+            "{}",
+            card.text
+        );
     }
 
     #[test]

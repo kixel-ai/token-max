@@ -1436,7 +1436,7 @@ overlapping changes may save less.
 
 `token-max sessions` prints each session's usage at public API prices, one
 JSON object per line, for tools that tie sessions to their own records, such
-as moq-dev/quest's `quest usage`. It takes `--since`, the profile and price
+as kixel-ai/quest's `quest usage`. It takes `--since`, the profile and price
 options, and `--ssh` as `doctor` does;
 `token-max sessions --help` lists every field.
 
@@ -1444,7 +1444,7 @@ options, and `--ssh` as `doctor` does;
 token-max sessions --since 2026-11-01
 token-max sessions --repo ~/src/project --ssh devbox
 token-max sessions --since 7d --harness codex --limit 20
-token-max sessions --session 019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b --ssh devbox
+token-max sessions --descendants --session 019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b --ssh devbox
 ```
 
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`, and repeats
@@ -1459,20 +1459,31 @@ same [repository matching](#transcript-audit) as `audit`. If a session matches
 through its checkout, the export still shows the recorded repository when it has
 one. Omitting `--repo` leaves repository selection unrestricted.
 `--limit N` keeps the newest N matching sessions across all hosts, measured by
-their first request in the selected window. Each host scans its selected history
+their first request in the selected window. By default each host scans its selected history
 and sends at most its newest N matching rows. The coordinator merges those rows,
 keeps the newest N overall, and prints them oldest first.
 `--session ID` repeats to select several sessions by their native ID, the
-`session` field: only the sessions whose ID is exactly one given are printed,
+`session` field. By default only sessions whose ID matches exactly are printed,
 each with the line an export without `--session` would print for it, and an ID
 no session has prints nothing, as `--since` and `--repo` leave out what they
 don't select. A Claude subagent's ID is its `agentId`, or its transcript's name
 without `agent-` when its records name none. A session found on several hosts is
 printed once for each, and `--harness` keeps only the selected harnesses'
 sessions. Each `--ssh` destination is sent the
-IDs and reads and sends only those sessions. An ID must be one a harness could
+IDs and applies the same selection locally. An ID must be one a harness could
 have written: letters, digits and `_.:/@<>+-`, up to 160 bytes; give one that
 starts with `-` as `--session=ID`.
+
+`--descendants` requires `--session`. It follows `parent` links through all
+generations on the same host and harness, including Claude Code subagents,
+Codex spawned threads and reviews, and OpenCode and Antigravity children.
+A Codex fork stays separate. Its copied requests still count only once.
+Overlapping trees print each session once. With `--limit N`, the newest N
+matching roots across hosts bring their whole trees, so more than N rows
+can print. Each requested ID can count as a root, even inside another tree.
+A limited export ranks only roots with a matching row in the window.
+The usual time and repository filters still apply to each row.
+A child can appear even when its immediate parent has no usage in the window.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -2600,7 +2611,11 @@ The change writes the settings that decide the default, model and effort
 together in one edit to the profile's own settings file: Claude's `model` (or
 the `ANTHROPIC_MODEL` that file's `env` sets) and the level setting the pick's
 model resolves to, such as `modelSettings.claude-opus-5-5.effortLevel` or
-`env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`.
+`env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`,
+each under `[models.new_thread]` when set there, otherwise at the top level.
+These are saved defaults for new local threads. Per-run overrides go unseen.
+`doctor --details` also shows the file setting `plan_mode_reasoning_effort`
+for each configured profile. The card leaves that separate Plan-mode value alone.
 The level is resolved for the pick's model, since Claude keeps a level per
 model: moving from Fable to Opus 5.5 with no level set for Opus needs only the
 model, since Opus 5.5 defaults to `medium`. When no setting names the model,

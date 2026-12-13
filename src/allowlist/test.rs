@@ -116,28 +116,6 @@ fn a_managed_list_alone_applies_and_others_concatenate() {
             None
         );
     }
-    // A nonempty admin-console policy is the one managed source, so the managed file's
-    // list and keys apply nowhere, while user and project lists still concatenate.
-    let console = json!({"permissions": {"deny": ["WebFetch"]}});
-    for managed in [
-        json!({"availableModels": ["opus"]}),
-        json!({"deniedModels": ["claude-opus-5-5"]}),
-    ] {
-        assert_eq!(
-            resolve(
-                json!({"availableModels": ["sonnet"]}),
-                json!({}),
-                managed.clone(),
-                console.clone()
-            ),
-            Some(read(&["sonnet"])),
-            "{managed}"
-        );
-        assert_eq!(
-            resolve(json!({}), json!({}), managed, console.clone()),
-            None
-        );
-    }
     // A value that is no list of names leaves the list unknown rather than failing.
     assert_eq!(
         resolve(

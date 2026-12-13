@@ -424,7 +424,7 @@ fn replay(requests: Vec<Request>, events: Vec<StructuralEvent>, cap: u64) -> (Ru
     };
     let requests: Vec<_> = scan.requests.iter().collect();
     let events: Vec<_> = events.iter().collect();
-    let samples = compaction_samples(&catalog, &requests, &events, &[]);
+    let samples = compaction_samples(&catalog, &requests, &events, &[], &[]);
     let mut window_events = WindowEvents::new(events.iter().copied());
     window_events.suppress_idle(0);
     let lifetime = Lifetime {
@@ -1026,7 +1026,7 @@ fn long_session_shared_caps_match_independent_window_replays() {
         summary_request: &summary,
         summary: &summary.parts[0],
     };
-    let samples = CompactionSamples::new(&catalog, vec![sample; 32]);
+    let samples = CompactionSamples::new(&catalog, vec![sample; 32], &[]);
     let lifetime = Lifetime {
         ms: HOUR,
         cache: Cache::Claude(Ttl::OneHour),

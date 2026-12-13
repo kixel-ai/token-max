@@ -1476,6 +1476,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
         let mut built_in = true;
         let (mut missing, mut present) = (IndexSet::default(), IndexSet::default());
         let mut forced = false;
+        let mut unresolved: IndexSet<String> = IndexSet::default();
         for session in runs.keys() {
             let subagent = spawns.get(session).copied();
             let all = &history[session];
@@ -1532,7 +1533,8 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                     own.is_some_and(|p| definition(scoped(&p.agents, run.cwd), kind).is_none())
                 })
             });
-            if let Some(profile) = own {
+            // Each profile sharing the run names its own settings, which can differ.
+            for &profile in &sharing {
                 let controls = scoped(&profile.agents, run.cwd);
                 let (model, effort) = settings_text(profile, controls, kind, fork, native);
                 model_settings.insert(model);
@@ -1544,6 +1546,9 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                 forced |= controls.force;
                 if let Some(d) = definition(controls, kind) {
                     present.insert(d.file.clone());
+                } else if let Some(reason) = &controls.unresolved {
+                    // An unreadable value may force the subagent model, dropping a file's.
+                    unresolved.insert(reason.clone());
                 } else if !controls.force {
                     // Where the subagent model is forced, a new file's model would be dropped.
                     // Claude Code names an agent by its frontmatter, so any unused `.md` file name works.
@@ -1566,7 +1571,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
             if settings.is_empty() {
                 "unknown".to_string()
             } else {
-                settings.join("; for other runs, ")
+                settings.join("; for other runs or profiles, ")
             }
         };
         let (model_setting, effort_setting) = (joined(model_settings), joined(effort_settings));
@@ -1643,6 +1648,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                 missing: missing.into_iter().collect(),
                 present: present.into_iter().collect(),
                 forced,
+                unresolved: unresolved.into_iter().collect(),
             },
         });
     }
@@ -2235,6 +2241,13 @@ mod tests {
         assert_eq!(source(&shared), ModelSource::Unknown);
         shared.profiles[1].agents.unresolved = None;
         assert_eq!(source(&shared), ModelSource::Inherited);
+        // The row names each sharing profile's effort setting, not only the first's.
+        let effort = subagent_costs(&shared, &prices())[0].effort_setting.clone();
+        assert!(
+            effort.contains("CLAUDE_CODE_SUBAGENT_EFFORT")
+                && effort.contains("T3 instance t3 sets a secret"),
+            "{effort}"
+        );
         // Each run compares the controls of its own directory: an effort-only override in
         // another project leaves its model attributed; a model override where it ran doesn't.
         for r in &mut shared.requests {
@@ -2346,6 +2359,18 @@ mod tests {
             Replacement {
                 missing: vec![join(&["/home/.claude-work", "agents"])],
                 forced: true,
+                ..Replacement::default()
+            }
+        );
+        // An unreadable value may force the model, so no file is asked for there either.
+        let mut unreadable = shared.clone();
+        unreadable.profiles[0].agents.force = false;
+        unreadable.profiles[0].agents.unresolved = Some("synthetic secret".into());
+        assert_eq!(
+            replacement(&unreadable),
+            Replacement {
+                missing: vec![join(&["/home/.claude-work", "agents"])],
+                unresolved: vec!["synthetic secret".into()],
                 ..Replacement::default()
             }
         );

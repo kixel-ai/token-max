@@ -2451,6 +2451,35 @@ fn claude_auto_memory_unused_is_turned_off_only_when_its_transcripts_prove_it() 
         ),
         (crate::model::Action::Change, Some(false), false)
     );
+    // A request T3 left open between this line and another, such as an instance with a
+    // switch of its own, may have run under the other's setting: no verdict, and it says why.
+    // One whose candidates are all on the line changes nothing.
+    let unsettled = |candidates: &[&str]| {
+        let mut open = data.clone();
+        let native = open.profiles[0].id.clone();
+        for r in open.requests.iter_mut() {
+            r.profiles = std::iter::once(native.clone())
+                .chain(candidates.iter().map(|c| c.to_string()))
+                .collect::<Vec<_>>()
+                .into();
+            r.issues = vec![format!("{}: synthetic", crate::t3::UNSETTLED).into()];
+        }
+        memory_check(&report(&open, 1.0), Harness::Claude).clone()
+    };
+    let open = unsettled(&["t3-other"]);
+    assert_eq!(
+        (open.base.action, open.base.recommended),
+        (crate::model::Action::Advisory, None)
+    );
+    assert!(
+        open.base
+            .uncertainty
+            .iter()
+            .any(|u| u.starts_with(crate::t3::OPEN_CONTROL)),
+        "{:?}",
+        open.base.uncertainty
+    );
+    assert_eq!(unsettled(&[]).base.action, crate::model::Action::Change);
     // An unreadable line that names a memory path could be a read or write the reader
     // lost, so memory is only worth considering off, which leaves the exit code alone.
     let mut named = data.clone();

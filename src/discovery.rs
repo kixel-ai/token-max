@@ -1340,17 +1340,16 @@ fn t3_instances(profiles: &[Profile]) -> HashSet<String> {
 /// Whether T3 settled that `profile` owns `r`. A request whose owner T3 can't settle keeps
 /// every candidate, so a native profile counts only requests that name no T3 instance, and
 /// an instance only those that name it alone. One T3 marked unsettled decides for no one,
-/// even when it names a single candidate.
+/// even when it names a single candidate. Nor is a Codex session T3 started, by its
+/// originator, a native profile's.
 fn owned_by(r: &Request, profile: &Profile, t3: &HashSet<String>) -> bool {
-    if !r.profiles.iter().any(|p| **p == *profile.id)
-        || r.issues.iter().any(|i| i.starts_with(crate::t3::UNSETTLED))
-    {
+    if !r.profiles.iter().any(|p| **p == *profile.id) || crate::t3::unsettled(r) {
         return false;
     }
     if profile.t3.is_some() {
         r.profiles.iter().all(|p| **p == *profile.id)
     } else {
-        !r.profiles.iter().any(|p| t3.contains(p))
+        !r.profiles.iter().any(|p| t3.contains(p)) && !crate::t3::started(r)
     }
 }
 
@@ -3238,20 +3237,6 @@ pub(crate) fn profile(
             managed: crate::lsp::enabled_entries(&managed, managed_file),
         }
     });
-    // `--defaults`, whose report has no cards, looks for no skill.
-    let skill = (options.skills && !options.defaults).then(|| {
-        // The home `token-max skill install` selects, which reads an empty variable as unset.
-        let installer = options.env.get(variable).filter(|v| !v.is_empty());
-        let installer = resolve(installer.unwrap_or(&default_root));
-        let installer = realpath(&installer).unwrap_or(installer);
-        let homes = crate::skill::Homes {
-            user: &options.home,
-            active: &installer,
-            gemini: &[],
-        };
-        crate::skill::found(harness, &canonical, &homes)
-    });
-    let skill = skill.flatten();
     let claude_config = claude.then(|| claude_config(&options.home, &canonical, explicit));
     // Claude Code rewrites its state file while it runs, so one that doesn't parse now
     // leaves the install unknown, as a missing one does, rather than failing the scan.
@@ -3290,7 +3275,8 @@ pub(crate) fn profile(
         inbound: None,
         t3: None,
         plugins,
-        skill,
+        // Discovery looks once every profile, T3's included, is known.
+        skill: None,
         agents: crate::model::AgentControls::default(),
         instruction_budget_file,
         instruction_budget_unresolved: None,
@@ -3631,18 +3617,37 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let mut profiles: Vec<Profile> = profiles.into_values().collect();
     let t3 = crate::t3::discover(options, &mut profiles)?;
-    // OpenCode and Antigravity, native or T3's, read the token-audit skill from `~/.agents`,
-    // which a bare install writes when it, the shell's Codex home or either's default
-    // directory exists; Antigravity reads its own copies first. Only the card looks.
+    // Each profile, T3's included, finds the token-audit skill against the homes a bare
+    // `token-max skill install` from the shell writes, never one T3 injects. OpenCode and
+    // Antigravity read it from `~/.agents`, which a bare install writes when it, the shell's
+    // Codex home or either's default directory exists; Antigravity reads its own copies
+    // first. Only the card looks, so `--defaults` reads none.
     if options.skills && !options.defaults {
-        let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
-        let codex = resolve(
-            codex
-                .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
-                .as_str(),
+        // The install reads an empty variable as unset.
+        let installer = |variable: &str, default: &str| {
+            let dir = env.get(variable).filter(|v| !v.is_empty());
+            let dir = resolve(
+                dir.map_or_else(|| join(&[home, default]), Clone::clone)
+                    .as_str(),
+            );
+            realpath(&dir).unwrap_or(dir)
+        };
+        let (claude, codex) = (
+            installer("CLAUDE_CONFIG_DIR", ".claude"),
+            installer("CODEX_HOME", ".codex"),
         );
         for profile in &mut profiles {
-            if !matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
+            if matches!(profile.harness, Harness::Claude | Harness::Codex) {
+                let homes = crate::skill::Homes {
+                    user: home,
+                    active: if profile.harness == Harness::Claude {
+                        &claude
+                    } else {
+                        &codex
+                    },
+                    gemini: &[],
+                };
+                profile.skill = crate::skill::found(profile.harness, &profile.root, &homes);
                 continue;
             }
             // Each path that names a native Antigravity root sits in the GEMINI_HOME it
@@ -6121,6 +6126,23 @@ mod tests {
         assert_eq!(
             effort.model,
             Some(requests[0].model.clone().unwrap().to_string())
+        );
+
+        // A session T3 started names T3 as its originator: under `--codex-dir`, which reads
+        // no T3 instance, it still decides nothing for the native profile.
+        let mut started = codex(request(&profile, Some(&theirs)), 4, &[&id]);
+        started.client = Some(crate::t3::CODEX_CLIENT.into());
+        let mut data = discover(&options(&w)).unwrap();
+        codex_controls(
+            &options(&w),
+            &mut data.profiles,
+            &[requests[0].clone(), started],
+        )
+        .unwrap();
+        let memory = native(&data).memory.unwrap();
+        assert_eq!(
+            memory.directory.as_deref(),
+            Some(native_path(&mine).as_str())
         );
 
         // With only an unsettled request, the user and system files decide.

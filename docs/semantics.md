@@ -1069,7 +1069,9 @@ memory is on, as every other check reads today's settings. It is resolved at the
 working directory of the profile's latest main-agent request, where the user
 worked most recently, once T3 has attributed requests, so a T3 thread sharing
 the history never decides it, nor does a request whose owner T3 can't settle;
-without one, the user and managed files decide. The project's
+without one, the user and managed files decide. A request T3 left open between
+the line's profiles and an owner off the line may have run under that owner's
+switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
 names the file that owns it. Claude
 Code reads the setting when a session starts, so a session begun before a change
@@ -1968,8 +1970,8 @@ Explore, when it ran off Haiku, gets a `vibes` card citing Anthropic's model gui
 (checked 2026-11-14), equally verdict-free, whose agent file is a step by hand
 because the built-in's system prompt is unpublished (Claude Code's subagent
 docs, checked 2026-11-23, give only its tools). When runs in
-different projects are set by different files, the model and effort settings
-name each.
+different projects, or profiles sharing the history, are set by different files,
+the model and effort settings name each.
 
 The reader names a Claude subagent from the `agentType`, `isBuiltIn`, `isFork`,
 `model` and `effort` keys of the `agent-*.meta.json` beside its transcript, and

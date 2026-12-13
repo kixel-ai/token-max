@@ -1685,6 +1685,7 @@ impl Reader {
                 self.antigravity.extend(features);
                 agents.push((ids, controls));
             }
+            self.sessions.antigravity_links(history.links);
             for (session, file) in &history.sessions {
                 self.sessions.recorded(Harness::Antigravity, session, file);
             }

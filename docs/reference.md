@@ -1480,7 +1480,9 @@ Codex spawned threads and reviews, and OpenCode and Antigravity children.
 A Codex fork stays separate. Its copied requests still count only once.
 Overlapping trees print each session once. With `--limit N`, the newest N
 matching roots across hosts bring their whole trees, so more than N rows
-can print. The usual time and repository filters still apply to each row.
+can print. Each requested ID can count as a root, even inside another tree.
+A limited export ranks only roots with a matching row in the window.
+The usual time and repository filters still apply to each row.
 A child can appear even when its immediate parent has no usage in the window.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its

@@ -461,6 +461,8 @@ pub(crate) struct History {
     pub events: Vec<StructuralEvent>,
     /// Each conversation, with its transcript.
     pub sessions: Vec<(Native, Text)>,
+    /// Selected summary links without a corresponding transcript.
+    pub links: Vec<(String, String)>,
     pub subagents: Vec<Subagent>,
     /// Each transcript as read, with the unfinished last line it left unread.
     pub snapshots: Vec<Snapshot>,
@@ -866,7 +868,7 @@ pub(crate) fn read(
     selection: Option<(&[String], bool)>,
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
-    let wanted = selection.map(|(ids, descendants)| {
+    let mut wanted = selection.map(|(ids, descendants)| {
         let roots = ids.iter().map(String::as_str);
         if descendants {
             crate::sessions::closure(
@@ -890,7 +892,7 @@ pub(crate) fn read(
         let Some(id) = conversation(file) else {
             return Err(error("unexpected Antigravity transcript path", file, 0));
         };
-        if wanted.as_ref().is_some_and(|ids| !ids.contains(id)) {
+        if wanted.as_mut().is_some_and(|ids| !ids.remove(id)) {
             continue;
         }
         let summary = summaries.get(id);
@@ -947,6 +949,15 @@ pub(crate) fn read(
             created: created.unwrap_or(0),
         };
         history.sessions.push((native, file.as_str().into()));
+    }
+    if let Some(ids) = wanted
+        && matches!(selection, Some((_, true)))
+    {
+        for id in ids {
+            if let Some(parent) = summaries.get(id).and_then(|s| s.parent.as_ref()) {
+                history.links.push((id.to_owned(), parent.clone()));
+            }
+        }
     }
     Ok(history)
 }

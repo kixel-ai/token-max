@@ -117,7 +117,6 @@ struct Branch {
 /// What a session's records name, without content.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Facts {
-    harness: Option<Harness>,
     /// When the session began: its first record, or for Codex its `session_meta`, since a
     /// fork's copied records keep their original times.
     created: Option<Millis>,
@@ -141,6 +140,8 @@ struct Facts {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sessions {
     facts: IndexMap<Text, Facts>,
+    // The reader's opaque key can be shared across harnesses. Native parent links cannot.
+    lineage: HashMap<(Harness, String), Option<String>>,
     /// The last session observed, since consecutive records almost always share one.
     last: usize,
 }
@@ -209,16 +210,27 @@ impl Sessions {
     /// which names everything a session's records would.
     pub(crate) fn recorded(&mut self, harness: Harness, session: &Native, file: &Text) {
         let facts = self.facts.entry(session.key.clone()).or_default();
-        facts.harness = Some(harness);
         facts.created = Some(session.created);
         facts.id = native(Some(&Value::from(session.id.as_str())));
         facts.parent = session
             .parent
             .as_deref()
             .and_then(|p| native(Some(&Value::from(p))));
+        if let Some(id) = &facts.id {
+            self.lineage
+                .insert((harness, id.clone()), facts.parent.clone());
+        }
         facts.cwd = session.cwd.clone();
         if !facts.files.contains(file) {
             facts.files.push(file.clone());
+        }
+    }
+
+    /// Retain links through conversations whose transcripts are no longer available.
+    pub(crate) fn antigravity_links(&mut self, links: Vec<(String, String)>) {
+        for (id, parent) in links {
+            self.lineage
+                .insert((Harness::Antigravity, id), Some(parent));
         }
     }
 
@@ -235,7 +247,8 @@ impl Sessions {
         };
         self.last = index;
         let facts = &mut self.facts[index];
-        if facts.files.last() != Some(file) && !facts.files.contains(file) {
+        let new_file = facts.files.last() != Some(file) && !facts.files.contains(file);
+        if new_file {
             facts.files.push(file.clone());
         }
         if facts.cwd.is_none() {
@@ -252,9 +265,9 @@ impl Sessions {
                 agent,
                 branch,
             } => {
-                facts.harness = Some(Harness::Claude);
                 facts.created = earliest(facts.created);
-                if facts.id.is_none() || (record.subagent && facts.parent.is_none()) {
+                let update = facts.id.is_none() || (record.subagent && facts.parent.is_none());
+                if update {
                     if record.subagent {
                         facts.parent = facts.parent.take().or(session);
                         facts.id = facts
@@ -265,11 +278,20 @@ impl Sessions {
                         facts.id = session;
                     }
                 }
+                if (new_file || update)
+                    && let Some(id) = &facts.id
+                {
+                    let parent = if record.subagent {
+                        facts.parent.clone()
+                    } else {
+                        None
+                    };
+                    self.lineage.insert((Harness::Claude, id.clone()), parent);
+                }
                 branch
             }
             Names::Codex(None) => return,
             Names::Codex(Some(meta)) => {
-                facts.harness = Some(Harness::Codex);
                 let CodexMeta {
                     id,
                     parent,
@@ -279,6 +301,15 @@ impl Sessions {
                     branch,
                 } = *meta;
                 facts.created = earliest(facts.created);
+                if let Some(id) = &id {
+                    let link = self
+                        .lineage
+                        .entry((Harness::Codex, id.clone()))
+                        .or_default();
+                    if link.is_none() {
+                        link.clone_from(&parent);
+                    }
+                }
                 facts.id = facts.id.take().or(id);
                 facts.parent = facts.parent.take().or(parent);
                 facts.forked_from = facts.forked_from.take().or(forked_from);
@@ -566,18 +597,16 @@ pub fn export(
     let mut parents = HashMap::default();
     let selected = options.sessions.filter(|_| options.descendants).map(|ids| {
         let mut roots = Vec::new();
-        for f in facts.values() {
-            let (Some(harness), Some(id)) = (f.harness, f.id.as_deref()) else {
-                continue;
-            };
-            if !options.harnesses.has(harness) {
+        for ((harness, id), parent) in &scan.sessions.lineage {
+            if !options.harnesses.has(*harness) {
                 continue;
             }
-            if ids.iter().any(|s| s == id) {
-                roots.push((harness, id));
+            let key = (*harness, id.as_str());
+            if ids.contains(id) {
+                roots.push(key);
             }
-            if let Some(parent) = f.parent.as_deref() {
-                parents.insert((harness, id), (harness, parent));
+            if let Some(parent) = parent {
+                parents.insert(key, (*harness, parent.as_str()));
             }
         }
         closure(
@@ -1850,6 +1879,7 @@ mod tests {
             assert_eq!(tree.len(), 4);
             assert_eq!(tree[0].models[0].requests, 1);
             assert!(tree.iter().any(|r| r.review));
+            targeted(&options, &["dup"], Harnesses::ALL, Some(&[]));
             // An ID two harnesses share reads both, as an unselected scan does, and a
             // selected harness reads and exports its own alone.
             assert_eq!(pick(&["dup"], Harnesses::ALL).1, ["dup", "dup-codex"]);
@@ -1917,5 +1947,24 @@ mod tests {
         );
         assert_eq!(tree.len(), 6);
         assert!(!read.iter().any(|name| name == "other"));
+        // A retained summary still joins the leaf after the middle transcript disappears.
+        std::fs::remove_file(logs("sub-id").join("transcript.jsonl")).unwrap();
+        let mut options = w.scan_options();
+        options.reach = crate::reader::Reach::Window;
+        options.sessions = Some(vec!["main-id".into()]);
+        options.descendants = true;
+        let tree = export(
+            &scan(&options).unwrap(),
+            &prices(),
+            &Options {
+                sessions: options.sessions.as_deref(),
+                descendants: true,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[1].session.as_deref(), Some("leaf"));
+        assert_eq!(tree[1].parent.as_deref(), Some("sub-id"));
     }
 }

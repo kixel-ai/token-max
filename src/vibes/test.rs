@@ -18,6 +18,7 @@ fn card(name: &str) -> Item {
     Item {
         name: name.into(),
         value: String::new(),
+        target: String::new(),
         what: String::new(),
         text: format!("{name} is advised against."),
         sources: vec!["https://example.com/guide".into()],
@@ -40,6 +41,7 @@ fn cap(w: &Workspace, name: &str, variables: &[&str], value: &str) -> Item {
         .collect();
     Item {
         value: "10m -> 4m".into(),
+        target: "4m".into(),
         what: "How long a foreground command may run.".into(),
         how: Some(How::Edit(Patch {
             file: w

@@ -20,7 +20,7 @@ use crossterm::terminal::{
 
 use crate::doctor::{
     ASKED_USD, Event, Fix, How, Kind, Proof, Reason, Style, Total, Walking, home_in, hosted_tag,
-    section_value, target, why,
+    section_value, why,
 };
 use crate::report::{Origin, UP_TO, about, count, plural, share_text};
 use crate::safe::{ScanError, terminal_text};
@@ -533,6 +533,7 @@ impl App {
                 for text in [
                     &mut item.name,
                     &mut item.value,
+                    &mut item.target,
                     &mut item.what,
                     &mut item.text,
                 ]
@@ -1527,10 +1528,14 @@ impl App {
             })
             .collect();
         let value = section_value(
-            g.members
-                .iter()
-                .zip(&tags)
-                .map(|(m, tag)| (&m.fix.section, tag.as_str(), m.fix.value.as_str())),
+            g.members.iter().zip(&tags).map(|(m, tag)| {
+                (
+                    &m.fix.section,
+                    tag.as_str(),
+                    m.fix.value.as_str(),
+                    m.fix.target.as_str(),
+                )
+            }),
             self.arrow(),
         );
 
@@ -2970,6 +2975,7 @@ fn clean_fix(fix: &Fix, home: Option<&str>) -> Fix {
     for text in [
         &mut fix.name,
         &mut fix.value,
+        &mut fix.target,
         &mut fix.what,
         &mut fix.evidence,
         &mut fix.section.label,
@@ -2988,7 +2994,7 @@ fn is_unset_main_ttl(fix: &Fix) -> bool {
 /// Effective monthly saving of `fix` under the live `billing` toggle.
 pub(crate) fn effective_saving(fix: &Fix, billing: BillingMode) -> Option<f64> {
     if is_unset_main_ttl(fix) {
-        let to_1h = target(&fix.value) == "1h";
+        let to_1h = fix.target == "1h";
         return match billing {
             BillingMode::Auto => fix.saving,
             BillingMode::Api => Some(if to_1h { fix.saving? } else { 0.0 }),
@@ -3168,6 +3174,8 @@ mod tests {
         Fix {
             name: name.into(),
             value: value.into(),
+            // The fixtures write each value as `from -> to`.
+            target: value.rsplit(" -> ").next().unwrap_or_default().into(),
             suggested,
             saving: Some(usd),
             margin: None,
@@ -3370,6 +3378,7 @@ mod tests {
         VibeItem {
             name: name.into(),
             value: String::new(),
+            target: String::new(),
             what: String::new(),
             text: String::new(),
             sources: vec![],

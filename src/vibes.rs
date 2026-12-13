@@ -27,6 +27,8 @@ pub struct Item {
     pub name: String,
     /// The current value and the advised one, such as "10m → 4m"; empty when it names none.
     pub value: String,
+    /// The advised value alone, such as "4m"; empty when `value` names none.
+    pub target: String,
     /// What the setting does; empty when the advice says so itself.
     pub what: String,
     /// The advice, with what was measured beside it.
@@ -161,6 +163,7 @@ pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<I
     Some(Item {
         name: "OpenCode upgrade".into(),
         value: format!("{ran} {arrow} {}", OPENCODE_PROMPT_CACHE.number()),
+        target: OPENCODE_PROMPT_CACHE.number().to_string(),
         what: String::new(),
         text: format!(
             "GPT-6.2 and later models never cache a Responses request's top-level instructions, but they do cache the same text sent as a leading developer message, so a session that sends OpenCode's system prompt as instructions pays full input price for it on every request. A user's report says OpenCode 2.3.2 moved the prompt into that message. Caching it on {model} needs {OPENCODE_PROMPT_CACHE} or later, but OpenCode {ran} created the latest session: {}. What the uncached prompt cost is not measured.",
@@ -295,6 +298,7 @@ fn fix(item: &Item, origin: Origin) -> Option<Fix> {
     Some(Fix {
         name: item.name.clone(),
         value: item.value.clone(),
+        target: item.target.clone(),
         suggested: true,
         saving: None,
         margin: None,

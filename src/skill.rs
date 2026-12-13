@@ -437,6 +437,7 @@ pub fn item(profiles: &[Profile], home: Option<&str>) -> Option<Item> {
     let card = |text: String, how: Option<How>| Item {
         name: "Token audit skill".into(),
         value: String::new(),
+        target: String::new(),
         what: WHAT.into(),
         text,
         sources: vec![PICK.into()],

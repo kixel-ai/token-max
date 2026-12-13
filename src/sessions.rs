@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::collections::{HashMap, IndexMap};
+use crate::collections::{HashMap, HashSet, IndexMap};
 use crate::model::{Harness, Harnesses, Millis, Request, Scan, Text, Usd};
 use crate::prices::{Catalog, add_costs, price_part, request_evidence, server_cost};
 use crate::reader::CodexThread;
@@ -117,6 +117,7 @@ struct Branch {
 /// What a session's records name, without content.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Facts {
+    harness: Option<Harness>,
     /// When the session began: its first record, or for Codex its `session_meta`, since a
     /// fork's copied records keep their original times.
     created: Option<Millis>,
@@ -206,8 +207,9 @@ impl Sessions {
 
     /// Note a session its harness's own module read whole, such as an OpenCode database row,
     /// which names everything a session's records would.
-    pub(crate) fn recorded(&mut self, session: &Native, file: &Text) {
+    pub(crate) fn recorded(&mut self, harness: Harness, session: &Native, file: &Text) {
         let facts = self.facts.entry(session.key.clone()).or_default();
+        facts.harness = Some(harness);
         facts.created = Some(session.created);
         facts.id = native(Some(&Value::from(session.id.as_str())));
         facts.parent = session
@@ -250,6 +252,7 @@ impl Sessions {
                 agent,
                 branch,
             } => {
+                facts.harness = Some(Harness::Claude);
                 facts.created = earliest(facts.created);
                 if facts.id.is_none() || (record.subagent && facts.parent.is_none()) {
                     if record.subagent {
@@ -266,6 +269,7 @@ impl Sessions {
             }
             Names::Codex(None) => return,
             Names::Codex(Some(meta)) => {
+                facts.harness = Some(Harness::Codex);
                 let CodexMeta {
                     id,
                     parent,
@@ -342,6 +346,10 @@ pub struct Session {
     pub session: Option<String>,
     /// The session a subagent or Codex review thread was spawned from.
     pub parent: Option<String>,
+    /// Private SSH routing only. The nearest selected ancestor when a filter omitted
+    /// the immediate parent's row. Removed before writing JSON lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     pub review: bool,
     pub cwd: Option<String>,
     /// Remote URLs without userinfo, resolved on the session's host.
@@ -454,6 +462,78 @@ impl<'s> Owners<'s> {
     }
 }
 
+/// Follow each parent edge at most once, even for cyclic or overlapping trees.
+pub(crate) fn closure<K: Copy + Eq + std::hash::Hash>(
+    roots: impl IntoIterator<Item = K>,
+    edges: impl IntoIterator<Item = (K, K)>,
+) -> HashSet<K> {
+    let mut children = HashMap::<K, Vec<K>>::default();
+    for (parent, child) in edges {
+        children.entry(parent).or_default().push(child);
+    }
+    let mut pending: Vec<_> = roots.into_iter().collect();
+    let mut seen = HashSet::default();
+    while let Some(key) = pending.pop() {
+        if seen.insert(key)
+            && let Some(next) = children.remove(&key)
+        {
+            pending.extend(next);
+        }
+    }
+    seen
+}
+
+/// Select whole trees in start order, both on a single host and after merging hosts.
+/// Without a limit a requested root can itself be outside the time window.
+pub(crate) fn trees<'a>(
+    rows: impl DoubleEndedIterator<Item = &'a Session> + Clone,
+    ids: &[String],
+    limit: Option<usize>,
+) -> Vec<bool> {
+    let key = |r: &'a Session, id: &'a str| (r.host.as_deref(), r.harness, id);
+    let edges = rows.clone().filter_map(|r| {
+        let parent = r.via.as_deref().or(r.parent.as_deref())?;
+        Some((key(r, parent), key(r, r.session.as_deref()?)))
+    });
+    let roots = rows.clone().rev().filter_map(|r| {
+        let id = r.session.as_deref()?;
+        ids.iter().any(|s| s == id).then(|| key(r, id))
+    });
+    let selected = match limit {
+        Some(n) => closure(roots.take(n), edges),
+        None => closure(
+            roots.chain(
+                edges
+                    .clone()
+                    .map(|(parent, _)| parent)
+                    .filter(|(_, _, id)| ids.iter().any(|s| s == id)),
+            ),
+            edges,
+        ),
+    };
+    rows.map(|r| {
+        r.session
+            .as_deref()
+            .is_some_and(|id| selected.contains(&key(r, id)))
+    })
+    .collect()
+}
+
+/// Apply the same newest-first cut to each host and to the merged stream.
+pub(crate) fn limit<T>(
+    rows: &mut Vec<(T, Session)>,
+    limit: Option<usize>,
+    roots: Option<&[String]>,
+) {
+    let Some(n) = limit else { return };
+    if let Some(ids) = roots {
+        let mut keep = trees(rows.iter().map(|(_, r)| r), ids, Some(n)).into_iter();
+        rows.retain(|_| keep.next().expect("one selection per row"));
+    } else {
+        rows.drain(..rows.len().saturating_sub(n));
+    }
+}
+
 /// Which sessions a host should export.
 #[derive(Clone, Debug, Default)]
 pub struct Options<'a> {
@@ -465,6 +545,8 @@ pub struct Options<'a> {
     pub limit: Option<usize>,
     /// Export only the sessions whose native ID is one of these, when set.
     pub sessions: Option<&'a [String]>,
+    /// Follow parent links from the requested native IDs.
+    pub descendants: bool,
 }
 
 /// Export matching sessions on this host, ordered by first request.
@@ -480,6 +562,29 @@ pub fn export(
         rows: IndexMap<(Option<&'a str>, Option<&'a str>), ModelUsage>,
     }
     let facts = &scan.sessions.facts;
+    // A filtered-out session can still connect two visible sessions.
+    let mut parents = HashMap::default();
+    let selected = options.sessions.filter(|_| options.descendants).map(|ids| {
+        let mut roots = Vec::new();
+        for f in facts.values() {
+            let (Some(harness), Some(id)) = (f.harness, f.id.as_deref()) else {
+                continue;
+            };
+            if !options.harnesses.has(harness) {
+                continue;
+            }
+            if ids.iter().any(|s| s == id) {
+                roots.push((harness, id));
+            }
+            if let Some(parent) = f.parent.as_deref() {
+                parents.insert((harness, id), (harness, parent));
+            }
+        }
+        closure(
+            roots,
+            parents.iter().map(|(&child, &parent)| (parent, child)),
+        )
+    });
     let owners = Owners::new(&scan.sessions);
     let mut sessions: IndexMap<&Text, Totals> = IndexMap::default();
     for r in scan
@@ -492,7 +597,10 @@ pub fn export(
         // transcript, is never exported in its place.
         if let Some(ids) = options.sessions {
             let id = facts.get(key).and_then(|f| f.id.as_deref());
-            if !id.is_some_and(|id| ids.iter().any(|t| t == id)) {
+            if !id.is_some_and(|id| match &selected {
+                Some(keys) => keys.contains(&(r.harness, id)),
+                None => ids.iter().any(|t| t == id),
+            }) {
                 continue;
             }
         }
@@ -584,6 +692,7 @@ pub fn export(
             harness: totals.harness,
             session: facts.and_then(|f| f.id.clone()),
             parent: facts.and_then(|f| f.parent.clone()),
+            via: None,
             review: facts.is_some_and(|f| f.review),
             cwd: cwd.map(str::to_string),
             repositories_source: repositories.as_ref().map(|(_, source)| *source),
@@ -613,14 +722,49 @@ pub fn export(
         result.push((totals.start, session));
     }
     result.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.session.cmp(&b.1.session)));
-    let skip = options
-        .limit
-        .map_or(0, |limit| result.len().saturating_sub(limit));
-    Ok(result
-        .into_iter()
-        .skip(skip)
-        .map(|(_, session)| session)
-        .collect())
+    let roots = options.sessions.filter(|_| options.descendants);
+    if let Some(ids) = roots {
+        // Memoize the nearest visible ancestor through gaps left by --since or --repo.
+        // Stop at requested IDs too when no limit requires a visible root.
+        let mut nearest: HashMap<_, _> = result
+            .iter()
+            .filter_map(|(_, r)| {
+                let id = r.session.as_deref()?;
+                Some(((r.harness, id), id))
+            })
+            .collect();
+        let mut routes = Vec::with_capacity(result.len());
+        for (_, row) in &result {
+            let mut path = Vec::new();
+            let mut current = row.parent.as_deref();
+            while let Some(id) = current {
+                let key = (row.harness, id);
+                if let Some(&anchor) = nearest.get(&key) {
+                    current = Some(anchor);
+                    break;
+                }
+                if options.limit.is_none() && ids.iter().any(|root| root == id) {
+                    break;
+                }
+                // Removing the traversed edges also terminates a parent cycle.
+                path.push(key);
+                current = parents.remove(&key).map(|(_, parent)| parent);
+            }
+            if let Some(anchor) = current {
+                nearest.extend(path.into_iter().map(|key| (key, anchor)));
+            }
+            routes.push(
+                current
+                    .filter(|id| Some(*id) != row.parent.as_deref())
+                    .map(str::to_owned),
+            );
+        }
+        for ((_, row), via) in result.iter_mut().zip(routes) {
+            row.via = via;
+        }
+    }
+    limit(&mut result, options.limit, roots);
+    Ok(result.into_iter().map(|(_, session)| session).collect())
 }
 
 #[cfg(test)]
@@ -1491,6 +1635,7 @@ mod tests {
         options: &crate::reader::ScanOptions,
         ids: &[&str],
         harnesses: Harnesses,
+        descendants: Option<&[&str]>,
     ) -> (Vec<Session>, Vec<String>) {
         use crate::reader::{Reach, ScanOptions};
         let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
@@ -1506,9 +1651,15 @@ mod tests {
             ..Options::default()
         };
         let mut expected = export(&every, &prices(), &unselected).unwrap();
-        expected.retain(|row| row.session.as_ref().is_some_and(|id| ids.contains(id)));
+        expected.retain(|row| {
+            row.session.as_ref().is_some_and(|id| {
+                ids.contains(id) || descendants.is_some_and(|extra| extra.contains(&id.as_str()))
+            })
+        });
+        options.descendants = descendants.is_some();
         let selected = Options {
             sessions: Some(&ids),
+            descendants: options.descendants,
             ..unselected
         };
         // The export alone drops every session not asked for, however it was read.
@@ -1604,6 +1755,29 @@ mod tests {
             ]
             .concat(),
         );
+        for (id, parent) in [
+            ("spawn", "source"),
+            ("nested", "spawn"),
+            ("review", "nested"),
+        ] {
+            let time = "2026-11-01T00:07:00Z";
+            let mut record = meta(id, time, None);
+            if id == "review" {
+                record["payload"]["session_id"] = json!(parent);
+                record["payload"]["source"] = json!({"subagent":"review"});
+            } else {
+                record["payload"]["source"] =
+                    json!({"subagent":{"thread_spawn":{"parent_thread_id":parent,"depth":1}}});
+            }
+            codex(
+                id,
+                &[
+                    &[record][..],
+                    &turn(&format!("turn-{id}"), &format!("response-{id}"), time),
+                ]
+                .concat(),
+            );
+        }
         // A Codex thread whose ID a Claude session also has.
         codex(
             "dup-codex",
@@ -1624,7 +1798,7 @@ mod tests {
                 ..w.scan_options()
             };
             let pick = |ids: &[&str], harnesses| {
-                let (rows, read) = targeted(&options, ids, harnesses);
+                let (rows, read) = targeted(&options, ids, harnesses, None);
                 let rows: Vec<_> = rows
                     .into_iter()
                     .map(|r| (r.harness, r.session.unwrap(), r.parent))
@@ -1661,7 +1835,21 @@ mod tests {
                 ],
                 "{since:?}"
             );
-            assert_eq!(read, ["fork", "sibling", "source"], "{since:?}");
+            assert_eq!(
+                read,
+                ["fork", "nested", "review", "sibling", "source", "spawn"],
+                "{since:?}"
+            );
+            let (tree, read) = targeted(
+                &options,
+                &["source"],
+                codex_only,
+                Some(&["spawn", "nested", "review"]),
+            );
+            assert_eq!(read, ["fork", "nested", "review", "source", "spawn"]);
+            assert_eq!(tree.len(), 4);
+            assert_eq!(tree[0].models[0].requests, 1);
+            assert!(tree.iter().any(|r| r.review));
             // An ID two harnesses share reads both, as an unselected scan does, and a
             // selected harness reads and exports its own alone.
             assert_eq!(pick(&["dup"], Harnesses::ALL).1, ["dup", "dup-codex"]);
@@ -1696,5 +1884,38 @@ mod tests {
                 "{since:?}"
             );
         }
+    }
+
+    #[test]
+    fn descendants_follow_database_parents_and_stop_at_cycles() {
+        let w = Workspace::new();
+        let agy = w.home.join(".gemini").join(crate::antigravity::CLI);
+        crate::test_support::antigravity_root(&agy);
+        let logs = |id: &str| agy.join("brain").join(id).join(".system_generated/logs");
+        for id in ["leaf", "other"] {
+            std::fs::create_dir_all(logs(id)).unwrap();
+            std::fs::copy(
+                logs("sub-id").join("transcript.jsonl"),
+                logs(id).join("transcript.jsonl"),
+            )
+            .unwrap();
+        }
+        rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute_batch(
+            "INSERT INTO conversation_summaries VALUES ('leaf','','[]','','sub-id');
+             UPDATE conversation_summaries SET parent_conversation_id='leaf' WHERE conversation_id='main-id';"
+        ).unwrap();
+        let db = crate::test_support::opencode_database(&w.home);
+        rusqlite::Connection::open(db).unwrap().execute_batch(
+            "INSERT INTO session_v2 SELECT 'ses_leaf','ses_sub',directory,version,time_created FROM session_v2 WHERE id='ses_sub';
+             INSERT INTO session_message SELECT 'msg_leaf','ses_leaf',type,seq,time_created,data FROM session_message WHERE id='msg_4';"
+        ).unwrap();
+        let (tree, read) = targeted(
+            &w.scan_options(),
+            &["main-id", "ses_main"],
+            Harnesses::ALL,
+            Some(&["sub-id", "leaf", "ses_sub", "ses_leaf"]),
+        );
+        assert_eq!(tree.len(), 6);
+        assert!(!read.iter().any(|name| name == "other"));
     }
 }

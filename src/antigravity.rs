@@ -863,8 +863,22 @@ pub(crate) fn read(
     files: &[String],
     profiles: &[String],
     versions: bool,
+    selection: Option<(&[String], bool)>,
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
+    let wanted = selection.map(|(ids, descendants)| {
+        let roots = ids.iter().map(String::as_str);
+        if descendants {
+            crate::sessions::closure(
+                roots,
+                summaries
+                    .iter()
+                    .filter_map(|(id, s)| Some((s.parent.as_deref()?, id.as_str()))),
+            )
+        } else {
+            roots.collect()
+        }
+    });
     // Only a report weighs versions, so a session export reads no run log.
     let newest = if versions { newest_run(root)? } else { None };
     let profiles: crate::model::Profiles = profiles.into();
@@ -876,6 +890,9 @@ pub(crate) fn read(
         let Some(id) = conversation(file) else {
             return Err(error("unexpected Antigravity transcript path", file, 0));
         };
+        if wanted.as_ref().is_some_and(|ids| !ids.contains(id)) {
+            continue;
+        }
         let summary = summaries.get(id);
         let key: Text = identity(id).into();
         let parent = summary.and_then(|s| s.parent.clone());
@@ -2772,6 +2789,7 @@ mod tests {
             &profile.histories,
             std::slice::from_ref(&profile.id),
             true,
+            None,
         )
         .unwrap();
         (root, history)
@@ -2853,6 +2871,7 @@ mod tests {
             &[file.to_string_lossy().into_owned()],
             &["p".into()],
             false,
+            None,
         )
         .unwrap();
         assert_eq!(history.requests.len(), 2);
@@ -2904,7 +2923,7 @@ mod tests {
         std::fs::write(&file, lines.concat()).unwrap();
         let root = root.to_string_lossy().into_owned();
         let files = [file.to_string_lossy().into_owned()];
-        let history = read(&root, &files, &["key".into()], true).unwrap();
+        let history = read(&root, &files, &["key".into()], true, None).unwrap();
         let catalog = crate::test_support::prices();
         let cost = |r: &Request| crate::prices::price_request(&catalog, r).total_usd;
         let [claude, checkpoint, oss, opus] = &history.requests[..] else {
@@ -3019,7 +3038,7 @@ mod tests {
             std::fs::write(file(id), text).unwrap();
         }
         let files: Vec<String> = ids.into_iter().map(file).collect();
-        let history = read(&root, &files, &["p".into()], true).unwrap();
+        let history = read(&root, &files, &["p".into()], true, None).unwrap();
         let unknown: Vec<&Request> = history
             .requests
             .iter()
@@ -3199,7 +3218,7 @@ mod tests {
         std::fs::write(legacy.join("SKILL.md"), "x").unwrap();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
-        let history = read(&root, &files, &ids, true).unwrap();
+        let history = read(&root, &files, &ids, true, None).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let found = |since, defaults| {
             let at = Inventory {
@@ -3550,7 +3569,7 @@ mod tests {
         write(&[&config, "plugins", "kit", "plugin.json"], "{");
 
         let ids = vec!["p".to_string()];
-        let history = read(&root, &transcripts(&root).unwrap(), &ids, true).unwrap();
+        let history = read(&root, &transcripts(&root).unwrap(), &ids, true, None).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let at = Inventory {
             root: &root,
@@ -3917,28 +3936,56 @@ mod tests {
         ]);
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{text}{{\"type\":\"PLANNER_RES")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let history = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(history.requests.len(), 3);
         // Left for a later read, it leaves the conversation's export incomplete.
         let deferred = "{\"type\":\"PLANNER_RES".len() as u64;
         assert_eq!(history.snapshots[0].deferred_bytes, deferred);
         // A copied transcript's complete last record may lack its newline.
         std::fs::write(&file, text.trim_end()).unwrap();
-        let copied = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let copied = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(copied.requests.len(), 3);
         let s = &copied.snapshots[0];
         assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 0));
         // A finished line that doesn't parse, last or not, is skipped and the rest kept.
         for text in [format!("{text}{{\"type\":\n"), format!("{{\"type\":{text}")] {
             std::fs::write(&file, text).unwrap();
-            let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+            let history = read(
+                &root,
+                std::slice::from_ref(&file),
+                &["p".into()],
+                true,
+                None,
+            )
+            .unwrap();
             assert_eq!(history.requests.len(), 3);
             let s = &history.snapshots[0];
             assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 1));
         }
         // A blank line is no record, and nothing is skipped.
         std::fs::write(&file, format!("\n{text}")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let history = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(history.requests.len(), 3);
         assert_eq!(history.snapshots[0].skipped_lines, 0);
         // A record that parses but counts tokens in no whole number fails the read at its line,
@@ -3951,7 +3998,14 @@ mod tests {
                 1,
             );
             std::fs::write(&file, bad).unwrap();
-            let error = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap_err();
+            let error = read(
+                &root,
+                std::slice::from_ref(&file),
+                &["p".into()],
+                true,
+                None,
+            )
+            .unwrap_err();
             assert_eq!(error.message, "invalid Antigravity token count", "{count}");
             assert_eq!(error.location.unwrap().line, 2, "{count}");
         }

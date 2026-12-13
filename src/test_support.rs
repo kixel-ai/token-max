@@ -233,6 +233,7 @@ impl Workspace {
             cache: None,
             summaries: None,
             sessions: None,
+            descendants: false,
             discovery: DiscoveryOptions {
                 home: text(self.home.clone()),
                 env: Env::default(),

@@ -60,6 +60,8 @@ pub struct ScanOptions {
     /// conversations they name. Other sessions may then be partial or missing; None reads
     /// every session.
     pub sessions: Option<Vec<String>>,
+    /// Include conversations spawned by the selected sessions.
+    pub descendants: bool,
 }
 
 /// Which transcripts a scan reads.
@@ -1497,7 +1499,7 @@ impl Reader {
             let history = crate::opencode::read(&file, &ids)?;
             let file: Text = file.into();
             for session in &history.sessions {
-                self.sessions.recorded(session, &file);
+                self.sessions.recorded(Harness::OpenCode, session, &file);
                 native.opencode(&session.key, &session.id, session.parent.as_deref());
             }
             // The project files each session's directory reads. A server one declares replaces
@@ -1641,7 +1643,7 @@ impl Reader {
         home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
-        conversations: Option<&[String]>,
+        conversations: Option<(&[String], bool)>,
     ) -> Result<(), ScanError> {
         // Each root's transcripts, every Gemini directory a path its profiles were selected by sits
         // in, and the profiles that read it.
@@ -1666,22 +1668,8 @@ impl Reader {
         let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
-            let selected: Vec<String>;
-            let files = match conversations {
-                Some(wanted) => {
-                    selected = files
-                        .iter()
-                        .filter(|file| {
-                            crate::antigravity::conversation(file)
-                                .is_some_and(|id| wanted.iter().any(|w| w == id))
-                        })
-                        .cloned()
-                        .collect();
-                    &selected[..]
-                }
-                None => files,
-            };
-            let history = crate::antigravity::read(root, files, &ids, report.is_some())?;
+            let history =
+                crate::antigravity::read(root, files, &ids, report.is_some(), conversations)?;
             newest.push((root.to_string(), history.newest.clone()));
             // Only a report lists the features; a session export reads no settings.
             if let Some(defaults) = report {
@@ -1698,7 +1686,7 @@ impl Reader {
                 agents.push((ids, controls));
             }
             for (session, file) in &history.sessions {
-                self.sessions.recorded(session, file);
+                self.sessions.recorded(Harness::Antigravity, session, file);
             }
             for subagent in history.subagents {
                 self.spawned(subagent);
@@ -3139,7 +3127,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             &options.discovery.home,
             &mut snapshots,
             report,
-            conversations,
+            conversations.map(|ids| (ids, options.descendants)),
         )?;
     }
     if let Some(reading) = &options.reading {

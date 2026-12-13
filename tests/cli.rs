@@ -15,8 +15,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_token-max");
 /// An isolated home with empty Claude and Codex profiles, removed on drop.
 ///
 /// It lives under the target directory, which `cargo package` skips: on Windows, walking a home
-/// another test is deleting fails the package listing. Unlike the system temp directory, it
-/// shares a volume with the binary a test hard-links.
+/// another test is deleting fails the package listing.
 struct Workspace {
     home: PathBuf,
     claude: PathBuf,
@@ -2051,11 +2050,10 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     let w = Workspace::new();
     let consumer = w.home.join("consumer with spaces");
     std::fs::create_dir_all(consumer.join("profile/projects/project")).unwrap();
-    // A copy, not a hard link: macOS Gatekeeper assesses an exec by inode, a link re-arms
-    // that for the built binary, and once this test deletes the link mid-assessment it
-    // SIGKILLs other tests' children of the built binary. On Unix `cp` writes the copy, so
-    // no write descriptor to it is ever open in this process, where a concurrently forked
-    // test child could still hold it when this test executes it (ETXTBSY on Linux).
+    // A copy, not a hard link: macOS Gatekeeper assesses execs per inode, and deleting a
+    // link to the built binary mid-assessment SIGKILLs other tests' children of it.
+    // `cp`, not `fs::copy`: no write descriptor to the copy is ever open in this process for a
+    // concurrently forked test child to inherit, which fails its exec with ETXTBSY on Linux.
     let bin = consumer.join("token-max");
     #[cfg(unix)]
     assert!(

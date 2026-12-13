@@ -1,6 +1,7 @@
 //! Find Claude and Codex profiles, resolve their current settings and freeze history files.
 
 use crate::collections::{HashSet, IndexMap, IndexSet};
+use crate::owner::{SettingOwner, Site};
 use std::cmp::Ordering;
 use std::fs;
 use std::io::ErrorKind;
@@ -867,7 +868,7 @@ fn ttl_controls(sources: &TtlSources) -> (PerBucket<TtlControl>, Option<&'static
     let scopes = scopes.unwrap_or(&default_scopes);
     let setting_owner = |key: &str| {
         let source = highest(scopes, key).map_or(file, |(_, f)| f);
-        format!("{source}:{key}")
+        SettingOwner::key(source, key)
     };
     let environment = scoped_environment(scopes, env);
     let provider = claude_provider(&environment);
@@ -877,7 +878,7 @@ fn ttl_controls(sources: &TtlSources) -> (PerBucket<TtlControl>, Option<&'static
             .owners
             .get(key)
             .cloned()
-            .unwrap_or_else(|| format!("{file}:env.{key}"))
+            .unwrap_or_else(|| SettingOwner::key(file, format!("env.{key}")))
     };
     let bucket = |subagent: bool| {
         let (variable, key) = if subagent {
@@ -905,7 +906,7 @@ fn ttl_controls(sources: &TtlSources) -> (PerBucket<TtlControl>, Option<&'static
         {
             return TtlControl {
                 value: None,
-                owner: format!("{}:{key}", policy.file),
+                owner: SettingOwner::key(&policy.file, key),
                 reason,
                 varies: false,
             };
@@ -1109,14 +1110,14 @@ pub(crate) fn settle_ttls<'d>(
     for bucket in [crate::model::Bucket::Main, crate::model::Bucket::Subagent] {
         let ttl = profile.ttl.get(bucket);
         let pinnable = ttl.value.is_none() && ttl.reason == TTL_BILLING_UNKNOWN;
-        let owner = crate::rows::canonical(&ttl.owner);
+        let owner = crate::rows::canonical(&ttl.owner.to_string());
         // Pinning a TTL covers another default, but not a project that turns caching off.
         let varies = directories
             .clone()
             .filter_map(|cwd| profile.ttl_directories.get(cwd))
             .map(|d| d.get(bucket))
             .any(|d| {
-                crate::rows::canonical(&d.owner) != owner
+                crate::rows::canonical(&d.owner.to_string()) != owner
                     || (d.value != ttl.value && !pinnable)
                     || (pinnable && d.value.is_none() && d.reason != ttl.reason)
             });
@@ -1404,7 +1405,7 @@ fn leave_out(left_out: &mut Vec<String>, file: &str) {
 fn unknown_ttls(files: &[String]) -> PerBucket<TtlControl> {
     let control = TtlControl {
         value: None,
-        owner: files.join(", "),
+        owner: SettingOwner::new(Site::Composite(files.join(", "))),
         reason: unreadable_project(files),
         varies: false,
     };
@@ -2320,10 +2321,10 @@ pub fn discover_codex_controls(
                     "named config profiles",
                     "named config profiles can override automatic recaps; --profile and CLI/session selection are not recorded",
                 );
-                base[0].owner = format!(
+                base[0].owner = SettingOwner::new(Site::Composite(format!(
                     "{}; {file}:tui.auto_recap (--profile selection unresolved)",
                     base[0].owner
-                );
+                )));
             }
         }
         // Named profiles can set memories too, and which one launched is not recorded.
@@ -2394,7 +2395,7 @@ pub fn discover_codex_controls(
                         .clone()
                         .expect("every discovered profile has a speed control");
                     profile.speed_directories.get_or_insert_default().insert(cwd.into(), SpeedControl {
-                        value: None, resolved: false, owner: file.clone(),
+                        value: None, resolved: false, owner: SettingOwner::file(file.clone()),
                         reason: "current project overrides exist; trust, profile and CLI/session selection are not established".into(),
                         ..speed
                     });
@@ -2513,7 +2514,7 @@ pub fn discover_codex_controls(
                     SpeedControl {
                         value: None,
                         resolved: false,
-                        owner: broken.join(", "),
+                        owner: SettingOwner::new(Site::Composite(broken.join(", "))),
                         reason: why,
                         ..speed
                     },
@@ -2837,7 +2838,7 @@ fn plan_effort(scopes: &[SettingsScope]) -> Result<Option<crate::model::Owned>, 
     Ok(Some(crate::model::Owned {
         value: label(value)
             .ok_or_else(|| crate::controls::invalid(format!("invalid {key}"), file))?,
-        owner: format!("{file}:{key}"),
+        owner: SettingOwner::key(file, key),
     }))
 }
 
@@ -3013,7 +3014,7 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
         };
         if value == Some(&Value::Bool(false)) && premium {
             speed.value = Some("standard".into());
-            speed.owner = format!("{requirements_file}:features.{key}");
+            speed.owner = SettingOwner::key(requirements_file, format!("features.{key}"));
             speed.reason = "premium tier blocked by managed requirements".into();
             speed.resolved = true;
         }
@@ -3035,7 +3036,9 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
-            speed.owner = format!("{settings_file}; {file} (--profile selection unresolved)");
+            speed.owner = SettingOwner::new(Site::Composite(format!(
+                "{settings_file}; {file} (--profile selection unresolved)"
+            )));
         }
     }
     let disabled = |key: &str| features.get(key) == Some(&Value::Bool(false));
@@ -3055,7 +3058,7 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
     {
         speed.value = Some("standard".into());
         speed.resolved = true;
-        speed.owner = format!("{requirements_file}:features");
+        speed.owner = SettingOwner::key(requirements_file, "features");
         speed.reason = "all locally configured premium tiers are blocked by managed requirements, including profile alternatives".into();
     }
     Ok(())
@@ -3574,7 +3577,7 @@ pub(crate) fn profile(
             && policy.sets(&["cleanupPeriodDays"], &[]).is_some()
         {
             retention.days = None;
-            retention.owner = format!("{}:cleanupPeriodDays", policy.file);
+            retention.owner = SettingOwner::key(&policy.file, "cleanupPeriodDays");
         }
         if let Some(plugins) = &mut profile.plugins {
             let cache = policy.sets(&[], &[crate::lsp::CACHE_DIR]);
@@ -3956,7 +3959,7 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
                 canonical,
                 root.path.clone(),
                 &key,
-                &crate::opencode::Inline::SHELL,
+                &crate::opencode::Inline::shell(),
             )?,
             Harness::Antigravity => {
                 let mut profile = crate::antigravity::profile(
@@ -4559,7 +4562,10 @@ mod tests {
             data.profiles.iter().find(|p| p.root == path).unwrap()
         };
         assert_eq!(root(&w.claude).ttl.main.value, Some(Ttl::FiveMinutes));
-        assert_eq!(root(&w.claude).ttl.main.owner, "FORCE_PROMPT_CACHING_5M");
+        assert_eq!(
+            root(&w.claude).ttl.main.owner.to_string(),
+            "FORCE_PROMPT_CACHING_5M"
+        );
         assert_eq!(root(&other).ttl.main.value, Some(Ttl::OneHour));
         assert_eq!(root(&other).ttl.main.reason, "current user/managed setting");
     }
@@ -4715,7 +4721,7 @@ mod tests {
                     instance: "synthetic".into(),
                     enabled: true,
                     idle_mode: crate::model::T3IdleMode::Off,
-                    idle_owner: String::new(),
+                    idle_owner: SettingOwner::default(),
                     settings_unresolved: false,
                     limitations: vec![],
                     env: None,
@@ -4764,12 +4770,15 @@ mod tests {
         write(&managed, r#"{"promptCacheTtl":"1h"}"#);
         let profile = claude(&discover(&options(&w)).unwrap()).clone();
         assert_eq!(profile.ttl.main.value, Some(Ttl::OneHour));
-        assert_eq!(profile.ttl.main.owner, format!("{managed}:promptCacheTtl"));
+        assert_eq!(
+            profile.ttl.main.owner.to_string(),
+            format!("{managed}:promptCacheTtl")
+        );
         write(&managed, r#"{"env":{"FORCE_PROMPT_CACHING_5M":"1"}}"#);
         let profile = claude(&discover(&options(&w)).unwrap()).clone();
         assert_eq!(profile.ttl.main.value, Some(Ttl::FiveMinutes));
         assert_eq!(
-            profile.ttl.main.owner,
+            profile.ttl.main.owner.to_string(),
             format!("{managed}:env.FORCE_PROMPT_CACHING_5M")
         );
         write(&managed, "{}");
@@ -4994,7 +5003,10 @@ mod tests {
             (set.percent, set.unset, &set.unresolved),
             (60, false, &None)
         );
-        assert_eq!(set.owner, format!("{}:{key}", canonical(&config)));
+        assert_eq!(
+            set.owner.to_string(),
+            format!("{}:{key}", canonical(&config))
+        );
 
         // A table of profiles, a named profile's file and a project's config can each set it.
         write(
@@ -5099,11 +5111,11 @@ mod tests {
         .unwrap();
         let speed = claude(&shell).speed.as_ref().unwrap();
         assert_eq!(speed.value.as_deref(), Some("standard"));
-        assert_eq!(speed.owner, "CLAUDE_CODE_DISABLE_FAST_MODE");
+        assert_eq!(speed.owner.to_string(), "CLAUDE_CODE_DISABLE_FAST_MODE");
         write(&managed, r#"{"fastMode":false}"#);
         let data = discover(&options(&w)).unwrap();
         assert_eq!(
-            claude(&data).speed.as_ref().unwrap().owner,
+            claude(&data).speed.as_ref().unwrap().owner.to_string(),
             format!("{managed}:fastMode")
         );
         write(&managed, "{}");
@@ -5123,7 +5135,10 @@ mod tests {
         discover_claude_controls(&options(&w), &mut data.profiles, &requests).unwrap();
         let directory = &claude(&data).speed_directories.as_ref().unwrap()[&native_path(&cwd)];
         assert_eq!(directory.value.as_deref(), Some("standard"));
-        assert_eq!(directory.owner, format!("{}:fastMode", native_path(&local)));
+        assert_eq!(
+            directory.owner.to_string(),
+            format!("{}:fastMode", native_path(&local))
+        );
     }
 
     // The skill card's bare install reaches Codex only through a home the installer selects,
@@ -5182,7 +5197,7 @@ mod tests {
         let advisory = speed();
         assert!(advisory.reason.contains("--profile selection"));
         assert_eq!(
-            advisory.owner,
+            advisory.owner.to_string(),
             format!(
                 "{}; {} (--profile selection unresolved)",
                 canonical(&config),
@@ -5194,7 +5209,7 @@ mod tests {
         let blocked = speed();
         assert_eq!(blocked.value.as_deref(), Some("standard"));
         assert_eq!(
-            blocked.owner,
+            blocked.owner.to_string(),
             format!("{}:features", native_path(&requirements))
         );
         write(&config, "model=\"gpt-6.1-sol\"\nservice_tier=\"ultrafast\"");
@@ -5235,7 +5250,7 @@ mod tests {
         let directories = data.profiles[0].speed_directories.as_ref().unwrap();
         assert_eq!(directories.len(), 1);
         let directory = &directories[&native_path(&nested)];
-        assert_eq!(directory.owner, native_path(&nearest));
+        assert_eq!(directory.owner.to_string(), native_path(&nearest));
         assert_eq!(directory.value, None);
         assert_eq!(directory.replacement, profile.speed.unwrap().replacement);
     }
@@ -5390,7 +5405,7 @@ mod tests {
         let c = &p.background_directories[&native_path(&nested)];
         assert_eq!(c[0].value, Some(true));
         assert_eq!(
-            c[0].owner,
+            c[0].owner.to_string(),
             format!("{}:promptSuggestionEnabled", native_path(&project))
         );
         assert_eq!(c[1].value, Some(true));
@@ -6131,7 +6146,7 @@ mod tests {
         assert_eq!(owner.value, Some(false));
         assert_eq!(owner.threshold, Some(100_000));
         assert_eq!(
-            owner.owner,
+            owner.owner.to_string(),
             format!("{}:idleCompaction", native_path(&local))
         );
         assert_eq!(
@@ -6139,7 +6154,7 @@ mod tests {
             Some(Ttl::FiveMinutes)
         );
         assert_eq!(
-            owner.ttl.as_ref().unwrap().main.owner,
+            owner.ttl.as_ref().unwrap().main.owner.to_string(),
             format!("{}:promptCacheTtl", native_path(&local))
         );
         assert!(owner.resolved, "the nested directory exists");
@@ -6176,11 +6191,11 @@ mod tests {
         let profile = claude(&data);
         // The user's own file owns both, not the same file under the link's path.
         assert_eq!(
-            profile.advisor.as_ref().unwrap().owner,
+            profile.advisor.as_ref().unwrap().owner.to_string(),
             format!("{}:advisorModel", profile.settings_file)
         );
         assert_eq!(
-            profile.effort.as_ref().unwrap().model_owner,
+            profile.effort.as_ref().unwrap().model_owner.to_string(),
             format!("{}:model", profile.settings_file)
         );
     }
@@ -6222,7 +6237,11 @@ mod tests {
         };
         let lock = format!("{managed}:lockedEffortLevel");
         let owned = |e: &crate::model::EffortControl| {
-            (e.effective.clone(), e.owner.clone(), e.unresolved.clone())
+            (
+                e.effective.clone(),
+                e.owner.to_string(),
+                e.unresolved.clone(),
+            )
         };
         let default =
             format!("{user}:modelSettings.claude-opus-5-5.effortLevel (the model's default)");
@@ -6341,10 +6360,10 @@ mod tests {
                 other => format!("{other:?}"),
             };
             [
-                effort.model_owner,
-                effort.owner,
-                advisor.owner,
-                memory.owner,
+                effort.model_owner.to_string(),
+                effort.owner.to_string(),
+                advisor.owner.to_string(),
+                memory.owner.to_string(),
                 allowlist,
             ]
         };
@@ -6374,9 +6393,9 @@ mod tests {
                 .memory
                 .unwrap()
         };
-        assert!(!t3(&options(&w)).owner.starts_with(&managed));
+        assert!(!t3(&options(&w)).owner.to_string().starts_with(&managed));
         fs::remove_file(&remote).unwrap();
-        assert!(t3(&options(&w)).owner.starts_with(&managed));
+        assert!(t3(&options(&w)).owner.to_string().starts_with(&managed));
         // A cache that sets what a control reads leaves it unknown, since it may be stale.
         write(
             &remote,
@@ -6522,7 +6541,7 @@ mod tests {
         let advisor = profile.advisor.as_ref().unwrap();
         assert_eq!(advisor.model.as_deref(), Some("opus"));
         assert_eq!(
-            advisor.owner,
+            advisor.owner.to_string(),
             format!(
                 "{}:advisorModel",
                 join(&[&native_path(&mine), ".claude", "settings.json"])
@@ -6548,7 +6567,7 @@ mod tests {
         let advisor = profile.advisor.as_ref().unwrap();
         assert_eq!(advisor.model, None);
         assert_eq!(
-            advisor.owner,
+            advisor.owner.to_string(),
             format!("{}:advisorModel", profile.settings_file)
         );
         // Its recorded model is no evidence, and the reason says why rather than that none
@@ -6639,7 +6658,7 @@ mod tests {
         let plan = native(&data).plan_effort.unwrap();
         assert_eq!(plan.value, "high");
         assert_eq!(
-            plan.owner,
+            plan.owner.to_string(),
             format!(
                 "{}:plan_mode_reasoning_effort",
                 native_path(mine.join(".codex/config.toml"))

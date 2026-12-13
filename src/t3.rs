@@ -1,6 +1,7 @@
 //! T3 discovery and allowlisted metadata, never a second usage or billing ledger.
 
 use crate::collections::{HashMap, HashSet, IndexMap};
+use crate::owner::{Note, SettingOwner};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -660,7 +661,7 @@ fn text_generation(
     ];
     T3TextGeneration {
         selection,
-        owner: format!("{}:textGenerationModelSelection", file.display()),
+        owner: SettingOwner::key(&file.to_string_lossy(), "textGenerationModelSelection"),
         resolution,
         overrides,
         project_overrides: settings
@@ -828,7 +829,10 @@ pub(crate) fn discover_with_policy(
                         Ok((mut profile, environment)) => {
                             profile.t3 = Some(T3Instance {
                                 state: state.path.clone(),
-                                idle_owner: format!("{}:providerInstances.{id}", file.display()),
+                                idle_owner: SettingOwner::key(
+                                    &file.to_string_lossy(),
+                                    format!("providerInstances.{id}"),
+                                ),
                                 instance: id,
                                 enabled,
                                 // T3's idle compaction drives Claude sessions only.
@@ -983,11 +987,12 @@ pub(crate) fn discover_with_policy(
                 plugins.dir = None;
                 plugins.cache_dir = None;
             }
-            let owner = format!("{}:providerInstances.{id}", file.display());
+            let settings = file.to_string_lossy();
             let (idle_mode, idle_owner) = match config.idle_compaction.as_deref() {
                 None | Some("default") => (
                     global,
-                    format!("{}:idleCompaction (instance {id}: default)", file.display()),
+                    SettingOwner::key(&settings, "idleCompaction")
+                        .with(Note::InstanceDefault(id.to_string())),
                 ),
                 Some(value) => (
                     match value {
@@ -996,7 +1001,10 @@ pub(crate) fn discover_with_policy(
                         "off" => T3IdleMode::Off,
                         _ => return Err(fail("invalid T3 idle policy", &file)),
                     },
-                    format!("{owner}.config.idleCompaction"),
+                    SettingOwner::key(
+                        &settings,
+                        format!("providerInstances.{id}.config.idleCompaction"),
+                    ),
                 ),
             };
             let mut limitations = vec!["T3's current thread selection and new-thread browser default are unavailable with the server closed; historical requested speed does not establish current selection or billed speed".into()];
@@ -1035,7 +1043,10 @@ pub(crate) fn discover_with_policy(
                 let policy = profile.compaction.default.comparison_unknown.take();
                 profile.compaction.default = WindowControl {
                     value: Some(value),
-                    owner: format!("{owner}.config.autoCompactWindow"),
+                    owner: SettingOwner::key(
+                        &settings,
+                        format!("providerInstances.{id}.config.autoCompactWindow"),
+                    ),
                     reason:
                         "T3 supplies this SDK setting above native user/project window preferences"
                             .into(),
@@ -1075,7 +1086,7 @@ pub(crate) fn discover_with_policy(
                 // A thread's selection defaults to no fastMode or serviceTier, so a Claude
                 // thread runs at standard speed and a Codex one at the native default, unless
                 // machine policy could change either.
-                speed.owner = format!("T3 instance {id}: thread model selection");
+                speed.owner = SettingOwner::thread(&id, "model selection");
                 if harness == Harness::Claude {
                     speed.value = Some("standard".into());
                     speed.reason = "T3 defaults Claude fastMode to false".into();
@@ -1083,13 +1094,16 @@ pub(crate) fn discover_with_policy(
                 speed.resolved = speed.resolved && !policy_unresolved;
             } else if harness == Harness::Claude {
                 speed.value = None;
-                speed.owner = format!("T3 instance {id}: thread modelSelection.options.fastMode");
+                speed.owner = SettingOwner::thread(&id, "modelSelection.options.fastMode");
                 speed.replacement = "fastMode=false in the T3 thread model selection".into();
                 speed.reason = "T3 explicitly defaults supported Claude fastMode to false and overrides native fastMode; current browser/thread selection is unavailable".into();
             } else {
-                speed.owner = format!(
-                    "T3 instance {id}: thread modelSelection.options.serviceTier; native fallback {}",
-                    speed.owner
+                speed.owner = SettingOwner::thread(
+                    &id,
+                    format!(
+                        "modelSelection.options.serviceTier; native fallback {}",
+                        speed.owner
+                    ),
                 );
                 speed.value = None;
                 speed.replacement = "serviceTier=default in the T3 thread model selection".into();
@@ -1225,13 +1239,12 @@ fn opencode_instance(
     };
     let key = profile_key(state, id);
     // The instance's entry in T3's settings owns its inline config.
-    let owner = format!(
-        "{}:providerInstances.{id}.environment.{}",
-        file.display(),
-        crate::opencode::CONFIG_CONTENT
-    );
     let inline = crate::opencode::Inline {
-        owner: &owner,
+        owner: SettingOwner::instance_env(
+            &file.to_string_lossy(),
+            id,
+            crate::opencode::CONFIG_CONTENT,
+        ),
         secret: secret.as_deref(),
     };
     let profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
@@ -1240,7 +1253,7 @@ fn opencode_instance(
 
 /// A T3 instance's main-session default, which T3 picks per thread.
 fn thread_effort(id: &str) -> crate::model::EffortControl {
-    let owner = format!("T3 instance {id}: thread model selection");
+    let owner = SettingOwner::thread(id, "model selection");
     crate::model::EffortControl {
         model_owner: owner.clone(),
         owner,
@@ -1263,10 +1276,7 @@ fn antigravity_override<'a>(
     let key = crate::antigravity::OVERRIDE;
     match instance.environment.iter().rfind(|e| e.name == key) {
         Some(entry) => crate::antigravity::Override {
-            owner: format!(
-                "{}:providerInstances.{id}.environment.{key}",
-                file.display()
-            ),
+            owner: SettingOwner::instance_env(&file.to_string_lossy(), id, key),
             value: Some(entry.value.as_deref()),
         },
         None => crate::antigravity::Override::shell(env),
@@ -1296,7 +1306,7 @@ fn antigravity_instance(
         Err(excluded) => return Ok(Err(excluded)),
     };
     let key = profile_key(state, id);
-    let own = threshold.owner != crate::antigravity::OVERRIDE;
+    let own = threshold.owner.variable().is_none();
     // T3's own path to the root names the `--gemini-dir` it gives the instance, which a
     // symlinked root's target would not, so it is the one alias.
     let native = native_root.to_string_lossy().into_owned();
@@ -3020,7 +3030,7 @@ impl Control {
     /// None when no line of this control covers the profile.
     fn owner(self, p: &Profile) -> Option<String> {
         match self {
-            Control::Speed => p.speed.as_ref().map(|s| s.owner.clone()),
+            Control::Speed => p.speed.as_ref().map(|s| s.owner.to_string()),
             Control::Ttl(bucket) => Some(crate::rows::ttl_owner(p, bucket)),
             Control::Compaction => Some(crate::rows::compaction_owner(p)),
             Control::Bash => crate::bash::owner(p),
@@ -3325,23 +3335,26 @@ mod tests {
         let mut native = make_profile("native", root);
         native.speed = Some(SpeedControl {
             value: Some("standard".into()),
-            owner: format!("{root}/settings.json:fastMode"),
+            owner: SettingOwner::key(&format!("{root}/settings.json"), "fastMode"),
             replacement: String::new(),
             resolved: true,
             reason: String::new(),
         });
         let mut agent = make_t3_profile("agent", root);
         agent.speed = Some(SpeedControl {
-            owner: "T3 instance agent: thread modelSelection.options.fastMode".into(),
+            owner: SettingOwner::thread("agent", "modelSelection.options.fastMode"),
             ..native.speed.clone().unwrap()
         });
         // T3's own window outranks the native file's.
         let mut windowed = make_t3_profile("windowed", root);
-        windowed.compaction.default.owner =
-            "/state/settings.json:providerInstances.windowed.config.autoCompactWindow".into();
+        windowed.compaction.default.owner = SettingOwner::key(
+            "/state/settings.json",
+            "providerInstances.windowed.config.autoCompactWindow",
+        );
         // An instance environment sets the subagent TTL for T3's requests alone.
         let mut env = make_t3_profile("env", root);
-        env.ttl.subagent.owner = "T3 instance env: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL".into();
+        env.ttl.subagent.owner =
+            SettingOwner::thread("env", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL");
         let profiles = [native, agent, windowed, env];
         let open_with = |owners: &[&str], outside: &[&str]| {
             let unsettled = HashSet::from_iter([Unsettled {
@@ -3987,7 +4000,7 @@ mod tests {
         assert_eq!(effort.value, "max");
         assert!(
             effort
-                .owner
+                .owner.to_string()
                 .ends_with("settings.json:providerInstances.claudeAgent.environment.CLAUDE_CODE_SUBAGENT_EFFORT"),
             "{}",
             effort.owner
@@ -4139,6 +4152,7 @@ mod tests {
             t3.compaction
                 .default
                 .owner
+                .to_string()
                 .contains("providerInstances.claudeAgent.config.autoCompactWindow")
         );
         assert_eq!(t3.speed.as_ref().unwrap().value, None);
@@ -4963,7 +4977,7 @@ mod tests {
             assert!(!format!("{data:?}").contains("PRIVATE_KEY"));
             let g = data.t3[0].text_generation.clone().unwrap();
             assert_eq!(
-                g.owner,
+                g.owner.to_string(),
                 format!(
                     "{}:textGenerationModelSelection",
                     Path::new(&crate::discovery::realpath(&root.to_string_lossy()).unwrap())
@@ -5674,7 +5688,10 @@ mod tests {
         // This shell's inline config never reaches the server T3 spawns.
         let host = ttl(json!([]));
         assert!(
-            !host.owner.starts_with("OPENCODE_CONFIG_CONTENT"),
+            !host
+                .owner
+                .to_string()
+                .starts_with("OPENCODE_CONFIG_CONTENT"),
             "{host:?}"
         );
         // The instance's own is read after every file.
@@ -5691,13 +5708,13 @@ mod tests {
                 .display()
         );
         assert_eq!(
-            own.owner,
+            own.owner.to_string(),
             format!("{entry}:providers.anthropic.settings.cache.ttl")
         );
         // A secret value may set any lifetime.
         let secret = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT", "sensitive": true}]));
         assert_eq!(secret.value, None);
-        assert_eq!(secret.owner, entry);
+        assert_eq!(secret.owner.to_string(), entry);
         assert_eq!(
             secret.reason,
             "T3 instance opencode sets OPENCODE_CONFIG_CONTENT to a secret value, so the cache.ttl it may set is unknown"

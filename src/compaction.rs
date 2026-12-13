@@ -2,19 +2,18 @@
 //! compactions under candidate windows, and compare them after the recommended TTLs.
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
+use crate::owner::{SettingOwner, Site};
 use std::collections::BTreeSet;
 
 use crate::cache::{CODEX_CACHE_MILLISECONDS, CacheBoundaries, ttl_milliseconds};
-use crate::controls::{
-    CLAUDE_WINDOW_MAXIMUM, CLAUDE_WINDOW_MINIMUM, PERCENT_KEY, locate, window_control,
-};
+use crate::controls::{CLAUDE_WINDOW_MAXIMUM, CLAUDE_WINDOW_MINIMUM, PERCENT_KEY, window_control};
 use crate::discovery::locale_compare;
 use crate::model::{
     Action, AddedCompaction, Agent, BillingPart, CacheReplayEvidence, CheckBase, CompactionBasis,
     CompactionCharge, CompactionCheck, Cost, Coverage, EventKind, Evidence, Harness, Id, Margin,
-    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, Scalar, Scan, Setting,
-    Source, StructuralEvent, Text, Ttl, TtlCheck, Unknown, Usage, UsageEstimate, Usd,
-    WindowBasisKind, WindowControl, WindowScenario, WindowSensitivity,
+    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, Scalar, Scan,
+    StructuralEvent, Text, Ttl, TtlCheck, Unknown, Usage, UsageEstimate, Usd, WindowBasisKind,
+    WindowControl, WindowScenario, WindowSensitivity,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, Pairs, STANDARD_ASSUMED, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS,
@@ -2362,7 +2361,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             windows.len() > 1
         };
         // One effective key has one aggregate winner, including global/environment controls.
-        let mut groups: IndexMap<String, (WindowControl, Vec<Option<Text>>)> = IndexMap::default();
+        let mut groups: IndexMap<SettingOwner, (WindowControl, Vec<Option<Text>>)> =
+            IndexMap::default();
         for (model, facts) in &observed {
             let control = match profile.harness {
                 Harness::Codex => window_control(&profile.compaction, None),
@@ -2865,7 +2865,7 @@ fn unmeasured(
     let profile = group.lead;
     let compaction = &profile.compaction;
     // A row that names no window resolves to the setting above it, which has its own line.
-    let mut lines: IndexMap<&str, (Option<&str>, Option<i64>, &WindowControl)> =
+    let mut lines: IndexMap<&SettingOwner, (Option<&str>, Option<i64>, &WindowControl)> =
         IndexMap::default();
     let rows = compaction.models.iter().map(|(m, c)| (Some(m.as_str()), c));
     let antigravity = profile.harness == Harness::Antigravity;
@@ -2882,8 +2882,8 @@ fn unmeasured(
         .layers
         .iter()
         .flat_map(|l| l.windows())
-        .filter(|owner| !lines.contains_key(owner.as_str()))
-        .cloned()
+        .filter(|owner| !lines.contains_key(*owner))
+        .map(ToString::to_string)
         .collect();
     let percent = compaction.percent.as_ref().map(|p| {
         let owner = p.owner();
@@ -2907,9 +2907,11 @@ fn unmeasured(
             };
             base.sources = sources.iter().map(|s| s.to_string()).collect();
             let overrides = matches!(
-                locate(&control.owner),
-                Some((Source::Instance { .. }, _) | (_, Setting::Env(_)))
-            );
+                control.owner.site,
+                Site::Environment(_) | Site::InstanceEnv { .. }
+            ) || control.owner.setting().is_some_and(|(_, key)| {
+                key.starts_with("env.") || key.starts_with("providerInstances.")
+            });
             if overrides && !outranked.is_empty() {
                 base.uncertainty.push(format!(
                     "{} outranks {}, so none of them applies",
@@ -3423,7 +3425,7 @@ mod tests {
         assert_eq!(observed.value, Some(310000));
         assert!(observed.applicable);
         assert_eq!(
-            observed.owner,
+            observed.owner.to_string(),
             "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow"
         );
         assert_eq!(window(&scan, "claude-fable-5-2").value, Some(967_000));
@@ -3469,6 +3471,7 @@ mod tests {
         assert!(
             control
                 .owner
+                .to_string()
                 .ends_with("(under CLAUDE_CODE_MAX_CONTEXT_TOKENS=400000)")
         );
         // A request above the declared window shows a [1m] spelling ran, which ignores it.
@@ -3481,9 +3484,9 @@ mod tests {
         // sizes their context, and directories sized apart never share an owner.
         let directory = |compaction| crate::model::IdleControl {
             value: None,
-            owner: String::new(),
+            owner: SettingOwner::default(),
             threshold: None,
-            threshold_owner: String::new(),
+            threshold_owner: SettingOwner::default(),
             auto_compact: None,
             reason: String::new(),
             resolved: true,
@@ -3559,33 +3562,39 @@ mod tests {
         };
         let row = "settings.json:modelSettings.claude-fable-5-2.autoCompactWindow";
         let profile = window(&directories, "claude-fable-5-2");
-        assert_eq!((profile.value, profile.owner.as_str()), (Some(400000), row));
+        assert_eq!(
+            (profile.value, profile.owner.to_string().as_str()),
+            (Some(400000), row)
+        );
         assert_eq!(scoped("/open", "claude-fable-5-2"), profile);
         // A declared window never sizes a documented model.
         assert_eq!(scoped("/declared", "claude-fable-5-2"), profile);
         let held = scoped("/capped", "claude-fable-5-2");
         assert_eq!(held.value, Some(200_000));
         assert_eq!(
-            held.owner,
+            held.owner.to_string(),
             format!("{row} (under CLAUDE_CODE_DISABLE_1M_CONTEXT=1)")
         );
         let explicit = scoped("/explicit", "claude-fable-5-2");
         assert_eq!(explicit.value, Some(250000));
-        assert_eq!(explicit.owner, "project.json:autoCompactWindow");
+        assert_eq!(explicit.owner.to_string(), "project.json:autoCompactWindow");
         let declared = scoped("/declared", "gateway-opus");
         assert_eq!(declared.value, Some(280000));
         assert_eq!(
-            declared.owner,
+            declared.owner.to_string(),
             "settings.json:modelSettings.gateway-opus.autoCompactWindow (under CLAUDE_CODE_MAX_CONTEXT_TOKENS=300000)"
         );
         // A row that already names the model takes the sizing too.
         let auto_row = "project.json:modelSettings.claude-fable-5-2.autoCompactWindow";
         let auto = scoped("/auto", "claude-fable-5-2");
-        assert_eq!((auto.value, auto.owner.as_str()), (Some(400000), auto_row));
+        assert_eq!(
+            (auto.value, auto.owner.to_string().as_str()),
+            (Some(400000), auto_row)
+        );
         let auto_capped = scoped("/auto-capped", "claude-fable-5-2");
         assert_eq!(auto_capped.value, Some(200_000));
         assert_eq!(
-            auto_capped.owner,
+            auto_capped.owner.to_string(),
             format!("{auto_row} (under CLAUDE_CODE_DISABLE_1M_CONTEXT=1)")
         );
         // Another declared value, or none, sizes the ID differently, so the trigger is not theirs:
@@ -3595,6 +3604,7 @@ mod tests {
         assert!(
             redeclared
                 .owner
+                .to_string()
                 .ends_with("(under CLAUDE_CODE_MAX_CONTEXT_TOKENS=400000)")
         );
         assert!(redeclared.reason.contains("CLAUDE_CODE_MAX_CONTEXT_TOKENS"));
@@ -3605,7 +3615,10 @@ mod tests {
         crate::controls::tune_windows(&mut capped);
         let disabled = window(&capped, "claude-fable-5-2");
         assert_eq!(disabled.value, None);
-        assert_eq!(disabled.owner, "settings.json:autoCompactWindow");
+        assert_eq!(
+            disabled.owner.to_string(),
+            "settings.json:autoCompactWindow"
+        );
     }
 
     #[test]
@@ -3636,7 +3649,10 @@ mod tests {
         assert_eq!((opus.value, opus.setting), (Some(200_000), Some(400_000)));
         assert!(opus.applicable);
         let opus_row = "settings.json:modelSettings.claude-opus-4-6.autoCompactWindow";
-        assert_eq!(opus.owner, format!("{opus_row} (capped at 200000)"));
+        assert_eq!(
+            opus.owner.to_string(),
+            format!("{opus_row} (capped at 200000)")
+        );
         // The old client caps its unrecognized ID at 200k too.
         let gateway = window(&top, "gateway-opus");
         assert_eq!(
@@ -3646,7 +3662,7 @@ mod tests {
         for model in ["claude-sonnet-4-6", "claude-opus-5-5"] {
             let control = window(&top, model);
             assert_eq!((control.value, control.setting), (Some(400_000), None));
-            assert_eq!(control.owner, "settings.json:autoCompactWindow");
+            assert_eq!(control.owner.to_string(), "settings.json:autoCompactWindow");
         }
         let below = tuned(json!({"autoCompactWindow": 150000}), &Env::default());
         assert_eq!(window(&below, "claude-opus-4-6").value, Some(150_000));
@@ -3658,7 +3674,10 @@ mod tests {
         );
         let opus = window(&row, "claude-opus-4-6");
         assert_eq!((opus.value, opus.setting), (Some(200_000), Some(400_000)));
-        assert_eq!(opus.owner, format!("{opus_row} (capped at 200000)"));
+        assert_eq!(
+            opus.owner.to_string(),
+            format!("{opus_row} (capped at 200000)")
+        );
 
         let held = " (under CLAUDE_CODE_DISABLE_1M_CONTEXT=1)";
         let mut env = Env::default();
@@ -3668,7 +3687,7 @@ mod tests {
             let control = window(&capped, model);
             assert_eq!(control.value, Some(200_000));
             assert_eq!(
-                control.owner,
+                control.owner.to_string(),
                 format!("settings.json:modelSettings.{model}.autoCompactWindow{held}")
             );
         }
@@ -3686,7 +3705,7 @@ mod tests {
             (Some(300_000), Some(400_000))
         );
         assert_eq!(
-            gateway.owner,
+            gateway.owner.to_string(),
             format!("{gateway_row} (under CLAUDE_CODE_MAX_CONTEXT_TOKENS=300000)")
         );
         // Without the opt-out, a request above the declared window shows a [1m] spelling ran.
@@ -3705,21 +3724,24 @@ mod tests {
         let opus = window(&shared, "claude-opus-5-5");
         assert_eq!((opus.value, opus.setting), (Some(200_000), Some(400_000)));
         assert!(!opus.applicable);
-        assert_eq!(opus.owner, format!("CLAUDE_CODE_AUTO_COMPACT_WINDOW{held}"));
+        assert_eq!(
+            opus.owner.to_string(),
+            format!("CLAUDE_CODE_AUTO_COMPACT_WINDOW{held}")
+        );
         assert!(opus.reason.contains(crate::controls::CAPPED_SHARED));
         let gateway = window(&shared, "gateway-opus");
-        assert_eq!(gateway.owner, "CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        assert_eq!(gateway.owner.to_string(), "CLAUDE_CODE_AUTO_COMPACT_WINDOW");
         let shared = tuned(json!({}), &{
             let mut env = Env::default();
             env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "400k".into());
             env
         });
         assert_eq!(
-            window(&shared, "claude-opus-4-6").owner,
+            window(&shared, "claude-opus-4-6").owner.to_string(),
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW (capped at 200000)"
         );
         assert_eq!(
-            window(&shared, "claude-opus-5-5").owner,
+            window(&shared, "claude-opus-5-5").owner.to_string(),
             "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
         );
 
@@ -3745,7 +3767,7 @@ mod tests {
         let project_row = "project.json:modelSettings.claude-opus-5-5.autoCompactWindow";
         let open = scoped("/open");
         assert_eq!(
-            (open.value, open.owner.as_str()),
+            (open.value, open.owner.to_string().as_str()),
             (Some(400_000), project_row)
         );
         let held_row = scoped("/capped");
@@ -3753,7 +3775,7 @@ mod tests {
             (held_row.value, held_row.setting),
             (Some(200_000), Some(400_000))
         );
-        assert_eq!(held_row.owner, format!("{project_row}{held}"));
+        assert_eq!(held_row.owner.to_string(), format!("{project_row}{held}"));
 
         // The check replays the capped window and names the setting's own value.
         let mut scan = data(4);
@@ -3771,7 +3793,7 @@ mod tests {
             (Some(200_000), Some(400_000))
         );
         assert_eq!(
-            check.base.owner,
+            check.base.owner.to_string(),
             format!("settings.json:modelSettings.claude-opus-5-5.autoCompactWindow{held}")
         );
         assert!(check.base.assumptions[0].contains("context window"));
@@ -3866,7 +3888,14 @@ mod tests {
         // An explicit window below the context compacts at the percentage of it.
         let explicit = tuned(rows.clone(), &Env::default(), None);
         let percent = explicit.profiles[0].compaction.percent.as_ref().unwrap();
-        assert_eq!(percent.owners, [format!("settings.json:env.{key}")]);
+        assert_eq!(
+            percent
+                .owners
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [format!("settings.json:env.{key}")]
+        );
         assert_eq!(percent.files, ["settings.json"]);
         // The synthetic file has no modification time, so no recorded trigger counts.
         assert_eq!(percent.since, None);
@@ -3874,7 +3903,7 @@ mod tests {
         assert_eq!(opus.value, Some(200_000));
         assert!(opus.applicable);
         assert_eq!(
-            opus.owner,
+            opus.owner.to_string(),
             "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow"
         );
         assert!(opus.reason.contains("compacts at 200000 tokens"));
@@ -3891,7 +3920,7 @@ mod tests {
         assert_eq!(opus.value, Some(300_000));
         assert!(opus.applicable);
         assert_eq!(
-            opus.owner,
+            opus.owner.to_string(),
             "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow"
         );
         let stale = tuned(unset_rows.clone(), &Env::default(), Some(1000));
@@ -4041,7 +4070,11 @@ mod tests {
         let both = tuned(rows.clone(), &shell, None);
         let percent = both.profiles[0].compaction.percent.as_ref().unwrap();
         assert_eq!(
-            percent.owners,
+            percent
+                .owners
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             [key.to_string(), format!("settings.json:env.{key}")]
         );
         assert_eq!(percent.value, Some(50.0));
@@ -4125,7 +4158,7 @@ mod tests {
         let observed = &checks(&scan)[0];
         assert_eq!(observed.base.current, Some(300000));
         assert_eq!(
-            observed.base.owner,
+            observed.base.owner.to_string(),
             "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow"
         );
         assert_ne!(observed.base.action, Action::Advisory);
@@ -4493,7 +4526,10 @@ mod tests {
                 .any(|u| u.starts_with("historical recorded limits differ"))
         );
         let shared = &checks(&scenario("shared"))[0];
-        assert_eq!(shared.base.owner, "settings.json:autoCompactWindow");
+        assert_eq!(
+            shared.base.owner.to_string(),
+            "settings.json:autoCompactWindow"
+        );
         // Equal times order by id, so the haiku resume replays first.
         assert_eq!(
             shared.models,
@@ -5076,7 +5112,7 @@ mod tests {
             assert_eq!(check.base.current, Some(400000));
             assert_eq!(check.base.recommended, Some(100000));
             assert_eq!(
-                check.base.owner,
+                check.base.owner.to_string(),
                 "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow"
             );
             let scenario = window(check, 100000);
@@ -5471,7 +5507,8 @@ mod tests {
             let report = report(&data(4));
             let check = compaction(&report);
             let compact = without_whitespace(&text(&report, Some(40), true));
-            let values = [&*check.base.owner, &*check.base.baseline]
+            let owner = check.base.owner.to_string();
+            let values = [owner.as_str(), &*check.base.baseline]
                 .into_iter()
                 .chain(check.models.iter().flatten().map(|m| &**m))
                 .chain(check.base.assumptions.iter().map(String::as_str))
@@ -5739,7 +5776,7 @@ mod tests {
             .unwrap();
             let current = window_control(&p.compaction, Some("claude-opus-4-6"));
             assert_eq!(current.value, Some(500000));
-            assert_eq!(current.owner, "managed.json:autoCompactWindow");
+            assert_eq!(current.owner.to_string(), "managed.json:autoCompactWindow");
             std::fs::write(
                 w.claude.join("settings.json"),
                 json!({ "modelSettings": { "opus[1m]": null } }).to_string(),
@@ -5994,7 +6031,7 @@ mod tests {
                     [Some("claude-opus-5-5"), Some(model)].into_iter().collect()
                 );
                 assert_eq!(
-                    checks[0].base.owner,
+                    checks[0].base.owner.to_string(),
                     if environment {
                         "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
                     } else {
@@ -6069,15 +6106,15 @@ mod tests {
             );
             let got: Vec<_> = lines
                 .iter()
-                .map(|c| (c.base.current, &*c.base.owner, c.model.as_deref()))
+                .map(|c| (c.base.current, c.base.owner.to_string(), c.model.as_deref()))
                 .collect();
             assert_eq!(
                 got,
                 [
-                    (Some(300000), "settings.json:autoCompactWindow", None),
+                    (Some(300000), "settings.json:autoCompactWindow".into(), None),
                     (
                         Some(500000),
-                        "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow",
+                        "settings.json:modelSettings.claude-opus-5-5.autoCompactWindow".into(),
                         Some("claude-opus-5-5")
                     ),
                 ]
@@ -6141,7 +6178,7 @@ mod tests {
                 panic!("expected only the override's line, got {lines:?}");
             };
             assert_eq!(
-                (line.base.current, &*line.base.owner),
+                (line.base.current, line.base.owner.to_string().as_str()),
                 (Some(400000), "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
             );
             assert!(line.base.uncertainty.iter().any(|u| u
@@ -6271,7 +6308,7 @@ mod tests {
             assert_eq!(checkpoint.pre_tokens, Some(20_000));
             let analyzed = report(&scan);
             let c = agy_check(&analyzed);
-            assert_eq!(c.base.owner, crate::antigravity::OVERRIDE);
+            assert_eq!(c.base.owner.to_string(), crate::antigravity::OVERRIDE);
             assert_eq!(c.base.current, Some(25_000));
             // The 1,000-token resumed prefix wins here: compacting `b` every request
             // costs less than re-reading its uncached context.
@@ -6377,7 +6414,11 @@ mod tests {
                 panic!("expected the override's line");
             };
             assert_eq!(
-                (line.base.current, &*line.base.owner, line.base.action),
+                (
+                    line.base.current,
+                    line.base.owner.to_string().as_str(),
+                    line.base.action
+                ),
                 (None, crate::antigravity::OVERRIDE, Action::Advisory)
             );
             assert!(

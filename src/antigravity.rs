@@ -10,6 +10,7 @@
 //! thinking, reply and tool text are skipped unread. `conversation_summaries.db` names each
 //! conversation's workspace and, for a subagent, the conversation that started it and its agent.
 
+use crate::owner::{Note, SettingOwner};
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 
@@ -224,7 +225,7 @@ pub(crate) const SERVER_DEFAULT: &str =
 /// Where an Antigravity profile's [`OVERRIDE`] is set, and its value there: None when it is
 /// unset, `Some(None)` when it is a secret or a value token-max doesn't read.
 pub(crate) struct Override<'a> {
-    pub owner: String,
+    pub owner: SettingOwner,
     pub value: Option<Option<&'a str>>,
 }
 
@@ -232,7 +233,7 @@ impl<'a> Override<'a> {
     /// The override as the environment token-max runs in sets it, for the CLI.
     pub(crate) fn shell(env: &'a Env) -> Self {
         Override {
-            owner: OVERRIDE.into(),
+            owner: SettingOwner::env(OVERRIDE),
             value: env.get(OVERRIDE).map(|v| Some(v.as_str())),
         }
     }
@@ -406,7 +407,7 @@ pub(crate) fn profile(
         },
         TtlControl {
             value: None,
-            owner: String::new(),
+            owner: SettingOwner::default(),
             reason: "Antigravity's cache lifetime is not replayed".into(),
             varies: false,
         },
@@ -591,9 +592,9 @@ fn orchestrator(value: &str) -> bool {
 /// model, `orchestrator`'s `planner` and `executor`, which set its roles' models and
 /// efforts. A session's `--model` and `--effort` aren't saved.
 pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str) -> EffortControl {
-    let model_owner = format!("{file}:model");
+    let model_owner = SettingOwner::key(file, "model");
     let control =
-        |model: Option<String>, level: Option<String>, owner: String, why: Option<String>| {
+        |model: Option<String>, level: Option<String>, owner: SettingOwner, why: Option<String>| {
             EffortControl {
                 model,
                 model_owner: model_owner.clone(),
@@ -637,7 +638,7 @@ pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str
             None => control(
                 Some(value.into()),
                 Some("high".into()),
-                format!("{file}:{key}{}", crate::effort::MODEL_DEFAULT),
+                SettingOwner::key(file, key).with(Note::ModelDefault),
                 None,
             ),
             Some(roles) => match orchestrated(roles, file) {
@@ -654,7 +655,7 @@ pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str
         (model, None) => control(
             Some(model),
             None,
-            format!("{model_owner}{}", crate::effort::MODEL_DEFAULT),
+            model_owner.clone().with(Note::ModelDefault),
             Some(format!(
                 "{value} names no effort, so it runs at the server's default for that model, which no local file records"
             )),
@@ -667,8 +668,8 @@ pub(crate) fn effort(settings: Result<Map<String, Value>, ScanError>, file: &str
 const ROLES: [&str; 2] = ["planner", "executor"];
 
 /// The setting that names an Orchestrator's roles: both keys, under `orchestrator` in `file`.
-fn roles_owner(file: &str) -> String {
-    format!("{file}:orchestrator.planner and orchestrator.executor")
+fn roles_owner(file: &str) -> SettingOwner {
+    SettingOwner::key(file, "orchestrator.planner and orchestrator.executor")
 }
 
 /// The models and efforts an Orchestrator's saved `orchestrator`, `roles`, sets, such as
@@ -717,9 +718,8 @@ const ORCHESTRATOR_HIGH_SINCE: Needs = Needs::antigravity(5, 15);
 /// shows a release that defaults to it.
 pub(crate) fn gate_effort(effort: &mut EffortControl, newest: Option<&str>) {
     let defaulted = effort.level.is_some()
-        && effort
-            .owner
-            .ends_with(&format!(":orchestrator{}", crate::effort::MODEL_DEFAULT));
+        && effort.owner.notes.contains(&Note::ModelDefault)
+        && matches!(effort.owner.setting(), Some((_, "orchestrator")));
     if defaulted && !ORCHESTRATOR_HIGH_SINCE.met(newest) {
         let ran = newest.map_or("no version its logs show".to_string(), |v| {
             format!("agy {v}")
@@ -2492,7 +2492,12 @@ mod tests {
         const FILE: &str = "/agy/settings.json";
         let resolve = |settings: Value| {
             let c = effort(Ok(settings.as_object().unwrap().clone()), FILE);
-            (c.model, c.level, c.owner, c.unresolved.is_some())
+            (
+                c.model,
+                c.level,
+                c.owner.to_string(),
+                c.unresolved.is_some(),
+            )
         };
         let model = format!("{FILE}:model");
         // `/model` and `/effort` save a label; `--model`'s slug form is read too.
@@ -2520,7 +2525,7 @@ mod tests {
             (name.as_deref(), level, unknown),
             (Some("Claude Opus 5.5 (thinking)"), None, true)
         );
-        assert_eq!(owner, format!("{model}{}", crate::effort::MODEL_DEFAULT));
+        assert_eq!(owner, format!("{model} (the model's default)"));
         // No saved model, or the empty default, leaves the plan's default unknown.
         for settings in [json!({}), json!({"model": ""})] {
             assert_eq!(resolve(settings), (None, None, model.clone(), true));
@@ -2530,7 +2535,7 @@ mod tests {
         assert_eq!(orchestrated.1.as_deref(), Some("high"));
         assert_eq!(
             orchestrated.2,
-            format!("{FILE}:orchestrator{}", crate::effort::MODEL_DEFAULT)
+            format!("{FILE}:orchestrator (the model's default)")
         );
         // `/model` saves each role as a label, in the shape agy 1.5.20 wrote; `model` keeps
         // naming Neon whatever planner is picked.
@@ -2543,7 +2548,12 @@ mod tests {
             let c = effort(Ok(settings.as_object().unwrap().clone()), FILE);
             // Named roles name the models too; else `model` does.
             assert_eq!(c.model_owner == c.owner, c.unresolved.is_none());
-            (c.model, c.level, c.owner, c.unresolved.is_some())
+            (
+                c.model,
+                c.level,
+                c.owner.to_string(),
+                c.unresolved.is_some(),
+            )
         };
         assert_eq!(
             set("Gemini 4 Carbon (Medium)", "Gemini 4 Neon (Low)"),
@@ -2651,7 +2661,7 @@ mod tests {
         let catalog = crate::prices::load_prices(None).unwrap();
         assert!(catalog.bundled);
         let controls = compaction(Override {
-            owner: OVERRIDE.into(),
+            owner: SettingOwner::env(OVERRIDE),
             value: Some(Some("80%")),
         });
         let (provider, model) = catalog_entry("gemini-2.5-flash");
@@ -2660,7 +2670,7 @@ mod tests {
         assert_eq!(control.value, Some((context as f64 * 0.8).floor() as i64));
         // A percentage under one token of the context names no window.
         let tiny = compaction(Override {
-            owner: OVERRIDE.into(),
+            owner: SettingOwner::env(OVERRIDE),
             value: Some(Some("0.00001%")),
         });
         let control = window_control(&tiny, Some(&model), [provider], &catalog);
@@ -2682,7 +2692,7 @@ mod tests {
         }
         let controls = |value| {
             compaction(Override {
-                owner: OVERRIDE.into(),
+                owner: SettingOwner::env(OVERRIDE),
                 value,
             })
         };
@@ -2725,7 +2735,7 @@ mod tests {
         crate::test_support::antigravity_root(&root);
         let root = root.to_string_lossy().into_owned();
         let unset = Override {
-            owner: OVERRIDE.into(),
+            owner: SettingOwner::env(OVERRIDE),
             value: None,
         };
         let profile = profile(root.clone(), root.clone(), "key", unset).unwrap();

@@ -610,6 +610,7 @@ fn extrapolate(rows: &[ProfileShare], recorded: u64, unrecorded: u64) -> (Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::SettingOwner;
 
     /// A share whose recorded requests loaded `costs` where priced, and `extra` more
     /// requests that recorded no context but read memory back for $10 each.
@@ -668,7 +669,7 @@ mod tests {
         let mut profile = crate::test_support::make_profile("profile", "/home/.claude");
         profile.memory = Some(crate::model::MemoryControl {
             value: true,
-            owner: String::new(),
+            owner: SettingOwner::default(),
             off: String::new(),
             off_file: None,
             directory: None,
@@ -754,7 +755,7 @@ mod tests {
         let mut native = crate::test_support::make_profile("native", "/home/.claude");
         native.memory = Some(crate::model::MemoryControl {
             value: true,
-            owner: String::new(),
+            owner: SettingOwner::default(),
             off: String::new(),
             off_file: None,
             directory: None,

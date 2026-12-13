@@ -10,7 +10,9 @@ fn holder(id: &str, resets: &[(&str, &str)]) -> Profile {
         .iter()
         .map(|(directory, file)| ProjectReset {
             directory: directory.to_string(),
-            file: file.to_string(),
+            file: crate::owner::FileOwner {
+                path: file.to_string(),
+            },
             control: crate::opencode::server_off(&crate::opencode::Server {
                 name: "docs".into(),
                 enabled: false,
@@ -39,7 +41,7 @@ fn file(
     let directories = directories.iter().map(|d| d.map(Text::from)).collect();
     project_reset(c, &directories, profiles).map(|(r, reached)| {
         (
-            r.file.clone(),
+            r.file.path.clone(),
             reached.into_iter().map(str::to_string).collect(),
         )
     })

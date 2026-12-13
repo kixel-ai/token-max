@@ -2,6 +2,7 @@
 //! near-expiry trigger with idle compaction on and off, and compare the aggregate cost.
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
+use crate::owner::{SettingOwner, Site};
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -353,13 +354,11 @@ fn respell(control: &IdleControl, member: &Profile, lead: &Profile) -> IdleContr
     if !same {
         return control;
     }
-    let fix = |owner: &mut String| {
-        if owner.starts_with(&format!("{}:", member.settings_file)) {
-            *owner = format!(
-                "{}{}",
-                lead.settings_file,
-                &owner[member.settings_file.len()..]
-            );
+    let fix = |owner: &mut SettingOwner| {
+        if let Site::Key { file, .. } = &mut owner.site
+            && file.path == member.settings_file
+        {
+            file.path.clone_from(&lead.settings_file);
         }
     };
     fix(&mut control.owner);
@@ -499,7 +498,7 @@ struct Period<'r> {
 /// Known-on cohorts by version, client and flag state.
 type Cohorts<'r> = IndexMap<(&'r str, &'r str, &'static str), ActivationCohort>;
 
-type WindowKey<'a> = (&'a str, Option<&'a str>, Option<i64>);
+type WindowKey<'a> = (&'a SettingOwner, Option<&'a str>, Option<i64>);
 
 /// Match the effective trigger as well as its editable setting and model.
 fn window_lookup(windows: &[ScenarioWindow]) -> HashMap<WindowKey<'_>, Option<i64>> {
@@ -507,7 +506,7 @@ fn window_lookup(windows: &[ScenarioWindow]) -> HashMap<WindowKey<'_>, Option<i6
     for w in windows {
         for model in &w.models {
             lookup
-                .entry((w.owner.as_str(), model.as_deref(), w.current))
+                .entry((&w.owner, model.as_deref(), w.current))
                 .or_insert(w.value);
         }
     }
@@ -1487,7 +1486,7 @@ impl<'a> Profiled<'a> {
         (session, group): (&'r str, &[&'r Request]),
         ttls: &Ttls,
         lookup: &HashMap<WindowKey<'_>, Option<i64>>,
-        owner: &str,
+        owner: &SettingOwner,
     ) -> Vec<Period<'r>> {
         let mut periods = vec![];
         let events = ReplayIndex::session(&index.events, session);
@@ -1508,7 +1507,7 @@ impl<'a> Profiled<'a> {
         for (position, &r) in group.iter().enumerate() {
             let scope = self.scopes.scope(r);
             let c = self.scopes.control(scope);
-            if c.owner != owner {
+            if &c.owner != owner {
                 continue;
             }
             let next = group.get(position + 1).copied();
@@ -1554,7 +1553,7 @@ impl<'a> Profiled<'a> {
                 .met(r.version.as_deref())
             {
                 lookup
-                    .get(&(native.owner.as_str(), p.model.as_deref(), native.value))
+                    .get(&(&native.owner, p.model.as_deref(), native.value))
                     .copied()
                     .flatten()
             } else {
@@ -1693,7 +1692,7 @@ impl<'a> Profiled<'a> {
         &self,
         replay: &Replay,
         index: &ReplayIndex,
-        owner: &str,
+        owner: &SettingOwner,
         ttls: &Ttls,
         windows: &[ScenarioWindow],
         baseline: &str,
@@ -1978,7 +1977,9 @@ pub fn idle_checks(options: &IdleOptions) -> Vec<IdleCheck> {
     let owner = |p: &Profile| {
         format!(
             "{}\n{}",
-            p.idle.as_ref().map_or("", |i| i.owner.as_str()),
+            p.idle
+                .as_ref()
+                .map_or_else(String::new, |i| i.owner.to_string()),
             crate::rows::compaction_owner(p)
         )
     };
@@ -1998,7 +1999,7 @@ fn current_windows(scopes: &Scopes, main: &[&Request]) -> Vec<ScenarioWindow> {
     // Distinct effective triggers can share one editable setting.
     let main_scopes: IndexSet<Scope> = main.iter().map(|r| scopes.scope(r)).collect();
     let mut current_windows: Vec<ScenarioWindow> = vec![];
-    let mut seen: HashSet<(String, Option<&str>, Option<i64>)> = HashSet::default();
+    let mut seen: HashSet<(SettingOwner, Option<&str>, Option<i64>)> = HashSet::default();
     for &scope in &main_scopes {
         for &model in &models {
             let c = scopes.window(scope, model);
@@ -2027,10 +2028,11 @@ pub(crate) fn recommended_windows(
         .iter()
         .map(|w| {
             // Two names for one settings file, such as a symlinked home's, are one owner.
-            let owner = crate::rows::canonical(&w.owner);
+            let owner = crate::rows::canonical(&w.owner.to_string());
             let check = checks.iter().find(|c| {
                 c.base.profiles.contains(&profile.id)
-                    && (c.base.owner == w.owner || crate::rows::canonical(&c.base.owner) == owner)
+                    && (c.base.owner == w.owner
+                        || crate::rows::canonical(&c.base.owner.to_string()) == owner)
             });
             ScenarioWindow {
                 value: match check {
@@ -2129,10 +2131,10 @@ fn profile_checks<'a>(
     };
     let after_ttls = ttls_after(current_ttls.clone(), profile, options.ttls);
     // Each owner keeps its first position and its last request's control.
-    let mut controls: IndexMap<&str, &IdleControl> = IndexMap::default();
+    let mut controls: IndexMap<&SettingOwner, &IdleControl> = IndexMap::default();
     for r in &main {
         let c = scopes.control(scopes.scope(r));
-        controls.insert(c.owner.as_str(), c);
+        controls.insert(&c.owner, c);
     }
     // Each replay covers the whole history, so the current one is released before the next.
     let current_settings: Vec<IdleScenario> = {
@@ -2191,7 +2193,7 @@ fn profile_checks<'a>(
         let recent = main
             .iter()
             .rev()
-            .find(|r| scopes.control(scopes.scope(r)).owner == owner)
+            .find(|r| &scopes.control(scopes.scope(r)).owner == owner)
             .expect("every owner comes from a main request");
         // The toggle needs 2.1.290, and the server's flag until 2.1.314 drops it.
         let needs = if historically_available(&events, recent) {
@@ -2266,7 +2268,7 @@ fn profile_checks<'a>(
                 },
                 current: c.value,
                 recommended: if after.applicable { winner } else { None },
-                owner: owner.to_string(),
+                owner: owner.clone(),
                 since: Some(since),
                 until: Some(now),
                 window_basis: if options.since.is_none() {
@@ -2331,7 +2333,7 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
     // TTLs and windows the replay applies are the same too.
     let owner = |p: &Profile| {
         let idle = &p.t3.as_ref().expect("a T3 instance").idle_owner;
-        let idle = idle.split(" (instance ").next().unwrap_or(idle);
+        let idle = &idle.site;
         format!("{idle}\n{}", crate::rows::compaction_owner(p))
     };
     for group in crate::rows::groups(instances, owner) {
@@ -3449,7 +3451,7 @@ mod tests {
             (Bucket::Subagent, "subagentPromptCacheTtl"),
         ] {
             let ttl = p.ttl.get_mut(bucket);
-            ttl.owner = format!("settings.json:{key}");
+            ttl.owner = SettingOwner::key("settings.json", key);
             ttl.reason = "explicit".into();
         }
         p.provider = Some("anthropic".into());
@@ -3494,7 +3496,7 @@ mod tests {
         );
         let base = profile();
         let owners = |p: &Profile| {
-            let at = |key: &str| format!("{}:{key}", p.settings_file);
+            let at = |key: &str| SettingOwner::key(&p.settings_file, key);
             let mut control = base.idle.clone().unwrap();
             control.owner = at("idleCompaction");
             control.threshold_owner = at("autoCompactWindow");
@@ -3513,9 +3515,10 @@ mod tests {
         let mut control = owners(&member);
         assert_eq!(respell(&control, &member, &lead), owners(&lead));
         // An owner that is not the member's file stays.
-        control.owner = "CLAUDE_CODE_IDLE_COMPACTION (default)".into();
+        control.owner =
+            SettingOwner::env("CLAUDE_CODE_IDLE_COMPACTION").with(crate::owner::Note::Default);
         assert_eq!(
-            respell(&control, &member, &lead).owner,
+            respell(&control, &member, &lead).owner.to_string(),
             "CLAUDE_CODE_IDLE_COMPACTION (default)"
         );
         let control = owners(&other);
@@ -3646,7 +3649,7 @@ mod tests {
             .sum()
     }
 
-    fn base<V>(action: Action, owner: &str, recommended: Option<V>) -> CheckBase<V> {
+    fn base<V>(action: Action, owner: SettingOwner, recommended: Option<V>) -> CheckBase<V> {
         CheckBase {
             profile: "profile".into(),
             profiles: vec!["profile".into()],
@@ -3655,7 +3658,7 @@ mod tests {
             action,
             current: None,
             recommended,
-            owner: owner.into(),
+            owner,
             since: None,
             until: None,
             window_basis: String::new(),
@@ -4117,7 +4120,7 @@ mod tests {
             .current_settings
             .windows
             .into_iter()
-            .map(|w| (w.owner, w.value))
+            .map(|w| (w.owner.to_string(), w.value))
             .collect();
         assert_eq!(
             windows,
@@ -4144,9 +4147,12 @@ mod tests {
             .current_settings
             .windows
             .iter()
-            .map(|w| (w.owner.as_str(), w.value))
+            .map(|w| (w.owner.to_string(), w.value))
             .collect();
-        assert_eq!(windows, [(row, None), (row, Some(367_000))]);
+        assert_eq!(
+            windows,
+            [(row.to_string(), None), (row.to_string(), Some(367_000))]
+        );
     }
 
     #[test]
@@ -4248,7 +4254,7 @@ mod tests {
         let mut s = data(vec![home, project], vec![]);
         let home_owner = s.profiles[0].idle.as_ref().unwrap().owner.clone();
         let mut own = s.profiles[0].idle.clone().unwrap();
-        own.owner = "/project/.claude/settings.json:idleCompaction".into();
+        own.owner = SettingOwner::key("/project/.claude/settings.json", "idleCompaction");
         s.profiles[0].idle_directories = Some(IndexMap::from_iter([("/project".to_string(), own)]));
         let line = |s: &Scan| {
             checks_with(s, 200.0, &Policies::default())
@@ -4274,7 +4280,7 @@ mod tests {
         let window = CompactionCheck {
             base: base(
                 Action::Change,
-                "settings.json:autoCompactWindow",
+                SettingOwner::key("settings.json", "autoCompactWindow"),
                 Some(100_000),
             ),
             bucket: "all",
@@ -4669,7 +4675,10 @@ mod tests {
         let owner = &profile.idle_directories.as_ref().unwrap()[text(&project).as_str()];
         assert_eq!(owner.value, Some(false));
         assert_eq!(owner.threshold, Some(100_000));
-        assert_eq!(owner.owner, format!("{}:idleCompaction", text(&local_file)));
+        assert_eq!(
+            owner.owner.to_string(),
+            format!("{}:idleCompaction", text(&local_file))
+        );
         assert_eq!(
             owner.ttl.as_ref().unwrap().main.value,
             Some(Ttl::FiveMinutes)
@@ -4791,7 +4800,7 @@ mod tests {
             instance: "claudeAgent".into(),
             enabled: true,
             idle_mode: mode,
-            idle_owner: "t3/settings.json:idleCompaction".into(),
+            idle_owner: SettingOwner::key("t3/settings.json", "idleCompaction"),
             settings_unresolved: false,
             limitations: vec![],
             env: None,
@@ -4986,7 +4995,7 @@ mod tests {
             "full resumed-prefix savings should cover the summary"
         );
         assert_eq!(check.base.recommended, Some(BeforeCacheExpires));
-        assert!(check.base.owner.contains("t3/settings.json"));
+        assert!(check.base.owner.to_string().contains("t3/settings.json"));
         let counts = &check.current_settings.periods;
         let gap = |k: &PeriodKind| {
             k.status == PeriodStatus::Eligible && k.return_timing == ReturnTiming::AfterExpiry

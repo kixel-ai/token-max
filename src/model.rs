@@ -3,6 +3,7 @@
 //! dedup key; no scan leaves the host.
 
 use crate::collections::{HashSet, IndexMap};
+use crate::owner::{FileOwner, SettingOwner};
 use serde::{Deserialize, Serialize};
 
 /// Milliseconds since the Unix epoch.
@@ -976,7 +977,7 @@ pub struct ShellCall {
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowControl {
     pub value: Option<i64>,
-    pub owner: String,
+    pub owner: SettingOwner,
     pub reason: String,
     pub applicable: bool,
     pub minimum_claude_patch: Option<u64>,
@@ -1030,7 +1031,7 @@ pub struct TunedWindow {
 pub struct TtlControl {
     /// The home's value, which a recorded project may override; see `varies`.
     pub value: Option<Ttl>,
-    pub owner: String,
+    pub owner: SettingOwner,
     pub reason: String,
     /// Whether recorded projects get the TTL from another owner or at another value, so
     /// `value` does not hold for every request; replays that resolve each directory still
@@ -1088,7 +1089,7 @@ pub struct PercentOverride {
     /// The percentage below 100, or None when the value is not one Claude Code documents.
     pub value: Option<f64>,
     /// Every setting of the variable, highest precedence last.
-    pub owners: Vec<String>,
+    pub owners: Vec<SettingOwner>,
     /// The files whose last change bounds which recorded triggers show the current one: those
     /// that set the variable, a window, or what sizes the context.
     pub files: Vec<String>,
@@ -1102,8 +1103,10 @@ pub struct PercentOverride {
 
 impl PercentOverride {
     /// The setting Claude Code reads.
-    pub fn owner(&self) -> &str {
-        self.owners.last().map_or("", String::as_str)
+    pub fn owner(&self) -> &SettingOwner {
+        self.owners
+            .last()
+            .expect("a percentage override has an owner")
     }
 }
 
@@ -1111,9 +1114,9 @@ impl PercentOverride {
 #[derive(Clone, Debug, PartialEq)]
 pub struct IdleControl {
     pub value: Option<bool>,
-    pub owner: String,
+    pub owner: SettingOwner,
     pub threshold: Option<i64>,
-    pub threshold_owner: String,
+    pub threshold_owner: SettingOwner,
     pub auto_compact: Option<bool>,
     pub reason: String,
     pub resolved: bool,
@@ -1125,7 +1128,7 @@ pub struct IdleControl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeedControl {
     pub value: Option<String>,
-    pub owner: String,
+    pub owner: SettingOwner,
     pub replacement: String,
     pub resolved: bool,
     pub reason: String,
@@ -1139,7 +1142,7 @@ pub struct AdvisorControl {
     /// name, such as `a boolean`; None when no settings file sets one.
     pub model: Option<String>,
     /// The `advisorModel` setting that sets it, or the user file's to set it in.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// Why Claude Code loads no advisor, naming the variable that stops it; None when
     /// nothing read does.
     pub blocked: Option<String>,
@@ -1211,12 +1214,12 @@ pub struct EffortControl {
     /// The model the default is resolved for; None when it cannot be named.
     pub model: Option<String>,
     /// The setting that names the model, or the recorded session it was taken from.
-    pub model_owner: String,
+    pub model_owner: SettingOwner,
     /// The default level, `auto` when Claude Code sends none; None when unknown or the
     /// model takes no effort.
     pub level: Option<String>,
     /// The setting or variable that decides `level`, or the file to set it in.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// The level the session runs at after an unsupported level falls back and caps apply.
     pub effective: Option<String>,
     /// Why `effective` differs from `level`, such as a cap or a model without that level.
@@ -1244,7 +1247,7 @@ pub struct TurnEndControl {
     /// The percentage, zero when off, which unset is.
     pub percent: i64,
     /// The setting that decides it, as `{file}:{key}`.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// Whether no file sets it.
     pub unset: bool,
     /// Why another file may set it for some runs, such as an unrecorded `--profile` selection.
@@ -1257,10 +1260,10 @@ pub struct BashCapControl {
     /// The larger of `BASH_MAX_TIMEOUT_MS` (default 600000) and `BASH_DEFAULT_TIMEOUT_MS`.
     pub value: Millis,
     /// Where `BASH_MAX_TIMEOUT_MS` is set, or the settings file that would set it.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// The effective `BASH_DEFAULT_TIMEOUT_MS` (default 120000).
     pub default_timeout: Millis,
-    pub default_owner: String,
+    pub default_owner: SettingOwner,
     /// Why no cap is suggested: a request T3 could not settle may have run under another
     /// owner's cap.
     pub unresolved: Option<String>,
@@ -1274,7 +1277,7 @@ pub struct RetentionControl {
     /// days of at least 1, or the admin-console cache sets it.
     pub days: Option<u64>,
     /// Where `cleanupPeriodDays` is set, or the user's settings file that would set it.
-    pub owner: String,
+    pub owner: SettingOwner,
 }
 
 /// A selected profile's current settings and their owning controls.
@@ -1397,7 +1400,7 @@ pub struct ProjectReset {
     /// The sessions' recorded working directory.
     pub directory: String,
     /// The project file whose declaration or permission decides the switch there.
-    pub file: String,
+    pub file: FileOwner,
     pub control: Control,
 }
 
@@ -1491,7 +1494,7 @@ impl Profile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owned {
     pub value: String,
-    pub owner: String,
+    pub owner: SettingOwner,
 }
 
 /// The current settings that choose subagent models and efforts, which history does not record.
@@ -1572,7 +1575,7 @@ pub struct T3Instance {
     pub instance: String,
     pub enabled: bool,
     pub idle_mode: T3IdleMode,
-    pub idle_owner: String,
+    pub idle_owner: SettingOwner,
     /// Whether launch arguments, a secret environment value or machine policy could
     /// override native settings in ways discovery does not resolve.
     pub settings_unresolved: bool,
@@ -1630,7 +1633,7 @@ pub struct T3Selection {
 pub struct T3TextGeneration {
     pub selection: T3Selection,
     /// The settings key that changes it.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// How the selection resolved: set, T3's default, or a fallback past a disabled selection.
     pub resolution: String,
     /// Narrower settings that currently replace it, keyed by setting name.
@@ -1724,7 +1727,7 @@ pub struct InboundControl {
 pub struct MemoryControl {
     pub value: bool,
     /// Where the effective value comes from.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// The setting that turns it off.
     pub off: String,
     /// The file to set it in; null for an environment variable.
@@ -1756,7 +1759,7 @@ pub struct BackgroundControl {
     /// None while it is resolved.
     pub scope: Option<String>,
     /// Where the effective value comes from.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// The setting that turns it off.
     pub off: String,
     /// The file to set it in; null for an environment variable.
@@ -2238,7 +2241,7 @@ pub struct CheckBase<V> {
     pub action: Action,
     pub current: Option<V>,
     pub recommended: Option<V>,
-    pub owner: String,
+    pub owner: SettingOwner,
     pub since: Option<Millis>,
     pub until: Option<Millis>,
     pub window_basis: String,
@@ -2267,7 +2270,7 @@ impl<V> CheckBase<V> {
     pub fn unmeasured(
         group: &crate::rows::Group<'_>,
         current: Option<V>,
-        owner: String,
+        owner: SettingOwner,
         since: Option<Millis>,
     ) -> Self {
         Self {
@@ -2445,28 +2448,6 @@ pub struct TurnEndCheck {
     /// Each candidate percentage; `window` holds the percentage.
     pub scenarios: Vec<WindowScenario>,
     pub usage_estimates: Vec<UsageEstimate>,
-}
-
-/// Where a setting lives.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Source {
-    /// The environment that launched Claude Code.
-    Shell,
-    /// A settings file.
-    File(String),
-    /// A T3 provider instance in T3's settings file.
-    Instance { file: String, id: String },
-}
-
-/// Which window setting.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Setting {
-    /// The window every model without its own row reads.
-    Window,
-    /// A `modelSettings` row's window.
-    Row(Text),
-    /// An environment variable.
-    Env(String),
 }
 
 /// The fast-mode premium measured on responses that recorded their speed.
@@ -2656,7 +2637,7 @@ pub struct BashCap {
     /// The cap a guessed margin under `ttl` suggests; None when `unresolved` says why not.
     pub suggested: Option<Millis>,
     /// Where `BASH_MAX_TIMEOUT_MS` is set, or the settings file that would set it.
-    pub owner: String,
+    pub owner: SettingOwner,
     /// The main-agent TTL in effect now, which the cap is compared with; None when unresolved.
     pub ttl: Option<Ttl>,
     /// Where `ttl` came from.
@@ -2753,7 +2734,7 @@ pub struct OnOff<T> {
 /// A compaction window in effect for one owner and its models.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScenarioWindow {
-    pub owner: String,
+    pub owner: SettingOwner,
     pub models: Vec<Option<Text>>,
     /// The effective trigger in the scopes that this scenario applies to.
     pub current: Option<i64>,
@@ -3577,7 +3558,7 @@ pub struct ContextCost {
     pub pretended_requests: Option<u64>,
     /// Under `doctor --defaults`, the OpenCode project file whose switch this line restores,
     /// named in place of the profile's own settings file.
-    pub setting_file: Option<String>,
+    pub setting_file: Option<FileOwner>,
 }
 
 /// The requests on a line that one set of profiles recorded, and what the piece cost in them.

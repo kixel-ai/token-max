@@ -1,14 +1,15 @@
 //! Resolve current settings files and environments into controls with explicit owners.
 
 use crate::collections::{HashMap, IndexMap};
+use crate::owner::{Note, SettingOwner, Site};
 
 use serde_json::{Map, Value};
 
 use crate::model::{
     BackgroundControl, BackgroundFeature, BashCapControl, CompactionControls, EventKind, Harness,
     IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl, Millis,
-    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedTrigger,
-    TunedWindow, WindowControl,
+    PercentOverride, RetentionControl, Scan, SpeedControl, TunedTrigger, TunedWindow,
+    WindowControl,
 };
 use crate::prices::premium_model;
 use crate::safe::{MAX_SAFE_INTEGER, ScanError, object};
@@ -146,7 +147,7 @@ pub struct SettingsScope<'a> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScopedEnvironment {
     pub values: Variables<Value>,
-    pub owners: HashMap<String, String>,
+    pub owners: HashMap<String, SettingOwner>,
 }
 
 impl ScopedEnvironment {
@@ -237,7 +238,7 @@ pub fn scoped_environment(scopes: &[SettingsScope], env: &Env) -> ScopedEnvironm
         result
             .values
             .insert(key.clone(), Value::String(value.clone()));
-        result.owners.insert(key.clone(), key.clone());
+        result.owners.insert(key.clone(), SettingOwner::env(key));
     }
     for scope in scopes {
         // A settings file's `env` block may hold a credential, which no reader needs.
@@ -246,9 +247,10 @@ pub fn scoped_environment(scopes: &[SettingsScope], env: &Env) -> ScopedEnvironm
             .filter(|(k, _)| readable(k))
         {
             result.values.insert(key.clone(), value.clone());
-            result
-                .owners
-                .insert(key.clone(), format!("{}:env.{key}", scope.file));
+            result.owners.insert(
+                key.clone(),
+                SettingOwner::key(scope.file, format!("env.{key}")),
+            );
         }
     }
     result
@@ -258,10 +260,11 @@ pub fn scoped_environment(scopes: &[SettingsScope], env: &Env) -> ScopedEnvironm
 pub fn idle_controls(scopes: &[SettingsScope], env: &Env) -> Result<IdleControl, ScanError> {
     let first = scopes.first().map_or("settings.json", |s| s.file);
     let mut value = true;
-    let mut owner = format!("{first}:idleCompaction");
+    let mut owner = SettingOwner::key(first, "idleCompaction");
     let mut auto_compact = true;
     let mut threshold = Some(200_000);
-    let mut threshold_owner = "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS (default)".to_string();
+    let mut threshold_owner =
+        SettingOwner::env("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS").with(Note::Default);
     let environment = scoped_environment(scopes, env);
     for scope in scopes {
         for key in ["idleCompaction", "autoCompactEnabled"] {
@@ -273,7 +276,7 @@ pub fn idle_controls(scopes: &[SettingsScope], env: &Env) -> Result<IdleControl,
             };
             if key == "idleCompaction" {
                 value = setting;
-                owner = format!("{}:{key}", scope.file);
+                owner = SettingOwner::key(scope.file, key);
             } else {
                 auto_compact = setting;
             }
@@ -447,18 +450,16 @@ pub fn claude_background(
     let first = scopes.first().map_or("settings.json", |s| s.file);
     let environment = scoped_environment(scopes, env);
     let flags = claude_flags_off(&environment).is_none();
-    let environment_off = |variable: &str, off: &str| {
-        let owner = environment.owners.get(variable);
-        let file = scopes
-            .iter()
-            .find(|s| owner == Some(&format!("{}:env.{variable}", s.file)));
-        match file {
-            Some(scope) => (
-                format!("\"env\": {{\"{variable}\": \"{off}\"}}"),
-                Some(scope.file.to_string()),
-            ),
-            None => (format!("{variable}={off}"), None),
-        }
+    let environment_off = |variable: &str, off: &str| match environment
+        .owners
+        .get(variable)
+        .and_then(SettingOwner::setting)
+    {
+        Some((file, _)) => (
+            format!("\"env\": {{\"{variable}\": \"{off}\"}}"),
+            Some(file.to_string()),
+        ),
+        None => (format!("{variable}={off}"), None),
     };
     let reason = "current terminal settings and active-profile environment applied to history; historical files, --settings, --setting-sources, /cd environment carry-over and hosted launch overrides are not recorded";
     let toggle = |feature, key: &str, variable: &str, off: &str| {
@@ -466,8 +467,12 @@ pub fn claude_background(
         let (value, owner, file) = match forced {
             Some(value) => (value, environment.owners[variable].clone(), None),
             None => match scoped_bool(scopes, key)? {
-                Some((value, file)) => (value, format!("{file}:{key}"), Some(file)),
-                None => (true, format!("{first}:{key} (default)"), Some(first)),
+                Some((value, file)) => (value, SettingOwner::key(file, key), Some(file)),
+                None => (
+                    true,
+                    SettingOwner::key(first, key).with(Note::Default),
+                    Some(first),
+                ),
             },
         };
         Ok::<_, ScanError>((
@@ -496,7 +501,7 @@ pub fn claude_background(
     )?;
     if !flags && !forced {
         suggestions.value = Some(false);
-        suggestions.owner = format!("{} (off without feature flags)", suggestions.owner);
+        suggestions.owner.notes.push(Note::WithoutFlags);
     }
     let (recaps, _) = toggle(
         BackgroundFeature::SessionRecaps,
@@ -520,10 +525,10 @@ pub fn claude_background(
         scope: None,
         owner: match minutes {
             Some(_) => environment.owners[variable].clone(),
-            None if environment.values.contains_key(variable) => {
-                format!("{} (invalid; default)", environment.owners[variable])
-            }
-            None => format!("{variable} (default)"),
+            None if environment.values.contains_key(variable) => environment.owners[variable]
+                .clone()
+                .with(Note::InvalidDefault),
+            None => SettingOwner::env(variable).with(Note::Default),
         },
         off: environment_off(variable, "0").0,
         off_file: environment_off(variable, "0").1,
@@ -538,10 +543,10 @@ pub fn claude_background(
         scope: None,
         owner: match disabled {
             Some(_) => environment.owners[variable].clone(),
-            None if environment.values.contains_key(variable) => {
-                format!("{} (invalid; default)", environment.owners[variable])
-            }
-            None => format!("{variable} (default)"),
+            None if environment.values.contains_key(variable) => environment.owners[variable]
+                .clone()
+                .with(Note::InvalidDefault),
+            None => SettingOwner::env(variable).with(Note::Default),
         },
         off,
         off_file,
@@ -554,8 +559,8 @@ pub fn codex_background(scopes: &[SettingsScope]) -> Result<Vec<BackgroundContro
     let key = "tui.auto_recap";
     let user = scopes.last().map_or("config.toml", |s| s.file);
     let (value, file, owner) = match scoped_bool(scopes, key)? {
-        Some((value, file)) => (value, file, format!("{file}:{key}")),
-        None => (true, user, format!("{user}:{key} (default)")),
+        Some((value, file)) => (value, file, SettingOwner::key(file, key)),
+        None => (true, user, SettingOwner::key(user, key).with(Note::Default)),
     };
     Ok(vec![BackgroundControl {
         feature: BackgroundFeature::AutoRecaps,
@@ -577,24 +582,26 @@ pub fn claude_memory(scopes: &[SettingsScope], env: &Env) -> Result<MemoryContro
     let environment = scoped_environment(scopes, env);
     if let Some(disabled) = environment.values.get(variable).and_then(env_flag) {
         let owner = environment.owners[variable].clone();
-        let scope = scopes
-            .iter()
-            .find(|s| owner == format!("{}:env.{variable}", s.file));
+        let off_file = owner.setting().map(|(file, _)| file.to_string());
         return Ok(MemoryControl {
             value: !disabled,
             owner,
-            off: match scope {
+            off: match off_file {
                 Some(_) => format!("\"env\": {{\"{variable}\": \"1\"}}"),
                 None => format!("{variable}=1"),
             },
-            off_file: scope.map(|s| s.file.to_string()),
+            off_file,
             ..Default::default()
         });
     }
     let first = scopes.first().map_or("settings.json", |s| s.file);
     let (value, owner, file) = match scoped_bool(scopes, key)? {
-        Some((value, file)) => (value, format!("{file}:{key}"), file),
-        None => (true, format!("{first}:{key} (default)"), first),
+        Some((value, file)) => (value, SettingOwner::key(file, key), file),
+        None => (
+            true,
+            SettingOwner::key(first, key).with(Note::Default),
+            first,
+        ),
     };
     Ok(MemoryControl {
         value,
@@ -656,15 +663,21 @@ pub fn claude_inbound(
 pub fn codex_memory(scopes: &[SettingsScope], user: &str) -> Result<MemoryControl, ScanError> {
     let key = "features.memories";
     let (enabled, file, owner) = match scoped_bool(scopes, key)? {
-        Some((value, file)) => (value, file, format!("{file}:{key}")),
-        None => (false, user, format!("{user}:{key} (default)")),
+        Some((value, file)) => (value, file, SettingOwner::key(file, key)),
+        None => (
+            false,
+            user,
+            SettingOwner::key(user, key).with(Note::Default),
+        ),
     };
     let used = scoped_bool(scopes, "memories.use_memories")?;
     let generated = scoped_bool(scopes, "memories.generate_memories")?;
     let (value, owner) = match (used, generated) {
         (Some((false, used)), Some((false, generated))) if enabled => (
             false,
-            format!("{used}:memories.use_memories and {generated}:memories.generate_memories"),
+            SettingOwner::new(Site::Composite(format!(
+                "{used}:memories.use_memories and {generated}:memories.generate_memories"
+            ))),
         ),
         _ => (enabled, owner),
     };
@@ -702,13 +715,13 @@ fn timeout_millis(value: &Value) -> Option<Millis> {
 pub fn bash_cap_control(scopes: &[SettingsScope], env: &Env) -> BashCapControl {
     let first = scopes.first().map_or("settings.json", |s| s.file);
     let environment = scoped_environment(scopes, env);
-    let resolve = |key: &str, default: Millis| -> (Millis, String) {
+    let resolve = |key: &str, default: Millis| -> (Millis, SettingOwner) {
         // An invalid value still owns the setting: it must be fixed where it is set.
         let owner = environment
             .owners
             .get(key)
             .cloned()
-            .unwrap_or_else(|| format!("{first}:env.{key}"));
+            .unwrap_or_else(|| SettingOwner::key(first, format!("env.{key}")));
         let value = environment.values.get(key).and_then(timeout_millis);
         (value.unwrap_or(default), owner)
     };
@@ -731,13 +744,13 @@ pub fn retention_control(user: SettingsScope, managed: SettingsScope) -> Retenti
                 days: safe_integer(value)
                     .filter(|days| *days >= 1)
                     .map(|days| days as u64),
-                owner: format!("{}:cleanupPeriodDays", scope.file),
+                owner: SettingOwner::key(scope.file, "cleanupPeriodDays"),
             };
         }
     }
     RetentionControl {
         days: Some(30),
-        owner: format!("{}:cleanupPeriodDays (default)", user.file),
+        owner: SettingOwner::key(user.file, "cleanupPeriodDays").with(Note::Default),
     }
 }
 
@@ -811,7 +824,7 @@ pub fn turn_end_control(
     }
     Ok(crate::model::TurnEndControl {
         percent: percent.unwrap_or(0),
-        owner: format!("{file}:{TURN_END_KEY}"),
+        owner: SettingOwner::key(file, TURN_END_KEY),
         unset: percent.is_none(),
         unresolved: None,
     })
@@ -861,7 +874,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
         return Ok(CompactionControls {
             default: WindowControl {
                 value,
-                owner: format!("{file}:model_auto_compact_token_limit"),
+                owner: SettingOwner::key(file, "model_auto_compact_token_limit"),
                 reason: reason.into(),
                 applicable: value.is_some() && supported && !ambiguous,
                 minimum_claude_patch: None,
@@ -896,19 +909,24 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
     let resolve = |model: Option<&str>| -> Result<WindowControl, ScanError> {
         let mut value: Option<&Value> = None;
         let mut owner = match model {
-            Some(model) => format!("{file}:modelSettings.{model}.autoCompactWindow"),
-            None => format!("{file}:autoCompactWindow"),
+            Some(model) => {
+                SettingOwner::key(file, format!("modelSettings.{model}.autoCompactWindow"))
+            }
+            None => SettingOwner::key(file, "autoCompactWindow"),
         };
         for scope in scopes {
             if let Some(setting) = scope.config.get("autoCompactWindow") {
                 value = Some(setting);
-                owner = format!("{}:autoCompactWindow", scope.file);
+                owner = SettingOwner::key(scope.file, "autoCompactWindow");
             }
             if let Some(model) = model {
                 let row = members(members(scope.config.get("modelSettings")).get(model));
                 if let Some(setting) = row.get("autoCompactWindow") {
                     value = Some(setting);
-                    owner = format!("{}:modelSettings.{model}.autoCompactWindow", scope.file);
+                    owner = SettingOwner::key(
+                        scope.file,
+                        format!("modelSettings.{model}.autoCompactWindow"),
+                    );
                 }
             }
         }
@@ -917,7 +935,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
             && safe_integer(setting)
                 .is_none_or(|n| !(CLAUDE_WINDOW_MINIMUM..=CLAUDE_WINDOW_MAXIMUM).contains(&n))
         {
-            let source = if owner.starts_with(&format!("{managed_file}:")) {
+            let source = if owner.in_file(managed_file).is_some() {
                 managed_file
             } else {
                 file
@@ -931,7 +949,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
                 .owners
                 .get(env_key)
                 .cloned()
-                .unwrap_or_else(|| format!("{file}:env.{env_key}"));
+                .unwrap_or_else(|| SettingOwner::key(file, format!("env.{env_key}")));
         }
         let reason = if disabled {
             "automatic compaction is disabled; changing its window alone does not enable it"
@@ -1031,7 +1049,7 @@ pub(crate) fn window_environment(key: &str) -> bool {
 /// The window settings files name, in precedence order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowLayers {
-    windows: Vec<String>,
+    windows: Vec<SettingOwner>,
     defaults: AutoWindow,
     since: Option<Millis>,
 }
@@ -1043,12 +1061,12 @@ impl WindowLayers {
     }
 
     /// Every window the settings files name, as the owner each would be, `"auto"` left out.
-    pub fn windows(&self) -> &[String] {
+    pub fn windows(&self) -> &[SettingOwner] {
         &self.windows
     }
 }
 
-fn named_windows(scopes: &[SettingsScope]) -> Vec<String> {
+fn named_windows(scopes: &[SettingsScope]) -> Vec<SettingOwner> {
     let named = |row: &Map<String, Value>| {
         row.get("autoCompactWindow")
             .is_some_and(|v| v.as_str() != Some("auto"))
@@ -1057,54 +1075,18 @@ fn named_windows(scopes: &[SettingsScope]) -> Vec<String> {
     for scope in scopes {
         let file = scope.file;
         if named(scope.config) {
-            owners.push(format!("{file}:autoCompactWindow"));
+            owners.push(SettingOwner::key(file, "autoCompactWindow"));
         }
         for (model, row) in members(scope.config.get("modelSettings")) {
             if named(members(Some(row))) {
-                owners.push(format!("{file}:modelSettings.{model}.autoCompactWindow"));
+                owners.push(SettingOwner::key(
+                    file,
+                    format!("modelSettings.{model}.autoCompactWindow"),
+                ));
             }
         }
     }
     owners
-}
-
-/// The setting an owner names, or None when it names no window setting a change can make.
-pub fn locate(owner: &str) -> Option<(Source, Setting)> {
-    let owner = owner_setting(owner);
-    if !owner.contains(':') {
-        return [WINDOW_KEY, PERCENT_KEY]
-            .contains(&owner)
-            .then(|| (Source::Shell, Setting::Env(owner.to_string())));
-    }
-    let end = [".json:", ".toml:"]
-        .iter()
-        .filter_map(|ext| owner.find(ext).map(|i| i + ext.len() - 1))
-        .min()?;
-    let (file, rest) = (&owner[..end], &owner[end + 1..]);
-    if rest == "autoCompactWindow" {
-        return Some((Source::File(file.into()), Setting::Window));
-    }
-    if let Some(model) = rest
-        .strip_prefix("modelSettings.")
-        .and_then(|r| r.strip_suffix(".autoCompactWindow"))
-    {
-        return Some((Source::File(file.into()), Setting::Row(model.into())));
-    }
-    if let Some(key) = rest.strip_prefix("env.") {
-        return Some((Source::File(file.into()), Setting::Env(key.into())));
-    }
-    let (id, tail) = rest.strip_prefix("providerInstances.")?.split_once('.')?;
-    let source = Source::Instance {
-        file: file.into(),
-        id: id.into(),
-    };
-    match tail {
-        "config.autoCompactWindow" => Some((source, Setting::Window)),
-        _ => Some((
-            source,
-            Setting::Env(tail.strip_prefix("environment.")?.into()),
-        )),
-    }
 }
 
 /// The variable that lowers every model's trigger to a percentage of its window.
@@ -1143,13 +1125,13 @@ fn percent_override(
     }
     let mut owners = vec![];
     if env.contains_key(PERCENT_KEY) {
-        owners.push(PERCENT_KEY.to_string());
+        owners.push(SettingOwner::env(PERCENT_KEY));
     }
     let mut files: Vec<String> = vec![];
     for scope in scopes {
         let variables = members(scope.config.get("env"));
         if variables.contains_key(PERCENT_KEY) {
-            owners.push(format!("{}:env.{PERCENT_KEY}", scope.file));
+            owners.push(SettingOwner::key(scope.file, format!("env.{PERCENT_KEY}")));
         }
         let windowed = scope.config.contains_key("autoCompactWindow")
             || members(scope.config.get("modelSettings"))
@@ -1190,11 +1172,11 @@ pub fn t3_percent(
     }
     // The window variable the instance sets is the effective one, so its own entry owns it.
     if environment.iter().any(|k| k == WINDOW_KEY) {
-        let own = format!("{file}:providerInstances.{instance}.environment.{WINDOW_KEY}");
+        let own = SettingOwner::instance_env(file, instance, WINDOW_KEY);
         for control in
             std::iter::once(&mut compaction.default).chain(compaction.models.values_mut())
         {
-            if control.owner == WINDOW_KEY {
+            if control.owner.variable() == Some(WINDOW_KEY) {
                 control.owner = own.clone();
             }
         }
@@ -1204,8 +1186,10 @@ pub fn t3_percent(
     };
     // The instance's copy outranks the shell's.
     for owner in &mut percent.owners {
-        if environment.contains(owner) {
-            *owner = format!("{file}:providerInstances.{instance}.environment.{owner}");
+        if let Some(key) = owner.variable()
+            && environment.iter().any(|k| k == key)
+        {
+            *owner = SettingOwner::instance_env(file, instance, key);
         }
     }
     percent.timeless.retain(|key| !environment.contains(key));
@@ -1219,20 +1203,16 @@ pub fn t3_percent(
     date_percent(compaction);
 }
 
-/// A window owner without its trailing note, such as ` (capped at 200000)`; a settings path
-/// may itself hold ` (`, so the note is looked for only after it.
-pub fn owner_setting(owner: &str) -> &str {
-    // The key follows the file's path, which may itself hold a key's name.
-    let start = [".json:", ".toml:"]
-        .iter()
-        .filter_map(|ext| owner.find(ext).map(|i| i + ext.len()))
-        .min()
-        .unwrap_or(0);
-    // Only the note goes: a model's row key may itself hold `.autoCompactWindow`.
-    let end = owner[start..]
-        .find(" (")
-        .map_or(owner.len(), |at| start + at);
-    &owner[..end]
+/// A shared native window can be edited separately for this model. An override
+/// above the model rows stays shared.
+fn model_window(owner: &mut SettingOwner, model: &str) -> bool {
+    let Site::Key { key, .. } = &mut owner.site else {
+        return false;
+    };
+    if key == "autoCompactWindow" {
+        *key = format!("modelSettings.{model}.autoCompactWindow");
+    }
+    key.starts_with("modelSettings.")
 }
 
 /// Date a resolved override by when the last file that decides a trigger changed.
@@ -1376,11 +1356,9 @@ fn lowered(
             if control.unset {
                 control.applicable = true;
             }
-            if let Some(file) = control.owner.strip_suffix(":autoCompactWindow") {
-                control.owner = format!("{file}:modelSettings.{canonical}.autoCompactWindow");
-            } else if !control.owner.contains(":modelSettings.") {
+            if !model_window(&mut control.owner, canonical) {
                 // A variable or T3 window has no row per model, so the owner keys the model too.
-                control.owner += &format!(" (recorded on {canonical})");
+                control.owner.notes.push(Note::RecordedOn(canonical.into()));
             }
         }
         None => control.applicable = false,
@@ -1437,12 +1415,11 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
         control.value = tuned.trigger.tokens();
         control.applicable = control.value.is_some();
         // Tuned windows differ by model and sizing, even when their thresholds are unresolved.
-        if let Some(file) = control.owner.strip_suffix(":autoCompactWindow") {
-            control.owner = format!("{file}:modelSettings.{canonical}.autoCompactWindow");
-        }
-        if let Some(sized) = context_owner(compaction, canonical) {
-            control.owner += &sized;
-        }
+        model_window(&mut control.owner, canonical);
+        control
+            .owner
+            .notes
+            .extend(context_owner(compaction, canonical));
     } else if let (Some(setting), Some(cap)) =
         (control.value, tuned.and_then(|t| t.conflicting_cap))
         && setting > cap
@@ -1465,16 +1442,16 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
         );
         // The cap differs by model, so only the model's own row changes its window alone; a
         // variable or T3 window above every row would change other models too.
-        if let Some(file) = control.owner.strip_suffix(":autoCompactWindow") {
-            control.owner = format!("{file}:modelSettings.{canonical}.autoCompactWindow");
-        } else if !control.owner.contains(":modelSettings.") {
+        if !model_window(&mut control.owner, canonical) {
             control.applicable = false;
             reason += &format!(" and {CAPPED_SHARED}");
         }
         // The owner keys one replayed window, so it names what sets the cap: scopes sized apart
         // never share one, nor do a capped model and an uncapped one under a shared window.
-        control.owner += &context_owner(compaction, canonical)
-            .unwrap_or_else(|| format!(" (capped at {context})"));
+        control
+            .owner
+            .notes
+            .push(context_owner(compaction, canonical).unwrap_or(Note::Capped(context)));
         control.reason = format!("{reason}; {}", control.reason);
     }
     control
@@ -1746,12 +1723,12 @@ impl Sizing {
     }
 }
 
-fn context_owner(compaction: &CompactionControls, model: &str) -> Option<String> {
+fn context_owner(compaction: &CompactionControls, model: &str) -> Option<Note> {
     let &context = compaction.contexts.get(model)?;
     if native_million(model).is_none() && compaction.declared == u64::try_from(context).ok() {
-        Some(format!(" (under CLAUDE_CODE_MAX_CONTEXT_TOKENS={context})"))
+        Some(Note::MaxContext(context))
     } else if compaction.capped && context == TUNED_STANDARD {
-        Some(" (under CLAUDE_CODE_DISABLE_1M_CONTEXT=1)".into())
+        Some(Note::LimitedContext)
     } else {
         None
     }
@@ -1916,7 +1893,7 @@ type PercentKey = (String, PercentScope);
 type PercentScope = (
     Option<u64>,
     Option<Millis>,
-    Option<(i64, String)>,
+    Option<(i64, Site)>,
     bool,
     Option<u64>,
 );
@@ -1927,12 +1904,11 @@ fn percent_key(
     model: &str,
 ) -> PercentScope {
     let control = window_setting(compaction, Some(model));
-    // A capped window keeps the setting it caps, and owners carry notes after their key.
+    // A capped window keeps the setting it caps, independent of its sizing notes.
     let window = (!control.unset).then(|| {
-        let owner = owner_setting(&control.owner);
         (
             control.setting.or(control.value).unwrap_or(0),
-            owner.to_string(),
+            control.owner.site,
         )
     });
     (
@@ -2341,7 +2317,7 @@ pub fn claude_fast_support(model: Option<&str>) -> Option<bool> {
 /// The effective value of a dotted settings key and the scope that supplied it.
 struct Effective<'a> {
     value: Option<&'a Value>,
-    owner: String,
+    owner: SettingOwner,
     file: &'a str,
 }
 
@@ -2355,7 +2331,7 @@ pub fn speed_controls(
     let effective = |key: &str| -> Effective {
         let mut result = Effective {
             value: None,
-            owner: format!("{first}:{key} (documented default)"),
+            owner: SettingOwner::key(first, key).with(Note::DocumentedDefault),
             file: first,
         };
         for scope in scopes {
@@ -2367,7 +2343,7 @@ pub fn speed_controls(
             if let Some(row) = row {
                 result = Effective {
                     value: Some(row),
-                    owner: format!("{}:{key}", scope.file),
+                    owner: SettingOwner::key(scope.file, key),
                     file: scope.file,
                 };
             }
@@ -2381,9 +2357,9 @@ pub fn speed_controls(
         }
         Ok(row)
     };
-    let result = |value: Option<&str>, owner: &str, reason: &str| SpeedControl {
+    let result = |value: Option<&str>, owner: &SettingOwner, reason: &str| SpeedControl {
         value: value.map(Into::into),
-        owner: owner.into(),
+        owner: owner.clone(),
         replacement: match harness {
             Harness::Claude => "fastMode: false; /fast off for an active session",
             Harness::Codex => "service_tier = \"default\"; /fast off for an active session",
@@ -2624,7 +2600,14 @@ mod tests {
         env.insert("CLAUDE_CODE_DISABLE_1M_CONTEXT".into(), "1".into());
         let mut controls = compaction_controls(&claude_sources(&empty, &empty, &env)).unwrap();
         let shell = controls.percent.clone().unwrap();
-        assert_eq!(shell.owners, [PERCENT_KEY]);
+        assert_eq!(
+            shell
+                .owners
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [PERCENT_KEY]
+        );
         assert_eq!(shell.since, None);
         // The instance sets the override, but the 1M opt-out still comes from the shell.
         t3_percent(
@@ -2636,7 +2619,11 @@ mod tests {
         );
         let percent = controls.percent.clone().unwrap();
         assert_eq!(
-            percent.owners,
+            percent
+                .owners
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
             [format!(
                 "{state}:providerInstances.claudeAgent.environment.{PERCENT_KEY}"
             )]
@@ -2704,7 +2691,7 @@ mod tests {
         env.insert(WINDOW_KEY.into(), "300000".into());
         let mut controls = compaction_controls(&claude_sources(&empty, &empty, &env)).unwrap();
         assert!(controls.percent.is_none());
-        assert_eq!(controls.default.owner, WINDOW_KEY);
+        assert_eq!(controls.default.owner.to_string(), WINDOW_KEY);
         t3_percent(
             &mut controls,
             &[WINDOW_KEY.into()],
@@ -2713,7 +2700,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            controls.default.owner,
+            controls.default.owner.to_string(),
             format!("t3.json:providerInstances.claudeAgent.environment.{WINDOW_KEY}")
         );
         // A settings file's own variable outranks the instance's and keeps its owner.
@@ -2779,10 +2766,10 @@ mod tests {
         let c = idle_controls(&scopes, &Env::default()).unwrap();
         assert_eq!(c.threshold, Some(100_000));
         assert_eq!(
-            c.threshold_owner,
+            c.threshold_owner.to_string(),
             "user.json:env.CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"
         );
-        assert_eq!(c.owner, "user.json:idleCompaction");
+        assert_eq!(c.owner.to_string(), "user.json:idleCompaction");
         let c = idle_controls(
             &scopes,
             &env(&[("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS", "2e5")]),
@@ -2790,7 +2777,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.threshold, Some(100_000));
         assert_eq!(
-            c.threshold_owner,
+            c.threshold_owner.to_string(),
             "user.json:env.CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"
         );
         let empty = Map::new();
@@ -2801,7 +2788,10 @@ mod tests {
         .unwrap();
         assert_eq!(c.threshold, None);
         assert!(!c.resolved);
-        assert_eq!(c.threshold_owner, "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS");
+        assert_eq!(
+            c.threshold_owner.to_string(),
+            "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"
+        );
         let bad = map(json!({ "idleCompaction": "yes" }));
         let error = idle_controls(&[scope(&bad, "bad.json")], &Env::default()).unwrap_err();
         assert_eq!(error.message, "invalid idleCompaction");
@@ -2818,7 +2808,11 @@ mod tests {
         let scopes = [scope(&user, "user.json"), scope(&managed, "managed.json")];
         let c = claude_background(&scopes, &Env::default()).unwrap();
         assert_eq!(
-            (c[0].value, c[0].owner.as_str(), c[0].off.as_str()),
+            (
+                c[0].value,
+                c[0].owner.to_string().as_str(),
+                c[0].off.as_str()
+            ),
             (
                 Some(false),
                 "user.json:promptSuggestionEnabled",
@@ -2826,7 +2820,7 @@ mod tests {
             )
         );
         assert_eq!(
-            (c[1].value, c[1].owner.as_str()),
+            (c[1].value, c[1].owner.to_string().as_str()),
             (Some(true), "managed.json:awaySummaryEnabled")
         );
         // Turning it off has to happen where the effective value is set.
@@ -2844,7 +2838,7 @@ mod tests {
             (Some(true), "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false")
         );
         assert_eq!(c[0].off_file, None);
-        assert_eq!(c[1].owner, "managed.json:awaySummaryEnabled");
+        assert_eq!(c[1].owner.to_string(), "managed.json:awaySummaryEnabled");
         assert_eq!(c[2].value, Some(false));
     }
 
@@ -2858,7 +2852,7 @@ mod tests {
         let c = summaries(&[scope(&user, "user.json")], &[]);
         assert_eq!(c.feature, BackgroundFeature::AgentProgressSummaries);
         assert_eq!(
-            (c.value, c.owner.as_str(), c.off_file.as_deref()),
+            (c.value, c.owner.to_string().as_str(), c.off_file.as_deref()),
             (
                 Some(false),
                 "user.json:env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES",
@@ -2869,7 +2863,7 @@ mod tests {
         let scopes = [scope(&empty, "user.json")];
         let c = summaries(&scopes, &[]);
         assert_eq!(
-            (c.value, c.owner.as_str(), c.off.as_str()),
+            (c.value, c.owner.to_string().as_str(), c.off.as_str()),
             (
                 Some(true),
                 "CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES (default)",
@@ -2889,7 +2883,11 @@ mod tests {
                 &scopes,
                 &[("CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES", value)],
             );
-            assert_eq!((c.value, c.owner.as_str()), (Some(on), owner), "{value}");
+            assert_eq!(
+                (c.value, c.owner.to_string().as_str()),
+                (Some(on), owner),
+                "{value}"
+            );
         }
     }
 
@@ -2938,7 +2936,7 @@ mod tests {
         let codex = map(json!({ "tui": { "auto_recap": false } }));
         let c = codex_background(&[scope(&codex, "config.toml")]).unwrap();
         assert_eq!(
-            (c[0].value, c[0].owner.as_str()),
+            (c[0].value, c[0].owner.to_string().as_str()),
             (Some(false), "config.toml:tui.auto_recap")
         );
         let bad = map(json!({ "tui": { "auto_recap": "no" } }));
@@ -2953,7 +2951,11 @@ mod tests {
         let empty = Map::new();
         let default = claude_memory(&[scope(&empty, "user.json")], &Env::default()).unwrap();
         assert_eq!(
-            (default.value, default.owner.as_str(), default.off.as_str()),
+            (
+                default.value,
+                default.owner.to_string().as_str(),
+                default.off.as_str()
+            ),
             (
                 true,
                 "user.json:autoMemoryEnabled (default)",
@@ -3000,7 +3002,7 @@ mod tests {
             "memories": { "use_memories": false, "generate_memories": false },
         }));
         assert_eq!(
-            (inert.value, inert.owner.as_str()),
+            (inert.value, inert.owner.to_string().as_str()),
             (
                 false,
                 "config.toml:memories.use_memories and config.toml:memories.generate_memories"
@@ -3024,7 +3026,7 @@ mod tests {
         );
         let current = window_control(&p, Some("claude-opus-5-5"));
         assert_eq!(
-            current.owner,
+            current.owner.to_string(),
             "user.json:env.CLAUDE_CODE_AUTO_COMPACT_WINDOW"
         );
         assert_eq!(current.minimum_claude_patch, Some(304));
@@ -3035,13 +3037,13 @@ mod tests {
         let p = compaction_controls(&claude_sources(&quiet, &managed, &none)).unwrap();
         let current = window_control(&p, Some("claude-opus-5-5"));
         assert_eq!(current.value, Some(500_000));
-        assert_eq!(current.owner, "managed.json:autoCompactWindow");
+        assert_eq!(current.owner.to_string(), "managed.json:autoCompactWindow");
 
         let shell = env(&[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000")]);
         let p = compaction_controls(&claude_sources(&user, &empty, &shell)).unwrap();
         let current = window_control(&p, Some("claude-opus-5-5"));
         assert_eq!(
-            current.owner,
+            current.owner.to_string(),
             "user.json:env.CLAUDE_CODE_AUTO_COMPACT_WINDOW"
         );
         assert_eq!(current.minimum_claude_patch, Some(304));
@@ -3125,14 +3127,17 @@ mod tests {
         };
         let defaults = resolve(json!({}), &[]);
         assert_eq!(defaults.value, 600_000);
-        assert_eq!(defaults.owner, "user.json:env.BASH_MAX_TIMEOUT_MS");
+        assert_eq!(
+            defaults.owner.to_string(),
+            "user.json:env.BASH_MAX_TIMEOUT_MS"
+        );
         assert_eq!(defaults.default_timeout, 120_000);
         let settings = json!({ "env": { "BASH_MAX_TIMEOUT_MS": 3_300_000 } });
         assert_eq!(resolve(settings.clone(), &[]).value, 3_300_000);
         // Terminal settings env wins over the inherited shell.
         let shell = resolve(settings, &[("BASH_MAX_TIMEOUT_MS", "200000")]);
         assert_eq!(
-            (shell.value, shell.owner.as_str()),
+            (shell.value, shell.owner.to_string().as_str()),
             (3_300_000, "user.json:env.BASH_MAX_TIMEOUT_MS")
         );
         for (text, value) in [
@@ -3144,7 +3149,7 @@ mod tests {
         ] {
             let control = resolve(json!({}), &[("BASH_MAX_TIMEOUT_MS", text)]);
             assert_eq!(control.value, value, "{text}");
-            assert_eq!(control.owner, "BASH_MAX_TIMEOUT_MS", "{text}");
+            assert_eq!(control.owner.to_string(), "BASH_MAX_TIMEOUT_MS", "{text}");
         }
         // A larger default timeout raises the ceiling past the maximum.
         let control = resolve(
@@ -3223,7 +3228,7 @@ mod tests {
         for (extra, environment, owner) in cases {
             let result = speed(claude, c.clone(), extra, &environment).unwrap();
             assert_eq!(result.value.as_deref(), Some("standard"));
-            assert_eq!(result.owner, owner);
+            assert_eq!(result.owner.to_string(), owner);
         }
         let opt_in = json!({ "model": "claude-opus-5-5", "fastMode": true, "fastModePerSessionOptIn": true });
         assert_eq!(
@@ -3241,7 +3246,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(haiku.value.as_deref(), Some("standard"));
-        assert_eq!(haiku.owner, "ANTHROPIC_MODEL");
+        assert_eq!(haiku.owner.to_string(), "ANTHROPIC_MODEL");
         assert_eq!(
             speed(claude, json!({}), json!({}), &[])
                 .unwrap()
@@ -3301,7 +3306,8 @@ mod tests {
                 json!({ "service_tier": "ultrafast", "features": { "ultrafast_mode": false } })
             ))
             .unwrap()
-            .owner,
+            .owner
+            .to_string(),
             "user:features.ultrafast_mode"
         );
         assert_eq!(
@@ -3361,7 +3367,7 @@ mod tests {
         let resolve = |user: Value, managed: Value| {
             let (user, managed) = (map(user), map(managed));
             let c = retention_control(scope(&user, "user"), scope(&managed, "managed"));
-            (c.days, c.owner)
+            (c.days, c.owner.to_string())
         };
         let at = |days: Option<u64>, owner: &str| (days, owner.to_string());
         assert_eq!(

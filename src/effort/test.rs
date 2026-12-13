@@ -59,8 +59,12 @@ fn resolve_under(
     })
 }
 
-fn level(c: &EffortControl) -> (Option<&str>, Option<&str>, &str) {
-    (c.level.as_deref(), c.effective.as_deref(), c.owner.as_str())
+fn level(c: &EffortControl) -> (Option<&str>, Option<&str>, String) {
+    (
+        c.level.as_deref(),
+        c.effective.as_deref(),
+        c.owner.to_string(),
+    )
 }
 
 #[test]
@@ -108,7 +112,7 @@ fn claude_models_resolve_through_ids_aliases_and_the_session() {
     )
     .unwrap();
     assert_eq!(
-        (c.model.as_deref(), c.model_owner.as_str()),
+        (c.model.as_deref(), c.model_owner.to_string().as_str()),
         (Some("claude-opus-4-7"), "ANTHROPIC_MODEL")
     );
     assert_eq!(
@@ -116,7 +120,7 @@ fn claude_models_resolve_through_ids_aliases_and_the_session() {
         (
             Some("xhigh"),
             Some("xhigh"),
-            "/home/u/.claude/settings.json:modelSettings.claude-opus-4-7.effortLevel (the model's default)"
+            "/home/u/.claude/settings.json:modelSettings.claude-opus-4-7.effortLevel (the model's default)".to_string()
         )
     );
 }
@@ -243,7 +247,7 @@ fn claude_levels_follow_the_documented_order() {
         (
             Some("low"),
             Some("low"),
-            "/home/u/.claude/settings.json:effortLevel"
+            "/home/u/.claude/settings.json:effortLevel".to_string()
         )
     );
     // A project's top-level level applies to every model, and outranks a saved per-model level.
@@ -260,7 +264,7 @@ fn claude_levels_follow_the_documented_order() {
         (
             Some("low"),
             Some("low"),
-            "/work/.claude/settings.json:effortLevel"
+            "/work/.claude/settings.json:effortLevel".to_string()
         )
     );
     // Within one file, the model's own level wins.
@@ -278,6 +282,7 @@ fn claude_levels_follow_the_documented_order() {
             Some("xhigh"),
             Some("xhigh"),
             "/home/u/.claude/settings.json:modelSettings.claude-opus-5-5[1m].effortLevel"
+                .to_string()
         )
     );
     // The environment variable outranks every file, and alone can name max.
@@ -294,7 +299,7 @@ fn claude_levels_follow_the_documented_order() {
         (
             Some("max"),
             Some("max"),
-            "/home/u/.claude/settings.json:env.CLAUDE_CODE_EFFORT_LEVEL"
+            "/home/u/.claude/settings.json:env.CLAUDE_CODE_EFFORT_LEVEL".to_string()
         )
     );
     let c = resolve(
@@ -307,7 +312,11 @@ fn claude_levels_follow_the_documented_order() {
     .unwrap();
     assert_eq!(
         level(&c),
-        (Some("max"), Some("max"), "CLAUDE_CODE_EFFORT_LEVEL")
+        (
+            Some("max"),
+            Some("max"),
+            "CLAUDE_CODE_EFFORT_LEVEL".to_string()
+        )
     );
     // Settings never accept max, and an unknown variable value fails loud.
     assert!(
@@ -357,21 +366,25 @@ fn claude_levels_fall_back_and_caps_lower_them() {
     .unwrap();
     assert_eq!(
         level(&c),
-        (Some("max"), Some("high"), "CLAUDE_CODE_EFFORT_LEVEL")
+        (
+            Some("max"),
+            Some("high"),
+            "CLAUDE_CODE_EFFORT_LEVEL".to_string()
+        )
     );
     assert_eq!(
         c.lowered.as_deref(),
         Some("/work/.claude/settings.json:maxEffortLevel caps it at high")
     );
     // Every cap below max is kept, so a higher target can name each one in its way.
-    let caps: Vec<(&str, &str)> = c
+    let caps: Vec<(&str, String)> = c
         .caps
         .iter()
-        .map(|c| (c.value.as_str(), c.owner.as_str()))
+        .map(|c| (c.value.as_str(), c.owner.to_string()))
         .collect();
     assert_eq!(
         caps,
-        [("high", "/work/.claude/settings.json:maxEffortLevel")]
+        [("high", "/work/.claude/settings.json:maxEffortLevel".into())]
     );
     // auto sends nothing, unless a cap below max makes Claude Code send its default lowered to it.
     let c = resolve(
@@ -393,7 +406,11 @@ fn claude_levels_fall_back_and_caps_lower_them() {
     .unwrap();
     assert_eq!(
         level(&c),
-        (Some("auto"), Some("high"), "CLAUDE_CODE_EFFORT_LEVEL")
+        (
+            Some("auto"),
+            Some("high"),
+            "CLAUDE_CODE_EFFORT_LEVEL".to_string()
+        )
     );
     // A model without effort has no level, and that is not unknown.
     let c = resolve(
@@ -445,7 +462,7 @@ fn a_managed_lock_outranks_every_level_and_only_managed_caps_lower_it() {
         opus,
     )
     .unwrap();
-    assert_eq!(level(&c), (Some("low"), Some("low"), owner.as_str()));
+    assert_eq!(level(&c), (Some("low"), Some("low"), owner.clone()));
     // The pick reads the same lock, so the card's edit could not move the level.
     assert_eq!(level(c.picked.as_deref().unwrap_or(&c)).2, owner);
     // A user cap does not lower it, and is not one to raise.
@@ -526,7 +543,7 @@ fn codex_levels_come_from_config_or_the_catalog() {
         (
             Some("low"),
             Some("low"),
-            "/home/u/.codex/config.toml:model_reasoning_effort (the model's default)"
+            "/home/u/.codex/config.toml:model_reasoning_effort (the model's default)".to_string()
         )
     );
     let c = codex_effort(&scopes, user_file, None, None).unwrap();
@@ -542,7 +559,7 @@ fn codex_levels_come_from_config_or_the_catalog() {
         (
             Some("max"),
             Some("max"),
-            "/home/u/.codex/config.toml:model_reasoning_effort"
+            "/home/u/.codex/config.toml:model_reasoning_effort".to_string()
         )
     );
 }
@@ -568,18 +585,21 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
     );
     let picked = c.picked.expect("the pick is resolved off its model");
     assert_eq!(
-        (picked.model.as_deref(), picked.model_owner.as_str()),
+        (
+            picked.model.as_deref(),
+            picked.model_owner.to_string().as_str()
+        ),
         (opus, format!("{USER}:model").as_str())
     );
     let owner = format!("{PROJECT}:modelSettings.claude-opus-5-5.effortLevel");
-    assert_eq!(level(&picked), (Some("high"), Some("low"), owner.as_str()));
+    assert_eq!(level(&picked), (Some("high"), Some("low"), owner.clone()));
     assert_eq!(picked.caps.len(), 1);
     // With no setting for it, it takes its own default, which differs from Fable's level.
     let c = resolve(user, json!({}), json!({}), &[], None).unwrap();
     let default = format!("{USER}:modelSettings.claude-opus-5-5.effortLevel (the model's default)");
     assert_eq!(
         level(&c.picked.unwrap()),
-        (Some("medium"), Some("medium"), default.as_str())
+        (Some("medium"), Some("medium"), default)
     );
     // The variable decides every model's level.
     let c = resolve(
@@ -592,7 +612,11 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
     .unwrap();
     assert_eq!(
         level(&c.picked.unwrap()),
-        (Some("max"), Some("max"), "CLAUDE_CODE_EFFORT_LEVEL")
+        (
+            Some("max"),
+            Some("max"),
+            "CLAUDE_CODE_EFFORT_LEVEL".to_string()
+        )
     );
     // An unresolved default has no pick to resolve.
     let c = resolve(json!({}), json!({}), json!({}), &[], None).unwrap();
@@ -638,11 +662,11 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
             file: user_file,
         }];
         let c = codex_effort(&scopes, user_file, Some(&catalog), None).unwrap();
-        assert_eq!(c.model_owner, format!("{user_file}:model"));
+        assert_eq!(c.model_owner.to_string(), format!("{user_file}:model"));
         let picked = *c.picked.expect("the pick is resolved off its model");
         assert_eq!(picked.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(picked.model_owner, c.model_owner);
-        (picked.level, picked.owner)
+        (picked.level, picked.owner.to_string())
     };
     assert_eq!(
         picked(&unset),
@@ -712,8 +736,8 @@ fn codex_new_thread_fields_choose_their_owners_independently() {
         let c = codex_effort(&scopes[..layers], "user", None, Some("recorded")).unwrap();
         assert_eq!(c.model.as_deref(), Some(model));
         assert_eq!(c.effective.as_deref(), Some(effort));
-        assert_eq!(c.model_owner, model_owner);
-        assert_eq!(c.owner, owner);
-        assert_eq!(c.picked.unwrap().owner, owner);
+        assert_eq!(c.model_owner.to_string(), model_owner);
+        assert_eq!(c.owner.to_string(), owner);
+        assert_eq!(c.picked.unwrap().owner.to_string(), owner);
     }
 }

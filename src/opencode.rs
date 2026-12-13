@@ -8,6 +8,7 @@
 //! listings are the exception, read only to size them, as the other harnesses' recorded
 //! context is.
 
+use crate::owner::{FileOwner, SettingOwner, Site};
 use std::sync::Arc;
 
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
@@ -309,11 +310,18 @@ pub(crate) fn project_servers(layers: &[Layer]) -> Vec<(&str, Server)> {
 /// the project's, as OpenCode reads them, so a global rule can still allow one a project
 /// denies, and a denial a global layer decides is no project's. A later layer that
 /// declares a server again switched on leaves no reset from the file it overrides.
-pub(crate) fn project_resets(global: &[Layer], project: &[Layer]) -> Vec<(String, Control)> {
-    let mut result: Vec<(String, Control)> = project_servers(project)
+pub(crate) fn project_resets(global: &[Layer], project: &[Layer]) -> Vec<(FileOwner, Control)> {
+    let mut result: Vec<(FileOwner, Control)> = project_servers(project)
         .into_iter()
         .filter(|(_, s)| !s.enabled)
-        .map(|(file, s)| (file.to_string(), server_off(&s)))
+        .map(|(file, s)| {
+            (
+                FileOwner {
+                    path: file.to_string(),
+                },
+                server_off(&s),
+            )
+        })
         .collect();
     let layers: Vec<&Layer> = global.iter().chain(project).collect();
     let mut config = Map::new();
@@ -334,7 +342,12 @@ pub(crate) fn project_resets(global: &[Layer], project: &[Layer]) -> Vec<(String
             && let Some(position) = layers.iter().rposition(|l| decides(&l))
             && position >= global.len()
         {
-            result.push((layers[position].file.clone(), control));
+            result.push((
+                FileOwner {
+                    path: layers[position].file.clone(),
+                },
+                control,
+            ));
         }
     }
     result
@@ -716,7 +729,7 @@ fn agent_controls(layers: &[Layer]) -> AgentControls {
         if let Some(selection) = layer.config.get("model").and_then(model_reference) {
             session = Some(Owned {
                 value: selection.model,
-                owner: format!("{}:model", layer.file),
+                owner: SettingOwner::key(&layer.file, "model"),
             });
         }
         for key in ["agent", "agents"] {
@@ -792,19 +805,44 @@ fn model_ttl(config: &Map<String, Value>) -> bool {
         })
 }
 
+/// A file or the final inline config in OpenCode's cache settings.
+enum CacheLayer<'a> {
+    File(&'a Layer),
+    Inline(&'a Site, &'a Map<String, Value>),
+}
+
+impl CacheLayer<'_> {
+    fn config(&self) -> &Map<String, Value> {
+        match self {
+            Self::File(layer) => &layer.config,
+            Self::Inline(_, config) => config,
+        }
+    }
+
+    fn owner(&self, key: &str) -> SettingOwner {
+        match self {
+            Self::File(layer) => SettingOwner::key(&layer.file, key),
+            Self::Inline(source, _) => SettingOwner::new(Site::Inline {
+                source: Box::new((*source).clone()),
+                key: key.into(),
+            }),
+        }
+    }
+}
+
 /// Whether the layers leave warming on for some Anthropic model: the last `warming` each
 /// level sets, a model's outranking the provider's and the provider's the top-level one,
 /// set to anything but `false`.
-fn warms_anthropic(layers: &[Layer]) -> bool {
+fn warms_anthropic(layers: &[CacheLayer<'_>]) -> bool {
     let last = |pointer: &str| {
         layers.iter().rev().find_map(|l| {
-            let anthropic = members(l.config.get("providers")).get(ANTHROPIC);
+            let anthropic = members(l.config().get("providers")).get(ANTHROPIC);
             let value = match pointer.strip_prefix("/models/") {
                 Some(model) => anthropic?
                     .get("models")?
                     .get(model)?
                     .pointer("/settings/cache/warming"),
-                None if pointer.is_empty() => l.config.get("warming"),
+                None if pointer.is_empty() => l.config().get("warming"),
                 None => anthropic?.pointer(pointer),
             };
             value.filter(|v| !v.is_null())
@@ -816,7 +854,7 @@ fn warms_anthropic(layers: &[Layer]) -> bool {
         || layers
             .iter()
             .flat_map(|l| {
-                let anthropic = members(l.config.get("providers")).get(ANTHROPIC);
+                let anthropic = members(l.config().get("providers")).get(ANTHROPIC);
                 members(anthropic.and_then(|a| a.get("models"))).keys()
             })
             .any(|model| on(last(&format!("/models/{model}"))))
@@ -836,17 +874,17 @@ fn shell_env(options: &crate::discovery::DiscoveryOptions, root: &str) -> Env {
 
 /// Only what a layer sets for the Anthropic prompt cache, so a kept stack holds none of the
 /// keys or headers the rest of its file may.
-fn cache_only(layer: &Layer) -> Layer {
+fn cache_only(settings: &Map<String, Value>) -> Map<String, Value> {
     let object = |key: &str, value: Value| Value::Object(Map::from_iter([(key.into(), value)]));
     let cache = |settings: &Value| {
         let cache = settings.pointer("/settings/cache")?.clone();
         Some(object("settings", object("cache", cache)))
     };
     let mut config = Map::new();
-    if let Some(warming) = layer.config.get("warming") {
+    if let Some(warming) = settings.get("warming") {
         config.insert("warming".into(), warming.clone());
     }
-    let anthropic = members(layer.config.get("providers")).get(ANTHROPIC);
+    let anthropic = members(settings.get("providers")).get(ANTHROPIC);
     let mut kept = anthropic
         .and_then(cache)
         .and_then(|v| v.as_object().cloned())
@@ -861,26 +899,25 @@ fn cache_only(layer: &Layer) -> Layer {
     if !kept.is_empty() {
         config.insert("providers".into(), object(ANTHROPIC, Value::Object(kept)));
     }
-    Layer {
-        file: layer.file.clone(),
-        config,
-    }
+    config
 }
 
 /// Where a profile's `OPENCODE_CONFIG_CONTENT` comes from.
 pub(crate) struct Inline<'a> {
     /// The owner its settings are named under, such as a T3 instance's environment entry.
-    pub owner: &'a str,
+    pub owner: SettingOwner,
     /// Why its value can't be read, as a T3 instance's secret value can't.
     pub secret: Option<&'a str>,
 }
 
 impl Inline<'_> {
     /// The shell's own variable, as native OpenCode reads it.
-    pub(crate) const SHELL: Inline<'static> = Inline {
-        owner: CONFIG_CONTENT,
-        secret: None,
-    };
+    pub(crate) fn shell() -> Inline<'static> {
+        Inline {
+            owner: SettingOwner::env(CONFIG_CONTENT),
+            secret: None,
+        }
+    }
 }
 
 /// The layers a data directory's shell reads for the Anthropic prompt cache, around whichever
@@ -890,9 +927,9 @@ pub(crate) struct CacheStack {
     files: Vec<Layer>,
     /// `OPENCODE_CONFIG_CONTENT`'s layer, read after every file, or why what it sets is
     /// unknown.
-    inline: Result<Vec<Layer>, String>,
+    inline: Result<Option<Map<String, Value>>, String>,
     /// The owner that names the inline layer's settings.
-    inline_owner: String,
+    inline_owner: SettingOwner,
     settings_file: String,
 }
 
@@ -903,47 +940,91 @@ impl CacheStack {
         let content = env.get(CONFIG_CONTENT).filter(|c| !c.is_empty());
         let inline = match (source.secret, content.map(|c| parse_config(c))) {
             (Some(why), _) => Err(format!("{why}, so the cache.ttl it may set is unknown")),
-            (None, Some(Some(Value::Object(config)))) => Ok(vec![cache_only(&Layer {
-                file: source.owner.into(),
-                config,
-            })]),
+            (None, Some(Some(Value::Object(config)))) => Ok(Some(cache_only(&config))),
             (None, Some(_)) => Err(format!(
                 "{} is not a JSONC object, so the cache.ttl it may set is unknown",
                 source.owner
             )),
-            (None, None) => Ok(vec![]),
+            (None, None) => Ok(None),
         };
         Self {
-            files: files.iter().map(cache_only).collect(),
+            files: files
+                .iter()
+                .map(|l| Layer {
+                    file: l.file.clone(),
+                    config: cache_only(&l.config),
+                })
+                .collect(),
             inline,
-            inline_owner: source.owner.into(),
+            inline_owner: source.owner.clone(),
             settings_file: settings_file.into(),
         }
     }
 
     /// Every layer in OpenCode's order with `project`'s between the files and the inline one.
     /// Or why the inline layer is unknown.
-    fn with(&self, project: &[Layer]) -> Result<Vec<Layer>, &str> {
+    fn with<'a>(&'a self, project: &'a [Layer]) -> Result<Vec<CacheLayer<'a>>, &'a str> {
         let inline = self.inline.as_ref().map_err(String::as_str)?;
         Ok(self
             .files
             .iter()
             .chain(project)
-            .chain(inline)
-            .cloned()
+            .map(CacheLayer::File)
+            .chain(
+                inline
+                    .iter()
+                    .map(|config| CacheLayer::Inline(&self.inline_owner.site, config)),
+            )
             .collect())
     }
 
     /// The Anthropic cache lifetime sessions under `project` run with.
     pub(crate) fn ttl(&self, project: &[Layer]) -> TtlControl {
-        match self.with(project) {
-            Ok(layers) => anthropic_ttl(&layers, &self.settings_file),
-            Err(reason) => TtlControl {
+        let layers = match self.with(project) {
+            Ok(layers) => layers,
+            Err(reason) => {
+                return TtlControl {
+                    value: None,
+                    owner: self.inline_owner.clone(),
+                    reason: reason.into(),
+                    varies: false,
+                };
+            }
+        };
+        // Inline config is read last, but a per-model TTL in any layer still wins.
+        if let Some(layer) = layers.iter().rev().find(|l| model_ttl(l.config())) {
+            return TtlControl {
                 value: None,
-                owner: self.inline_owner.clone(),
-                reason: reason.into(),
+                owner: layer.owner("providers.anthropic.models"),
+                reason: "an Anthropic model sets its own cache.ttl, which outranks the provider's"
+                    .into(),
                 varies: false,
+            };
+        }
+        let Some((layer, ttl)) = layers
+            .iter()
+            .rev()
+            .find_map(|l| Some((l, provider_ttl(l.config())?)))
+        else {
+            return TtlControl {
+                value: Some(Ttl::FiveMinutes),
+                owner: SettingOwner::key(&self.settings_file, TTL_KEY),
+                reason: "OpenCode sends no cache lifetime while cache.ttl is unset, so Anthropic keeps its 5m default".into(),
+                varies: false,
+            };
+        };
+        let value = anthropic_lifetime(ttl);
+        TtlControl {
+            value,
+            owner: layer.owner(TTL_KEY),
+            reason: match value {
+                Some(_) => "current user setting".into(),
+                None => {
+                    "Anthropic takes only 5m or 1h, and OpenCode sends any other value as given"
+                        .into()
+                }
             },
+            varies: false,
         }
     }
 
@@ -968,45 +1049,6 @@ fn provider_ttl(config: &Map<String, Value>) -> Option<&Value> {
         .get(ANTHROPIC)?
         .pointer("/settings/cache/ttl")
         .filter(|ttl| !ttl.is_null())
-}
-
-/// The Anthropic prompt cache lifetime the layers send: the provider's `cache.ttl` in the
-/// last layer that sets it, else none, which leaves Anthropic's 5-minute default.
-fn anthropic_ttl(layers: &[Layer], settings_file: &str) -> TtlControl {
-    let unset = format!("{settings_file}:{TTL_KEY}");
-    if let Some(layer) = layers.iter().rev().find(|l| model_ttl(&l.config)) {
-        return TtlControl {
-            value: None,
-            owner: format!("{}:providers.anthropic.models", layer.file),
-            reason: "an Anthropic model sets its own cache.ttl, which outranks the provider's"
-                .into(),
-            varies: false,
-        };
-    }
-    let Some((layer, value)) = layers
-        .iter()
-        .rev()
-        .find_map(|l| Some((l, provider_ttl(&l.config)?)))
-    else {
-        return TtlControl {
-            value: Some(Ttl::FiveMinutes),
-            owner: unset,
-            reason: "OpenCode sends no cache lifetime while cache.ttl is unset, so Anthropic keeps its 5m default".into(),
-            varies: false,
-        };
-    };
-    let value = anthropic_lifetime(value);
-    TtlControl {
-        value,
-        owner: format!("{}:{TTL_KEY}", layer.file),
-        reason: match value {
-            Some(_) => "current user setting".into(),
-            None => {
-                "Anthropic takes only 5m or 1h, and OpenCode sends any other value as given".into()
-            }
-        },
-        varies: false,
-    }
 }
 
 /// One OpenCode data directory's current settings, without reading its history, with its
@@ -1082,7 +1124,7 @@ pub(crate) fn profile(
     let compaction = CompactionControls {
         default: WindowControl {
             value: None,
-            owner: String::new(),
+            owner: SettingOwner::default(),
             reason: "OpenCode's compaction is not replayed".into(),
             applicable: false,
             minimum_claude_patch: None,
@@ -1868,7 +1910,7 @@ mod tests {
         let dir = w.home.join(".config/opencode");
         std::fs::create_dir_all(&dir).unwrap();
         let mut options = w.scan_options().discovery;
-        let load = |o| profile(o, root.clone(), root.clone(), "k", &Inline::SHELL).unwrap();
+        let load = |o| profile(o, root.clone(), root.clone(), "k", &Inline::shell()).unwrap();
         let custom = w.home.join("custom.json");
         std::fs::write(
             &custom,
@@ -2355,7 +2397,7 @@ mod tests {
                 canonical.clone(),
                 canonical.clone(),
                 "k",
-                &Inline::SHELL,
+                &Inline::shell(),
             )
             .unwrap()
             .histories
@@ -2788,7 +2830,13 @@ mod tests {
         let (_, check) = anthropic_check(&w);
         assert_eq!(check.base.current, None);
         assert_eq!(check.base.action, crate::model::Action::Advisory);
-        assert!(check.base.owner.ends_with(":providers.anthropic.models"));
+        assert!(
+            check
+                .base
+                .owner
+                .to_string()
+                .ends_with(":providers.anthropic.models")
+        );
     }
 
     #[test]
@@ -2823,7 +2871,13 @@ mod tests {
         );
         let (_, check) = scanned_anthropic_check(&options);
         assert_eq!(check.base.current, Some(Ttl::OneHour));
-        assert!(check.base.owner.starts_with("OPENCODE_CONFIG_CONTENT:"));
+        assert!(
+            check
+                .base
+                .owner
+                .to_string()
+                .starts_with("OPENCODE_CONFIG_CONTENT:")
+        );
         assert_eq!(check.base.action, crate::model::Action::Keep);
     }
 
@@ -2842,7 +2896,7 @@ mod tests {
             .clone(),
         };
         assert_eq!(
-            Value::Object(cache_only(&layer).config),
+            Value::Object(cache_only(&layer.config)),
             json!({"warming": false, "providers": {"anthropic": {
                 "settings": {"cache": {"ttl": "1h"}},
                 "models": {"m": {"settings": {"cache": {"warming": {}}}}}}}})
@@ -2986,7 +3040,7 @@ mod tests {
             .iter()
             .map(|(f, c)| {
                 let (kind, name) = feature(c).unwrap();
-                (f.as_str(), kind, name)
+                (f.path.as_str(), kind, name)
             })
             .collect();
         assert_eq!(
@@ -3023,7 +3077,7 @@ mod tests {
             .iter()
             .map(|(f, c)| {
                 let (kind, name) = feature(c).unwrap();
-                (f.as_str(), kind, name)
+                (f.path.as_str(), kind, name)
             })
             .collect();
         // The global rule read after it allows `allowed`, and the global file, not the

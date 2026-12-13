@@ -1,5 +1,6 @@
 //! Synthetic requests and isolated scratch profiles for unit tests.
 
+use crate::owner::SettingOwner;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -305,7 +306,7 @@ pub fn make_ttl_check(profile: &str, bucket: Bucket, action: Action, recommended
             action,
             current: None,
             recommended: Some(recommended),
-            owner: String::new(),
+            owner: SettingOwner::default(),
             since: None,
             until: None,
             window_basis: String::new(),
@@ -344,7 +345,7 @@ pub fn make_ttl_check(profile: &str, bucket: Bucket, action: Action, recommended
 pub fn make_profile(id: &str, root: &str) -> Profile {
     let ttl = || TtlControl {
         value: Some(Ttl::FiveMinutes),
-        owner: format!("{root}/settings.json:promptCacheTtl"),
+        owner: SettingOwner::key(&format!("{root}/settings.json"), "promptCacheTtl"),
         reason: "explicit setting".into(),
         varies: false,
     };
@@ -384,7 +385,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         compaction: CompactionControls {
             default: WindowControl {
                 value: None,
-                owner: format!("{root}/settings.json:autoCompactWindow"),
+                owner: SettingOwner::key(&format!("{root}/settings.json"), "autoCompactWindow"),
                 reason: "no explicit window".into(),
                 applicable: true,
                 minimum_claude_patch: None,
@@ -433,7 +434,7 @@ pub fn make_t3_profile(id: &str, root: &str) -> Profile {
         instance: id.into(),
         enabled: true,
         idle_mode: T3IdleMode::OnReturn,
-        idle_owner: "/state/settings.json:idleCompaction".into(),
+        idle_owner: SettingOwner::key("/state/settings.json", "idleCompaction"),
         settings_unresolved: false,
         limitations: vec![],
         env: None,

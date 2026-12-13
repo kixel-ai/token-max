@@ -1267,11 +1267,11 @@ fn check(
             profile: profile.id.clone(), profiles: line.ids.clone(), history_profiles: main.iter().flat_map(|r| r.profiles.iter().cloned()).collect::<crate::collections::IndexSet<_>>().into_iter().collect(),
             evidence: if priced > 0 {Evidence::Estimated} else {Evidence::Unknown},
             action: Action::Advisory, current: None, recommended,
-            owner: match profile.harness {
-                Harness::Claude => "no setting: a /loop task pings on a fixed schedule with no idle cap, and stops only when cancelled or after seven days",
-                Harness::Codex => "no setting: Codex has no way to schedule pings",
+            owner: crate::owner::SettingOwner::new(crate::owner::Site::NoSetting(match profile.harness {
+                Harness::Claude => "a /loop task pings on a fixed schedule with no idle cap, and stops only when cancelled or after seven days",
+                Harness::Codex => "Codex has no way to schedule pings",
                 Harness::OpenCode | Harness::Antigravity => unreachable!("OpenCode's and Antigravity's cache is not replayed"),
-            }.into(),
+            })),
             since: Some(since), until: Some(options.now),
             window_basis: if options.since.is_some() {"explicit --since window"} else {"available transcript window"}.into(),
             baseline: if alternative > 0.0 {"idle compaction as recommended, with no pings"} else {"sessions left idle, with no pings"}.into(),

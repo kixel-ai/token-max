@@ -34,6 +34,7 @@ mod mcp;
 mod memory;
 mod model;
 mod opencode;
+mod owner;
 mod prices;
 mod reader;
 mod replay;

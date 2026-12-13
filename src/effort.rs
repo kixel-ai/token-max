@@ -2,6 +2,7 @@
 //! at, and what each model and effort pair cost, with no verdict: a different effort
 //! changes the output tokens, so no cost is repriced and no saving can be measured.
 
+use crate::owner::{Note, SettingOwner, Site};
 use std::cmp::Reverse;
 
 use serde_json::{Map, Value};
@@ -237,20 +238,6 @@ pub(crate) fn latest_model<'a>(requests: &[&'a Request]) -> Option<&'a str> {
         .map(|(model, _)| *model)
 }
 
-/// What a level owner ends with when no setting names a level.
-pub(crate) const MODEL_DEFAULT: &str = " (the model's default)";
-
-/// The model owner when no setting names the model.
-pub(crate) const RECORDED: &str = "the latest recorded main-session model";
-
-/// Follows a `model` owner whose value is null, which falls back to the recorded model.
-pub(crate) const NULL_MODEL: &str = " (null, so the latest recorded main-session model)";
-
-/// Whether `model_owner` takes the model from the latest session rather than a setting.
-pub(crate) fn recorded(model_owner: &str) -> bool {
-    model_owner == RECORDED || model_owner.ends_with(NULL_MODEL)
-}
-
 /// Why the main-session default is unknown when nothing names or recorded a model.
 pub(crate) const NO_MODEL: &str =
     "no setting names the model and no main-session request recorded one";
@@ -338,10 +325,13 @@ pub fn claude_effort(input: &ClaudeInput<'_>) -> Result<EffortControl, ScanError
             environment.owners["ANTHROPIC_MODEL"].clone(),
         ),
         _ => match highest(scopes, "model") {
-            Some((Value::String(m), file)) => (Some(m.as_str()), format!("{file}:model")),
+            Some((Value::String(m), file)) => (Some(m.as_str()), SettingOwner::key(file, "model")),
             // A null outranks the files below it, so it owns the model the session falls back to.
-            Some((Value::Null, file)) => (recorded, format!("{file}:model{NULL_MODEL}")),
-            None => (recorded, RECORDED.to_string()),
+            Some((Value::Null, file)) => (
+                recorded,
+                SettingOwner::key(file, "model").with(Note::NullModel),
+            ),
+            None => (recorded, SettingOwner::new(Site::Recorded)),
             Some((_, file)) => return Err(invalid("invalid model", file)),
         },
     };
@@ -398,7 +388,7 @@ pub fn claude_effort(input: &ClaudeInput<'_>) -> Result<EffortControl, ScanError
                         "{} in {file}, which only {} reads",
                         error.message, pick.0
                     )),
-                    owner: file,
+                    owner: SettingOwner::file(file),
                     effective: None,
                     lowered: None,
                     caps: vec![],
@@ -432,22 +422,24 @@ fn claude_on(
     lock: Option<(&str, &str)>,
     model: Option<String>,
     named: Option<&str>,
-    model_owner: String,
+    model_owner: SettingOwner,
 ) -> Result<EffortControl, ScanError> {
-    let unknown =
-        |model: Option<String>, model_owner: String, owner: String, why: String| EffortControl {
-            model,
-            model_owner,
-            level: None,
-            owner,
-            effective: None,
-            lowered: None,
-            caps: vec![],
-            default: None,
-            unresolved: Some(why),
-            picked: None,
-            provider: None,
-        };
+    let unknown = |model: Option<String>,
+                   model_owner: SettingOwner,
+                   owner: SettingOwner,
+                   why: String| EffortControl {
+        model,
+        model_owner,
+        level: None,
+        owner,
+        effective: None,
+        lowered: None,
+        caps: vec![],
+        default: None,
+        unresolved: Some(why),
+        picked: None,
+        provider: None,
+    };
     let variable = "CLAUDE_CODE_EFFORT_LEVEL";
     let pinned = environment.values.get(variable);
     let pinned_owner = environment
@@ -455,8 +447,10 @@ fn claude_on(
         .get(variable)
         .cloned()
         .unwrap_or_default();
-    let default_owner =
-        |model: &str| format!("{user_file}:modelSettings.{model}.effortLevel{MODEL_DEFAULT}");
+    let default_owner = |model: &str| {
+        SettingOwner::key(user_file, format!("modelSettings.{model}.effortLevel"))
+            .with(Note::ModelDefault)
+    };
     let Some(model) = model else {
         let why = match named {
             None => NO_MODEL.to_string(),
@@ -467,7 +461,7 @@ fn claude_on(
         let owner = if pinned.is_some() {
             pinned_owner
         } else {
-            user_file.to_string()
+            SettingOwner::file(user_file)
         };
         return Ok(unknown(None, model_owner, owner, why));
     };
@@ -496,12 +490,12 @@ fn claude_on(
     // The level: a managed lock, then the environment variable, then the highest file that
     // sets one for this model, then the model's default.
     let (level, owner) = match (lock, pinned) {
-        (Some((level, file)), _) => (level, format!("{file}:{LOCK_KEY}")),
+        (Some((level, file)), _) => (level, SettingOwner::key(file, LOCK_KEY)),
         (None, Some(value)) => match value.as_str() {
             Some("auto" | "unset") => ("auto", pinned_owner),
             Some(level) if rank(level).is_some() => (level, pinned_owner),
             _ => {
-                return Err(match pinned_owner.split_once(":env.") {
+                return Err(match pinned_owner.setting() {
                     Some((file, _)) => invalid(format!("invalid {variable}"), file),
                     None => ScanError::new(format!("invalid {variable}")),
                 });
@@ -517,7 +511,7 @@ fn claude_on(
                         claude_level(value, "modelSettings effortLevel", scope.file, false)?;
                     found = Some((
                         level,
-                        format!("{}:modelSettings.{key}.effortLevel", scope.file),
+                        SettingOwner::key(scope.file, format!("modelSettings.{key}.effortLevel")),
                     ));
                     break;
                 }
@@ -526,7 +520,7 @@ fn claude_on(
                     && (scope.file != user_file || support.legacy_user_level)
                 {
                     let level = claude_level(value, "effortLevel", scope.file, false)?;
-                    found = Some((level, format!("{}:effortLevel", scope.file)));
+                    found = Some((level, SettingOwner::key(scope.file, "effortLevel")));
                     break;
                 }
             }
@@ -536,7 +530,7 @@ fn claude_on(
     // Every cap a scope sets for this model, where a model's own entry replaces its file's;
     // the lowest applies. Under a lock only the managed file's caps still lower it.
     let mut caps: Vec<Owned> = vec![];
-    let mut cap: Option<(&str, String)> = None;
+    let mut cap: Option<(&str, SettingOwner)> = None;
     for scope in scopes
         .iter()
         .filter(|s| lock.is_none_or(|(_, file)| s.file == file))
@@ -554,7 +548,7 @@ fn claude_on(
         if value == "max" {
             continue;
         }
-        let owner = format!("{}:{key}", scope.file);
+        let owner = SettingOwner::key(scope.file, key);
         if cap.as_ref().is_none_or(|(c, _)| rank(value) < rank(c)) {
             cap = Some((value, owner.clone()));
         }
@@ -655,7 +649,7 @@ fn codex_field(scopes: &[SettingsScope], key: &str) -> Result<Option<Owned>, Sca
             .as_str()
             .ok_or_else(|| invalid(format!("invalid {path}"), file))?
             .into(),
-        owner: format!("{file}:{path}"),
+        owner: SettingOwner::key(file, path),
     }))
 }
 
@@ -669,7 +663,10 @@ pub fn codex_effort(
 ) -> Result<EffortControl, ScanError> {
     let (model, model_owner) = match codex_field(scopes, "model")? {
         Some(Owned { value, owner }) => (Some(value), owner),
-        None => (recorded.map(String::from), RECORDED.to_string()),
+        None => (
+            recorded.map(String::from),
+            SettingOwner::new(Site::Recorded),
+        ),
     };
     let effort = codex_field(scopes, "model_reasoning_effort")?;
     let on = |model| {
@@ -699,7 +696,7 @@ fn codex_on(
     user_file: &str,
     catalog: Option<&IndexMap<String, CodexModel>>,
     model: Option<String>,
-    model_owner: String,
+    model_owner: SettingOwner,
 ) -> EffortControl {
     let key = "model_reasoning_effort";
     let default = model
@@ -708,7 +705,10 @@ fn codex_on(
         .map(|m| m.default.clone());
     let (level, owner) = match effort {
         Some(Owned { value, owner }) => (Some(value.clone()), owner.clone()),
-        None => (default.clone(), format!("{user_file}:{key}{MODEL_DEFAULT}")),
+        None => (
+            default.clone(),
+            SettingOwner::key(user_file, key).with(Note::ModelDefault),
+        ),
     };
     let unresolved = level.is_none().then(|| match (&model, catalog) {
         (None, _) => NO_MODEL.to_string(),

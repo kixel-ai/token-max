@@ -444,6 +444,7 @@ mod tests {
         assert!(
             check
                 .owner
+                .to_string()
                 .ends_with("settings.json:env.BASH_MAX_TIMEOUT_MS")
         );
         let w = &check.waits;

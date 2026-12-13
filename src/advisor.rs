@@ -1,6 +1,7 @@
 //! Claude Code's advisor: the `advisorModel` set now, what stops it loading, what its recorded
 //! calls cost, and the advisor `vibes` suggests one rank above the main-session default.
 
+use crate::owner::SettingOwner;
 use serde_json::Value;
 
 use crate::collections::IndexMap;
@@ -29,13 +30,13 @@ pub(crate) const VARIABLES: &[&str] = &["CLAUDE_CODE_DISABLE_ADVISOR_TOOL", "ANT
 pub fn control(scopes: &[SettingsScope], env: &Env, user_file: &str) -> AdvisorControl {
     // A null outranks the files below it, as settings merge.
     let (model, owner, invalid) = match crate::controls::highest(scopes, KEY) {
-        Some((Value::Null, file)) => (None, format!("{file}:{KEY}"), false),
+        Some((Value::Null, file)) => (None, SettingOwner::key(file, KEY), false),
         Some((Value::String(m), file)) => match m.trim() {
-            "" => (None, format!("{file}:{KEY}"), false),
-            m if recognized(m) => (Some(m.to_string()), format!("{file}:{KEY}"), false),
+            "" => (None, SettingOwner::key(file, KEY), false),
+            m if recognized(m) => (Some(m.to_string()), SettingOwner::key(file, KEY), false),
             _ => (
                 Some("an unknown name".into()),
-                format!("{file}:{KEY}"),
+                SettingOwner::key(file, KEY),
                 true,
             ),
         },
@@ -46,9 +47,9 @@ pub fn control(scopes: &[SettingsScope], env: &Env, user_file: &str) -> AdvisorC
                 Value::Array(_) => "a list",
                 _ => "an object",
             };
-            (Some(kind.into()), format!("{file}:{KEY}"), true)
+            (Some(kind.into()), SettingOwner::key(file, KEY), true)
         }
-        None => (None, format!("{user_file}:{KEY}"), false),
+        None => (None, SettingOwner::key(user_file, KEY), false),
     };
     let environment = scoped_environment(scopes, env);
     let value = |key: &str| {
@@ -59,8 +60,8 @@ pub fn control(scopes: &[SettingsScope], env: &Env, user_file: &str) -> AdvisorC
     // Where a variable is set, as a reader would look for it.
     let named = |key: &str| {
         let owner = &environment.owners[key];
-        match owner.strip_suffix(&format!(":env.{key}")) {
-            Some(file) => format!("{key}, set in {file},"),
+        match owner.setting() {
+            Some((file, _)) => format!("{key}, set in {file},"),
             None => format!("{key}, set in the environment,"),
         }
     };
@@ -234,8 +235,8 @@ pub fn advisor_use(scan: &Scan, catalog: &Catalog, since: Option<Millis>) -> Vec
         let control = line.lead.advisor.as_ref().expect("filtered on an advisor");
         let owned = control
             .owner
-            .strip_suffix(&format!(":{KEY}"))
-            .map(|f| crate::rows::canonical(&format!("{f}:")));
+            .setting()
+            .map(|(f, _)| crate::rows::canonical(&format!("{f}:")));
         let mut ids = line.ids.clone();
         // Launch settings token-max can't resolve may replace the file, and a disabled
         // instance keeps a line naming it, as `rows::owner_file` does.
@@ -249,7 +250,7 @@ pub fn advisor_use(scan: &Scan, catalog: &Catalog, since: Option<Millis>) -> Vec
             }
             !mine
         });
-        owners.push(control.owner.clone());
+        owners.push(control.owner.to_string());
         lines.push((line.ids, ids, AdvisorLine::Settings));
     }
     // The rest read a file no card does, as in a scan of only `--t3-dir`.
@@ -450,7 +451,7 @@ mod tests {
     fn the_highest_scope_names_the_advisor_and_an_unset_one_is_set_in_the_user_file() {
         let a = resolve(json!({"advisorModel": "opus"}), json!({}), &[]);
         assert_eq!(
-            (a.model.as_deref(), a.owner.as_str()),
+            (a.model.as_deref(), a.owner.to_string().as_str()),
             (Some("opus"), "/u/settings.json:advisorModel")
         );
         let a = resolve(
@@ -459,7 +460,7 @@ mod tests {
             &[],
         );
         assert_eq!(a.model.as_deref(), Some("fable"));
-        assert_eq!(a.owner, "/p/.claude/settings.json:advisorModel");
+        assert_eq!(a.owner.to_string(), "/p/.claude/settings.json:advisorModel");
         // Null is unset, and outranks the files below it; an empty name sets no advisor
         // where it is written.
         let a = resolve(json!({"advisorModel": null}), json!({}), &[]);
@@ -470,12 +471,12 @@ mod tests {
             &[],
         );
         assert_eq!(
-            (a.model, a.owner.as_str()),
+            (a.model, a.owner.to_string().as_str()),
             (None, "/p/.claude/settings.json:advisorModel")
         );
         let a = resolve(json!({}), json!({"advisorModel": " "}), &[]);
         assert_eq!(a.model, None);
-        assert_eq!(a.owner, "/p/.claude/settings.json:advisorModel");
+        assert_eq!(a.owner.to_string(), "/p/.claude/settings.json:advisorModel");
         // A value that is no model name stops the advisor rather than the scan.
         let a = resolve(json!({"advisorModel": false}), json!({}), &[]);
         assert_eq!(
@@ -662,14 +663,14 @@ mod tests {
             p.settings_file = "/synthetic/claude/settings.json".into();
             p.advisor = Some(AdvisorControl {
                 model: Some("opus".into()),
-                owner: "/synthetic/claude/settings.json:advisorModel".into(),
+                owner: SettingOwner::key("/synthetic/claude/settings.json", "advisorModel"),
                 blocked: None,
                 gateway: None,
                 unresolved: None,
             });
             p.effort = Some(EffortControl {
                 model: Some(main.into()),
-                model_owner: "/synthetic/claude/settings.json:model".into(),
+                model_owner: SettingOwner::key("/synthetic/claude/settings.json", "model"),
                 ..Default::default()
             });
             p
@@ -795,7 +796,7 @@ mod tests {
             p.settings_file = format!("{root}/settings.json");
             p.advisor = Some(AdvisorControl {
                 model: None,
-                owner: format!("{root}/settings.json:advisorModel"),
+                owner: SettingOwner::key(&format!("{root}/settings.json"), "advisorModel"),
                 blocked: None,
                 gateway: None,
                 unresolved: None,
@@ -856,7 +857,7 @@ mod tests {
         let mut p = make_profile("a", "/synthetic/claude");
         p.advisor = Some(AdvisorControl {
             model: None,
-            owner: "/synthetic/claude/settings.json:advisorModel".into(),
+            owner: SettingOwner::key("/synthetic/claude/settings.json", "advisorModel"),
             blocked: None,
             gateway: None,
             unresolved: None,

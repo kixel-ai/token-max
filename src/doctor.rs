@@ -5,6 +5,7 @@
 //! owner would still override, such as a shell variable, a project or managed settings file
 //! or T3, is a step to take by hand that names that owner.
 
+use crate::owner::{Note, SettingOwner, Site};
 use std::fs;
 use std::io::{self, BufRead, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -470,7 +471,7 @@ pub(crate) fn how(profiles: &[Profile], source: &Source<'_>, defaults: bool) -> 
             // Only under --defaults, which drops the inline config that could outrank an
             // OpenCode project file: its switch is set in that file.
             (Some(control), Some(file)) => How::Edit(Patch {
-                file: file.clone(),
+                file: file.path.clone(),
                 harness: c.harness,
                 edits: vec![control.into()],
             }),
@@ -947,27 +948,16 @@ fn check_profiles(result: &CheckResult) -> (&str, &[String]) {
     }
 }
 
-/// Whether `owner` is `key` in `file`, as `{file}:{key}`, maybe followed by a note such as
-/// ` (default)`. Owners name the setting that decides the current value, so editing it is
-/// enough: nothing of higher precedence sets it.
-fn names(owner: &str, file: &str, key: &str) -> bool {
-    owner
-        .strip_prefix(file)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .and_then(|rest| rest.strip_prefix(key))
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
-}
-
 /// The edits for the first `(key, edits)` whose key owns the setting, or else a step by hand.
 fn owned(
-    owner: &str,
+    owner: &SettingOwner,
     profile: &Profile,
     candidates: Vec<(String, Vec<Edit>)>,
     step: String,
 ) -> How {
     let file = &profile.settings_file;
     for (key, edits) in candidates {
-        if names(owner, file, &key) {
+        if owner.in_file(file) == Some(&key) {
             return How::Edit(Patch {
                 file: file.clone(),
                 harness: profile.harness,
@@ -979,29 +969,25 @@ fn owned(
 }
 
 /// A change the owner's precedence keeps out of the profile's settings file.
-fn manual(owner: &str, profile: &Profile, step: String) -> How {
+fn manual(owner: &SettingOwner, profile: &Profile, step: String) -> How {
     let file = &profile.settings_file;
-    let variable = owner.split(" (").next().unwrap_or(owner);
-    let reason = if !variable.is_empty()
-        && variable
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        format!(
+    let reason = match &owner.site {
+        Site::Environment(variable) => format!(
             "the {variable} environment variable sets it and outranks {file}; change it where it is exported"
-        )
-    } else if profile.t3.is_some() && !owner.starts_with(&format!("{file}:")) {
-        format!("T3 sets it ({owner}), and token-max does not edit T3 settings")
-    } else if owner.starts_with(&format!("{file}:")) {
-        format!("token-max does not know how to edit {owner}")
-    } else {
-        format!("{owner} sets it; token-max edits only {file}")
+        ),
+        Site::Key { file: at, .. } if &at.path == file => {
+            format!("token-max does not know how to edit {owner}")
+        }
+        _ if profile.t3.is_some() => {
+            format!("T3 sets it ({owner}), and token-max does not edit T3 settings")
+        }
+        _ => format!("{owner} sets it; token-max edits only {file}"),
     };
     How::Manual { step, reason }
 }
 
 /// How to set `advisorModel` to `model` where `owner` names it, in `profile`'s settings.
-pub(crate) fn advisor_how(owner: &str, model: &str, profile: &Profile) -> How {
+pub(crate) fn advisor_how(owner: &SettingOwner, model: &str, profile: &Profile) -> How {
     let key = "advisorModel";
     owned(
         owner,
@@ -1029,7 +1015,7 @@ pub(crate) fn bash_how(cap: &BashCap, profile: &Profile) -> Option<How> {
     if let (How::Edit(patch), Some(control)) = (&mut how, &profile.bash)
         && cap.replacement.contains(default)
     {
-        if !names(&control.default_owner, file, &format!("env.{default}")) {
+        if control.default_owner.in_file(file) != Some(&format!("env.{default}")) {
             return Some(manual(&control.default_owner, profile, step));
         }
         patch.edits.push(env(default, &to));
@@ -1059,7 +1045,8 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
     let ((model, effort), _) = crate::effort::pick(profile.harness)?;
     let file = profile.settings_file.as_str();
     // Each change: the setting that decides it, its edit when it is in `file`, and its step.
-    let mut changes: Vec<(&str, Option<Edit>, String)> = vec![];
+    let mut changes: Vec<(&SettingOwner, Option<Edit>, String)> = vec![];
+    let named;
     // The pick's model may take its level from another setting than the current model's.
     let target = control.picked.as_deref().unwrap_or(control);
     // A Claude pick is unresolved only when a setting only it reads is invalid, and that
@@ -1089,24 +1076,19 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
     if control.model.as_deref() != Some(model) {
         // As the settings will name it, which keeps a `[1m]` context window.
         let model = target.model.as_deref().unwrap_or(model);
-        let owner = control.model_owner.as_str();
-        let named = owner
-            .strip_suffix(crate::effort::NULL_MODEL)
-            .unwrap_or(owner);
-        let (setting, edit) = if owner == crate::effort::RECORDED {
-            (format!("{file}:model"), Some(Edit::set("model", model)))
-        } else if names(owner, file, "model") {
-            (named.to_string(), Some(Edit::set("model", model)))
-        } else if profile.harness == Harness::Codex && names(owner, file, "models.new_thread.model")
-        {
-            (
-                named.to_string(),
-                Some(Edit::set("models.new_thread.model", model)),
-            )
-        } else if profile.harness == Harness::Claude && names(owner, file, "env.ANTHROPIC_MODEL") {
-            (owner.to_string(), Some(env("ANTHROPIC_MODEL", model)))
-        } else {
-            (named.to_string(), None)
+        named = SettingOwner::new(control.model_owner.site.clone());
+        let (setting, edit) = match named.in_file(file) {
+            _ if named.site == Site::Recorded => {
+                (format!("{file}:model"), Some(Edit::set("model", model)))
+            }
+            Some("model") => (named.to_string(), Some(Edit::set("model", model))),
+            Some(key @ "models.new_thread.model") if profile.harness == Harness::Codex => {
+                (named.to_string(), Some(Edit::set(key, model)))
+            }
+            Some("env.ANTHROPIC_MODEL") if profile.harness == Harness::Claude => {
+                (named.to_string(), Some(env("ANTHROPIC_MODEL", model)))
+            }
+            _ => (named.to_string(), None),
         };
         let step = match &control.provider {
             // A cloud provider names its models its own way, which token-max does not write.
@@ -1116,27 +1098,20 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
             None => format!("set {setting} to {model}"),
         };
         // The setting as a by-hand reason names it, without the null-model note.
-        changes.push((named, edit, step));
+        changes.push((&named, edit, step));
     }
     if target.level.as_deref() != Some(effort) {
-        let owner = target.owner.as_str();
-        let setting = owner
-            .strip_suffix(crate::effort::MODEL_DEFAULT)
-            .unwrap_or(owner);
-        let edit = setting
-            .strip_prefix(file)
-            .and_then(|rest| rest.strip_prefix(':'))
+        let owner = &target.owner;
+        let setting = &owner.site;
+        let edit = owner
+            .in_file(file)
             .and_then(|key| effort_edit(profile.harness, key, effort));
         changes.push((owner, edit, format!("set {setting} to {effort}")));
     }
     // A cap below the pick's level would lower it again, and caps are raised by hand.
     for cap in &target.caps {
         if crate::effort::below(&cap.value, effort) {
-            changes.push((
-                cap.owner.as_str(),
-                None,
-                format!("raise {} to {effort}", cap.owner),
-            ));
+            changes.push((&cap.owner, None, format!("raise {} to {effort}", cap.owner)));
         }
     }
     let step = changes
@@ -1170,7 +1145,7 @@ pub(crate) fn default_how(control: &EffortControl, profile: &Profile) -> Option<
 
 /// How to set the default subagent effort to `level` where `owner` sets it now: the
 /// profile's own file is edited, any other owner is a step by hand.
-pub(crate) fn subagent_effort_how(owner: &str, profile: &Profile, level: &str) -> How {
+pub(crate) fn subagent_effort_how(owner: &SettingOwner, profile: &Profile, level: &str) -> How {
     let (key, edit) = match profile.harness {
         Harness::Claude => (
             "env.CLAUDE_CODE_SUBAGENT_EFFORT",
@@ -1185,9 +1160,11 @@ pub(crate) fn subagent_effort_how(owner: &str, profile: &Profile, level: &str) -
         }
     };
     // T3 keeps an instance's variables as entries named in a list.
-    let step = match owner.rsplit_once(".environment.") {
-        Some((list, key)) if list.contains(":providerInstances.") => {
-            format!("set the {key} entry in {list}.environment to {level}")
+    let step = match &owner.site {
+        Site::InstanceEnv { file, id, variable } => {
+            format!(
+                "set the {variable} entry in {file}:providerInstances.{id}.environment to {level}"
+            )
         }
         _ => format!("set {owner} to {level}"),
     };
@@ -1245,11 +1222,12 @@ const ONE_HOUR: &str = "ENABLE_PROMPT_CACHING_1H";
 /// What a Claude bucket's TTL change says after naming the bucket's own key, which it writes
 /// when `owner`, the row's owner, is the 1h flag: the key outranks the flag for that bucket
 /// alone. None for another owner.
-pub(crate) fn ttl_override(bucket: Bucket, owner: &str) -> Option<String> {
-    // An owner is the variable alone, or `<file>:env.<variable>`, either with a note.
-    let key = owner.rsplit_once(':').map_or(owner, |(_, key)| key);
-    let key = key.split(" (").next().unwrap_or(key);
-    if key.strip_prefix("env.").unwrap_or(key) != ONE_HOUR {
+pub(crate) fn ttl_override(bucket: Bucket, owner: &SettingOwner) -> Option<String> {
+    if owner.variable() != Some(ONE_HOUR)
+        && !owner
+            .setting()
+            .is_some_and(|(_, key)| key.strip_prefix("env.") == Some(ONE_HOUR))
+    {
         return None;
     }
     let bucket = match bucket {
@@ -1297,7 +1275,7 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                         "set {key} to {} in each affected profile's settings, {why}",
                         ttl.as_str()
                     ),
-                    reason: match t.base.owner.rsplit_once(':') {
+                    reason: match t.base.owner.setting() {
                         Some((at, _)) => format!(
                             "{at} sets {ONE_HOUR} outside {file}, for profiles that may each read their own settings"
                         ),
@@ -1378,7 +1356,7 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
             };
             let owner = &b.base.owner;
             // Nothing sets this variable, so the profile's settings env can.
-            if owner == &format!("{variable} (default)") {
+            if owner.variable() == Some(variable) && owner.notes.contains(&Note::Default) {
                 return How::Edit(Patch {
                     file: file.into(),
                     harness: profile.harness,
@@ -1520,8 +1498,8 @@ pub(crate) fn window_change(c: &CompactionCheck, window: i64, profile: &Profile)
     ];
     // A model's own row, which owners name whole; model IDs may hold dots.
     let row = owner
-        .strip_prefix(&format!("{file}:modelSettings."))
-        .map(|rest| rest.split(" (").next().unwrap_or(rest))
+        .in_file(file)
+        .and_then(|key| key.strip_prefix("modelSettings."))
         .and_then(|rest| rest.strip_suffix(".autoCompactWindow"));
     if let Some(model) = row {
         candidates.push((
@@ -1558,7 +1536,7 @@ fn off_step(off: &str, file: Option<&str>) -> String {
 }
 
 /// A recommendation without a value to set, which no current check produces.
-fn unknown(owner: &str) -> How {
+fn unknown(owner: &SettingOwner) -> How {
     How::Manual {
         step: format!("change {owner}"),
         reason: "the recommended value is unknown".into(),
@@ -5191,13 +5169,13 @@ mod tests {
     fn retention_is_edited_in_the_settings_file_that_owns_it_and_else_left_by_hand() {
         let profile = crate::test_support::make_profile("native", "/synthetic/.claude");
         let file = profile.settings_file.clone();
-        let control = |owner: String| RetentionControl {
+        let control = |owner: SettingOwner| RetentionControl {
             days: Some(30),
             owner,
         };
         for owner in [
-            format!("{file}:cleanupPeriodDays"),
-            format!("{file}:cleanupPeriodDays (default)"),
+            SettingOwner::key(&file, "cleanupPeriodDays"),
+            SettingOwner::key(&file, "cleanupPeriodDays").with(Note::Default),
         ] {
             let How::Edit(patch) = retention_how(&control(owner), 365, &profile) else {
                 panic!("the file owns the setting");
@@ -5207,7 +5185,10 @@ mod tests {
         }
         // A managed file outranks the user's, so editing the user's changes nothing.
         let How::Manual { step, reason } = retention_how(
-            &control("/etc/claude-code/managed-settings.json:cleanupPeriodDays".into()),
+            &control(SettingOwner::key(
+                "/etc/claude-code/managed-settings.json",
+                "cleanupPeriodDays",
+            )),
             365,
             &profile,
         ) else {
@@ -7952,7 +7933,7 @@ mod tests {
         let file = codex.settings_file.clone();
         std::fs::write(&file, "model_reasoning_effort = \"ultra\"\n").unwrap();
         let control = default_in(&file, Harness::Codex, &[]);
-        assert_eq!(control.model_owner, crate::effort::RECORDED);
+        assert_eq!(control.model_owner, SettingOwner::new(Site::Recorded));
         let how = default_how(&control, &codex).expect("ultra is off the pick");
         accept(how);
         let after = default_in(&file, Harness::Codex, &[]);

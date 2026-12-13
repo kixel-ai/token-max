@@ -128,7 +128,7 @@ pub fn speed_checks(input: &SpeedInput<'_>) -> Vec<SpeedCheck> {
     let owner = |p: &crate::model::Profile| {
         p.speed
             .as_ref()
-            .map_or_else(String::new, |s| s.owner.clone())
+            .map_or_else(String::new, |s| s.owner.to_string())
     };
     for line in crate::rows::groups(scan.profiles.iter().filter(|p| p.speed.is_some()), owner) {
         let profile = line.lead;
@@ -369,6 +369,7 @@ fn check(
 mod tests {
     use super::*;
     use crate::model::Api;
+    use crate::owner::SettingOwner;
     use crate::test_support::{make_profile, make_request, prices};
 
     /// A Claude part that records fast speed but no tier is a premium at the standard tier the
@@ -396,7 +397,7 @@ mod tests {
     fn control(value: Option<&str>, resolved: bool) -> SpeedControl {
         SpeedControl {
             value: value.map(String::from),
-            owner: "/synthetic/.claude/settings.json:fastMode".into(),
+            owner: SettingOwner::key("/synthetic/.claude/settings.json", "fastMode"),
             replacement: "fastMode: false".into(),
             resolved,
             reason: "synthetic fastMode preference".into(),
@@ -550,7 +551,7 @@ mod tests {
         let mut agent = crate::test_support::make_t3_profile("agent", "/synthetic/.claude");
         agent.speed = Some(SpeedControl {
             value: None,
-            owner: "T3 instance agent: thread modelSelection.options.fastMode".into(),
+            owner: SettingOwner::thread("agent", "modelSelection.options.fastMode"),
             resolved: false,
             ..control(None, false)
         });
@@ -581,7 +582,7 @@ mod tests {
     fn distinct_project_controls_get_separate_cards() {
         let mut s = directories();
         let owner = "/synthetic/b/.codex/config.toml";
-        s.profiles[0].speed_directories.as_mut().unwrap()["b"].owner = owner.into();
+        s.profiles[0].speed_directories.as_mut().unwrap()["b"].owner = SettingOwner::file(owner);
         let cards = checks(&s, None, 100);
         let summary: Vec<_> = cards
             .iter()
@@ -597,7 +598,7 @@ mod tests {
             ]
         );
         assert!(cards[0].base.savings_usd.unwrap() > cards[2].base.savings_usd.unwrap());
-        assert_eq!(cards[1].base.owner, owner);
+        assert_eq!(cards[1].base.owner.to_string(), owner);
         // A directory whose nearest scope names no speed stays advisory, recommending nothing.
         s.profiles[0].speed_directories.as_mut().unwrap()["a"].value = None;
         let first = &checks(&s, None, 100)[0].base;
@@ -906,7 +907,12 @@ mod tests {
             let blocked = speed();
             assert_eq!(blocked.value.as_deref(), Some("standard"));
             assert!(blocked.resolved);
-            assert!(blocked.owner.contains("requirements.toml:features"));
+            assert!(
+                blocked
+                    .owner
+                    .to_string()
+                    .contains("requirements.toml:features")
+            );
             write(&named, "service_tier=\"ultrafast\"");
             assert_eq!(speed().value, None);
             write(

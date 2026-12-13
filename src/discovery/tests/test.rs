@@ -253,5 +253,58 @@ fn remote_policy_percentage_keeps_a_t3_window_visible_but_unpriced() {
         .iter()
         .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
         .unwrap();
-    assert_eq!(p.compaction.default.value, Some(300000));
+    let window = crate::controls::window_control(&p.compaction, Some("claude-opus-5-5"));
+    assert_eq!(window.value, Some(300000));
+    assert_eq!(window.comparison_unknown, None);
+}
+
+#[test]
+fn cached_rollout_blocks_t3_idle_only_until_the_trigger_is_known() {
+    use crate::model::{EventKind, Scan};
+    let w = Workspace::new();
+    write(w.home.join(".t3/userdata/settings.json"), "{}");
+    write(
+        w.claude.join("remote-settings.json"),
+        r#"{"env":{"DISABLE_TELEMETRY":"1"}}"#,
+    );
+    let p = discover(&w.scan_options().discovery)
+        .unwrap()
+        .profiles
+        .into_iter()
+        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
+        .unwrap();
+    let mut r = request(&p, None);
+    r.version = Some("2.1.334".into());
+    r.client = Some("t3-code".into());
+    // Only sessions started after the instance settings changed can establish the trigger.
+    r.time = 4_102_444_800_000; // 2100-01-01
+    r.end_time = r.time;
+    let mut event =
+        crate::test_support::make_event("auto", &r.session, r.time + 1, EventKind::Compaction);
+    event.profiles = r.profiles.clone();
+    event.version = r.version.clone();
+    event.model = r.model.clone();
+    event.trigger = Some("auto".into());
+    event.pre_tokens = Some(367_000);
+    let mut scan = Scan {
+        profiles: vec![p],
+        requests: vec![r],
+        ..Default::default()
+    };
+    let window = |scan: &mut Scan| {
+        crate::controls::tune_windows(scan);
+        crate::controls::window_control(&scan.profiles[0].compaction, Some("claude-opus-5-5"))
+    };
+    let unresolved = window(&mut scan);
+    assert_eq!(unresolved.value, None);
+    assert!(
+        unresolved
+            .comparison_unknown
+            .unwrap()
+            .contains("remote-settings.json")
+    );
+    scan.events.push(event);
+    let observed = window(&mut scan);
+    assert_eq!(observed.value, Some(367_000));
+    assert_eq!(observed.comparison_unknown, None);
 }

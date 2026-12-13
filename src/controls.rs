@@ -1289,10 +1289,21 @@ pub const CAPPED_SHARED: &str =
 /// is the trigger, lowered by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` where it applies.
 pub fn window_control(compaction: &CompactionControls, model: Option<&str>) -> WindowControl {
     let control = window_setting(compaction, model);
-    match &compaction.percent {
+    let mut control = match &compaction.percent {
         Some(percent) => lowered(compaction, percent, model.unwrap_or(""), control),
         None => control,
+    };
+    // A recorded trigger, including one under a percentage override, settles the
+    // idle replay even when the policy cache leaves rollout enrollment unknown.
+    if control.unset
+        && control.value.is_none()
+        && let Rollout::Unknown(reason) = &AutoWindow::of(compaction).rollout
+    {
+        control
+            .comparison_unknown
+            .get_or_insert_with(|| reason.clone());
     }
+    control
 }
 
 /// The trigger under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. An explicit window below the model's

@@ -46,6 +46,7 @@ mod sessions;
 mod skill;
 mod skills;
 mod slice;
+mod sqlite;
 mod ssh;
 mod subagents;
 mod t3;

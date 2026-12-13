@@ -24,7 +24,11 @@ use crate::prices::{
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls, ReplayedPart, replay_parts};
 use crate::version::Needs;
 
-const SOURCES: [&str; 9] = [
+/// Window replay had to borrow a cohort from before Claude removed its draft pass.
+pub(crate) const DRAFT_ASSUMPTION: &str = "Where no matching direct summary was recorded, modeled summary costs use pre-2.1.341 Claude Code compactions from before the draft pass was removed.";
+
+const SOURCES: [&str; 10] = [
+    "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21341 (2026-12-12)",
     "https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction (2026-11-07)",
     "https://code.claude.com/docs/en/env-vars (2026-11-18)",
     "https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds (2026-12-08)",
@@ -134,6 +138,15 @@ pub struct CompactionSample<'a> {
     /// The linked request and its only compaction part.
     pub summary_request: &'a Request,
     pub summary: &'a BillingPart,
+}
+
+impl CompactionSample<'_> {
+    fn summary_version(&self) -> Option<&str> {
+        self.summary_request
+            .version
+            .as_deref()
+            .or(self.event.version.as_deref())
+    }
 }
 
 /// The conversation cohort a sample can calibrate; every field must match exactly.
@@ -607,6 +620,14 @@ pub fn compaction_samples<'a>(
     events: &[&'a StructuralEvent],
     summaries: &[CompactionCharge],
 ) -> CompactionSamples<'a> {
+    CompactionSamples::new(catalog, linked_samples(requests, events, summaries))
+}
+
+fn linked_samples<'a>(
+    requests: &[&'a Request],
+    events: &[&'a StructuralEvent],
+    summaries: &[CompactionCharge],
+) -> Vec<CompactionSample<'a>> {
     let mut result = Vec::new();
     // Later duplicates win.
     let by_id: HashMap<&str, &'a Request> = requests.iter().map(|r| (&*r.id, *r)).collect();
@@ -716,7 +737,7 @@ pub fn compaction_samples<'a>(
             summary,
         });
     }
-    CompactionSamples::new(catalog, result)
+    result
 }
 
 /// A summary pass over `input` tokens, `read` of them from a warm cache and the rest at
@@ -2279,7 +2300,34 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         // Totals of totals: Usd sums are exact and first-seen reasons keep their order.
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
         let observed_summary_cost = add_costs([&inputs.unmatched, &baseline_summaries.cost()]);
-        let calibration = compaction_samples(catalog, requests, events, options.summaries);
+        let mut samples = linked_samples(requests, events, options.summaries);
+        let mut draft_models = HashSet::default();
+        const DIRECT: Needs = Needs::claude(1, 341);
+        if profile.harness == Harness::Claude && DIRECT.gate(&installs).held.is_none() {
+            // A new sample for one model or tier cannot replace another cohort's only evidence.
+            let direct: HashSet<_> = samples
+                .iter()
+                .filter(|s| DIRECT.met(s.summary_version()))
+                .filter_map(|s| SampleCohort::of(s.request, s.p))
+                .collect();
+            samples.retain(|s| {
+                let Some(cohort) = SampleCohort::of(s.request, s.p) else {
+                    return false;
+                };
+                if direct.contains(&cohort) {
+                    return DIRECT.met(s.summary_version());
+                }
+                if s.summary_version()
+                    .and_then(crate::version::plain)
+                    .is_none()
+                {
+                    return false;
+                }
+                draft_models.insert(s.p.model.clone());
+                true
+            });
+        }
+        let calibration = CompactionSamples::new(catalog, samples);
         // One Antigravity percentage over models of different context windows has no one window
         // for the line to replay, show as current or replace, counting every model the line's
         // history ran, before the window too, since a replacement moves each one's threshold.
@@ -2756,6 +2804,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                         (recommended.is_some() && winning.is_some_and(assumes_standard))
                             .then(|| STANDARD_ASSUMED.into()),
                     )
+                    .chain(models.iter().any(|m| draft_models.contains(m)).then(|| DRAFT_ASSUMPTION.into()))
                     .chain(antigravity.then(|| fresh_assumption(&survives)))
                     .collect(),
                     uncertainty: uncertainty.into_iter().collect(),
@@ -4937,6 +4986,7 @@ mod tests {
 
     /// Compaction tests, each through `analyze` (with the TTL checks it runs) and the text report.
     mod end_to_end {
+        mod direct;
         use super::{at, controls, data, near, usage, writes};
         use crate::controls::{CompactionSources, Env, compaction_controls, window_control};
         use crate::model::*;

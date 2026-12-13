@@ -1661,15 +1661,7 @@ fn charge(cost: &mut Cost, tokens: Result<i64, Gap>, rate: Option<f64>, unrated:
     }
 }
 
-/// Price ordinary input, whose count the transcript lacks when `tokens` is None.
-fn ordinary_charge(cost: &mut Cost, tokens: Option<i64>, rate: Option<f64>) {
-    charge(
-        cost,
-        tokens.ok_or(Gap(Code::MissingUsage, "ordinary input unrecorded")),
-        rate,
-        "ordinary input rate unknown",
-    );
-}
+const ORDINARY: &str = "ordinary input unrecorded";
 
 /// Price cache, ordinary input and output at the whole request's context tier.
 pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Components {
@@ -1745,7 +1737,12 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
             (Some(input), Some(read), Some(write)) => Some(input - read - write),
             _ => None,
         };
-        ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+        charge(
+            &mut ordinary_cost,
+            unrecorded(ordinary, Code::MissingUsage, ORDINARY),
+            rates.input,
+            "ordinary input rate unknown",
+        );
         let empty_writes = u.write == Some(0);
         charge(
             &mut result,
@@ -1788,7 +1785,12 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
             (Some(input), Some(read), Some(write)) => Some(input - read - write),
             _ => None,
         };
-        ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+        charge(
+            &mut ordinary_cost,
+            unrecorded(ordinary, Code::MissingUsage, ORDINARY),
+            rates.input,
+            "ordinary input rate unknown",
+        );
         match (u.write5m, u.write1h) {
             // A TTL replay of an Anthropic request splits its writes by lifetime.
             (Some(short), Some(long)) => {
@@ -1832,10 +1834,20 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
                     (Some(input), Some(read)) => Some(input - read),
                     _ => None,
                 };
-                ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+                charge(
+                    &mut ordinary_cost,
+                    unrecorded(ordinary, Code::MissingUsage, ORDINARY),
+                    rates.input,
+                    "ordinary input rate unknown",
+                );
             }
             (Some(true), None) => {
-                ordinary_charge(&mut ordinary_cost, None, rates.input);
+                charge(
+                    &mut ordinary_cost,
+                    unrecorded(None, Code::MissingUsage, ORDINARY),
+                    rates.input,
+                    "ordinary input rate unknown",
+                );
                 result.unknown.push(
                     Gap(
                         Code::MissingUsage,
@@ -1849,7 +1861,12 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
                     (Some(input), Some(read)) => Some(input - read - write),
                     _ => None,
                 };
-                ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+                charge(
+                    &mut ordinary_cost,
+                    unrecorded(ordinary, Code::MissingUsage, ORDINARY),
+                    rates.input,
+                    "ordinary input rate unknown",
+                );
                 let (mut short, mut long) = (u.write30m, u.write12h);
                 if write == 0 {
                     short = Some(0);

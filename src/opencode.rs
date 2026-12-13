@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
-use rusqlite::{Connection, OpenFlags, Row, Transaction};
+use rusqlite::{Row, Transaction};
 use serde_json::{Map, Value};
 
 use crate::collections::{HashMap, HashSet, IndexMap};
@@ -20,7 +20,7 @@ use crate::discovery::{join, realpath, resolve};
 use crate::doctor::{Edit, Op};
 use crate::model::{
     Agent, AgentControls, AgentDefinition, Api, BillingPart, CompactionControls, Control,
-    ControlValue, Few, Harness, Location, Millis, Owned, PartKind, PerBucket, Profile, Request,
+    ControlValue, Few, Harness, Location, Millis, Owned, PartKind, Profile, ProfileSource, Request,
     RequestEvidence, RequestMeta, Subagent, Text, Ttl, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, identity, label};
@@ -74,31 +74,22 @@ pub(crate) const CONTEXT_SIZED: &str = "OpenCode 2.4.4 and later may record this
 /// that created it.
 const CONTEXT_SIZED_SINCE: Millis = 1_796_240_952_000;
 
-/// The largest single value read from the database. An assistant row holds its whole reply
-/// and tool output, which `json_extract` must load to pick out its counts; real ones reach a
-/// few megabytes.
-const VALUE_BOUND: i32 = 256 << 20;
-
-/// `$XDG_DATA_HOME`, else `~/.local/share`, as OpenCode resolves it on every platform.
-fn data_home(home: &str, env: &Env) -> String {
-    match env.get("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+fn xdg_dir(env: &Env, key: &str, fallback: &[&str]) -> String {
+    let base = match env.get(key).filter(|d| !d.is_empty()) {
         Some(dir) => resolve(dir),
-        None => join(&[home, ".local", "share"]),
-    }
+        None => join(fallback),
+    };
+    join(&[&base, "opencode"])
 }
 
 /// OpenCode's data directory, which holds `opencode.db`.
 pub(crate) fn data_dir(home: &str, env: &Env) -> String {
-    join(&[&data_home(home, env), "opencode"])
+    xdg_dir(env, "XDG_DATA_HOME", &[home, ".local", "share"])
 }
 
-/// OpenCode's global config directory: `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
+/// OpenCode's global config directory.
 pub(crate) fn config_dir(home: &str, env: &Env) -> String {
-    let base = match env.get("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
-        Some(dir) => resolve(dir),
-        None => join(&[home, ".config"]),
-    };
-    join(&[&base, "opencode"])
+    xdg_dir(env, "XDG_CONFIG_HOME", &[home, ".config"])
 }
 
 /// The global config files OpenCode merges, lowest precedence first.
@@ -648,7 +639,7 @@ fn agent_controls(layers: &[Layer]) -> AgentControls {
                     entry.model = Some(selection.model);
                     entry.provider = selection.provider;
                     entry.file = layer.file.clone();
-                    entry.modified = modified(&layer.file);
+                    entry.modified = crate::subagents::modified(&layer.file);
                     entry.key = Some(key.into());
                     if selection.variant.is_some() {
                         entry.effort = selection.variant;
@@ -665,13 +656,6 @@ fn agent_controls(layers: &[Layer]) -> AgentControls {
         definitions: definitions.into_values().collect(),
         ..AgentControls::default()
     }
-}
-
-/// When a file last changed.
-fn modified(file: &str) -> Option<Millis> {
-    let time = std::fs::metadata(file).ok()?.modified().ok()?;
-    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(since.as_millis() as Millis)
 }
 
 /// The provider ID OpenCode records for requests sent straight to Anthropic, whose prompt
@@ -965,10 +949,6 @@ pub(crate) fn profile(
     // One lifetime covers every agent, so both buckets hold it; the TTL line reads the main.
     let ttl = cache.ttl(&[]);
     let warms = cache.warms(&[]);
-    let ttl = PerBucket {
-        main: ttl.clone(),
-        subagent: ttl,
-    };
     let user = layers
         .iter()
         .find(|l| l.file == settings_file)
@@ -988,16 +968,35 @@ pub(crate) fn profile(
             .collect();
     }
     let reallowed = skills_reallowed(&layers, &settings_file);
-    Ok(Profile {
+    let source = ProfileSource {
         id: identity(key),
         harness: Harness::OpenCode,
         root: canonical,
-        aliases: vec![alias],
+        alias,
         histories,
         settings_file,
-        ttl,
-        provider: None,
-        billing: None,
+    };
+    let compaction = CompactionControls {
+        default: WindowControl {
+            value: None,
+            owner: String::new(),
+            reason: "OpenCode's compaction is not replayed".into(),
+            applicable: false,
+            minimum_claude_patch: None,
+            comparison_unknown: None,
+            unset: true,
+            setting: None,
+        },
+        models: IndexMap::default(),
+        capped: false,
+        declared: None,
+        tuned: IndexMap::default(),
+        contexts: IndexMap::default(),
+        percent: None,
+        layers: None,
+        antigravity: None,
+    };
+    Ok(Profile {
         settings: [
             (
                 RULES,
@@ -1017,58 +1016,12 @@ pub(crate) fn profile(
             .filter(|s| s.enabled)
             .map(entry)
             .collect(),
-        compaction: CompactionControls {
-            default: WindowControl {
-                value: None,
-                owner: String::new(),
-                reason: "OpenCode's compaction is not replayed".into(),
-                applicable: false,
-                minimum_claude_patch: None,
-                comparison_unknown: None,
-                unset: true,
-                setting: None,
-            },
-            models: IndexMap::default(),
-            capped: false,
-            declared: None,
-            tuned: IndexMap::default(),
-            contexts: IndexMap::default(),
-            percent: None,
-            layers: None,
-            antigravity: None,
-        },
-        idle: None,
-        speed: None,
-        bash: None,
-        retention: None,
-        turn_end: None,
-        effort: None,
-        advisor: None,
-        allowlist: None,
-        project_files: vec![],
-        speed_directories: None,
-        idle_directories: None,
-        background: vec![],
-        background_directories: IndexMap::default(),
-        background_requests: IndexMap::default(),
-        memory: None,
-        inbound: None,
-        t3: None,
-        plugins: None,
-        skill: None,
         agents: agent_controls(&layers),
-        instruction_budget_file: None,
-        instruction_budget_unresolved: None,
         outranking_files,
-        unreadable_project_files: vec![],
-        ttl_directories: IndexMap::default(),
-        claude_config: None,
-        updater: None,
-        codex_system_config: None,
         switched_off: switched_off(&user),
         pretended_on,
-        policy_off: vec![],
         cache_stack: Some(cache),
+        ..Profile::new(source, ttl, compaction)
     })
 }
 
@@ -1119,22 +1072,6 @@ pub(crate) struct Context {
     pub namespaces: Vec<(String, String)>,
     /// Text a host app adds under its own key, such as T3 Code's `api/t3-code`.
     pub apps: Vec<(String, String)>,
-}
-
-/// Why the database could not be read, without its contents.
-fn unreadable(file: &str, error: rusqlite::Error) -> ScanError {
-    let reason = match error {
-        rusqlite::Error::SqliteFailure(e, _) => match e.code {
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
-                "OpenCode database is locked"
-            }
-            rusqlite::ErrorCode::TooBig => "OpenCode database holds a value over 256 MiB",
-            rusqlite::ErrorCode::NotADatabase => "OpenCode database is not a SQLite database",
-            _ => "cannot read OpenCode database",
-        },
-        _ => "unexpected OpenCode database shape",
-    };
-    crate::discovery::error(reason, file, 0)
 }
 
 /// A token count or time: a non-negative integer no larger than 2^53 - 1; None when absent or out of range.
@@ -1440,23 +1377,7 @@ fn server_name(name: &str) -> String {
 
 /// Read one OpenCode database through a read-only snapshot, as the profiles `profiles` share it.
 pub(crate) fn read(file: &str, profiles: &[String]) -> Result<History, ScanError> {
-    let fail = |e| unreadable(file, e);
-    let mut db = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(fail)?;
-    // OpenCode writes while it runs; a reader waits out a write briefly, then fails loud.
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(fail)?;
-    db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, VALUE_BOUND)
-        .map_err(fail)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .map_err(fail)?;
-    let tx = db.transaction().map_err(fail)?;
-    let history = read_snapshot(&tx, file, profiles).map_err(fail)?;
-    tx.rollback().map_err(fail)?;
-    Ok(history)
+    crate::sqlite::Store::OpenCode.read(file, |tx| read_snapshot(tx, file, profiles))
 }
 
 /// Every session, request, call and context the snapshot holds.
@@ -1750,6 +1671,7 @@ mod tests {
     use super::*;
     use crate::model::{ContextKind, Verdict};
     use crate::test_support::{OPENCODE_START, Workspace, opencode_database, prices};
+    use rusqlite::Connection;
     use serde_json::json;
 
     fn text(path: &std::path::Path) -> String {

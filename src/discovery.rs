@@ -225,7 +225,16 @@ impl DiscoveryOptions {
             let seen = on
                 .iter()
                 .any(|(f, k)| f == file && crate::defaults::same_switch(k, &control));
-            if !kept && !seen && !profile.unresolved_settings.contains_key(&control.path[0]) {
+            if !kept
+                && !seen
+                && !profile
+                    .unresolved_settings
+                    .contains_key(&control.path.join("."))
+                && !profile
+                    .cached_denials
+                    .iter()
+                    .any(|deny| crate::defaults::covers(deny, &control))
+            {
                 on.push((file.to_string(), control));
             }
         }
@@ -639,9 +648,12 @@ impl Policy {
         self.sets(&[], &[key])
     }
 
-    fn deny(&self) -> Option<String> {
-        self.remote.as_ref().ok()?.get("permissions")?.get("deny")?;
-        self.sets(&["permissions"], &[])
+    /// Compaction evidence dates the selected source even when it sets no window.
+    fn source<'a>(&'a self, managed: &'a str) -> &'a str {
+        match &self.remote {
+            Ok(remote) if !remote.is_empty() => &self.file,
+            _ => managed,
+        }
     }
 
     fn provider(&self) -> Option<String> {
@@ -667,14 +679,22 @@ impl Policy {
     }
 
     fn idle(&self, idle: &mut IdleControl) {
-        if let Some(why) = self.sets(
-            &["idleCompaction", "autoCompactEnabled"],
-            &[
-                "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS",
-                "DISABLE_AUTO_COMPACT",
-                "DISABLE_COMPACT",
-            ],
-        ) {
+        let toggle = self.sets(&["idleCompaction"], &[]);
+        let auto = self.sets(
+            &["autoCompactEnabled"],
+            &["DISABLE_AUTO_COMPACT", "DISABLE_COMPACT"],
+        );
+        let threshold = self.sets(&[], &["CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"]);
+        if toggle.is_some() {
+            idle.value = None;
+        }
+        if auto.is_some() {
+            idle.auto_compact = None;
+        }
+        if threshold.is_some() {
+            idle.threshold = None;
+        }
+        if let Some(why) = toggle.or(auto).or(threshold) {
             idle.resolved = false;
             idle.reason = why;
         }
@@ -699,14 +719,9 @@ impl Policy {
             return;
         };
         for window in std::iter::once(&mut windows.default).chain(windows.models.values_mut()) {
-            window.value = None;
-            window.applicable = false;
-            window.unset = false;
-            window.reason = why.clone();
-            window.comparison_unknown = Some(why.clone());
+            window.unresolve(&why);
         }
         windows.percent = None;
-        windows.layers = None;
     }
 
     fn background(&self, controls: &mut [BackgroundControl]) {
@@ -1723,7 +1738,10 @@ pub fn discover_latest_claude_controls(
             lock_unknown(&mut effort);
         }
         // A cached model, level or cap may replace both the line's and the pick's.
-        if let Some(why) = policy.sets(EFFORT_KEYS.0, EFFORT_KEYS.1) {
+        if let Some(why) = policy
+            .sets(EFFORT_KEYS.0, EFFORT_KEYS.1)
+            .or_else(|| policy.provider())
+        {
             if let Some(picked) = effort.picked.as_deref_mut() {
                 picked.unresolved.get_or_insert_with(|| why.clone());
             }
@@ -1741,7 +1759,9 @@ pub fn discover_latest_claude_controls(
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
-        advisor.unresolved = policy.sets(&["advisorModel"], &[]);
+        advisor.unresolved = policy
+            .sets(&["advisorModel"], crate::advisor::VARIABLES)
+            .or_else(|| policy.provider());
         // Claude Code disables an advisor the allowlist blocks for the whole session.
         if advisor.blocked.is_none()
             && let (Some(model), Some(list)) = (&advisor.model, &profile.allowlist)
@@ -1835,6 +1855,7 @@ pub fn discover_claude_controls(
         profile.background_requests.clear();
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
         let policy = Policy::read(options, &profile.root)?;
+        let managed_file = policy.source(managed_file);
         let managed = &policy.managed;
         let local_env = if active == profile.root { env } else { &empty };
         let mut outranking: Vec<String> = vec![];
@@ -2106,6 +2127,7 @@ pub fn discover_claude_controls(
             continue;
         }
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
+        let managed_file = policy.source(managed_file);
         let managed = &policy.managed;
         let user_scope = SettingsScope {
             config: &user,
@@ -3244,6 +3266,9 @@ pub(crate) fn profile(
     let policy = claude
         .then(|| Policy::read(options, &canonical))
         .transpose()?;
+    let managed_file = policy
+        .as_ref()
+        .map_or(managed_file, |p| p.source(managed_file));
     let empty_managed = Map::new();
     let managed = policy.as_ref().map_or(&empty_managed, |p| &p.managed);
     let combined;
@@ -3537,6 +3562,7 @@ pub(crate) fn profile(
         pretended_on: vec![],
         policy_off: vec![],
         unresolved_settings: IndexMap::default(),
+        cached_denials: vec![],
         provider_unresolved,
         cache_stack: None,
     };
@@ -3564,10 +3590,22 @@ pub(crate) fn profile(
                 plugins.dir = None;
                 plugins.cache_dir = None;
             }
+            let cached = policy.remote.as_ref().ok();
+            let plugin = cached.is_some_and(|r| {
+                members(r.get("enabledPlugins"))
+                    .keys()
+                    .any(|id| crate::lsp::official(id))
+            });
+            let denied =
+                cached.is_some_and(|r| crate::lsp::denies_lsp(&[(r, &policy.file)]).is_some());
             if let Some(why) = cache.or_else(|| {
-                policy
-                    .sets(&["enabledPlugins"], &[])
-                    .or_else(|| policy.deny())
+                if plugin {
+                    policy.sets(&["enabledPlugins"], &[])
+                } else if denied {
+                    policy.sets(&["permissions"], &[])
+                } else {
+                    None
+                }
             }) {
                 plugins.managed = Err(crate::lsp::Unread::Policy(why));
             }
@@ -3576,17 +3614,28 @@ pub(crate) fn profile(
             "enableArtifact",
             "enableWorkflows",
             "syncClaudeAiSkills",
-            "skillOverrides",
             "bashOutputMaxChars",
         ] {
             if let Some(why) = policy.sets(&[key], &[]) {
                 profile.unresolved_settings.insert(key.into(), why);
             }
         }
-        if let Some(why) = policy.deny() {
-            profile
-                .unresolved_settings
-                .insert("permissions".into(), why);
+        if let Ok(remote) = &policy.remote {
+            if let Some(why) = policy.sets(&["skillOverrides"], &[]) {
+                for skill in members(remote.get("skillOverrides")).keys() {
+                    profile
+                        .unresolved_settings
+                        .insert(format!("skillOverrides.{skill}"), why.clone());
+                }
+            }
+            // Deny rules add together. Only a matching cached rule could prevent
+            // --defaults restoring a user rule or a server disabled through /mcp.
+            if options.defaults {
+                profile.cached_denials = switched_off(harness, remote)
+                    .into_iter()
+                    .filter(|c| c.append)
+                    .collect();
+            }
         }
         for key in ["BASH_MAX_OUTPUT_LENGTH", "MAX_MCP_OUTPUT_TOKENS"] {
             if let Some(why) = policy.sets(&[], &[key]) {
@@ -3595,7 +3644,7 @@ pub(crate) fn profile(
         }
         profile
             .switched_off
-            .retain(|k| !profile.unresolved_settings.contains_key(&k.path[0]));
+            .retain(|k| !profile.unresolved_settings.contains_key(&k.path.join(".")));
         profile.settings.retain(|key, _| {
             !profile.unresolved_settings.contains_key(key) && policy.sets(&[key], &[]).is_none()
         });

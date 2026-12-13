@@ -1024,6 +1024,7 @@ pub(crate) fn discover(
                     .filter(|n| (100_000..=1_000_000).contains(n))
                     .ok_or_else(|| fail("invalid T3 compaction window", &file))?;
                 profile.compaction.models.clear();
+                let policy = profile.compaction.default.comparison_unknown.take();
                 profile.compaction.default = WindowControl {
                     value: Some(value),
                     owner: format!("{owner}.config.autoCompactWindow"),
@@ -1036,6 +1037,9 @@ pub(crate) fn discover(
                     unset: false,
                     setting: None,
                 };
+                if let Some(why) = policy {
+                    profile.compaction.default.unresolve(&why);
+                }
             }
             if harness == Harness::Claude {
                 crate::controls::t3_percent(

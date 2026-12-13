@@ -86,7 +86,7 @@ pub fn check(result: &CheckResult, profile: Option<&Profile>) -> Option<Baseline
             // A cloud provider defaults the main conversation to 5m too, whatever
             // sets the current value; on the Anthropic API the default follows how the
             // profile pays, when doctor asked.
-            let cloud = profile.is_some_and(|p| p.provider.is_some());
+            let cloud = profile.is_some_and(|p| !p.provider_unresolved && p.provider.is_some());
             let margin = b
                 .margin
                 .filter(|_| measured)

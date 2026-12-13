@@ -527,9 +527,11 @@ pub fn discover(
                             "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP",
                         ],
                     ) {
+                        agents.model = None;
                         agents.unresolved = Some(why);
                     }
                     if let Some(why) = policy.sets(&[], &["CLAUDE_CODE_SUBAGENT_EFFORT"]) {
+                        agents.effort = None;
                         agents.effort_unresolved = Some(why);
                     }
                     agents

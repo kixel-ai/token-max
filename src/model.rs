@@ -983,8 +983,19 @@ pub struct WindowControl {
     pub comparison_unknown: Option<String>,
     /// No setting names a window, so Claude Code's tuned window for the model applies.
     pub unset: bool,
-    /// The window a setting names when the model's context window caps it; `value` is the cap.
+    /// The configured window when capped by the model or hidden by unresolved policy.
     pub setting: Option<i64>,
+}
+
+impl WindowControl {
+    /// Keep the configured window visible without using it as the effective trigger.
+    pub(crate) fn unresolve(&mut self, reason: &str) {
+        self.setting = self.value.take();
+        self.applicable = false;
+        self.unset = false;
+        self.reason = reason.into();
+        self.comparison_unknown = Some(reason.into());
+    }
 }
 
 /// Claude Code's window for one model when no setting names one.
@@ -1243,7 +1254,7 @@ pub struct BashCapControl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionControl {
     /// The days in effect (30 when unset); None when the setting is not a whole number of
-    /// days of at least 1, which Claude Code rejects.
+    /// days of at least 1, or the admin-console cache sets it.
     pub days: Option<u64>,
     /// Where `cleanupPeriodDays` is set, or the user's settings file that would set it.
     pub owner: String,
@@ -1346,6 +1357,8 @@ pub struct Profile {
     pub policy_off: Vec<(String, Control)>,
     /// Why a switch or output cap is unknown under cached admin-console policy.
     pub unresolved_settings: IndexMap<String, String>,
+    /// Cached additive rules that may block a restoration under `--defaults`.
+    pub cached_denials: Vec<Control>,
     /// A cached provider selection leaves even the implicit API price unknown.
     pub provider_unresolved: bool,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
@@ -1419,6 +1432,7 @@ impl Profile {
             pretended_on: vec![],
             policy_off: vec![],
             unresolved_settings: IndexMap::default(),
+            cached_denials: vec![],
             provider_unresolved: false,
             cache_stack: None,
         }
@@ -1427,6 +1441,9 @@ impl Profile {
     /// The price catalog its requests use when they record none: a Claude profile on
     /// Anthropic's own API prices at `anthropic`, like one on Claude Platform on AWS.
     pub fn catalog(&self) -> Option<&str> {
+        if self.provider_unresolved {
+            return None;
+        }
         self.provider
             .as_deref()
             .or((self.harness == Harness::Claude).then_some("anthropic"))

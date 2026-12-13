@@ -80,7 +80,7 @@ pub fn fable_use(
     let eligible: Vec<&str> = scan
         .profiles
         .iter()
-        .filter(|p| p.harness == Harness::Claude && p.provider.is_none())
+        .filter(|p| p.harness == Harness::Claude && p.provider.is_none() && !p.provider_unresolved)
         .map(|p| p.id.as_str())
         .collect();
     // Profiles that share a home's settings file share its line.

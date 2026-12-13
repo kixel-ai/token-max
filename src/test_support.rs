@@ -362,6 +362,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         pretended_on: vec![],
         policy_off: vec![],
         unresolved_settings: IndexMap::default(),
+        cached_denials: vec![],
         provider_unresolved: false,
         cache_stack: None,
         id: id.into(),

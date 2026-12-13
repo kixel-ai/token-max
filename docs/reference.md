@@ -2804,7 +2804,10 @@ disabled T3 instance gets no card. When `installed_plugins.json` or an
 isn't a file, the card says so in place of its advice, and nothing else fails;
 a T3 value for the plugins directory that token-max can't read, such as a
 secret, or a relative `CLAUDE_CODE_PLUGIN_CACHE_DIR`, which claude reads from
-wherever it starts, leaves a quiet card saying so. The `sessions` export never reads
+wherever it starts, leaves a quiet card saying so. So does a cached admin-console
+setting for the plugin directory, an official language server plugin, or a
+rule denying `LSP`. Unrelated plugins and deny rules leave the advice alone.
+The `sessions` export never reads
 plugins. Claude Code's own recommendation dialog settings are not read.
 
 ## Main-session effort

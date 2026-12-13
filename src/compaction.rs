@@ -2833,7 +2833,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 model,
                 models: models.clone(),
                 unset: control.unset && control.value.is_some(),
-                setting: control.setting,
+                setting: control.setting.filter(|_| control.value.is_some()),
                 baseline_cost: baseline_cost.clone(),
                 observed_summary_cost: observed_summary_cost.clone(),
                 ttls: ttls.clone(),
@@ -2870,10 +2870,11 @@ fn unmeasured(
     let rows = compaction.models.iter().map(|(m, c)| (Some(m.as_str()), c));
     let antigravity = profile.harness == Harness::Antigravity;
     for (model, control) in std::iter::once((None, &compaction.default)).chain(rows) {
-        if !control.unset && (antigravity || control.value.is_some()) {
+        let configured = control.value.or(control.setting);
+        if !control.unset && (antigravity || configured.is_some()) {
             lines
                 .entry(&control.owner)
-                .or_insert((model, control.value, control));
+                .or_insert((model, configured, control));
         }
     }
     // Settings an override such as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` outranks, which would
@@ -2950,7 +2951,7 @@ fn unmeasured(
                 model: model.map(Text::from),
                 models: model.map(|m| vec![Some(Text::from(m))]).unwrap_or_default(),
                 unset: false,
-                setting: control.setting,
+                setting: control.setting.filter(|_| control.value.is_some()),
                 baseline_cost: Cost::default(),
                 observed_summary_cost: Cost::default(),
                 ttls: PerBucket {

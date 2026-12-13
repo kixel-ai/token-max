@@ -156,7 +156,7 @@ impl Lsp {
 }
 
 /// Whether a plugin ID is one of [`SERVERS`]' official plugins.
-fn official(id: &str) -> bool {
+pub(crate) fn official(id: &str) -> bool {
     id.split_once('@').is_some_and(|(name, market)| {
         market == MARKETPLACE && SERVERS.iter().any(|s| s.plugin == name)
     })
@@ -741,7 +741,10 @@ pub fn items(u: &LspUse, view: &View<'_>) -> Vec<Item> {
     if let Some(unread) = &u.unread {
         let (text, quiet) = match unread {
             Unread::Policy(why) => (
-                format!("{why}. No code intelligence plugin is advised."),
+                format!(
+                    "{}. No code intelligence plugin is advised.",
+                    crate::report::capitalize(why)
+                ),
                 true,
             ),
             Unread::Secret => (

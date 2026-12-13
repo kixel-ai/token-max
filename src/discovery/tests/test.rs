@@ -72,13 +72,13 @@ fn remote_policy_leaves_only_the_controls_it_sets_unresolved() {
     let o = options(&w);
     write(
         w.claude.join("settings.json"),
-        r#"{"promptCacheTtl":"1h","autoCompactWindow":300000,"enableArtifact":false}"#,
+        r#"{"promptCacheTtl":"1h","autoCompactWindow":300000,"enableArtifact":false,"env":{"CLAUDE_CODE_SUBAGENT_EFFORT":"max"}}"#,
     );
     write(
         w.claude.join("remote-settings.json"),
         r#"{
         "subagentPromptCacheTtl":"5m","crossSessionInbound":"hold","enableArtifact":true,
-        "fastMode":false,"cleanupPeriodDays":30,"enabledPlugins":{},"awaySummaryEnabled":true,
+        "fastMode":false,"cleanupPeriodDays":30,"enabledPlugins":{"rust-analyzer-lsp@claude-plugins-official":false},"awaySummaryEnabled":true,
         "env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"200k","CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS":"100000",
         "BASH_DEFAULT_TIMEOUT_MS":"800000","CLAUDE_CODE_SUBAGENT_EFFORT":"high"}
     }"#,
@@ -106,10 +106,13 @@ fn remote_policy_leaves_only_the_controls_it_sets_unresolved() {
     }
     for idle in [p.idle.as_ref().unwrap(), local] {
         assert!(!idle.resolved);
+        assert_eq!(idle.threshold, None);
+        assert_eq!(idle.value, Some(true));
     }
     for window in [&p.compaction, local.compaction.as_ref().unwrap()] {
         assert!(!window.default.applicable);
         assert_eq!(window.default.value, None);
+        assert_eq!(window.default.setting, Some(300000));
     }
     for speed in [
         p.speed.as_ref().unwrap(),
@@ -121,6 +124,14 @@ fn remote_policy_leaves_only_the_controls_it_sets_unresolved() {
         assert!(background[0].value.is_some());
         assert_eq!(background[1].value, None);
     }
+    assert!(crate::doctor::outranked(
+        p,
+        &Control {
+            path: vec!["enableArtifact".into()],
+            value: ControlValue::Bool(false),
+            append: false,
+        }
+    ));
     assert!(p.inbound.as_ref().unwrap().unresolved.is_some());
     assert!(p.bash.as_ref().unwrap().unresolved.is_some());
     assert_eq!(p.retention.as_ref().unwrap().days, None);
@@ -128,6 +139,7 @@ fn remote_policy_leaves_only_the_controls_it_sets_unresolved() {
     for agents in [&p.agents, &p.agents.directories[&cwd]] {
         assert!(agents.unresolved.is_none());
         assert!(agents.effort_unresolved.is_some());
+        assert!(agents.effort.is_none());
     }
     let mut defaults = o;
     defaults.pretend_defaults();
@@ -145,7 +157,7 @@ fn remote_policy_does_not_supply_a_price_or_output_cap() {
     write(w.managed_settings_file(), "{");
     write(
         w.claude.join("settings.json"),
-        r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1","MAX_MCP_OUTPUT_TOKENS":"50000"}}"#,
+        r#"{"env":{"CLAUDE_CODE_SUBAGENT_MODEL":"sonnet","CLAUDE_CODE_USE_VERTEX":"1","MAX_MCP_OUTPUT_TOKENS":"50000"}}"#,
     );
     write(
         w.claude.join("remote-settings.json"),
@@ -163,4 +175,71 @@ fn remote_policy_does_not_supply_a_price_or_output_cap() {
     assert!(!p.settings.contains_key("MAX_MCP_OUTPUT_TOKENS"));
     assert!(p.plugins.as_ref().unwrap().dir.is_none());
     assert!(p.agents.unresolved.is_some());
+    assert!(p.agents.model.is_none());
+    assert!(p.catalog().is_none());
+    assert!(p.advisor.as_ref().unwrap().unresolved.is_some());
+    assert!(p.effort.as_ref().unwrap().unresolved.is_some());
+}
+
+#[test]
+fn remote_policy_matches_individual_rules_and_skills() {
+    let w = Workspace::new();
+    write(
+        w.claude.join("settings.json"),
+        r#"{"permissions":{"deny":["WebSearch","WebFetch"]},"skillOverrides":{"one":"off","two":"off"}}"#,
+    );
+    write(
+        w.claude.join("remote-settings.json"),
+        r#"{"permissions":{"deny":["WebSearch","mcp__blocked__*"]},"skillOverrides":{"one":"on"},"enabledPlugins":{"other":true}}"#,
+    );
+    let mut o = options(&w);
+    let data = discover(&o).unwrap();
+    let p = claude(&data);
+    assert!(p.plugins.as_ref().unwrap().managed.is_ok());
+    assert_eq!(p.switched_off.len(), 3);
+    o.pretend_defaults();
+    let mut data = discover(&o).unwrap();
+    let mut main = request(claude(&data), Some(&w.home));
+    main.agent = Agent::Main;
+    let project = canonical(&w.home);
+    write(
+        claude(&data).claude_config.as_ref().unwrap(),
+        serde_json::json!({"projects":{project:{"disabledMcpServers":["blocked","restored"]}}})
+            .to_string()
+            .as_str(),
+    );
+    discover_claude_controls(&o, &mut data.profiles, &[main]).unwrap();
+    let restored: Vec<_> = claude(&data)
+        .pretended_on
+        .iter()
+        .map(|(_, k)| crate::defaults::switch_name(k))
+        .collect();
+    assert_eq!(
+        restored,
+        ["WebFetch tool", "Skill two", "MCP server restored"]
+    );
+}
+
+#[test]
+fn remote_policy_percentage_keeps_a_t3_window_visible_but_unpriced() {
+    let w = Workspace::new();
+    write(
+        w.home.join(".t3/userdata/settings.json"),
+        r#"{"providerInstances":{"claudeAgent":{"driver":"claudeAgent","config":{"autoCompactWindow":"300000"}}}}"#,
+    );
+    write(
+        w.claude.join("remote-settings.json"),
+        r#"{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"50"}}"#,
+    );
+    let data = discover(&w.scan_options().discovery).unwrap();
+    let p = data
+        .profiles
+        .iter()
+        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
+        .unwrap();
+    let window = crate::controls::window_control(&p.compaction, Some("claude-opus-5-5"));
+    assert_eq!(window.setting, Some(300000));
+    assert_eq!(window.value, None);
+    assert!(!window.applicable);
+    assert!(window.comparison_unknown.is_some());
 }

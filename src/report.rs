@@ -4829,9 +4829,14 @@ fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
         value,
         text,
     };
-    if let Some(p) = profile.filter(|p| p.harness == Harness::Claude) {
+    for p in report
+        .scan
+        .profiles
+        .iter()
+        .filter(|p| p.harness == Harness::Claude && c.profiles.contains(&p.id))
+    {
         let unknown =
-            |label, key, why: &String| cap(label, key, "unknown".into(), why.clone(), None);
+            |label, key, why: &String| cap(label, key, "unknown".into(), capitalize(why), None);
         if c.name == "Bash" {
             if let Some(why) = p.unresolved_settings.get("bashOutputMaxChars") {
                 return Some(unknown("Bash output", "bashOutputMaxChars", why));

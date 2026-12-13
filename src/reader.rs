@@ -3192,7 +3192,7 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
                 .is_some_and(|read| evidence::Key::of(snapshot, &keyed, read) == *key)
         {
             let counts = evidence::Counts::of(snapshot);
-            cache.store(key, &counts, &lookups, kept, handle);
+            cache.store(key, &counts, &lookups, kept);
         }
         progress.finished += snapshot.bytes;
         progress.update(&mut reader, 0);

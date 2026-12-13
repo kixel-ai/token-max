@@ -91,16 +91,6 @@ is replaced whole, so an interrupted or concurrent run leaves the old entry or
 the new one, and a damaged entry is read as none. A deleted transcript's entry
 is removed at the end of the next run.
 
-On Linux, once a new entry is written, the scan asks the kernel to drop that
-transcript's pages from the page cache if the file is still unchanged, so a
-large history doesn't push other files, such as T3 Code's database, out of
-memory. A transcript read but not kept, such as one written in the last 2
-seconds or read under a relative `--since`, keeps its pages, as does one whose
-entry failed to write. A later `doctor` or `vibes` applies the entry instead, but
-`sessions` and `audit`, which keep no entries, read those transcripts from disk
-again, so a `sessions` run right after `doctor` can take about as long as one
-on an evicted page cache.
-
 Settings, prices, T3 Code's database, OpenCode and Antigravity are read on every
 run, and the analysis always runs again, so the cache changes only how long a
 run takes, never its report. Deleting the directory is always safe: the next

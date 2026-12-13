@@ -30,15 +30,3 @@ fn ahead_reads_in_order_and_stops_with_the_scan() {
     ahead.next().unwrap();
     drop(ahead);
 }
-
-#[test]
-fn only_a_successful_replacement_allows_discard() {
-    let w = crate::test_support::Workspace::new();
-    let mut writer = Writer {
-        dir: w.home.clone(),
-        compressor: zstd::bulk::Compressor::new(LEVEL).unwrap(),
-        bytes: vec![],
-    };
-    assert!(writer.write("entry", b"key", b"effects"));
-    assert!(!writer.write(".claude", b"key", b"effects"));
-}

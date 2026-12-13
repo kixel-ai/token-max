@@ -477,8 +477,6 @@ struct Write {
     name: String,
     header: Vec<u8>,
     body: Vec<u8>,
-    #[cfg(target_os = "linux")]
-    transcript: (std::fs::File, Stat),
 }
 
 /// What the writer thread reuses from one entry to the next: the compressor's tables, and
@@ -630,10 +628,7 @@ impl Cache {
         counts: &Counts,
         lookups: &crate::exposure::Lookups,
         effects: Encoder,
-        handle: std::fs::File,
     ) {
-        #[cfg(not(target_os = "linux"))]
-        drop(handle);
         let name = key.name();
         self.used.insert(name.clone());
         let Ok(header) = postcard::to_stdvec(key) else {
@@ -662,21 +657,12 @@ impl Cache {
                     bytes: vec![],
                 };
                 for entry in receiver {
-                    if writer.write(&entry.name, &entry.header, &entry.body) {
-                        #[cfg(target_os = "linux")]
-                        discard(entry.transcript);
-                    }
+                    writer.write(&entry.name, &entry.header, &entry.body);
                 }
             });
             (sender, writing)
         });
-        let _ = sender.send(Write {
-            name,
-            header,
-            body,
-            #[cfg(target_os = "linux")]
-            transcript: (handle, key.stat.clone()),
-        });
+        let _ = sender.send(Write { name, header, body });
     }
 
     fn finish(&mut self) {
@@ -719,16 +705,6 @@ impl Drop for Cache {
     fn drop(&mut self) {
         // An early scan error skips collection, but must still close and join the writer.
         self.finish();
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn discard((file, stat): (std::fs::File, Stat)) {
-    use std::os::fd::AsRawFd;
-    // A queued write may have taken long enough for this transcript to become active.
-    if Stat::current(&file).as_ref() == Some(&stat) {
-        // SAFETY: file owns this descriptor throughout the call. This is only a hint.
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     }
 }
 
@@ -830,9 +806,9 @@ thread_local! {
 impl Writer {
     /// Write the entry `name`: the length of its key `header`, the key, then `body`
     /// compressed. A failure leaves the transcript to be read next time.
-    fn write(&mut self, name: &str, header: &[u8], body: &[u8]) -> bool {
+    fn write(&mut self, name: &str, header: &[u8], body: &[u8]) {
         let Ok(length) = u32::try_from(header.len()) else {
-            return false;
+            return;
         };
         let bytes = &mut self.bytes;
         bytes.clear();
@@ -848,17 +824,17 @@ impl Writer {
             .compress_to_buffer(body, &mut cursor)
             .is_err()
         {
-            return false;
+            return;
         }
         let sum = checksum(bytes);
         bytes.extend_from_slice(&sum.to_le_bytes());
-        replace(&self.dir, name, bytes)
+        replace(&self.dir, name, bytes);
     }
 }
 
 /// Write `bytes` as the entry `name` in `dir`, replacing any entry of that name whole so no
 /// reader sees part of it. A failure leaves any earlier entry as it was.
-pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) -> bool {
+pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
@@ -869,7 +845,6 @@ pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) -> bool {
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
-    written.is_ok()
 }
 
 /// Whether `entry`, named `name`, is a temporary file [`replace`] left for an entry named as

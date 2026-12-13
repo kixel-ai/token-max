@@ -1076,7 +1076,13 @@ without one, the user and managed files decide. Claude Code takes one managed
 source, so a nonempty admin-console cache (`remote-settings.json` in the
 profile's root) replaces the managed file, which then decides neither memory
 nor the effort, advisor and allowlist read beside it; a cache that can't be
-read leaves the managed file in place. A request T3 left open between
+read leaves the managed file in place. A cache that sets `autoMemoryEnabled`
+or `env.CLAUDE_CODE_DISABLE_AUTO_MEMORY` leaves memory unresolved, and one
+that sets `model`, `effortLevel`, `maxEffortLevel`, `modelSettings`,
+`env.ANTHROPIC_MODEL` or `env.CLAUDE_CODE_EFFORT_LEVEL` leaves the
+main-session effort unresolved, since that policy outranks every file but the
+cache may be stale. A T3 instance's memory, read from its user and managed
+files, follows the same rule. A request T3 left open between
 the line's profiles and an owner off the line may have run under that owner's
 switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
@@ -1859,7 +1865,8 @@ Sources, checked 2026-11-08:
 The `main-effort` check resolves each line's main-session default effort
 from today's settings, read where auto memory's are: at the latest main-session
 request's working directory, or from the user and managed files when none is
-recorded. The model is `ANTHROPIC_MODEL` or the highest settings file's
+recorded, the managed file only when no admin-console cache replaces it (see
+[Auto memory](#auto-memory)). The model is `ANTHROPIC_MODEL` or the highest settings file's
 `model` for Claude, or the highest config layer's `model` for Codex, else the
 model the latest main session ran most, which a null Claude `model` also falls
 back to, its owner marked as such. A Claude alias such as `opus` resolves
@@ -2121,7 +2128,7 @@ and the sources.
 ## Advisor model
 
 `Profile.advisor` is resolved where `Profile.effort` is: the user and managed
-settings, plus the project and local files of the profile's latest
+settings (the managed file only when no admin-console cache replaces it), plus the project and local files of the profile's latest
 main-session request's directory once T3 has attributed requests, with the active profile's shell environment, settings
 `env` overriding it. `advisorModel` comes from the highest scope that sets it;
 a null there sets no advisor, as a settings merge does, a non-string or a

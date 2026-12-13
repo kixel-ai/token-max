@@ -626,6 +626,56 @@ fn managed_preferences_paths(os: &str) -> Vec<String> {
     paths
 }
 
+/// The admin console's settings Claude Code caches in a profile's root, and that file.
+/// The cache may be mid-write, so one that can't be read is kept as an error, not a failure.
+fn remote_policy(root: &str) -> (String, Result<Map<String, Value>, ScanError>) {
+    let file = join(&[root, "remote-settings.json"]);
+    let remote = settings(&file, Harness::Claude);
+    (file, remote)
+}
+
+/// Whether the managed file is Claude Code's managed source: it takes one, and a nonempty
+/// admin-console cache replaces the file, whose keys then apply nowhere. A cache that can't
+/// be read leaves the file in place, and the readers that need it say why they're unknown.
+fn managed_in_force(remote: &Result<Map<String, Value>, ScanError>) -> bool {
+    !matches!(remote, Ok(remote) if !remote.is_empty())
+}
+
+/// Why a control is unknown when the admin console's cache sets one of `keys` or `env`
+/// `variables` it resolves: that policy outranks every file, but the cache may be stale.
+fn cached_policy_sets(
+    remote: &Result<Map<String, Value>, ScanError>,
+    file: &str,
+    keys: &[&str],
+    variables: &[&str],
+) -> Option<String> {
+    let remote = remote.as_ref().ok()?;
+    let env = members(remote.get("env"));
+    let key = keys
+        .iter()
+        .find(|k| remote.get(**k).is_some_and(|v| !v.is_null()))
+        .map(|k| k.to_string())
+        .or_else(|| {
+            variables
+                .iter()
+                .find(|v| env.contains_key(**v))
+                .map(|v| format!("env.{v}"))
+        })?;
+    Some(format!(
+        "the admin console's settings, cached in {file}, set {key}, which token-max doesn't resolve, since the cache may be stale"
+    ))
+}
+
+/// The settings and variables Claude's auto memory reads.
+const MEMORY_KEYS: (&[&str], &[&str]) =
+    (&["autoMemoryEnabled"], &["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]);
+
+/// The settings and variables Claude's main-session model and effort read.
+const EFFORT_KEYS: (&[&str], &[&str]) = (
+    &["model", "effortLevel", "maxEffortLevel", "modelSettings"],
+    &["ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"],
+);
+
 /// Settle whether Claude Code's managed `lockedEffortLevel` decides a profile's effort:
 /// None when no managed source in force sets it or the latest session's Claude Code
 /// predates it, the managed file's lock when that file is the source in force, and why it
@@ -1472,7 +1522,7 @@ fn claude_project_configs(
 
 /// Resolve each native Claude profile's auto memory, main-session effort, advisor and model
 /// allowlist at its latest main-session request's directory; without an existing one, the
-/// user and managed files decide. It runs once T3 has attributed requests, so a T3 thread that shares the
+/// user and managed files decide. A nonempty admin-console cache replaces the managed file. It runs once T3 has attributed requests, so a T3 thread that shares the
 /// profile's history never decides them, nor does a request whose owner T3 can't settle.
 pub fn discover_latest_claude_controls(
     options: &DiscoveryOptions,
@@ -1512,13 +1562,8 @@ pub fn discover_latest_claude_controls(
             },
             None => (vec![], None),
         };
-        // Claude Code's own cache, which may be mid-write, decides only the lock and the
-        // allowlist, so one that can't be read leaves them unknown rather than failing the scan.
-        let remote_file = join(&[&profile.root, "remote-settings.json"]);
-        let remote = settings(&remote_file, Harness::Claude);
-        // Claude Code takes one managed source: a nonempty admin-console policy replaces the
-        // managed file, whose keys then apply nowhere.
-        let managed_applies = !matches!(&remote, Ok(remote) if !remote.is_empty());
+        let (remote_file, remote) = remote_policy(&profile.root);
+        let managed_applies = managed_in_force(&remote);
         let scopes: Vec<SettingsScope> = std::iter::once(SettingsScope {
             config: &user,
             file: &profile.settings_file,
@@ -1537,6 +1582,7 @@ pub fn discover_latest_claude_controls(
             directory: directory.map(Into::into),
             ..claude_memory(&scopes, local_env)?
         };
+        memory.unresolved = cached_policy_sets(&remote, &remote_file, MEMORY_KEYS.0, MEMORY_KEYS.1);
         let (lock, lock_unknown) =
             match effort_lock(options, &managed, &remote, &remote_file, version) {
                 Ok(lock) => (lock, None),
@@ -1580,6 +1626,13 @@ pub fn discover_latest_claude_controls(
                 lock_unknown(picked);
             }
             lock_unknown(&mut effort);
+        }
+        // A cached model, level or cap may replace both the line's and the pick's.
+        if let Some(why) = cached_policy_sets(&remote, &remote_file, EFFORT_KEYS.0, EFFORT_KEYS.1) {
+            if let Some(picked) = effort.picked.as_deref_mut() {
+                picked.unresolved.get_or_insert_with(|| why.clone());
+            }
+            effort.unresolved.get_or_insert(why);
         }
         if let Some(why) = &unresolved {
             memory.unresolved = Some(why.clone());
@@ -3265,7 +3318,16 @@ pub(crate) fn profile(
         codex_background(&speed_scopes)?
     };
     let memory = if claude {
-        claude_memory(&speed_scopes, local_env)?
+        // T3 instances keep this; native profiles resolve theirs again at their latest session.
+        let (remote_file, remote) = remote_policy(&canonical);
+        let scopes = match managed_in_force(&remote) {
+            true => &speed_scopes[..],
+            false => &speed_scopes[..1],
+        };
+        MemoryControl {
+            unresolved: cached_policy_sets(&remote, &remote_file, MEMORY_KEYS.0, MEMORY_KEYS.1),
+            ..claude_memory(scopes, local_env)?
+        }
     } else {
         MemoryControl {
             stored: codex_memory_stored(&canonical),
@@ -5905,12 +5967,7 @@ mod tests {
                 "{cache}: {e:?}"
             );
         }
-        // A cache that sets other keys, with no lock in the file, keeps the precedence.
         write(&remote, r#"{"cleanupPeriodDays":30}"#);
-        assert_eq!(
-            owned(&effort(&requests)),
-            (Some("medium".into()), default.clone(), None)
-        );
         // Drop-ins and an MDM profile, which token-max doesn't read, may set one, unless the
         // cache outranks them.
         let drop_in = w.home.join("managed-settings.d/10-policy.json");
@@ -5962,10 +6019,11 @@ mod tests {
         let managed = native_path(w.managed_settings_file());
         write(
             &managed,
-            r#"{"model":"claude-sonnet-5-5","effortLevel":"low","advisorModel":"opus","autoMemoryEnabled":false}"#,
+            r#"{"model":"claude-sonnet-5-5","effortLevel":"low","advisorModel":"opus","autoMemoryEnabled":false,"availableModels":["sonnet","opus"]}"#,
         );
         let mut data = discover(&options(&w)).unwrap();
-        let remote = join(&[&claude(&data).root, "remote-settings.json"]);
+        let root = claude(&data).root.clone();
+        let remote = join(&[&root, "remote-settings.json"]);
         let mut requests = [request(claude(&data), None)];
         requests[0].version = Some("2.1.340".into());
         let mut resolve = || {
@@ -5974,30 +6032,61 @@ mod tests {
             let effort = p.effort.clone().unwrap();
             let advisor = p.advisor.clone().unwrap();
             let memory = p.memory.clone().unwrap();
-            (
+            let allowlist = match &p.allowlist {
+                Some(crate::model::Allowlist::Read { owners, .. }) => owners.join(" "),
+                other => format!("{other:?}"),
+            };
+            [
                 effort.model_owner,
                 effort.owner,
                 advisor.owner,
                 memory.owner,
-            )
+                allowlist,
+            ]
         };
-        let from_managed = |(model, effort, advisor, memory): &(String, String, String, String)| {
-            [model, effort, advisor, memory].map(|owner| owner.starts_with(&managed))
-        };
+        let from_managed = |owners: &[String; 5]| owners.clone().map(|o| o.starts_with(&managed));
         // The managed file decides each while it is the managed source in force: with no
         // cache, an empty one, or one token-max can't read.
-        for cache in [None, Some("{}"), Some("")] {
+        // An unreadable cache leaves the allowlist unknown instead.
+        for (cache, expected) in [
+            (None, [true; 5]),
+            (Some("{}"), [true; 5]),
+            (Some(""), [true, true, true, true, false]),
+        ] {
             match cache {
                 Some(cache) => write(&remote, cache),
                 None => assert!(!Path::new(&remote).exists()),
             }
             let owners = resolve();
-            assert_eq!(from_managed(&owners), [true; 4], "{cache:?}: {owners:?}");
+            assert_eq!(from_managed(&owners), expected, "{cache:?}: {owners:?}");
         }
-        // A cache that delivers any policy replaces it everywhere.
+        // A cache that delivers any policy replaces it everywhere, T3's memory included.
         write(&remote, r#"{"cleanupPeriodDays":30}"#);
         let owners = resolve();
-        assert_eq!(from_managed(&owners), [false; 4], "{owners:?}");
+        assert_eq!(from_managed(&owners), [false; 5], "{owners:?}");
+        let t3 = |options: &DiscoveryOptions| {
+            profile(options, Harness::Claude, root.clone(), root.clone(), "t3")
+                .unwrap()
+                .memory
+                .unwrap()
+        };
+        assert!(!t3(&options(&w)).owner.starts_with(&managed));
+        fs::remove_file(&remote).unwrap();
+        assert!(t3(&options(&w)).owner.starts_with(&managed));
+        // A cache that sets what a control reads leaves it unknown, since it may be stale.
+        write(
+            &remote,
+            r#"{"autoMemoryEnabled":true,"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+        );
+        resolve();
+        let p = claude(&data);
+        let unknown = |why: &Option<String>| {
+            why.as_ref()
+                .is_some_and(|w| w.contains(&remote) && w.contains("may be stale"))
+        };
+        assert!(unknown(&p.memory.as_ref().unwrap().unresolved), "{p:?}");
+        assert!(unknown(&p.effort.as_ref().unwrap().unresolved), "{p:?}");
+        assert!(unknown(&t3(&options(&w)).unresolved));
     }
 
     #[test]

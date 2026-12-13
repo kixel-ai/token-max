@@ -2051,10 +2051,23 @@ fn a_relocated_binary_runs_from_any_directory_with_relative_paths() {
     let w = Workspace::new();
     let consumer = w.home.join("consumer with spaces");
     std::fs::create_dir_all(consumer.join("profile/projects/project")).unwrap();
-    // A hard link, unlike a fresh copy, has no write descriptor a concurrently forked test
-    // child could still hold when this test executes it.
+    // A copy, not a hard link: macOS Gatekeeper assesses an exec by inode, a link re-arms
+    // that for the built binary, and once this test deletes the link mid-assessment it
+    // SIGKILLs other tests' children of the built binary. On Unix `cp` writes the copy, so
+    // no write descriptor to it is ever open in this process, where a concurrently forked
+    // test child could still hold it when this test executes it (ETXTBSY on Linux).
     let bin = consumer.join("token-max");
-    std::fs::hard_link(BIN, &bin).unwrap();
+    #[cfg(unix)]
+    assert!(
+        Command::new("cp")
+            .arg(BIN)
+            .arg(&bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    #[cfg(windows)]
+    std::fs::copy(BIN, &bin).unwrap();
     let transcript = consumer.join("profile/projects/project/main.jsonl");
     let settings = consumer.join("profile/settings.json");
     std::fs::copy(fixture("claude.jsonl"), &transcript).unwrap();

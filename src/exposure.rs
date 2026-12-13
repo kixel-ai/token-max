@@ -1144,6 +1144,11 @@ impl ExposureReader {
         self.refs.clear();
         self.turn_aliases.clear();
         self.shapes.clear();
+        // The cache encodes the shared prefix structure itself. Only this file's views
+        // may participate, regardless of which file the worker read before it.
+        self.previous = None;
+        self.lists.clear();
+        self.interner = Interner::default();
         self.views.clear();
         self.file = Some(File {
             name: snapshot.file.clone(),

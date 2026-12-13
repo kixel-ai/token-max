@@ -463,12 +463,12 @@ pub(crate) struct Entry<T> {
     pub effects: Vec<T>,
 }
 
-/// A transcript's key, or None when its file can't be inspected, and its entry, if a whole
-/// one is stored under that key.
-pub(crate) type Read<T> = (Option<Key>, Option<Entry<T>>);
-
 /// An entry's name, key and uncompressed contents, for the writer thread.
-type Write = (String, Vec<u8>, Vec<u8>);
+struct Write {
+    name: String,
+    header: Vec<u8>,
+    body: Vec<u8>,
+}
 
 /// What the writer thread reuses from one entry to the next: the compressor's tables, and
 /// the buffer an entry is built in.
@@ -490,15 +490,16 @@ pub(crate) struct Cache {
     )>,
 }
 
-/// How many threads read entries ahead of a scan. Applying an entry takes about half as long
-/// as reading and decoding it, so two keep the scan busy and a third absorbs slow reads.
+/// Readers decode cache hits and parse misses. On a repeat scan two keep up with applying
+/// decoded entries and a third absorbs slow reads; a cold scan's parsing is slower than
+/// applying, so there the scan waits on all three, a count kept from the hit-only reader.
 const READERS: usize = 3;
 
-/// How many entries each reader holds decoded ahead of the scan, besides the one it is reading.
+/// How many results each reader holds ahead of the scan, besides the one it is reading.
 const AHEAD: usize = 1;
 
-/// Reads and decodes one entry after another on one thread.
-struct Loader {
+/// Reads and decodes one cache entry after another on one thread.
+pub(crate) struct Loader {
     dir: std::path::PathBuf,
     /// The identifiers the entries it read so far name, one copy each.
     texts: HashSet<crate::model::Text>,
@@ -510,8 +511,7 @@ struct Loader {
     contents: Vec<u8>,
 }
 
-/// The transcripts' keys and entries, read and decoded on other threads ahead of the scan
-/// and handed to it in the transcripts' order.
+/// Bounded read-ahead in discovery order.
 pub(crate) struct Ahead<T> {
     /// Reader `i` reads transcripts `i`, `i + n`, `i + 2n` and so on, for `n` readers.
     readers: Vec<Reader<T>>,
@@ -520,14 +520,43 @@ pub(crate) struct Ahead<T> {
 
 /// One reader thread, and what it hands over.
 struct Reader<T> {
-    receiver: std::sync::mpsc::Receiver<Read<T>>,
+    receiver: std::sync::mpsc::Receiver<T>,
     /// Taken once the thread is joined.
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl<T> Ahead<T> {
-    /// The next transcript's key and entry; None after the last transcript.
-    pub(crate) fn next(&mut self) -> Option<Read<T>> {
+    /// Run a private reader per thread, taking their results in discovery order.
+    pub(crate) fn new<F>(snapshots: Vec<crate::model::Snapshot>, init: impl Fn() -> F) -> Self
+    where
+        T: Send + 'static,
+        F: FnMut(&crate::model::Snapshot) -> T + Send + 'static,
+    {
+        let snapshots = Arc::new(snapshots);
+        let count = READERS.min(snapshots.len());
+        let readers = (0..count)
+            .map(|first| {
+                let (sender, receiver) = std::sync::mpsc::sync_channel(AHEAD);
+                let snapshots = snapshots.clone();
+                let mut read = init();
+                let thread = std::thread::spawn(move || {
+                    for snapshot in snapshots.iter().skip(first).step_by(count) {
+                        if sender.send(read(snapshot)).is_err() {
+                            return;
+                        }
+                    }
+                });
+                Reader {
+                    receiver,
+                    thread: Some(thread),
+                }
+            })
+            .collect();
+        Ahead { readers, next: 0 }
+    }
+
+    /// The next result, or None after the last transcript.
+    pub(crate) fn next(&mut self) -> Option<T> {
         let count = self.readers.len();
         let reader = self.readers.get_mut(self.next % count.max(1))?;
         match reader.receiver.recv() {
@@ -567,43 +596,15 @@ impl Cache {
         }
     }
 
-    /// Read each of `snapshots`' entries ahead of the scan, which takes them from the result
-    /// in order.
-    pub(crate) fn ahead<T: DeserializeOwned + Send + 'static>(
-        &self,
-        snapshots: Vec<crate::model::Snapshot>,
-        reading: Arc<Reading>,
-    ) -> Ahead<T> {
-        let snapshots = Arc::new(snapshots);
-        let count = READERS.min(snapshots.len());
-        let readers = (0..count)
-            .map(|first| {
-                let (sender, receiver) = std::sync::mpsc::sync_channel(AHEAD);
-                let snapshots = snapshots.clone();
-                let reading = reading.clone();
-                let mut loader = Loader {
-                    dir: self.dir.clone(),
-                    texts: Default::default(),
-                    decompressor: None,
-                    file: vec![],
-                    contents: vec![],
-                };
-                let thread = std::thread::spawn(move || {
-                    for snapshot in snapshots.iter().skip(first).step_by(count) {
-                        let key = Stat::of(snapshot).map(|stat| Key::of(snapshot, &reading, stat));
-                        let entry = key.as_ref().and_then(|key| loader.load(key));
-                        if sender.send((key, entry)).is_err() {
-                            return;
-                        }
-                    }
-                });
-                Reader {
-                    receiver,
-                    thread: Some(thread),
-                }
-            })
-            .collect();
-        Ahead { readers, next: 0 }
+    /// Reuse decoding buffers across cache hits on a single worker.
+    pub(crate) fn loader(&self) -> Loader {
+        Loader {
+            dir: self.dir.clone(),
+            texts: Default::default(),
+            decompressor: None,
+            file: vec![],
+            contents: vec![],
+        }
     }
 
     /// Keep the entry under `key` when collecting, as one this scan used.
@@ -611,7 +612,7 @@ impl Cache {
         self.used.insert(key.name());
     }
 
-    /// Store what reading the transcript under `key` derived; [`write`] replaces its entry.
+    /// Store what reading the transcript under `key` derived, replacing its entry.
     pub(crate) fn store(
         &mut self,
         key: &Key,
@@ -646,23 +647,27 @@ impl Cache {
                     compressor,
                     bytes: vec![],
                 };
-                for (name, header, body) in receiver {
-                    writer.write(&name, &header, &body);
+                for entry in receiver {
+                    writer.write(&entry.name, &entry.header, &entry.body);
                 }
             });
             (sender, writing)
         });
-        let _ = sender.send((name, header, body));
+        let _ = sender.send(Write { name, header, body });
+    }
+
+    fn finish(&mut self) {
+        if let Some((sender, writing)) = self.writer.take() {
+            drop(sender);
+            let _ = writing.join();
+        }
     }
 
     /// Finish writing, then remove the entries of transcripts that are gone, this scan's
     /// unfinished writes and any an interrupted scan left a day ago. An entry this scan didn't use, such as one a scan of other roots
     /// wrote, stays while its transcript does; no other file is touched.
     pub(crate) fn collect(mut self) {
-        if let Some((sender, writing)) = self.writer.take() {
-            drop(sender);
-            let _ = writing.join();
-        }
+        self.finish();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -687,10 +692,17 @@ impl Cache {
     }
 }
 
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // An early scan error skips collection, but must still close and join the writer.
+        self.finish();
+    }
+}
+
 impl Loader {
     /// The entry stored under `key`, if a whole one is; an unreadable or mismatched entry is
     /// none.
-    fn load<T: DeserializeOwned>(&mut self, key: &Key) -> Option<Entry<T>> {
+    pub(crate) fn load<T: DeserializeOwned>(&mut self, key: &Key) -> Option<Entry<T>> {
         self.file.clear();
         let mut file = crate::safe::open_regular(self.dir.join(key.name())).ok()?;
         std::io::Read::read_to_end(&mut file, &mut self.file).ok()?;
@@ -875,46 +887,4 @@ pub(crate) fn checksum(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Readers hand each transcript over in order, and stop when the scan stops early.
-    #[test]
-    fn ahead_reads_in_order_and_stops_with_the_scan() {
-        let w = crate::test_support::Workspace::new();
-        let snapshots: Vec<_> = (0..4 * READERS)
-            .map(|i| {
-                let file = w.home.join(format!("{i}.jsonl"));
-                std::fs::write(&file, "{}\n").unwrap();
-                let opened = std::fs::File::open(&file).unwrap();
-                let (device, inode) = crate::reader::file_identity(&opened).unwrap();
-                crate::model::Snapshot {
-                    file: file.to_string_lossy().into_owned(),
-                    device,
-                    inode,
-                    times: crate::model::FileTimes::of(&opened.metadata().unwrap()),
-                    bytes: 3,
-                    ..crate::test_support::make_snapshot("p", &[], 0)
-                }
-            })
-            .collect();
-        let reading = Arc::new(Reading {
-            since: None,
-            replay: false,
-            t3: false,
-            roots: HashMap::default(),
-        });
-        let cache = Cache::new(w.home.join("cache"));
-        let mut ahead = cache.ahead::<u8>(snapshots.clone(), reading.clone());
-        for snapshot in &snapshots {
-            let (key, entry) = ahead.next().unwrap();
-            assert_eq!(key.unwrap().file, snapshot.file);
-            assert!(entry.is_none());
-        }
-        assert!(ahead.next().is_none());
-        // Every reader is blocked handing over a transcript the scan never takes.
-        let mut ahead = cache.ahead::<u8>(snapshots, reading);
-        ahead.next().unwrap();
-        drop(ahead);
-    }
-}
+mod test;

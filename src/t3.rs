@@ -3621,6 +3621,7 @@ mod tests {
         let row = json!({"type":"assistant", "uuid":"native-turn", "sessionId":"native-session",
             "timestamp":"2026-01-01T00:00:05Z","entrypoint":"t3-code",
             "message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1,
+                "server_tool_use":{},"service_tier":"standard","inference_geo":"global",
                 "cache_read_input_tokens":0,"cache_creation_input_tokens":0,"speed":"standard"}}});
         write(
             w.claude.join("projects/p/session.jsonl"),

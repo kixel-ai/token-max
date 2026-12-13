@@ -10,7 +10,7 @@ name, and the scan reads it there.
 ## Plan
 
 Found preparing the 0.2.0 release
-([token-max#486](https://github.com/kixel-ai/token-max/pull/486)):
+([token-max#487](https://github.com/kixel-ai/token-max/pull/487)):
 `token-max sessions --since 1d` on a real host exited 2 with
 `cannot open snapshotted transcript` for a rollout Codex had moved to
 `archived_sessions/` after discovery, and passed when rerun.

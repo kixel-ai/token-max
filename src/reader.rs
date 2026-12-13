@@ -1518,21 +1518,23 @@ impl Reader {
                 if projects.contains_key(cwd) || unresolved.contains(&cwd) {
                     continue;
                 }
-                let layers = crate::opencode::project_files(cwd).and_then(|files| {
-                    let layers = crate::opencode::read_layers(&files, |file| {
-                        options.settings(file, Harness::OpenCode)
-                    })?;
-                    // `--defaults` reads them as unset, so what they really leave off is
-                    // read beside them.
-                    if options.defaults {
-                        let real = crate::opencode::read_layers(&files, |file| {
-                            crate::discovery::settings(file, Harness::OpenCode)
-                        })?;
-                        self.opencode_resets
-                            .insert(cwd.into(), crate::opencode::project_resets(&real));
-                    }
-                    Ok(layers)
-                });
+                // Each file is read once: `--defaults` pretends its switches away, and what it
+                // really leaves off is kept beside it.
+                let layers = crate::opencode::project_files(cwd)
+                    .and_then(|files| crate::opencode::real_layers(&files))
+                    .map(|real| match options.defaults {
+                        false => real,
+                        true => {
+                            self.opencode_resets
+                                .insert(cwd.into(), crate::opencode::project_resets(&real));
+                            real.into_iter()
+                                .map(|l| crate::opencode::Layer {
+                                    config: crate::opencode::pretended(l.config),
+                                    ..l
+                                })
+                                .collect()
+                        }
+                    });
                 match layers {
                     Ok(layers) => {
                         reallowed |= layers.iter().any(|l| crate::opencode::reallows(&l.config));
@@ -3418,15 +3420,28 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         &snapshot_finished_at,
         since,
     );
-    // A project's switches reach the profiles that ran its sessions, as T3 settled them.
-    for r in requests.iter().filter(|r| r.harness == Harness::OpenCode) {
-        let Some(resets) = r.cwd.as_deref().and_then(|cwd| opencode_resets.get(cwd)) else {
+    // A project's switches reach the profiles that ran its sessions in the window, as T3
+    // settled them.
+    for r in requests
+        .iter()
+        .filter(|r| r.harness == Harness::OpenCode && window.is_none_or(|since| r.time >= since))
+    {
+        let Some((cwd, resets)) = r
+            .cwd
+            .as_deref()
+            .and_then(|cwd| opencode_resets.get_key_value(cwd))
+        else {
             continue;
         };
         for p in profiles.iter_mut().filter(|p| r.profiles.contains(&p.id)) {
-            for reset in resets {
-                if !p.project_resets.contains(reset) {
-                    p.project_resets.push(reset.clone());
+            for (file, control) in resets {
+                let reset = crate::model::ProjectReset {
+                    directory: cwd.clone(),
+                    file: file.clone(),
+                    control: control.clone(),
+                };
+                if !p.project_resets.contains(&reset) {
+                    p.project_resets.push(reset);
                 }
             }
         }

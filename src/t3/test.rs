@@ -91,9 +91,9 @@ fn opencode_project_resets_reach_only_the_profiles_that_ran_there() {
                 .unwrap();
             p.project_resets
                 .iter()
-                .map(|(f, c)| {
-                    let name = crate::opencode::feature(c).map(|(_, n)| n.to_string());
-                    (f.clone(), name)
+                .map(|r| {
+                    let name = crate::opencode::feature(&r.control).map(|(_, n)| n.to_string());
+                    (r.file.clone(), name)
                 })
                 .collect()
         };

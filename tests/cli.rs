@@ -4312,7 +4312,8 @@ fn sessions_read_only_the_selected_harnesses() {
 /// Under `--defaults`, each OpenCode project file's switch is named where it applies: a skill
 /// the sessions under it carried is a measured line naming that file, and a server two
 /// projects turn off, which none of their requests carried, is an unmeasured line per file.
-/// An ordinary run names neither project file.
+/// A project whose sessions all predate the window is not named, and an ordinary run names
+/// no project file.
 #[test]
 fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
     let w = Workspace::new();
@@ -4330,6 +4331,8 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
             "permission": {"skill": {"listed-skill": "deny"}}}),
     );
     let beta = project("beta", json!({"mcp": {"servers": {"docs": docs_off}}}));
+    // `old`'s only session ran before the window, so its file reaches no line.
+    let old = project("old", json!({"mcp": {"servers": {"docs": docs_off}}}));
     let data = w.home.join("opencode-data");
     std::fs::create_dir_all(&data).unwrap();
     let db = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
@@ -4344,11 +4347,12 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
     )
     .unwrap();
     let start = 1_793_491_200_000_i64;
-    for (i, (session, dir)) in [("ses_alpha", &alpha), ("ses_beta", &beta)]
-        .into_iter()
-        .enumerate()
-    {
-        let time = start + i as i64 * 60_000;
+    let sessions = [
+        ("ses_alpha", &alpha, start),
+        ("ses_beta", &beta, start + 60_000),
+        ("ses_old", &old, 1_780_000_000_000),
+    ];
+    for (session, dir, time) in sessions {
         db.execute(
             "INSERT INTO session_v2 VALUES (?1, NULL, ?2, '2.2.0', ?3)",
             rusqlite::params![session, dir, time],
@@ -4422,6 +4426,8 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
             "{stdout}"
         );
     }
+
+    assert!(!stdout.contains("~/old/"), "{stdout}");
 
     // An ordinary run reads each project file as it is and names neither.
     let (status, stdout, stderr) = doctor(&[]);

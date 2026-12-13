@@ -9121,12 +9121,13 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     }
     // Under --defaults, a feature a settings file turns off that no request in the window
     // carried: on, at a cost no transcript shows. An allowlist names no tool it leaves out.
-    // An OpenCode project file's switch is carried only by the line naming that file, since
-    // the same switch in another file reaches other sessions.
+    // A switch is carried only by a line naming its file: an OpenCode project file's, or
+    // the profile's own, since the same switch in another file reaches other sessions.
     let mut seen_on: Vec<(String, &crate::model::Control)> = vec![];
     for p in &report.scan.profiles {
-        let resets = p.pretended_on.iter().map(|r| (r, false));
-        for ((file, control), project) in resets.chain(p.project_resets.iter().map(|r| (r, true))) {
+        let global = p.pretended_on.iter().map(|(f, k)| (f, k, false));
+        let project = p.project_resets.iter().map(|r| (&r.file, &r.control, true));
+        for (file, control, project) in global.chain(project) {
             // A server recommended off hides its tools' lines, which still say what was sent.
             let carried = report
                 .context
@@ -9138,7 +9139,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         && c.control
                             .as_ref()
                             .is_some_and(|k| crate::defaults::covers(control, k))
-                        && (!project || c.setting_file.as_deref().map(real) == Some(real(file)))
+                        && c.setting_file.as_deref().map(real) == project.then(|| real(file))
                 });
             let real_file = real(file);
             if carried
@@ -9158,7 +9159,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     q.harness == p.harness
                         && q.pretended_on
                             .iter()
-                            .chain(&q.project_resets)
+                            .map(|(f, k)| (f, k))
+                            .chain(q.project_resets.iter().map(|r| (&r.file, &r.control)))
                             .any(|(f, k)| {
                                 real(f) == real_file && crate::defaults::same_switch(k, control)
                             })

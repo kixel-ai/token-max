@@ -467,7 +467,8 @@ pub(crate) fn how(profiles: &[Profile], source: &Source<'_>, defaults: bool) -> 
         },
         (Some(profile), Source::Check(result)) => check_how(result, profile),
         (Some(_), Source::Piece(c)) => match (&c.control, &c.setting_file) {
-            // An OpenCode project file's switch is set in that file, which no other outranks.
+            // Only under --defaults, which drops the inline config that could outrank an
+            // OpenCode project file: its switch is set in that file.
             (Some(control), Some(file)) => How::Edit(Patch {
                 file: file.clone(),
                 harness: c.harness,

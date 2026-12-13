@@ -1344,14 +1344,24 @@ pub struct Profile {
     /// Under `doctor --defaults`, the switches policy turns off, with the policy file, which
     /// keep a feature off whatever `pretended_on` restores; empty otherwise.
     pub policy_off: Vec<(String, Control)>,
-    /// Under `doctor --defaults`, each switch an OpenCode project file leaves off where this
-    /// profile's sessions ran, with that file. Apart from `pretended_on`, which every request
-    /// on a line reads, since a project's file reaches only the sessions under it. Empty
-    /// otherwise.
-    pub project_resets: Vec<(String, Control)>,
+    /// Under `doctor --defaults`, each switch an OpenCode project file leaves off in a
+    /// directory this profile's sessions ran in during the window. Apart from `pretended_on`,
+    /// which every request on a line reads, since a project's file reaches only the sessions
+    /// under it. Empty otherwise.
+    pub project_resets: Vec<ProjectReset>,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
     /// environment, which each project's files join; None for other harnesses.
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
+}
+
+/// A switch an OpenCode project file leaves off for the sessions in one directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectReset {
+    /// The sessions' recorded working directory.
+    pub directory: String,
+    /// The project file whose declaration or permission decides the switch there.
+    pub file: String,
+    pub control: Control,
 }
 
 /// Files and identity discovered for one harness installation.

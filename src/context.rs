@@ -9,7 +9,7 @@ use crate::exposure::{MEMORY_OUTPUT, NAMESPACE_DESCRIPTION, UNMAPPED_DELTA, code
 use crate::model::{
     Calibration, Category, Component, ContextCost, ContextKind, Control, ControlValue,
     ExposureScan, Harness, Invocation, InvocationKind, InvocationStatus, Linkage, Millis, Profile,
-    Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
+    ProjectReset, Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
 };
 use crate::prices::{Catalog, Sample, conditional_tier, prefix_spans, pricing_assumptions};
 use crate::safe::identity;
@@ -258,35 +258,48 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
 }
 
 /// Under `doctor --defaults`, the one OpenCode project file switch that turns off the
-/// server or skill on line `c`, with its file, when every profile on the line ran sessions
-/// under that file. A line two files switch off, or one whose profiles the file does not
-/// all reach, keeps its own setting, and each file's switch is listed apart.
-fn project_reset<'a>(c: &ContextCost, profiles: &'a [Profile]) -> Option<&'a (String, Control)> {
-    if c.harness != Harness::OpenCode {
+/// server or skill on line `c` in every directory `directories` its requests ran in, with
+/// the directories that file reaches among the line's profiles' sessions. A line with a
+/// request outside such a directory, or two files that each qualify, keeps its own setting,
+/// and each file's switch is listed apart.
+fn project_reset<'a>(
+    c: &ContextCost,
+    directories: &IndexSet<Option<Text>>,
+    profiles: &'a [Profile],
+) -> Option<(&'a ProjectReset, IndexSet<&'a str>)> {
+    if c.harness != Harness::OpenCode || directories.is_empty() {
         return None;
     }
-    let mine: Vec<&Profile> = profiles
+    let resets: Vec<&ProjectReset> = profiles
         .iter()
         .filter(|p| c.profiles.contains(&p.id))
+        .flat_map(|p| &p.project_resets)
+        .filter(|r| crate::opencode::feature(&r.control) == Some((c.kind, c.name.as_str())))
         .collect();
-    let mut found: Vec<&(String, Control)> = vec![];
-    for reset in mine.iter().flat_map(|p| &p.project_resets) {
-        let (file, control) = reset;
-        let same =
-            |(f, k): &&(String, Control)| f == file && crate::defaults::same_switch(k, control);
-        if crate::opencode::feature(control) == Some((c.kind, c.name.as_str()))
-            && !found.iter().any(&same)
-            && mine
-                .iter()
-                .all(|p| p.project_resets.iter().any(|r| same(&r)))
-        {
-            found.push(reset);
+    let same = |a: &ProjectReset, b: &ProjectReset| {
+        a.file == b.file && crate::defaults::same_switch(&a.control, &b.control)
+    };
+    let mut found: Vec<&ProjectReset> = vec![];
+    for &r in &resets {
+        let everywhere = || {
+            directories.iter().all(|d| {
+                d.as_deref()
+                    .is_some_and(|d| resets.iter().any(|o| same(o, r) && o.directory == d))
+            })
+        };
+        if !found.iter().any(|f| same(f, r)) && everywhere() {
+            found.push(r);
         }
     }
-    match found.as_slice() {
-        [one] => Some(one),
-        _ => None,
-    }
+    let [one] = found[..] else {
+        return None;
+    };
+    let reached = resets
+        .iter()
+        .filter(|o| same(o, one))
+        .map(|o| o.directory.as_str())
+        .collect();
+    Some((one, reached))
 }
 
 /// What scales `c`'s cost over the window under `doctor --defaults`: every request on its
@@ -1029,6 +1042,9 @@ struct Row {
     /// For instructions, what each priced request paid for it divided by the lines its own
     /// revision held, so a line is priced at the revision that sent it.
     per_hundred: Sample,
+    /// The working directories of an OpenCode line's requests, which decide the project
+    /// files that reach it.
+    directories: IndexSet<Option<Text>>,
     /// Whether a request carried a revision of these instructions whose size is unknown.
     size_unknown: bool,
 }
@@ -1081,6 +1097,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
+    // Those by each OpenCode session directory, which a project file's switch reaches.
+    let mut shaped_directories: HashMap<(usize, &str), u64> = HashMap::default();
     let mut ordered: Vec<_> = scan
         .requests
         .iter()
@@ -1171,6 +1189,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         if shaped {
             first_shaped.entry((owner, share)).or_insert(&*r.id);
             shaped_requests[owner] += 1;
+            if r.harness == Harness::OpenCode
+                && let Some(cwd) = r.cwd.as_deref()
+            {
+                *shaped_directories.entry((owner, cwd)).or_default() += 1;
+            }
         }
         let first = first_shaped.get(&(owner, share)) == Some(&&*r.id);
         // The pieces at the start of the input: Claude's tools and system prompt. Codex
@@ -1382,9 +1405,13 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     assumptions: IndexSet::default(),
                     from_start: IndexMap::default(),
                     per_hundred: Sample::default(),
+                    directories: IndexSet::default(),
                     size_unknown: false,
                 }
             });
+            if r.harness == Harness::OpenCode {
+                row.directories.insert(r.cwd.clone());
+            }
             *row.from_start.entry(share).or_default() |= first;
             row.cost.requests += 1;
             let counts = row.shares.entry(share).or_default();
@@ -1888,9 +1915,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             c.current = current
                 .get(&row.owner)
                 .is_some_and(|keys| keys.contains(&row.key));
-            if let Some((file, control)) = project_reset(&c, input.profiles) {
-                c.control = Some(control.clone());
-                c.setting_file = Some(file.clone());
+            let reset = project_reset(&c, &row.directories, input.profiles);
+            if let Some((r, _)) = &reset {
+                c.control = Some(r.control.clone());
+                c.setting_file = Some(r.file.clone());
             }
             // Under --defaults, policy keeps a feature off whatever the latest request
             // carried, and a feature only the user's files turn off is on, as though every
@@ -1899,7 +1927,14 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 Some(false) => c.current = false,
                 Some(true) => {
                     c.current = true;
-                    let all = shaped_requests[row.owner];
+                    // A project file's switch reaches only the sessions under it.
+                    let all = match &reset {
+                        Some((_, reached)) => reached
+                            .iter()
+                            .filter_map(|d| shaped_directories.get(&(row.owner, *d)))
+                            .sum(),
+                        None => shaped_requests[row.owner],
+                    };
                     c.pretended_requests = (all > c.requests).then_some(all);
                 }
                 None => {}

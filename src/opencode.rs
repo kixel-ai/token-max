@@ -189,20 +189,41 @@ pub(crate) fn project_files(cwd: &str) -> Result<Vec<String>, ScanError> {
     Ok(result)
 }
 
-/// Each of `files` as a layer, read with `read`.
-pub(crate) fn read_layers(
-    files: &[String],
-    read: impl Fn(&str) -> Result<Map<String, Value>, ScanError>,
-) -> Result<Vec<Layer>, ScanError> {
+/// Each of `files` as a layer, as the file really is.
+pub(crate) fn real_layers(files: &[String]) -> Result<Vec<Layer>, ScanError> {
     files
         .iter()
         .map(|file| {
             Ok(Layer {
                 file: file.clone(),
-                config: read(file)?,
+                config: crate::discovery::settings(file, Harness::OpenCode)?,
             })
         })
         .collect()
+}
+
+/// An OpenCode config as `--defaults` reads it: nothing but its declared MCP servers, each
+/// switched on, since a server is something installed rather than a setting's value.
+pub(crate) fn pretended(mut real: Map<String, Value>) -> Map<String, Value> {
+    let mut pretended = Map::new();
+    if let Some(Value::Object(mut mcp)) = real.remove("mcp") {
+        fn switch_on(server: &mut Value) {
+            if let Value::Object(server) = server {
+                server.remove("enabled");
+                server.remove("disabled");
+            }
+        }
+        // OpenCode 2 reads OpenCode 1's `mcp.<name>` entries beside `mcp.servers`.
+        for (name, server) in mcp.iter_mut() {
+            match (name.as_str(), server) {
+                ("servers", Value::Object(servers)) => servers.values_mut().for_each(switch_on),
+                // OpenCode 2's `mcp.timeout` has neither switch, so it passes unchanged.
+                (_, server) => switch_on(server),
+            }
+        }
+        pretended.insert("mcp".into(), Value::Object(mcp));
+    }
+    pretended
 }
 
 /// Every layer merged, as OpenCode sees them.

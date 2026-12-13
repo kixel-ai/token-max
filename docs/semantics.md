@@ -471,7 +471,18 @@ model/provider/agent/tier/speed/geography cohort. Its resumed cache prefix uses 
 median first post-boundary prefix, which can contain instructions, retained items
 and new context. Window, idle and T3 replays share this calibration; idle and T3 also
 match the client and its version, and a boundary recorded more than once calibrates
-from its last record. Added passes require linked billed summary output. Claude `postTokens` remains
+from its last record. Added passes require linked billed summary output.
+
+[Claude Code 2.1.341](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21341)
+removed the draft pass. When every install sharing the window setting last ran
+2.1.341 or later, window replay prefers direct summaries within each matching
+cohort, including for resumed prefixes and sensitivity estimates. The billed
+summary request supplies the version, or the boundary if the request has none.
+A cohort with only older dated samples uses them with an explicit assumption.
+Unknown versions cannot establish either group. Older or unresolved installs
+keep the pooled calibration. Observed charges stay in the baseline throughout.
+
+Claude `postTokens` remains
 a proxy only for unmatched observed charges in the baseline; it cannot
 establish output size for calibrating additional passes. Disagreeing summary-model
 attribution leaves the affected comparison unpriced. The new prefix is cold on the resumed
@@ -800,7 +811,14 @@ request. The report counts results in the window and the characters of the
 largest one. The report lists each beside the cap that limits it:
 `bashOutputMaxChars` or `BASH_MAX_OUTPUT_LENGTH` for Claude's Bash (about 30,000
 characters when unset), `MAX_MCP_OUTPUT_TOKENS` for Claude MCP servers (25,000
-tokens when unset), and `tool_output_token_limit` for Codex. No cap change is
+tokens when unset), and `tool_output_token_limit` for Codex.
+Since [Claude Code 2.1.346](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21346),
+background MCP results over 50,000 characters spill to disk unless the tool
+raises `anthropic/maxResultSizeChars`. A completed task notification that links
+an MCP call ID to an output file lets replay attribute a later `Read` of that
+path in the same session to the tool and its server. Only the returned content
+counts. Replay compares path digests, never opens the file and counts no extra
+MCP call. Without that link the output stays with `Read`. No cap change is
 recommended: a lower cap leaves the model to read the rest back, which
 transcripts cannot price. Each context row carries its `harness`.
 

@@ -4786,6 +4786,7 @@ struct Cap {
 const BASH_OUTPUT_DEFAULT: &str = "30,000 chars";
 /// Claude Code's MCP output cap when `MAX_MCP_OUTPUT_TOKENS` is unset.
 const MCP_OUTPUT_DEFAULT: &str = "25,000 tokens";
+const MCP_SPILL: &str = "Since Claude Code 2.1.346, background MCP results over 50,000 characters spill to disk unless the tool raises anthropic/maxResultSizeChars";
 
 /// The setting that caps how much of one tool's output stays in context, and its current value.
 fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
@@ -8239,6 +8240,13 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     _ => unknown(),
                 };
+                if r.assumptions
+                    .iter()
+                    .any(|a| a == crate::compaction::DRAFT_ASSUMPTION)
+                {
+                    text.push(' ');
+                    text.push_str(crate::compaction::DRAFT_ASSUMPTION);
+                }
                 text
             }
             CheckResult::TurnEnd(c) => {
@@ -9269,6 +9277,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     cap.text
                 );
+                if cap.key == "env.MAX_MCP_OUTPUT_TOKENS" {
+                    let _ = write!(
+                        row.evidence,
+                        " {MCP_SPILL}. Result sizes include reads of saved output."
+                    );
+                }
                 row
             }
             None => {
@@ -13135,7 +13149,7 @@ pub(crate) mod tests {
                     "unknown".into(),
                     "MCP output 50,000 tokens costs $6 <1%".into(),
                     format!(
-                        "{cap} Its largest result was 900 characters. MAX_MCP_OUTPUT_TOKENS is 50,000 tokens."
+                        "{cap} Its largest result was 900 characters. MAX_MCP_OUTPUT_TOKENS is 50,000 tokens. Since Claude Code 2.1.346, background MCP results over 50,000 characters spill to disk unless the tool raises anthropic/maxResultSizeChars. Result sizes include reads of saved output."
                     )
                 ),
             ]

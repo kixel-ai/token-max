@@ -163,7 +163,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         usable.iter().map(|u| (u.model.clone(), u.tokens)).collect(),
         index.carried(requests),
     );
-    let calibration = compaction_samples(catalog, requests, events, options.summaries);
+    let calibration = compaction_samples(catalog, requests, events, options.summaries, &[]);
     let window_options = WindowOptions {
         events: &index,
         estimates: options.estimates,

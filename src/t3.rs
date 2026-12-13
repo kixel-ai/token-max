@@ -676,6 +676,15 @@ pub(crate) fn discover(
     options: &DiscoveryOptions,
     profiles: &mut Vec<Profile>,
 ) -> Result<Vec<T3State>, ScanError> {
+    discover_with_policy(options, profiles, managed_policy_unresolved())
+}
+
+/// Discover instances with the machine policy probe supplied separately from user settings.
+pub(crate) fn discover_with_policy(
+    options: &DiscoveryOptions,
+    profiles: &mut Vec<Profile>,
+    policy_unresolved: bool,
+) -> Result<Vec<T3State>, ScanError> {
     let mut paths = Vec::new();
     if !options.explicit() {
         paths.push((Path::new(&options.home).join(".t3/userdata"), false));
@@ -699,7 +708,6 @@ pub(crate) fn discover(
     );
     let mut states = Vec::new();
     let mut seen = HashSet::default();
-    let policy_unresolved = managed_policy_unresolved();
     for (path, required) in paths {
         let path = absolute(path)?;
         let path = match crate::discovery::realpath(&path.to_string_lossy()) {

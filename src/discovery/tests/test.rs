@@ -220,6 +220,16 @@ fn remote_policy_matches_individual_rules_and_skills() {
     );
 }
 
+fn t3_claude(w: &Workspace) -> Profile {
+    // This fixture has no T3 machine policy, even when the host registry can't be read.
+    let mut profiles = Vec::new();
+    crate::t3::discover_with_policy(&w.scan_options().discovery, &mut profiles, false).unwrap();
+    profiles
+        .into_iter()
+        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
+        .unwrap()
+}
+
 #[test]
 fn remote_policy_percentage_keeps_a_t3_window_visible_but_unpriced() {
     let w = Workspace::new();
@@ -231,12 +241,7 @@ fn remote_policy_percentage_keeps_a_t3_window_visible_but_unpriced() {
         w.claude.join("remote-settings.json"),
         r#"{"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"50"}}"#,
     );
-    let data = discover(&w.scan_options().discovery).unwrap();
-    let p = data
-        .profiles
-        .iter()
-        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
-        .unwrap();
+    let p = t3_claude(&w);
     let window = crate::controls::window_control(&p.compaction, Some("claude-opus-5-5"));
     assert_eq!(window.setting, Some(300000));
     assert_eq!(window.value, None);
@@ -247,12 +252,7 @@ fn remote_policy_percentage_keeps_a_t3_window_visible_but_unpriced() {
         w.claude.join("remote-settings.json"),
         r#"{"env":{"DISABLE_TELEMETRY":"1"}}"#,
     );
-    let data = discover(&w.scan_options().discovery).unwrap();
-    let p = data
-        .profiles
-        .iter()
-        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
-        .unwrap();
+    let p = t3_claude(&w);
     let window = crate::controls::window_control(&p.compaction, Some("claude-opus-5-5"));
     assert_eq!(window.value, Some(300000));
     assert_eq!(window.comparison_unknown, None);
@@ -267,12 +267,7 @@ fn cached_rollout_blocks_t3_idle_only_until_the_trigger_is_known() {
         w.claude.join("remote-settings.json"),
         r#"{"env":{"DISABLE_TELEMETRY":"1"}}"#,
     );
-    let p = discover(&w.scan_options().discovery)
-        .unwrap()
-        .profiles
-        .into_iter()
-        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
-        .unwrap();
+    let p = t3_claude(&w);
     let mut r = request(&p, None);
     r.version = Some("2.1.334".into());
     r.client = Some("t3-code".into());

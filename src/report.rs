@@ -6352,6 +6352,10 @@ fn advisor_row(u: &AdvisorUse, control: Option<&AdvisorControl>, out: &Out<'_>) 
             let control = control.expect("a settings line has its control");
             row.value = control.model.clone().unwrap_or_else(|| "none".into());
             let set = match (&control.model, &control.blocked) {
+                _ if let Some(why) = &control.unresolved => {
+                    row.value = "unknown".into();
+                    format!("The advisor in force is unknown, since {why}.")
+                }
                 (Some(m), None) => format!("Set to {m}."),
                 (Some(m), Some(b)) => {
                     format!("Set to {m}, but none would load from these settings: {b}.")
@@ -14272,6 +14276,27 @@ pub(crate) mod tests {
             .collect();
         let card = advisor_in(&cards, &file);
         assert!(card.how.is_none() && card.quiet, "{card:#?}");
+        // doctor's line agrees.
+        report.advisor = vec![AdvisorUse {
+            profiles: vec![report.scan.profiles[0].id.clone()],
+            line: AdvisorLine::Settings,
+            requests: 1,
+            calls: 1,
+            models: vec![],
+            cost: Cost::default(),
+            estimate: None,
+            shared: 0,
+        }];
+        let details = text(&report, None, true);
+        let line = report_lines(&details)
+            .into_iter()
+            .find(|l| l.head.starts_with("Advisor model"))
+            .unwrap_or_else(|| panic!("{details}"));
+        assert!(
+            line.evidence.contains("The advisor in force is unknown"),
+            "{}",
+            line.evidence
+        );
         assert!(
             card.text
                 .contains("unknown, since the admin console's cache sets advisorModel"),

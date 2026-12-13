@@ -250,6 +250,9 @@ pub fn settled(items: Vec<Item>, written: &[Origin]) -> Vec<Item> {
             let (mut walked, after): (Vec<After>, Vec<After>) = std::mem::take(&mut item.after)
                 .into_iter()
                 .partition(After::walked);
+            // A version that is the card itself, as `peers` gives one, leaves the card as it
+            // is once its change is written, with its other versions still waiting.
+            walked.retain(|a| !(written_on(a) && *a.item == item));
             let fired = after.into_iter().find(written_on).or_else(|| {
                 let at = walked.iter().position(written_on)?;
                 Some(walked.swap_remove(at))

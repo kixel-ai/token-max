@@ -165,6 +165,31 @@ fn an_alias_resolves_within_the_allowlist() {
     for recorded in [Some("claude-sonnet-4-6"), None] {
         assert_eq!(model(prefix, recorded), (None, Some(unknown.into())));
     }
+    // A prefix of an older major can't reach a newer exact entry, which then wins.
+    let opus = resolve_under(
+        json!({"model": "opus"}),
+        json!({}),
+        json!({}),
+        &[],
+        Some("claude-opus-4-7"),
+        Some(&list(&["claude-opus-4", "claude-opus-5-5"])),
+    )
+    .unwrap();
+    assert_eq!(opus.model.as_deref(), Some("claude-opus-5-5"));
+    // An alias that is no family's name is judged by its family.
+    let plan = resolve_under(
+        json!({"model": "opusplan"}),
+        json!({}),
+        json!({}),
+        &[],
+        Some("claude-opus-5-5"),
+        Some(&list(&["opus", "sonnet"])),
+    )
+    .unwrap();
+    assert_eq!(
+        (plan.model.as_deref(), plan.unresolved),
+        (Some("claude-opus-5-5"), None)
+    );
     // A list that blocks the family leaves the model unknown.
     assert_eq!(
         model(Some(&["opus"]), newest),

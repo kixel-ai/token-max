@@ -196,6 +196,15 @@ pub(crate) fn vibe_row(
             _ => (None, vec![]),
         };
         let mut item = item.clone();
+        // A version whose change the walk leaves by hand, such as one clashing with another
+        // card's, shows that step and why, which leaving prints.
+        if offer.is_none()
+            && !item.quiet
+            && let Some(fix) =
+                offers.and_then(|o| o.by_hand.iter().find(|f| f.origins.contains(&origin)))
+        {
+            item.how = Some(fix.how.clone());
+        }
         if let Some(crate::doctor::How::Manual { step, .. }) = &mut item.how {
             *step = crate::doctor::home_in(step, home);
         }
@@ -447,7 +456,13 @@ impl App {
                     reason.clone(),
                 ));
             }
-            for fix in &walking.offers.by_hand {
+            // `vibes`' own steps are its cards' showing versions', printed from its rows.
+            for fix in walking
+                .offers
+                .by_hand
+                .iter()
+                .filter(|_| start_tab != Tab::Vibes)
+            {
                 if let How::Manual { step, reason } = &fix.how {
                     by_hand.push((
                         label.clone(),
@@ -546,6 +561,26 @@ impl App {
     /// removals each of them leaves by hand.
     fn steps_by_hand(&self, wrote: bool) -> Vec<(Option<String>, String, String, String)> {
         let mut steps = self.by_hand.clone();
+        // `vibes`' cards, each as it shows now: a version another card's check rebuilt leaves
+        // its own step, or none.
+        let rows = self
+            .vibes
+            .iter()
+            .flatten()
+            .filter(|_| self.start_vibes_only);
+        for row in rows.filter(|r| !r.read_only && r.offer().is_none()) {
+            let item = row.item();
+            if let Some(How::Manual { step, reason }) = &item.how
+                && !item.quiet
+            {
+                steps.push((
+                    row.host_label.clone(),
+                    item.name.clone(),
+                    step.clone(),
+                    reason.clone(),
+                ));
+            }
+        }
         for m in self.groups.iter().flat_map(|g| &g.members) {
             if wrote && m.checked {
                 for (step, reason) in &m.manual {

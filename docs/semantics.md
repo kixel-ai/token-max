@@ -1852,7 +1852,11 @@ recorded. The model is `ANTHROPIC_MODEL` or the highest settings file's
 model the latest main session ran most, which a null Claude `model` also falls
 back to, its owner marked as such. A Claude alias such as `opus` resolves
 to that session's model when it is in the alias's family, else the line is
-unknown.
+unknown. Under an `availableModels` list that narrows the alias's family, it
+resolves to the newest version the list names exactly when no version prefix
+of the same or a newer major could reach past it, else to that session's
+model when the list permits it, else it is unknown; a list that blocks the
+family leaves it unknown too.
 
 Claude follows its
 [model configuration docs](https://code.claude.com/docs/en/model-config#adjust-effort-level),
@@ -2118,6 +2122,9 @@ Google Cloud (Anthropic managed) don't need. T3 instances have none.
 `Profile.allowlist` is Claude Code's `availableModels`, read from the same
 scopes: the managed file's list alone when it sets one, else the user,
 project and local lists concatenated without duplicates, each file once. A
+nonempty admin-console cache is Claude Code's one managed source, so then the
+managed file's `availableModels`, `deniedModels` and `availableModelsMatch`
+are not read for it. A
 null sets no list. `Allowlist::Unknown` holds why the list can't be judged:
 the admin console's cached settings (`remote-settings.json` in the profile's
 directory) set one or can't be read, the managed file or that cache sets
@@ -2130,7 +2137,8 @@ and the IDs that extend it by `-` segments. An alias the list narrows to
 specific entries is `Narrowed`, since it runs on the newest permitted
 version; an entry that is neither a family nor a well-formed Claude model ID
 leaves any model it may permit `Unknown`, a narrowed alias included, and is
-never quoted. The Main-session default card checks the lists of every
+never quoted. The Advisor model card checks the lists of every profile its
+`advisorModel` edit reaches, each against that profile's own main model. The Main-session default card checks the lists of every
 profile whose effective model the edit would change: one whose `model`
 setting the edit writes, matched by resolved file and key, a null included,
 and one that reads the edited file, such as a home-directory session reading

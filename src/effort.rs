@@ -165,7 +165,8 @@ fn alias_model(
 ) -> Result<Option<String>, String> {
     use crate::allowlist::Verdict;
     let recorded = recorded.filter(|r| r.starts_with(&format!("claude-{family}-")));
-    let entries = match allowlist.map(|l| l.verdict(alias)) {
+    // The list judges an alias by its family, such as `opusplan` by `opus`.
+    let entries = match allowlist.map(|l| l.verdict(family)) {
         // A list token-max can't read leaves the recorded model the best evidence of which
         // version runs.
         None | Some(Verdict::Permitted | Verdict::Unknown(_)) => return Ok(recorded),
@@ -184,8 +185,26 @@ fn alias_model(
             (dated || id.split('-').count() == 4).then_some((id, version))
         })
         .collect();
-    if exact.len() == entries.len() {
-        return Ok(exact.into_iter().max_by_key(|(_, v)| *v).map(|(id, _)| id));
+    // A prefix reaches only its own major version, so the newest exact entry wins over
+    // prefixes of older majors.
+    let prefixes: Vec<&String> = entries
+        .iter()
+        .filter(|e| {
+            !exact
+                .iter()
+                .any(|(id, _)| claude_canonical(e).as_ref() == Some(id))
+        })
+        .collect();
+    if let Some((id, _)) = exact
+        .iter()
+        .max_by_key(|(_, v)| *v)
+        .filter(|(_, (major, _))| {
+            prefixes
+                .iter()
+                .all(|e| crate::advisor::version(e).is_some_and(|(m, _)| m < *major))
+        })
+    {
+        return Ok(Some(id.clone()));
     }
     let permits = |m: &str| {
         entries

@@ -565,6 +565,32 @@ y
         json!({"model": "claude-opus-5-5", "advisorModel": "sonnet"})
     );
 
+    // Written from doctor's Vibes tab, the default's change leaves the other card as it is,
+    // keeping a version it waits on another card for.
+    let mut items = clashing(&w, card("Advisor model"), "sonnet");
+    let other = Item {
+        after: vec![],
+        ..items[2].clone()
+    };
+    let rebuilt = After {
+        origins: vec![Origin::Vibe(1)],
+        item: Box::new(card("Advisor model (other), rebuilt")),
+    };
+    items[2].after.push(rebuilt.clone());
+    let left = settled(items, &[Origin::Vibe(0)]);
+    // The written card is gone, so the one waited on is now first.
+    let rebuilt = After {
+        origins: vec![Origin::Vibe(0)],
+        ..rebuilt
+    };
+    assert_eq!(
+        left[1],
+        Item {
+            after: vec![rebuilt],
+            ..other
+        }
+    );
+
     // A card whose clash the change leaves as it was, against a rebuilt card making the
     // same change as the one it replaces, gets no version of its own.
     let opus = Item {
@@ -594,10 +620,17 @@ fn the_vibes_tab_offers_a_peer_only_while_the_change_it_waits_on_is_checked() {
             .enumerate()
             .map(|(i, item)| crate::tui::vibe_row(0, None, i, item, Some(offers), None))
             .collect();
-        // Unchecked, the other card shows as read, by hand against the advisor's opus.
+        // Unchecked, the other card shows as read, by hand against the advisor's opus, and
+        // says so.
         crate::tui::resolve_vibes(&mut rows);
         assert_eq!(rows[2].shown, 0);
         assert_eq!(rows[2].offer(), None, "{other}");
+        assert!(
+            matches!(&rows[2].item().how, Some(How::Manual { reason, .. })
+                if reason.starts_with("Advisor model wants")),
+            "{:?}",
+            rows[2].item().how
+        );
         // Checking the default shows its version, offered; checking it too writes it.
         rows[0].checked = true;
         crate::tui::resolve_vibes(&mut rows);

@@ -1223,17 +1223,17 @@ const ONE_HOUR: &str = "ENABLE_PROMPT_CACHING_1H";
 /// when `owner`, the row's owner, is the 1h flag: the key outranks the flag for that bucket
 /// alone. None for another owner.
 pub(crate) fn ttl_override(bucket: Bucket, owner: &str) -> Option<String> {
-    let variable = owner.split(" (").next().unwrap_or(owner);
-    if !(variable == ONE_HOUR || variable.ends_with(&format!(":env.{ONE_HOUR}"))) {
+    // An owner is the variable alone, or `<file>:env.<variable>`, either with a note.
+    let key = owner.rsplit_once(':').map_or(owner, |(_, key)| key);
+    let key = key.split(" (").next().unwrap_or(key);
+    if key.strip_prefix("env.").unwrap_or(key) != ONE_HOUR {
         return None;
     }
-    let (bucket, other) = match bucket {
-        Bucket::Main => ("the main agent", "subagents keep"),
-        Bucket::Subagent => ("subagents", "the main agent keeps"),
+    let bucket = match bucket {
+        Bucket::Main => "the main agent",
+        Bucket::Subagent => "subagents",
     };
-    Some(format!(
-        "which outranks {ONE_HOUR} for {bucket} only, while {other} the 1h it sets"
-    ))
+    Some(format!("which outranks {ONE_HOUR} for {bucket} alone"))
 }
 
 /// The edit or step that makes a check's change in `profile`'s settings.
@@ -1255,30 +1255,31 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
             }
             let (key, variable) = ttl_keys(t.bucket);
             let set = vec![Edit::set(key, ttl.as_str())];
-            // The 1h flag is no TTL to set to another one: the bucket's own key outranks it,
-            // and owning the TTL, it leaves no settings file read setting that key, so the
-            // key in the profile's own file decides wherever the flag is set. T3 may launch an
-            // instance with settings of its own, so its step is by hand.
-            let step = match ttl_override(t.bucket, &t.base.owner) {
-                Some(_) if profile.t3.is_none() => {
-                    return How::Edit(Patch {
-                        file: file.into(),
-                        harness: profile.harness,
-                        edits: set,
-                    });
-                }
-                Some(why) => format!("set {key} to {}, {why}", ttl.as_str()),
-                None => format!("set {} to {}", t.base.owner, ttl.as_str()),
+            let candidates = vec![
+                (key.into(), set.clone()),
+                // The 1h flag is no TTL to set to another one: the bucket's own key outranks it.
+                (format!("env.{ONE_HOUR}"), set),
+                (format!("env.{variable}"), vec![env(variable, ttl.as_str())]),
+            ];
+            let Some(why) = ttl_override(t.bucket, &t.base.owner) else {
+                let step = format!("set {} to {}", t.base.owner, ttl.as_str());
+                return owned(&t.base.owner, profile, candidates, step);
             };
-            owned(
-                &t.base.owner,
-                profile,
-                vec![
-                    (key.into(), set),
-                    (format!("env.{variable}"), vec![env(variable, ttl.as_str())]),
-                ],
-                step,
-            )
+            // Set elsewhere, such as in managed settings or the shell, the flag may reach
+            // profiles with settings files of their own, each needing the key.
+            match owned(&t.base.owner, profile, candidates, String::new()) {
+                How::Edit(patch) => How::Edit(patch),
+                How::Manual { .. } => How::Manual {
+                    step: format!(
+                        "set {key} to {} in each affected profile's settings, {why}",
+                        ttl.as_str()
+                    ),
+                    reason: format!(
+                        "{} sets {ONE_HOUR} outside {file}, for profiles that may each read their own settings",
+                        t.base.owner
+                    ),
+                },
+            }
         }
         CheckResult::Compaction(c) => match c.base.recommended {
             Some(window) => window_change(c, window, profile),

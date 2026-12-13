@@ -6403,10 +6403,25 @@ fn advisor_item(
         reached.extend(sets_advisor(out, file).into_iter().filter(|o| o.id != p.id));
         reached
     };
-    let refusal = |model: &str, main: &str| {
+    // Each profile pairs the advisor with its own main model: the card's, where the setting
+    // that names the card's reaches it, else the one it resolved.
+    let shares_main = |o: &Profile| {
+        o.id == p.id
+            || (!crate::effort::recorded(owner)
+                && model_setting(owner, &p.settings_file)
+                    .is_some_and(|(file, key)| sets_model(o, &file, &key)))
+    };
+    let reached: Vec<(&Profile, Option<&str>)> = reached
+        .into_iter()
+        .map(|o| match shares_main(o) {
+            true => (o, main),
+            false => (o, o.effort.as_ref().and_then(|e| e.model.as_deref())),
+        })
+        .collect();
+    let refusal = |model: &str| {
         reached
             .iter()
-            .find_map(|o| allowlist_refusal(o, model, Some(main)))
+            .find_map(|(o, main)| allowlist_refusal(o, model, *main))
     };
     let quiet = |text: String| (String::new(), text, None, true);
     let (value, text, how, quiet) = match (&control.model, &control.blocked, main) {
@@ -6466,7 +6481,7 @@ fn advisor_item(
             Pick::Unsupported => quiet(format!(
                 "No advisor is suggested: Claude Code attaches none to {main}, the main-session default. It takes one on Fable, on Opus and Sonnet 4.6 or later, and on Haiku 4.5 or later.{recorded}"
             )),
-            Pick::Advisor(pick) if let Some(why) = refusal(pick, main) => quiet(format!(
+            Pick::Advisor(pick) if let Some(why) = refusal(pick) => quiet(format!(
                 "No advisor is suggested: {} ranks one above {main}, the main-session default ({owner}), but {why}.{recorded}",
                 capitalize(pick)
             )),
@@ -6483,7 +6498,7 @@ fn advisor_item(
                 }
                 text += &reached
                     .iter()
-                    .find_map(|o| allowlist_note(o, pick, Some(main)))
+                    .find_map(|(o, main)| allowlist_note(o, pick, *main))
                     .unwrap_or_default();
                 if pick == "fable" {
                     text += " A Fable advisor needs Fable access, and on plans that bill Fable to usage credits, the one-time consent /model fable asks for; until then Claude Code sends requests without it.";
@@ -6593,7 +6608,7 @@ fn allowlist_note(p: &Profile, model: &str, main: Option<&str>) -> Option<String
 
 /// `p`'s main-session default once a Main-session default card's edit writes Kixel's pick
 /// in `file` under `key`, a write that reaches `p` and so owns its model. None when the
-/// model is the pick already.
+/// model is the pick already, set there.
 fn written_default(
     control: &EffortControl,
     p: &Profile,
@@ -6601,7 +6616,11 @@ fn written_default(
     key: &str,
 ) -> Option<EffortControl> {
     let ((model, _), _) = crate::effort::pick(p.harness)?;
-    if control.model.as_deref() == Some(model) {
+    // The pick already runs: the write changes nothing unless it moves the model's owner,
+    // such as into a file the profile reads as its project's.
+    let owned = model_setting(&control.model_owner, &p.settings_file)
+        .is_some_and(|(at, owned)| owned == key && crate::discovery::same_file(&at, file));
+    if control.model.as_deref() == Some(model) && owned {
         return None;
     }
     Some(EffortControl {
@@ -6626,6 +6645,9 @@ fn default_note(item: &Item, rebuilt: &Item, name: &str, model: &str) -> Option<
             format!(" {change} suggests a {} advisor instead.", capitalize(pick))
         }
         // A project's file then owns the main model, so the suggestion is left by hand.
+        (Pick::Advisor(_), None) if rebuilt.value == item.value => {
+            format!(" {change} leaves this advisor to set by hand where that project reads it.")
+        }
         (Pick::Advisor(pick), None) if !rebuilt.value.is_empty() => format!(
             " {change} suggests a {} advisor instead, set by hand where that project reads it.",
             capitalize(pick)
@@ -11941,7 +11963,7 @@ pub(crate) mod tests {
         }
         // The 1h flag stays the row's owner, and the row and a step by hand say the change
         // writes the bucket's own key, which outranks the flag for that bucket alone.
-        let flag = "which outranks ENABLE_PROMPT_CACHING_1H for the main agent only, while subagents keep the 1h it sets";
+        let flag = "which outranks ENABLE_PROMPT_CACHING_1H for the main agent alone";
         ttl_mut(&mut report).base.owner = format!("{file}:env.ENABLE_PROMPT_CACHING_1H");
         let line = report_line(&text(&report, None, true), ttl);
         assert_eq!(line.setting, format!("{file}:env.ENABLE_PROMPT_CACHING_1H"));
@@ -11951,35 +11973,38 @@ pub(crate) mod tests {
             "{}",
             line.evidence
         );
-        // Set in a project's file or the shell, the flag still yields to the key in the
-        // profile's own file, which no settings file read sets while the flag owns the TTL.
+        // Set elsewhere, even under a path holding " (", the flag may reach profiles with
+        // settings files of their own, so the key is set in each by hand, saying why.
         for owner in [
-            "/synthetic/project/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H",
+            "/synthetic/Work (1)/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H",
             "ENABLE_PROMPT_CACHING_1H",
         ] {
             ttl_mut(&mut report).base.owner = owner.into();
-            assert_eq!(
-                how(&report, ttl),
-                set(&["promptCacheTtl"], json!("1h")),
-                "{owner}"
-            );
-        }
-        // A T3 instance may launch with settings of its own, so its step is by hand.
-        let mut t3 = report.scan.profiles[0].clone();
-        t3.t3 = crate::test_support::make_t3_profile("claudeAgent", &t3.root).t3;
-        let check = CheckResult::Ttl(ttl_mut(&mut report).clone());
-        match crate::doctor::check_how(&check, &t3) {
-            How::Manual { step, .. } => {
-                assert_eq!(step, format!("set promptCacheTtl to 1h, {flag}"))
+            match how(&report, ttl) {
+                How::Manual { step, reason } => {
+                    assert_eq!(
+                        step,
+                        format!(
+                            "set promptCacheTtl to 1h in each affected profile's settings, {flag}"
+                        )
+                    );
+                    assert_eq!(
+                        reason,
+                        format!(
+                            "{owner} sets ENABLE_PROMPT_CACHING_1H outside {file}, for profiles that may each read their own settings"
+                        )
+                    );
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
         assert_eq!(
-            crate::doctor::ttl_override(crate::model::Bucket::Subagent, "ENABLE_PROMPT_CACHING_1H")
-                .as_deref(),
-            Some(
-                "which outranks ENABLE_PROMPT_CACHING_1H for subagents only, while the main agent keeps the 1h it sets"
+            crate::doctor::ttl_override(
+                crate::model::Bucket::Subagent,
+                "/a (b)/settings.json:env.ENABLE_PROMPT_CACHING_1H (note)"
             )
+            .as_deref(),
+            Some("which outranks ENABLE_PROMPT_CACHING_1H for subagents alone")
         );
         ttl_mut(&mut report).base.owner = "CLAUDE_CODE_PROMPT_CACHE_TTL".into();
         assert_eq!(
@@ -14150,7 +14175,7 @@ pub(crate) mod tests {
     /// and another profile with its own user file, effort and advisor owner, under
     /// `allowlist`, that reads that file as its project's, where a `model` written for the
     /// first would name both main models.
-    fn shared_main(allowlist: Option<crate::model::Allowlist>) -> Report {
+    fn shared_main(allowlist: Option<crate::model::Allowlist>, other_main: &str) -> Report {
         use crate::effort::{EffortInput, effort_checks};
         let file = format!("{ROOT}/settings.json");
         let elsewhere = "/elsewhere/settings.json";
@@ -14182,6 +14207,7 @@ pub(crate) mod tests {
         other.project_files = vec![file.clone()];
         other.allowlist = allowlist;
         other.effort.as_mut().unwrap().owner = format!("{elsewhere}:effortLevel");
+        other.effort.as_mut().unwrap().model = Some(other_main.into());
         other.advisor.as_mut().unwrap().owner = format!("{elsewhere}:advisorModel");
         report.scan.profiles.push(other);
         let checks = effort_checks(&EffortInput {
@@ -14205,7 +14231,7 @@ pub(crate) mod tests {
     #[test]
     fn another_profiles_default_card_rebuilds_an_advisor_card_it_reaches() {
         let file = format!("{ROOT}/settings.json");
-        let report = shared_main(None);
+        let report = shared_main(None, "claude-sonnet-5-5");
         let advice = advice(&report, ReportOptions::default());
         let at = |name: &str| advice.iter().position(|i| i.name.starts_with(name));
         let default = at("Main-session default").unwrap();
@@ -14251,6 +14277,23 @@ pub(crate) mod tests {
             "{}",
             theirs.text
         );
+        // One already on the pick, set nowhere, is rebuilt too: the write moves its owner
+        // into the project's file, which leaves the same advisor by hand.
+        let report = shared_main(None, "claude-opus-5-5");
+        let advisors = all_named(&report, "Advisor model");
+        let theirs = advisor_in(&advisors, "/elsewhere/settings.json");
+        assert!(matches!(&theirs.how, Some(How::Edit(_))), "{}", theirs.text);
+        let [after] = theirs.after.as_slice() else {
+            panic!("{:#?}", theirs.after)
+        };
+        assert_eq!(after.item.how, None, "{}", after.item.text);
+        assert!(
+            theirs.text.ends_with(&format!(
+                "Accepting the Main-session default [{file}] card's change to claude-opus-5-5 leaves this advisor to set by hand where that project reads it."
+            )),
+            "{}",
+            theirs.text
+        );
         // Its own card is rebuilt on the same change, which it owns where it was.
         let mine = advisor_in(&advisors, &file);
         assert_eq!(mine.after.len(), 1);
@@ -14271,7 +14314,7 @@ pub(crate) mod tests {
         };
         // The first profile's advisor, written in its file, reaches the other profile, which
         // reads that file above its own and sets no advisor, so the other's list judges it.
-        let report = shared_main(read(&["sonnet", "claude-opus-4-6"]));
+        let report = shared_main(read(&["sonnet", "claude-opus-4-6"]), "claude-sonnet-5-5");
         let advisors = all_named(&report, "Advisor model");
         let mine = advisor_in(&advisors, &file);
         assert_eq!((&mine.how, mine.quiet), (&None, true), "{}", mine.text);
@@ -14280,8 +14323,22 @@ pub(crate) mod tests {
             "{}",
             mine.text
         );
+        // Each profile pairs it with its own main model: Opus 4.7 pairs with a Haiku 5.5 main,
+        // though not with the card's Sonnet 5.5.
+        let report = shared_main(
+            read(&["sonnet", "haiku", "claude-opus-4-7"]),
+            "claude-haiku-5-5",
+        );
+        let advisors = all_named(&report, "Advisor model");
+        let mine = advisor_in(&advisors, &file);
+        assert!(matches!(&mine.how, Some(How::Edit(_))), "{}", mine.text);
+        assert!(
+            mine.text.contains("availableModels permits only claude-opus-4-7 of the Opus family, so on the Anthropic API Claude Code runs opus as the newest version the list permits, where its pairing table takes it for claude-haiku-5-5."),
+            "{}",
+            mine.text
+        );
         // A list that narrows it to a version that pairs keeps the offer, saying so.
-        let report = shared_main(read(&["sonnet", "claude-opus-5"]));
+        let report = shared_main(read(&["sonnet", "claude-opus-5"]), "claude-sonnet-5-5");
         let advisors = all_named(&report, "Advisor model");
         let mine = advisor_in(&advisors, &file);
         assert!(matches!(&mine.how, Some(How::Edit(_))), "{}", mine.text);

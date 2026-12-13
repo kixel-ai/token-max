@@ -1795,12 +1795,11 @@ setting.
 
 `ENABLE_PROMPT_CACHING_1H` sets 1h for the main agent and subagents alike, below
 each bucket's own `promptCacheTtl` or `subagentPromptCacheTtl`. A line it owns
-keeps naming it, and its change sets the bucket's own key in the profile's
-settings file instead, wherever the variable is set, since while it owns the
-TTL no settings file read sets that key. The key outranks the variable for
-that bucket only, so the other bucket keeps its 1h, and the line says so. A
-T3 instance, which may launch with settings of its own, gets that step by
-hand.
+keeps naming it, and its change sets the bucket's own key instead, which
+outranks the variable for that bucket alone; the line says so. Set in the
+profile's own settings file, the key goes in that file. Set elsewhere, such
+as in managed settings or the shell, the variable may reach profiles that each
+read their own settings, so setting the key in each is a step by hand.
 
 Unlinked API attempts stay in coverage. A TTL comparison may estimate input from
 matching adjacent measured requests, including growing-context retry geometry
@@ -2897,7 +2896,8 @@ against the accepted model before it is asked; a no leaves the card as built.
 Any profile's default card whose edit writes the main model this card ranks
 against rebuilds it, such as one writing a file this profile reads as its
 project's, and the rebuilt card takes the written file as the model's owner:
-a project's file then owning it leaves the suggestion by hand. When several
+a project's file then owning it leaves the suggestion by hand, even when the
+profile runs that model already. When several
 such cards' edits reach it, the one whose write wins comes first.
 
 The card says no advisor would load, and offers no edit, when the settings or
@@ -2933,7 +2933,8 @@ some versions of the suggested alias's family, such as `claude-opus-5` for
 so the card still offers it and says so, unless the pairing table takes none
 of those versions for the main model. A suggested advisor is weighed against
 the list of every profile its edit reaches, such as one that reads the
-edited file as its project's and sets no `advisorModel` above it. A rebuilt card, after a yes to the
+edited file as its project's and sets no `advisorModel` above it, each
+paired with that profile's own main model. A rebuilt card, after a yes to the
 Main-session default card's edit, follows the same rules, and a set alias
 narrowed to versions the table doesn't pair is advice with no edit.
 
@@ -2944,19 +2945,22 @@ restricts the models a setting can name. The model cards read it where the
 advisor is read. A list in the managed settings file applies on its own;
 otherwise the user, project and local lists are concatenated. Claude Code
 takes one managed source, so a nonempty admin-console cache replaces the
-managed file, whose list and keys then apply nowhere, while user, project and
-local lists still do. An empty list
+managed file, whose `availableModels`, `deniedModels` and
+`availableModelsMatch` then apply nowhere, while user, project and local
+lists still do. An empty list
 blocks every model a setting names. An entry is a family such as `sonnet`, a
 version prefix such as `claude-opus-5`, which also permits the IDs that
 extend it, such as `claude-opus-5-5`, or a full model ID; a version prefix or
 full ID in a family turns off that family's own entry. A family alias whose
 family the list narrows that way runs on the newest version the list permits.
 The [Main-session default](#main-session-default) card resolves a `model`
-alias the same way: to the newest version the list names exactly (a dated
-snapshot counts), else to the latest session's recorded version when the list
+alias the same way, judging one such as `opusplan` by its family: to the
+newest version the list names exactly (a dated snapshot counts) when no
+version prefix of the same or a newer major could reach past it, else to the latest session's recorded version when the list
 permits it. A version prefix may reach versions token-max doesn't know, so
-under one with no permitted recorded version, or a list that blocks the
-alias, the default is unknown and the card says why.
+under one of the same or a newer major with no permitted recorded version, or
+a list that blocks the alias's family, the default is unknown: that card is
+left out, and the Advisor model card says why.
 
 A list in the admin console's settings, which Claude Code caches in
 `remote-settings.json` in its config directory, outranks the managed file.

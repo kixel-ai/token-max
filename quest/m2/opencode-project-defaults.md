@@ -1,4 +1,4 @@
-# [M] Attribute OpenCode project switches under `--defaults`
+# [M] Attribute OpenCode project switches under defaults
 
 ## Goal
 

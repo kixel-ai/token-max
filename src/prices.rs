@@ -1579,16 +1579,6 @@ fn charge(cost: &mut Cost, tokens: Option<i64>, rate: Option<f64>, component: &s
     }
 }
 
-/// Price ordinary input, which is assigned rather than accumulated.
-fn ordinary_charge(cost: &mut Cost, tokens: Option<i64>, rate: Option<f64>) {
-    match tokens {
-        Some(t) if t <= 0 || rate.is_some() => {
-            cost.known_usd = Usd::from_f64((t as f64 * rate.unwrap_or(0.0)) / 1e6);
-        }
-        _ => cost.unknown.push("ordinary input unknown".to_string()),
-    }
-}
-
 /// Price cache, ordinary input and output at the whole request's context tier.
 pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Components {
     let u = &p.usage;
@@ -1652,7 +1642,12 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
             (Some(input), Some(read), Some(write)) => Some(input - read - write),
             _ => None,
         };
-        ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+        charge(
+            &mut ordinary_cost,
+            ordinary,
+            rates.input,
+            "ordinary input unknown",
+        );
         let empty_writes = u.write == Some(0);
         charge(
             &mut result,
@@ -1687,7 +1682,12 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
             (Some(input), Some(read), Some(write)) => Some(input - read - write),
             _ => None,
         };
-        ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+        charge(
+            &mut ordinary_cost,
+            ordinary,
+            rates.input,
+            "ordinary input unknown",
+        );
         match (u.write5m, u.write1h) {
             // A TTL replay of an Anthropic request splits its writes by lifetime.
             (Some(short), Some(long)) => {
@@ -1727,10 +1727,20 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
                     (Some(input), Some(read)) => Some(input - read),
                     _ => None,
                 };
-                ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+                charge(
+                    &mut ordinary_cost,
+                    ordinary,
+                    rates.input,
+                    "ordinary input unknown",
+                );
             }
             (Some(true), None) => {
-                ordinary_charge(&mut ordinary_cost, None, rates.input);
+                charge(
+                    &mut ordinary_cost,
+                    None,
+                    rates.input,
+                    "ordinary input unknown",
+                );
                 result.unknown.push(
                     "cache writes missing on a model with billed writes; uncached input is not evidence of writes"
                         .to_string(),
@@ -1741,7 +1751,12 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
                     (Some(input), Some(read)) => Some(input - read - write),
                     _ => None,
                 };
-                ordinary_charge(&mut ordinary_cost, ordinary, rates.input);
+                charge(
+                    &mut ordinary_cost,
+                    ordinary,
+                    rates.input,
+                    "ordinary input unknown",
+                );
                 let (mut short, mut long) = (u.write30m, u.write12h);
                 if write == 0 {
                     short = Some(0);

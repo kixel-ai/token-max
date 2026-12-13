@@ -160,8 +160,9 @@ impl DiscoveryOptions {
                 off.extend(allowlists(&system));
                 (&self.codex_system_config_file, off)
             }
-            // token-max reads no OpenCode or Antigravity policy file.
-            Harness::OpenCode | Harness::Antigravity => return Ok(vec![]),
+            Harness::OpenCode | Harness::Antigravity => {
+                unreachable!("only Claude and Codex use discovery's profile switches")
+            }
         };
         Ok(off.into_iter().map(|k| (file.clone(), k)).collect())
     }
@@ -185,8 +186,9 @@ impl DiscoveryOptions {
                 found.extend(allowlists(&config));
                 found
             }
-            Harness::OpenCode => crate::opencode::switched_off(&config),
-            Harness::Antigravity => vec![],
+            Harness::OpenCode | Harness::Antigravity => {
+                unreachable!("only Claude and Codex use discovery's profile switches")
+            }
         };
         self.pretend_switches_on(harness, on, file, found)
     }
@@ -2637,13 +2639,9 @@ fn pretend_t3_projects_on(
                     .iter()
                     .map(|path| join(&[path, ".codex", "config.toml"]))
                     .collect(),
-                // The OpenCode reader already left a project it can't read unresolved.
-                Harness::OpenCode => match crate::opencode::project_layers(options, &cwd) {
-                    Ok(layers) => layers.into_iter().map(|layer| layer.file).collect(),
-                    Err(_) => continue,
-                },
-                // Antigravity has no switch token-max offers.
-                Harness::Antigravity => vec![],
+                Harness::OpenCode | Harness::Antigravity => {
+                    unreachable!("only Claude and Codex use discovery's profile switches")
+                }
             };
             for file in &files {
                 options.pretend_project_on(

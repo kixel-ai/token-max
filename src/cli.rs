@@ -4311,6 +4311,7 @@ mod tests {
         let set = |file: &std::path::Path, harness, name: &str| crate::vibes::Item {
             name: name.into(),
             value: "none -> 1".into(),
+            target: "1".into(),
             what: String::new(),
             text: String::new(),
             sources: vec![],

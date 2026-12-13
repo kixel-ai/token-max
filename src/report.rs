@@ -632,6 +632,11 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
         } else {
             format!("{current} {} {pick}", out.arrow)
         },
+        target: if quiet {
+            String::new()
+        } else {
+            pick.to_string()
+        },
         what: "The model and reasoning effort a main session starts with.".into(),
         text: out.home_in(&text),
         sources: std::iter::once(lead)
@@ -770,6 +775,12 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
         } else {
             String::new()
         },
+        target: if guidance.is_some() {
+            SUBAGENT_PICK
+        } else {
+            ""
+        }
+        .into(),
         what: "The reasoning effort a subagent starts with when its call and definition name none."
             .into(),
         text,
@@ -2796,6 +2807,7 @@ fn explore_item(c: &SubagentCost, profile: &str, out: &Out<'_>) -> Option<Item> 
         } else {
             String::new()
         },
+        target: if how.is_some() { "haiku" } else { "" }.into(),
         what: "The model Claude Code's built-in Explore subagent, which searches and reads code for the main session, runs on.".into(),
         how,
         quiet,
@@ -5644,6 +5656,7 @@ fn section_row(members: &[Row], out: &Out<'_>) -> Row {
                 &m.section,
                 tag.strip_suffix(']').unwrap_or(tag),
                 r.value.as_str(),
+                m.joint.target.as_deref().unwrap_or_default(),
             )
         }),
         out.arrow,
@@ -6281,6 +6294,7 @@ fn guidance(name: String, profile: &str, text: String, sources: &[&str]) -> Item
     Item {
         name: tagged(name, profile),
         value: String::new(),
+        target: String::new(),
         what: String::new(),
         text,
         sources: sources.iter().map(|s| s.to_string()).collect(),
@@ -6445,7 +6459,8 @@ fn advisor_item(
             .find_map(|(o, main)| allowlist_refusal(o, model, *main))
     };
     let quiet = |text: String| (String::new(), text, None, true);
-    let (value, text, how, quiet) = match (&control.model, &control.blocked, main) {
+    // The advised model, which the card offers in place of none; empty when it advises none.
+    let (target, text, how, quiet) = match (&control.model, &control.blocked, main) {
         (Some(m), Some(b), _) => (
             String::new(),
             format!("Set to {m} in {file}, but none would load from these settings: {b}.{calls}"),
@@ -6564,13 +6579,19 @@ fn advisor_item(
                     text += " A project whose own settings pick another main model takes this advisor too, where that model accepts it.";
                     Some(crate::doctor::advisor_how(&control.owner, pick, p))
                 };
-                (format!("none {} {pick}", out.arrow), text, how, false)
+                (pick.to_string(), text, how, false)
             }
         },
+    };
+    let value = if target.is_empty() {
+        String::new()
+    } else {
+        format!("none {} {target}", out.arrow)
     };
     Item {
         name: tagged("Advisor model".into(), profile),
         value,
+        target,
         what: "A second, stronger model Claude consults at decision points.".into(),
         text: out.home_in(&text),
         sources: vec![ADVISOR_PICK.into(), crate::advisor::DOCS.into()],
@@ -6729,7 +6750,8 @@ fn bash_item(cap: &BashCap, profile: &str, how: Option<How>, out: &Out<'_>) -> I
     // Where the compared TTL came from: the setting, or the lifetime a request wrote.
     let basis = cap.ttl_basis.as_str();
     const BACKGROUND: &str = "A command past the cap is not killed: it keeps running in the background, where Claude checks on it in later turns.";
-    let (value, text) = match cap.suggested {
+    // The suggested cap, empty when none other is suggested.
+    let (target, text) = match cap.suggested {
         None => (
             String::new(),
             format!(
@@ -6760,13 +6782,19 @@ fn bash_item(cap: &BashCap, profile: &str, how: Option<How>, out: &Out<'_>) -> I
                     "A {current} cap moves commands to the background sooner than the {ttl} cache, {basis}, needs. Raising it to {to} trades longer foreground waits for fewer background check-ins. {waits} What a higher cap saves is not measured, and the {to} margin is a guess. {BACKGROUND} {UNREAD}"
                 )
             };
-            (format!("{current} {} {to}", out.arrow), trade)
+            (to, trade)
         }
+    };
+    let value = if target.is_empty() {
+        String::new()
+    } else {
+        format!("{current} {} {target}", out.arrow)
     };
     let value_is_empty = value.is_empty();
     Item {
         name: tagged("Bash timeout cap".into(), profile),
         value,
+        target,
         what: "The longest Claude waits on a foreground Bash command before Claude Code moves it to the background.".into(),
         text,
         sources: std::iter::once(BASH_PICK)
@@ -6810,6 +6838,7 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
     let mut item = Item {
         name: String::new(),
         value: String::new(),
+        target: String::new(),
         what: String::new(),
         text: String::new(),
         sources: if claude {
@@ -6996,6 +7025,7 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
         tokens(cap)
     );
     item.value = format!("{} {} {}", tokens(window), out.arrow, tokens(cap));
+    item.target = tokens(cap);
     item.quiet = false;
     item.how = Some(match c.unsettable.as_deref() {
         // As the line would, the change goes by hand where no edit is known to hold, after
@@ -7178,6 +7208,8 @@ fn memory_item(line: MemoryLine<'_>, out: &Out<'_>) -> Item {
     Item {
         name: line.name,
         value,
+        // Only a card that is not quiet advises turning it off.
+        target: if quiet { "" } else { "off" }.into(),
         what: crate::descriptions::check(line.result).into(),
         text,
         sources: vec![
@@ -7233,6 +7265,7 @@ fn retention_item(
     Item {
         name: tagged("Transcript retention".into(), profile),
         value: format!("{kept} {} {to}", out.arrow),
+        target: to.clone(),
         what:
             "How long Claude Code keeps session transcripts before its startup sweep deletes them."
                 .into(),
@@ -7293,6 +7326,8 @@ pub(crate) struct Recommendation<'a> {
     pub name: String,
     /// The current value and the one to change to, such as "5m -> 1h".
     pub value: String,
+    /// The value it changes to alone, such as "1h".
+    pub target: String,
     /// What it saves every 30 days, when measured.
     pub saving: Option<f64>,
     /// How far `saving` may be off when extrapolated over unpriced requests.
@@ -7379,6 +7414,7 @@ pub(crate) fn recommendations(report: &Report, unicode: bool) -> Vec<Recommendat
             suggested: mark == Mark::Consider,
             name: setting_name(result),
             value: format!("{current} {arrow} {target}"),
+            target,
             saving,
             margin,
             verb,
@@ -7406,6 +7442,7 @@ pub(crate) fn recommendations(report: &Report, unicode: bool) -> Vec<Recommendat
             suggested: mark == Mark::Consider,
             name: short_label(c, &out),
             value: format!("on {arrow} {target}"),
+            target: target.into(),
             saving,
             margin,
             verb,
@@ -10318,6 +10355,59 @@ pub(crate) mod tests {
         let report = synthetic();
         let fixes = crate::doctor::fixes(&report, false);
         format_report(&report, &fixes, ReportOptions::default())
+    }
+
+    /// A change's offered value is carried apart from how its value reads, so the arrow a
+    /// terminal draws never decides which changes share a section.
+    #[test]
+    fn a_change_offers_the_same_value_whichever_arrow_it_reads_with() {
+        let report = synthetic();
+        let (unicode, ascii) = (
+            crate::doctor::fixes(&report, true),
+            crate::doctor::fixes(&report, false),
+        );
+        assert!(!unicode.is_empty());
+        assert_eq!(unicode.len(), ascii.len());
+        for (u, a) in unicode.iter().zip(&ascii) {
+            assert!(!u.target.is_empty(), "{}", u.name);
+            assert!(!u.target.contains('→') && !u.target.contains("->"));
+            assert!(
+                u.value.ends_with(&format!(" → {}", u.target)),
+                "{}",
+                u.value
+            );
+            assert!(
+                a.value.ends_with(&format!(" -> {}", a.target)),
+                "{}",
+                a.value
+            );
+            assert_eq!((&u.target, u.joint()), (&a.target, a.joint()));
+        }
+        for unicode in [true, false] {
+            let arrow = if unicode { " → " } else { " -> " };
+            let cards = advice(
+                &report,
+                ReportOptions {
+                    unicode,
+                    ..ReportOptions::default()
+                },
+            );
+            assert!(cards.iter().any(|i| !i.target.is_empty()));
+            for card in cards {
+                let want = if card.target.is_empty() {
+                    String::new()
+                } else {
+                    format!("{arrow}{}", card.target)
+                };
+                assert!(card.value.ends_with(&want), "{}: {}", card.name, card.value);
+                assert_eq!(
+                    card.value.is_empty(),
+                    card.target.is_empty(),
+                    "{}",
+                    card.name
+                );
+            }
+        }
     }
 
     /// The synthetic report with no checks or context pieces, for a test to add its own.
@@ -14452,6 +14542,7 @@ pub(crate) mod tests {
         let deny = |file: String| crate::doctor::Fix {
             name: "LSP".into(),
             value: "on -> off".into(),
+            target: "off".into(),
             suggested: false,
             saving: None,
             margin: None,

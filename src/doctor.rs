@@ -59,6 +59,8 @@ pub struct Fix {
     pub name: String,
     /// The current value and the one to change to, such as "5m -> 1h".
     pub value: String,
+    /// The value it changes to alone, such as "1h"; empty when `value` names none.
+    pub target: String,
     /// Worth considering, rather than a recommended change.
     pub suggested: bool,
     /// What it saves every 30 days, when measured.
@@ -141,7 +143,7 @@ impl Fix {
         Joint {
             kind: s.kind,
             label: s.label.clone(),
-            target: (s.kind != Kind::CacheTtl).then(|| target(&self.value).to_string()),
+            target: (s.kind != Kind::CacheTtl).then(|| self.target.clone()),
             // A setting recommended off, such as never-used auto memory, is asked apart from
             // one only worth considering, such as auto memory used at a high cost.
             suggested: (s.kind == Kind::Setting).then_some(self.suggested),
@@ -165,34 +167,24 @@ pub struct Joint {
     pub(crate) measured: bool,
 }
 
-/// The value a change offers, such as "off" in "on -> off".
-pub(crate) fn target(value: &str) -> &str {
-    [" → ", " -> "]
-        .iter()
-        .filter_map(|arrow| value.rsplit_once(arrow))
-        .map(|(_, to)| to)
-        .next()
-        .unwrap_or(value)
-}
-
 /// A section's values as one: its member count and offered value, such as "19 -> typed only",
 /// or each cache TTL's own change, such as "main 5m -> 1h, subagent 1h -> 5m". `members`
-/// gives each change's section, profile and value, a change listed once.
+/// gives each change's section, profile, value and offered value, a change listed once.
 pub(crate) fn section_value<'a>(
-    members: impl IntoIterator<Item = (&'a Section, &'a str, &'a str)>,
+    members: impl IntoIterator<Item = (&'a Section, &'a str, &'a str, &'a str)>,
     arrow: &str,
 ) -> String {
-    let members: Vec<(&Section, &str, &str)> = members.into_iter().collect();
+    let members: Vec<(&Section, &str, &str, &str)> = members.into_iter().collect();
     match members.as_slice() {
         [] => String::new(),
-        [(_, _, value)] => (*value).to_string(),
-        [(first, _, _), ..] if first.kind == Kind::CacheTtl => {
+        [(_, _, value, _)] => (*value).to_string(),
+        [(first, ..), ..] if first.kind == Kind::CacheTtl => {
             // A section spanning several profiles names each change's profile.
-            let profiles: IndexSet<&str> = members.iter().map(|(_, p, _)| *p).collect();
+            let profiles: IndexSet<&str> = members.iter().map(|(_, p, ..)| *p).collect();
             let spans = profiles.len() > 1;
             members
                 .iter()
-                .map(|(s, profile, v)| {
+                .map(|(s, profile, v, _)| {
                     if spans && !profile.is_empty() {
                         format!("{} ({profile}) {v}", s.member)
                     } else {
@@ -202,7 +194,7 @@ pub(crate) fn section_value<'a>(
                 .collect::<Vec<_>>()
                 .join(", ")
         }
-        [(_, _, value), ..] => format!("{} {arrow} {}", members.len(), target(value)),
+        [(_, _, _, target), ..] => format!("{} {arrow} {target}", members.len()),
     }
 }
 
@@ -591,6 +583,7 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
     Fix {
         name: line.name,
         value: line.value,
+        target: line.target,
         suggested: line.suggested,
         saving: line.saving,
         margin: line.margin,
@@ -3641,10 +3634,14 @@ impl Question<'_> {
             .collect();
         let fixes: Vec<&Fix> = fixes.into_iter().map(|(f, ..)| f).collect();
         let value = section_value(
-            fixes
-                .iter()
-                .zip(&tags)
-                .map(|(f, tag)| (&f.section, tag.as_str(), f.value.as_str())),
+            fixes.iter().zip(&tags).map(|(f, tag)| {
+                (
+                    &f.section,
+                    tag.as_str(),
+                    f.value.as_str(),
+                    f.target.as_str(),
+                )
+            }),
             style.arrow(),
         );
         style.card(&Card {
@@ -5256,6 +5253,7 @@ mod tests {
         Fix {
             name: name.into(),
             value: "on -> off".into(),
+            target: "off".into(),
             suggested: false,
             saving: Some(10.0),
             margin: None,
@@ -6650,10 +6648,10 @@ mod tests {
         assert_eq!(
             section_value(
                 [
-                    (&main, "a", "5m -> 1h"),
-                    (&main, "b", "5m -> 1h"),
-                    (&main, "c", "1h -> 5m"),
-                    (&sub, "a", "1h -> 5m"),
+                    (&main, "a", "5m -> 1h", "1h"),
+                    (&main, "b", "5m -> 1h", "1h"),
+                    (&main, "c", "1h -> 5m", "5m"),
+                    (&sub, "a", "1h -> 5m", "5m"),
                 ],
                 "->"
             ),
@@ -7733,6 +7731,7 @@ mod tests {
         let item = crate::vibes::Item {
             name: "Main-session default".into(),
             value: String::new(),
+            target: String::new(),
             what: String::new(),
             text: String::new(),
             sources: vec![],

@@ -2578,3 +2578,44 @@ fn sessions_select_harnesses_on_each_host_before_scanning() {
         "{last}"
     );
 }
+
+#[test]
+fn descendants_limit_whole_trees_across_hosts() {
+    let hosts = Hosts::new();
+    let remote = hosts.host("devbox");
+    for home in [hosts.root.join("homes/local"), remote] {
+        let project = home.join(".claude/projects/my project");
+        for (parent, child, time) in [
+            ("session-a", "middle", "2026-10-01T00:00:00Z"),
+            ("middle", "leaf", "2026-11-03T00:00:00Z"),
+        ] {
+            let dir = project.join(parent).join("subagents");
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = json!({"type":"assistant","sessionId":parent,"isSidechain":true,
+                "timestamp":time,"uuid":child,"message":{"id":format!("message-{child}"),
+                "model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}});
+            std::fs::write(
+                dir.join(format!("agent-{child}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        }
+    }
+    for since in [None, Some("2026-11-01")] {
+        let mut args = vec!["--ssh", "devbox", "--harness", "claude"];
+        if let Some(date) = since {
+            args.extend(["--since", date]);
+        }
+        let (status, full, stderr) = run(&mut hosts.invoke("sessions", &args));
+        assert_eq!(status, 0, "{stderr}");
+        let expected: Vec<_> = lines(&full)
+            .into_iter()
+            .filter(|row| row["host"] == "devbox")
+            .collect();
+        assert_eq!(expected.len(), if since.is_some() { 2 } else { 3 });
+        args.extend(["--session", "session-a", "--descendants", "--limit", "1"]);
+        let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &args));
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(lines(&stdout), expected);
+    }
+}

@@ -115,6 +115,12 @@ pub(crate) fn owner(p: &Profile) -> Option<String> {
     ))
 }
 
+/// A canonical Claude model ID's major and minor version, such as `(5, 5)` for
+/// `claude-opus-5-5`; None for an alias or another name.
+pub(crate) fn version(id: &str) -> Option<(u32, u32)> {
+    parse(id).map(|(_, version)| version)
+}
+
 /// A canonical Claude model ID's family and version, such as `("opus", (5, 5))` for
 /// `claude-opus-5-5`; None for an alias or another name.
 fn parse(id: &str) -> Option<(&str, (u32, u32))> {
@@ -278,10 +284,8 @@ pub fn advisor_use(scan: &Scan, catalog: &Catalog, since: Option<Millis>) -> Vec
             .collect();
         // A T3 line says its threads made its calls, so a request T3 could not settle, such
         // as a native session in a scan of only `--t3-dir`, counts as unknown instead.
-        let unsettled = |i: usize| {
-            matches!(lines[i].2, AdvisorLine::T3 { .. })
-                && r.issues.iter().any(|i| i.starts_with(crate::t3::UNSETTLED))
-        };
+        let unsettled =
+            |i: usize| matches!(lines[i].2, AdvisorLine::T3 { .. }) && crate::t3::unsettled(r);
         match on.as_slice() {
             [] => {}
             [i] if !unsettled(*i) => tallies[*i].add(catalog, r),

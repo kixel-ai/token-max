@@ -283,7 +283,10 @@ its own advice and sources;
 an SSH destination's show without a box, since asking it for them would swap
 its offers, so `token-max vibes` applies them. A card that another card's
 change rebuilds, such as the advisor card once an Opus main default is
-checked, shows its rebuilt version, as the walk would ask it after a yes.
+checked, shows its rebuilt version, as the walk would ask it after a yes. So
+does a card whose clash with another card's change a rebuilt card ends or
+starts: it is offered as weighed beside the rebuilt cards while the change
+they wait on is checked, and as read when it is unchecked or declined.
 
 `Enter` shows the checked edits as the diff the confirm above describes, its
 long lines wrapped. `y` writes them; `Esc` goes back and `q` leaves with
@@ -370,7 +373,9 @@ a declared key and a plugin or connector give one prefix, a recorded tool's
 name holds another `__` after the server's, the Claude Code is older, or
 `deniedMcpServers` is not a list, the walk names
 the step to take by hand instead: remove it from `.mcp.json`, uninstall the
-plugin, disconnect the connector at claude.ai, or remove it where it is
+plugin (naming how to start each Claude Code whose requests carried the
+server, while every profile on the line still counts for name collisions and
+versions), disconnect the connector at claude.ai, or remove it where it is
 configured. Where only the Claude Code is older, the step also offers
 [upgrading it](#harness-upgrades). `disableClaudeAiConnectors` is never offered, since it turns off
 every connector, including ones added later.
@@ -515,7 +520,9 @@ rule appended to `permissions` when a global file orders its permissions there,
 since the last matching rule wins, and with `permission.skill.<id> = "deny"`
 otherwise. When a rule OpenCode reads later could allow the skill again, an
 agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
-sessions ran in, the skill's line offers no switch. An MCP server is turned off with `disabled: true` under
+sessions ran in, the skill's line offers no switch. The same applies when
+editing the global file would shadow another file's permissions list, or a
+later list would replace the edit. An MCP server is turned off with `disabled: true` under
 `mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
 the shape its file declares it; a file may mix both, and `mcp.servers` wins a
 name both declare. That switch is the whole offer: the walk offers no removal or
@@ -584,8 +591,8 @@ them:
 - The Gemini directory, `~/.gemini` or a T3 instance's `--gemini-dir`:
   `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
   is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
-  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
-  the user's cross-tool skills, unless the Gemini directory or the profile offers a
+  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills` followed by
+  the legacy `~/.agent/skills`, the user's cross-tool skills, unless the Gemini directory or the profile offers a
   skill of that name, wherever its manifest lists it from.
 - Each directory from a conversation's workspace up to its repository's root:
   `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
@@ -619,7 +626,8 @@ rather than loading on use, among its `enabledTools` when it lists them.
 
 A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
 Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
-Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
+Code's `t3-code` is. When a server has a tool cache, the call must match a
+tool in it. A skill's uses are `read_file` calls on its `SKILL.md`. An
 `always_on` rule file's uses are the window's conversations it applies to now,
 every one for the Gemini directory's and its plugins' and those in the
 workspace for a workspace's, with no date, since the file's history is not
@@ -1142,7 +1150,11 @@ So does where its requests went, which sets their prices:
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`,
 `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_ANTHROPIC_AWS` and
 `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, from the shell or a settings file's `env`, and
-Codex's `model_provider` and `model_providers`.
+Codex's `model_provider` and `model_providers`. Claude Code pricing applies
+the current project and local overrides for each recorded working directory,
+with managed settings taking precedence. Unreadable project settings or a
+project provider override under unresolved T3 settings leave the catalog
+unknown. The historical endpoint is unknown.
 Each MCP server a Codex file declares stays declared, without its `enabled`,
 `enabled_tools` or `disabled_tools`, since a server is something installed
 rather than a setting's value. A T3 thread's model selection is T3's default,
@@ -1781,15 +1793,11 @@ whose earlier release's copy Antigravity loads in a `skills/token-audit`
 directory, quoted when its path needs it. Such a copy that is a link is named
 for removal first, since the install never writes through a link. One a
 manifest names elsewhere is to be replaced where it is, or the manifest
-changed, since others may read it. A bare `token-max skill install` joins it
-only when Codex or OpenCode is missing the skill, or an Antigravity home loads
-none or loads `~/.agents/skills/token-audit/SKILL.md`'s earlier copy, since a bare install also writes `~/.agents` and refuses the whole run
-when the copy there differs; the shell's own Claude Code home then rides along
-with it rather than being named, but a T3 instance's never does. When no home
-needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's, a
-T3 instance's, or one a directory flag selected, the step first creates
-`~/.agents`, which a bare install then writes. A host with only OpenCode or
+changed, since others may read it. When Codex, OpenCode or Antigravity
+needs the shared copy, the card names `--claude-dir ~/.agents` and asks to
+create that directory if absent. This leaves an edited Claude Code copy alone.
+When the shell's Claude Code home also needs the skill, a bare install covers
+both. When no home needs naming, the card also offers `npx skills add`. A host with only OpenCode or
 Antigravity gets the card too: the audit reads only Claude Code's and Codex's
 transcripts, but the skill there can audit them on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
@@ -1812,6 +1820,14 @@ compaction resolves each directory's TTL instead. A project directory that no
 longer exists runs nothing more and decides nothing. An unset main TTL
 whose billing is unknown stays pinnable while every project leaves it to the same
 setting.
+
+`ENABLE_PROMPT_CACHING_1H` sets 1h for the main agent and subagents alike, below
+each bucket's own `promptCacheTtl` or `subagentPromptCacheTtl`. A line it owns
+keeps naming it, and its change sets the bucket's own key instead, which
+outranks the variable for that bucket alone; the line says so. Set in the
+profile's own settings file, the key goes in that file. Set elsewhere, such
+as in managed settings or the shell, the variable may reach profiles that each
+read their own settings, so setting the key in each is a step by hand.
 
 Unlinked API attempts stay in coverage. A TTL comparison may estimate input from
 matching adjacent measured requests, including growing-context retry geometry
@@ -2837,7 +2853,9 @@ has one the card says so and advises nothing. A file counts only with the
 `name` and `description` Claude Code requires. Where
 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` applies, per profile and project, it drops
 an agent file's model, so the card says the tip doesn't apply to those runs and
-asks for no file there. A run of an agent file
+asks for no file there; where agent settings are unresolved, such as a T3
+instance's unreadable subagent variable, whether a file's model would apply is unknown, and the
+card says so and asks for no file there either. A run of an agent file
 named `Explore`, which replaces the built-in, gets none. Other types get no card:
 the guide splits subagents by whether they search or edit, which the
 transcripts don't record.
@@ -2908,6 +2926,12 @@ edit would move the main model, the advisor card says what accepting it would
 change, such as a Fable advisor instead of Opus for a Sonnet user taking the
 Opus default. On a terminal, a yes to that edit rebuilds the advisor card
 against the accepted model before it is asked; a no leaves the card as built.
+Any profile's default card whose edit writes the main model this card ranks
+against rebuilds it, such as one writing a file this profile reads as its
+project's, and the rebuilt card takes the written file as the model's owner:
+a project's file then owning it leaves the suggestion by hand, even when the
+profile runs that model already. When several
+such cards' edits reach it, the one whose write wins comes first.
 
 The card says no advisor would load, and offers no edit, when the settings or
 environment read set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, send requests to
@@ -2940,7 +2964,10 @@ list blocks is not offered, and the card says so. When the list permits only
 some versions of the suggested alias's family, such as `claude-opus-5` for
 `opus`, Claude Code runs the alias on the newest of them on the Anthropic API,
 so the card still offers it and says so, unless the pairing table takes none
-of those versions for the main model. A rebuilt card, after a yes to the
+of those versions for the main model. A suggested advisor is weighed against
+the list of every profile its edit reaches, such as one that reads the
+edited file as its project's and sets no `advisorModel` above it, each
+paired with that profile's own main model. A rebuilt card, after a yes to the
 Main-session default card's edit, follows the same rules, and a set alias
 narrowed to versions the table doesn't pair is advice with no edit.
 
@@ -2949,12 +2976,24 @@ narrowed to versions the table doesn't pair is advice with no edit.
 Claude Code's [`availableModels`](https://code.claude.com/docs/en/model-config#restrict-model-selection)
 restricts the models a setting can name. The model cards read it where the
 advisor is read. A list in the managed settings file applies on its own;
-otherwise the user, project and local lists are concatenated. An empty list
+otherwise the user, project and local lists are concatenated. Claude Code
+takes one managed source, so a nonempty admin-console cache replaces the
+managed file, whose `availableModels`, `deniedModels` and
+`availableModelsMatch` then apply nowhere, while user, project and local
+lists still do. An empty list
 blocks every model a setting names. An entry is a family such as `sonnet`, a
 version prefix such as `claude-opus-5`, which also permits the IDs that
 extend it, such as `claude-opus-5-5`, or a full model ID; a version prefix or
 full ID in a family turns off that family's own entry. A family alias whose
 family the list narrows that way runs on the newest version the list permits.
+The [Main-session default](#main-session-default) card resolves a `model`
+alias the same way, judging one such as `opusplan` by its family: to the
+newest version the list names exactly (a dated snapshot counts) when no
+version prefix of the same or a newer major could reach past it, else to the latest session's recorded version when the list
+permits it. A version prefix may reach versions token-max doesn't know, so
+under one of the same or a newer major with no permitted recorded version, or
+a list that blocks the alias's family, the default is unknown: that card is
+left out, and the Advisor model card says why.
 
 A list in the admin console's settings, which Claude Code caches in
 `remote-settings.json` in its config directory, outranks the managed file.

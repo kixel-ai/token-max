@@ -148,7 +148,12 @@ fn check(
     // selection, could change it.
     // A T3 instance's launch arguments, environment and machine policy can override
     // native settings.
+    // A request T3 left open between this line and another may have run under the other
+    // line's switch, which can differ.
+    let open = mine.iter().any(|r| crate::t3::open_beyond(r, &line.ids));
     let unresolved = control.unresolved.clone().or_else(|| {
+        open.then(|| crate::t3::OPEN_CONTROL.to_string())
+    }).or_else(|| {
         profile
             .t3
             .as_ref()
@@ -463,12 +468,8 @@ fn places(
         .iter()
         .filter(|r| r.harness == harness && r.agent == Agent::Main)
     {
-        // T3 names an owner outside this home: a candidate no line holds.
-        let outside = r
-            .issues
-            .iter()
-            .any(|i| i.starts_with(crate::t3::UNSETTLED) && i.contains(crate::t3::OUTSIDE));
-        let here = !outside && r.profiles.iter().all(|p| line.ids.contains(p));
+        let here = !crate::t3::open_beyond(r, &line.ids)
+            && r.profiles.iter().all(|p| line.ids.contains(p));
         let seen = latest.entry(&r.session).or_insert((r, true, false));
         seen.1 &= here;
         seen.2 |= line.covers(&r.profiles);

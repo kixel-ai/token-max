@@ -111,8 +111,11 @@ zeroing the four top-level counters but keeping `output_tokens_details`,
 `cache_creation` and `iterations`. Usage whose four counters are all zero while a
 thinking or cache-lifetime count is nonzero is read as unknown, not zero: the
 original record supplies the counts when it is on the host, and the request stays
-unpriced when it is not. Any other disagreement between a total and its subsets
-still fails the scan.
+unpriced when it is not. Gateway requests to `devin/claude-*` models (seen
+in Claude Code 2.1.346) record a nonzero `cache_creation_input_tokens` with both
+`cache_creation` lifetimes zero; that split is read as unknown, so the writes stay
+unpriced. Any other disagreement between a total and its subsets still fails the
+scan.
 
 Codex `token_usage_record.usage` is individual response usage, deduplicated by
 `response_id`. Each record is priced on the `model` it names (Codex 0.174.0 and
@@ -1069,7 +1072,9 @@ memory is on, as every other check reads today's settings. It is resolved at the
 working directory of the profile's latest main-agent request, where the user
 worked most recently, once T3 has attributed requests, so a T3 thread sharing
 the history never decides it, nor does a request whose owner T3 can't settle;
-without one, the user and managed files decide. The project's
+without one, the user and managed files decide. A request T3 left open between
+the line's profiles and an owner off the line may have run under that owner's
+switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
 names the file that owns it. Claude
 Code reads the setting when a session starts, so a session begun before a change
@@ -1406,7 +1411,9 @@ and parent IDs leave SQLite.
 pairs on the maintainer's host (2026-11-27), 931 read exactly the previous
 request's input plus cache reads, plus one, from the cache, and none read
 more, so `cache_read_tokens` is added back to match the other harnesses'
-usage. `output_tokens` already counts thinking: it exceeds the visible reply
+usage. Without `cache_read_tokens` the request keeps its output, but total
+input and cache cost stay unknown. A malformed tool list or argument leaves
+the step's usage intact. `output_tokens` already counts thinking: it exceeds the visible reply
 and tool calls on every request, and for all 100 requests of one conversation,
 Antigravity's own per-request metadata (`gen_metadata` in the conversation's
 database) splits it into reply and thinking tokens that sum to it. Gemini's implicit
@@ -1456,7 +1463,8 @@ plugin is counted by the servers, skills and rules it bundles. Each step's
 `tool_calls` give only their names, and a `read_file` call its `Path`, which
 Antigravity records as JSON text and which is kept only when it names a
 Markdown file. A call named `mcp_<server>_<tool>` is credited to the one server
-whose name it starts with; when two could own it, such as `a` and `a_b` for
+whose name it starts with unless that server's cached tools exclude it.
+When two could own it, such as `a` and `a_b` for
 `mcp_a_b_x`, it goes to the one whose cached tools include it, else to
 neither. A server turned off still competes for its tools' names, so its calls
 aren't credited to another, though they credit nothing; one setting turning a
@@ -1852,7 +1860,11 @@ recorded. The model is `ANTHROPIC_MODEL` or the highest settings file's
 model the latest main session ran most, which a null Claude `model` also falls
 back to, its owner marked as such. A Claude alias such as `opus` resolves
 to that session's model when it is in the alias's family, else the line is
-unknown.
+unknown. Under an `availableModels` list that narrows the alias's family, it
+resolves to the newest version the list names exactly when no version prefix
+of the same or a newer major could reach past it, else to that session's
+model when the list permits it, else it is unknown; a list that blocks the
+family leaves it unknown too.
 
 Claude follows its
 [model configuration docs](https://code.claude.com/docs/en/model-config#adjust-effort-level),
@@ -1968,8 +1980,8 @@ Explore, when it ran off Haiku, gets a `vibes` card citing Anthropic's model gui
 (checked 2026-11-14), equally verdict-free, whose agent file is a step by hand
 because the built-in's system prompt is unpublished (Claude Code's subagent
 docs, checked 2026-11-23, give only its tools). When runs in
-different projects are set by different files, the model and effort settings
-name each.
+different projects, or profiles sharing the history, are set by different files,
+the model and effort settings name each.
 
 The reader names a Claude subagent from the `agentType`, `isBuiltIn`, `isFork`,
 `model` and `effort` keys of the `agent-*.meta.json` beside its transcript, and
@@ -2118,6 +2130,9 @@ Google Cloud (Anthropic managed) don't need. T3 instances have none.
 `Profile.allowlist` is Claude Code's `availableModels`, read from the same
 scopes: the managed file's list alone when it sets one, else the user,
 project and local lists concatenated without duplicates, each file once. A
+nonempty admin-console cache is Claude Code's one managed source, so then the
+managed file's `availableModels`, `deniedModels` and `availableModelsMatch`
+are not read for it. A
 null sets no list. `Allowlist::Unknown` holds why the list can't be judged:
 the admin console's cached settings (`remote-settings.json` in the profile's
 directory) set one or can't be read, the managed file or that cache sets
@@ -2130,7 +2145,8 @@ and the IDs that extend it by `-` segments. An alias the list narrows to
 specific entries is `Narrowed`, since it runs on the newest permitted
 version; an entry that is neither a family nor a well-formed Claude model ID
 leaves any model it may permit `Unknown`, a narrowed alias included, and is
-never quoted. The Main-session default card checks the lists of every
+never quoted. The Advisor model card checks the lists of every profile its
+`advisorModel` edit reaches, each against that profile's own main model. The Main-session default card checks the lists of every
 profile whose effective model the edit would change: one whose `model`
 setting the edit writes, matched by resolved file and key, a null included,
 and one that reads the edited file, such as a home-directory session reading

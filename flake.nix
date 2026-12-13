@@ -1,5 +1,5 @@
 {
-  description = "token-max: recommends cheaper agent settings from your Claude Code and Codex transcripts";
+  description = "token-max: recommends cheaper agent settings from your Claude Code, Codex, OpenCode and Antigravity transcripts";
 
   inputs = {
     # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx

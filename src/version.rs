@@ -44,7 +44,9 @@ pub(crate) fn installs<'a>(
     requests: impl IntoIterator<Item = &'a Request>,
     sessions: &crate::sessions::Sessions,
 ) -> Vec<Install<'a>> {
-    latest_runs(members, requests, sessions)
+    // A request whose owner T3 could not settle may have run another install's binary.
+    let settled = requests.into_iter().filter(|r| !crate::t3::unsettled(r));
+    latest_runs(members, settled, sessions)
         .into_iter()
         .map(|run| Install {
             profile: run.profile,
@@ -108,7 +110,8 @@ pub(crate) fn latest_runs<'a>(
     let mut last: Vec<(Key<'a>, &'a Request)> = Vec::new();
     for &r in &requests {
         for (i, p) in members.iter().enumerate() {
-            if !r.profiles.contains(&p.id) {
+            // A Codex session T3 started may run T3's own binary, whichever profile it names.
+            if !r.profiles.contains(&p.id) || (p.t3.is_none() && crate::t3::started(r)) {
                 continue;
             }
             let pinned = client(r).filter(|_| !interactive(p, client(r)));
@@ -446,6 +449,38 @@ mod tests {
                 ("native", true, true, Some("2.1.300")),
                 ("native", false, false, Some("2.1.100")),
                 ("native", false, false, Some("2.1.50")),
+            ]
+        );
+        // A later request T3 could not settle between native and an instance may have run
+        // either binary, so it shows neither install.
+        let mut unsettled = request("native", 40, "cli", "2.1.900");
+        unsettled.profiles = vec!["native".into(), "t3".into()].into();
+        unsettled.issues = vec![format!("{}: synthetic", crate::t3::UNSETTLED).into()];
+        let with: Vec<_> = requests.iter().cloned().chain([unsettled]).collect();
+        assert_eq!(
+            listed(&super::installs(&members, &with, &Default::default())),
+            listed(&installs)
+        );
+        // Nor does a later Codex session T3 started, as under `--codex-dir`, which reads no
+        // T3 instance: its originator says it is no native install's. T3's own keeps it.
+        let started = |profile: &str| {
+            let mut r = request(profile, 40, crate::t3::CODEX_CLIENT, "0.171.0");
+            r.harness = Harness::Codex;
+            r
+        };
+        let mut t3_codex = make_t3_profile("t3-codex", "/tc");
+        t3_codex.harness = Harness::Codex;
+        let with: Vec<_> = requests
+            .iter()
+            .cloned()
+            .chain([started("codex"), started("t3-codex")])
+            .collect();
+        let both = [&codex, &t3_codex];
+        assert_eq!(
+            listed(&super::installs(&both, &with, &Default::default())),
+            [
+                ("codex", true, true, Some("0.150.0")),
+                ("t3-codex", true, true, Some("0.171.0")),
             ]
         );
         // Its own install too old, a request with no client names no pinned app.

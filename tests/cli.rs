@@ -3669,6 +3669,7 @@ fn skill_audit_prints_the_instructions() {
     let (status, prompt, stderr) = run(&mut command(&w, &["skill", "audit"]));
     assert_eq!((status, &*stderr), (0, ""));
     assert!(prompt.starts_with("# Token audit\n"));
+    assert!(prompt.contains("`previous.file != at.file`, slice a separate window"));
     assert!(prompt.contains("token-max audit slice 'FILE' --lines '120-140,300-310'"));
     for args in [
         &["skill", "audit", "--all"][..],
@@ -3878,6 +3879,14 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     let (status, stdout, _) = install(&[]);
     assert_eq!(status, 0);
     assert_eq!(stdout.matches("up to date: ").count(), 2, "{stdout}");
+
+    // The scoped command on the shared-skill card bypasses an edited Claude copy.
+    std::fs::write(skill(&w.claude), "edited").unwrap();
+    std::fs::remove_file(skill(&agents)).unwrap();
+    let (status, _, stderr) = install(&["--claude-dir", agents.to_str().unwrap()]);
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(std::fs::read_to_string(skill(&agents)).unwrap(), stub);
+    assert_eq!(std::fs::read_to_string(skill(&w.claude)).unwrap(), "edited");
 
     // An edited copy is kept, and so is every other file, until --force.
     std::fs::write(skill(&agents), "edited").unwrap();

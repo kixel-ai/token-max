@@ -250,6 +250,9 @@ pub fn settled(items: Vec<Item>, written: &[Origin]) -> Vec<Item> {
             let (mut walked, after): (Vec<After>, Vec<After>) = std::mem::take(&mut item.after)
                 .into_iter()
                 .partition(After::walked);
+            // A version that is the card itself, as `peers` gives one, leaves the card as it
+            // is once its change is written, with its other versions still waiting.
+            walked.retain(|a| !(written_on(a) && *a.item == item));
             let fired = after.into_iter().find(written_on).or_else(|| {
                 let at = walked.iter().position(written_on)?;
                 Some(walked.swap_remove(at))
@@ -287,36 +290,84 @@ pub fn pending(items: &[Item]) -> usize {
     items.iter().filter(|i| !i.quiet).count()
 }
 
+/// An item's change as a fix of the walk's, tied to `origin`; None for a card with no change.
+fn fix(item: &Item, origin: Origin) -> Option<Fix> {
+    Some(Fix {
+        name: item.name.clone(),
+        value: item.value.clone(),
+        suggested: true,
+        saving: None,
+        margin: None,
+        verb: "saves",
+        share: None,
+        what: String::new(),
+        evidence: String::new(),
+        how: item.how.clone()?,
+        origins: vec![origin],
+        // Each item names its own setting and profile, so none shares a question.
+        section: Section {
+            kind: Kind::Setting,
+            label: item.name.clone(),
+            member: item.name.clone(),
+            location: None,
+        },
+        profile: String::new(),
+        removal: vec![],
+        proof: None,
+    })
+}
+
+/// The accepted changes each set of cards rebuilt in `vibes`' walk waits on, in order.
+fn groups(items: &[Item]) -> Vec<Vec<Origin>> {
+    let mut groups: Vec<Vec<Origin>> = vec![];
+    for after in items.iter().flat_map(|i| &i.after).filter(|a| a.walked()) {
+        if !groups.contains(&after.origins) {
+            groups.push(after.origins.clone());
+        }
+    }
+    groups
+}
+
+/// The walk's fixes once the cards rebuilt on `group` replace theirs, with each card in
+/// `peers` standing in for itself rebuilt on it, as its next version. A version making its
+/// card's own change keeps the card's place; any other is weighed after every card's own
+/// change, which a card the walk doesn't rebuild offers whatever it accepts.
+fn weigh(items: &[Item], base: &[Fix], group: &[Origin], peers: &[usize]) -> Vec<Fix> {
+    let mut placed = vec![];
+    let mut moved = vec![];
+    for (index, item) in items.iter().enumerate() {
+        let rebuilt = item
+            .after
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.walked() && a.origins == group);
+        match rebuilt {
+            Some((n, a)) => {
+                if let Some(f) = fix(&a.item, Origin::Walked(index, n)) {
+                    match a.item.how == item.how {
+                        true => placed.push(f),
+                        false => moved.push(f),
+                    }
+                }
+            }
+            None if peers.contains(&index) => {
+                placed.extend(fix(item, Origin::Walked(index, item.after.len())));
+            }
+            None => placed.extend(
+                base.iter()
+                    .find(|f| f.origins == [Origin::Vibe(index)])
+                    .cloned(),
+            ),
+        }
+    }
+    crate::doctor::fixes_from(placed.into_iter().chain(moved).collect())
+}
+
 /// The changes `items` name as the walk's fixes, each tied to its item. Two items that make
 /// one edit share a fix, and the second of two values for one setting is left by hand.
 /// A card that the walk rebuilds offers its own change, never weighed against the one of the
 /// card it replaces.
 pub fn fixes(items: &[Item]) -> Vec<Fix> {
-    let fix = |item: &Item, origin: Origin| {
-        Some(Fix {
-            name: item.name.clone(),
-            value: item.value.clone(),
-            suggested: true,
-            saving: None,
-            margin: None,
-            verb: "saves",
-            share: None,
-            what: String::new(),
-            evidence: String::new(),
-            how: item.how.clone()?,
-            origins: vec![origin],
-            // Each item names its own setting and profile, so none shares a question.
-            section: Section {
-                kind: Kind::Setting,
-                label: item.name.clone(),
-                member: item.name.clone(),
-                location: None,
-            },
-            profile: String::new(),
-            removal: vec![],
-            proof: None,
-        })
-    };
     let base: Vec<Fix> = items
         .iter()
         .enumerate()
@@ -324,35 +375,10 @@ pub fn fixes(items: &[Item]) -> Vec<Fix> {
         .collect();
     let mut fixes = crate::doctor::fixes_from(base.clone());
     // Cards rebuilt on the same accepted changes show together, so each group's changes are
-    // weighed in place of the cards they replace, after every other card's: an identical edit
-    // shares its question, and a clash leaves one by hand.
-    let walked = || {
-        items.iter().enumerate().flat_map(|(index, item)| {
-            item.after
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.walked())
-                .map(move |(n, a)| (index, n, a))
-        })
-    };
-    let mut groups: Vec<&[Origin]> = vec![];
-    for (_, _, after) in walked() {
-        if !groups.contains(&after.origins.as_slice()) {
-            groups.push(&after.origins);
-        }
-    }
-    for group in groups {
-        let mut replaced = vec![];
-        let mut rebuilt = vec![];
-        for (index, n, after) in walked().filter(|(_, _, a)| a.origins == group) {
-            replaced.push(Origin::Vibe(index));
-            rebuilt.extend(fix(&after.item, Origin::Walked(index, n)));
-        }
-        let others = base
-            .iter()
-            .filter(|f| !f.origins.iter().any(|o| replaced.contains(o)))
-            .cloned();
-        for weighed in crate::doctor::fixes_from(others.chain(rebuilt).collect()) {
+    // weighed in place of the cards they replace: an identical edit shares its question, and
+    // a clash leaves one by hand.
+    for group in groups(items) {
+        for weighed in weigh(items, &base, &group, &[]) {
             let (walked, kept): (Vec<Origin>, Vec<Origin>) = weighed
                 .origins
                 .iter()
@@ -375,6 +401,48 @@ pub fn fixes(items: &[Item]) -> Vec<Fix> {
         }
     }
     fixes
+}
+
+/// Give each card whose own change a group of rebuilt cards weighs differently, such as one
+/// no longer clashing with a card they replace or now sharing a rebuilt card's edit, a
+/// version of itself rebuilt on that group. The walk then offers it as weighed there once it
+/// accepts the group's change, and as weighed alone when it declines or unchecks it.
+pub fn peers(items: &mut [Item]) {
+    let base: Vec<Fix> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| fix(item, Origin::Vibe(index)))
+        .collect();
+    let alone = crate::doctor::fixes_from(base.clone());
+    let how = |fixes: &[Fix], origin: Origin| {
+        fixes
+            .iter()
+            .find(|f| f.origins.contains(&origin))
+            .map(|f| f.how.clone())
+    };
+    for group in groups(items) {
+        let candidates: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i.how, Some(How::Edit(_))))
+            .filter(|(_, i)| !i.after.iter().any(|a| a.walked() && a.origins == group))
+            .map(|(index, _)| index)
+            .collect();
+        let weighed = weigh(items, &base, &group, &candidates);
+        for index in candidates {
+            let next = Origin::Walked(index, items[index].after.len());
+            if how(&alone, Origin::Vibe(index)) != how(&weighed, next) {
+                let item = Item {
+                    after: vec![],
+                    ..items[index].clone()
+                };
+                items[index].after.push(After {
+                    origins: group.clone(),
+                    item: Box::new(item),
+                });
+            }
+        }
+    }
 }
 
 /// The host that owns `items`' changes, each checked against its file as it is now. `home`
@@ -601,441 +669,4 @@ fn pieces(count: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::doctor::{Edit, Op, Patch};
-    use crate::test_support::Workspace;
-    use serde_json::json;
-
-    fn style(w: &Workspace) -> Style {
-        Style {
-            color: false,
-            unicode: false,
-            width: None,
-            home: Some(w.home.to_string_lossy().into_owned()),
-            host: None,
-        }
-    }
-
-    /// A card with no change to make.
-    fn card(name: &str) -> Item {
-        Item {
-            name: name.into(),
-            value: String::new(),
-            what: String::new(),
-            text: format!("{name} is advised against."),
-            sources: vec!["https://example.com/guide".into()],
-            how: None,
-            quiet: false,
-            after: vec![],
-            defers: None,
-        }
-    }
-
-    /// A card that sets the timeout variables named, in the profile's settings.
-    fn cap(w: &Workspace, name: &str, variables: &[&str], value: &str) -> Item {
-        let edits = variables
-            .iter()
-            .map(|variable| Edit {
-                path: vec!["env".into(), variable.to_string()],
-                value: json!(value),
-                op: Op::Set,
-            })
-            .collect();
-        Item {
-            value: "10m -> 4m".into(),
-            what: "How long a foreground command may run.".into(),
-            how: Some(How::Edit(Patch {
-                file: w
-                    .claude
-                    .join("settings.json")
-                    .to_string_lossy()
-                    .into_owned(),
-                harness: Harness::Claude,
-                edits,
-            })),
-            ..card(name)
-        }
-    }
-
-    #[test]
-    fn a_card_leaving_its_change_to_a_section_reads_as_asked_once_hosts_together_ask_it() {
-        let w = Workspace::new();
-        let fix = |usd: f64| Fix {
-            saving: Some(usd),
-            ..fixes(&[cap(&w, "Auto memory", &["A"], "1")]).remove(0)
-        };
-        // A host's card offers the change itself while its walk would not ask it.
-        let deferring = |usd: f64, name: &str| {
-            let fix = fix(usd);
-            Item {
-                defers: Some(Defers {
-                    joint: fix.joint(),
-                    total: Total::of(std::slice::from_ref(&fix)),
-                    asked: Some(Box::new(Item {
-                        quiet: true,
-                        ..card(&format!("{name}, asked"))
-                    })),
-                }),
-                ..cap(&w, name, &["A"], "1")
-            }
-        };
-        let (mut here, mut there) = (
-            vec![deferring(0.6, "here"), card("other")],
-            vec![deferring(0.5, "there")],
-        );
-        // Alone, neither host's section is asked, so each keeps its own card.
-        joined(&mut [&mut here]);
-        assert_eq!(here[0].name, "here");
-        // The walk's offers come from the cards before the join, as the coordinator builds them.
-        let owner = Owner::new(fixes(&here), vec![], style(&w).home.clone(), 100.0.into());
-        // Together they save $1.10, which the walk asks once across both hosts.
-        joined(&mut [&mut here, &mut there]);
-        assert_eq!(
-            [&here[0].name, &here[1].name, &there[0].name],
-            ["here, asked", "other", "there, asked"]
-        );
-        assert!(here[0].quiet && there[0].quiet);
-        // The asked card is quiet, so the edit of the card it replaced is neither shown nor
-        // written.
-        let style = style(&w);
-        let hosts = [Host {
-            label: None,
-            items: &here,
-            offers: Some(owner.offers()),
-            style: &style,
-        }];
-        let mut output = vec![];
-        let selections = ask(&hosts, &style, &mut "y\ny\n".as_bytes(), &mut output).unwrap();
-        let output = String::from_utf8(output).unwrap();
-        assert!(selections[0].events().is_empty(), "{output}");
-        assert!(!output.contains("settings.json"), "{output}");
-        // Joining again, as after a walk reads its advice anew, keeps them as they are.
-        joined(&mut [&mut here, &mut there]);
-        assert_eq!(here[0].name, "here, asked");
-    }
-
-    /// Walk `items` on this host with `answers` typed, returning what was printed and each
-    /// answer recorded.
-    fn walk(w: &Workspace, items: &[Item], answers: &str) -> (String, Vec<Event>, Owner) {
-        let style = style(w);
-        let owner = Owner::new(fixes(items), vec![], style.home.clone(), 100.0.into());
-        let hosts = [Host {
-            label: None,
-            items,
-            offers: Some(owner.offers()),
-            style: &style,
-        }];
-        let mut output = vec![];
-        let selections = ask(&hosts, &style, &mut answers.as_bytes(), &mut output).unwrap();
-        let events = selections[0].events().to_vec();
-        (String::from_utf8(output).unwrap(), events, owner)
-    }
-
-    const MAX: &str = "BASH_MAX_TIMEOUT_MS";
-    const DEFAULT: &str = "BASH_DEFAULT_TIMEOUT_MS";
-
-    #[test]
-    fn only_a_card_that_names_its_settings_asks_and_two_keys_are_one_confirmed_edit() {
-        let w = Workspace::new();
-        std::fs::write(w.claude.join("settings.json"), "{}\n").unwrap();
-        let items = [
-            card("Main-session effort"),
-            cap(&w, "Bash timeout cap", &[MAX, DEFAULT], "240000"),
-            card("Fable weekly use"),
-        ];
-        let (text, events, owner) = walk(&w, &items, "y\n");
-        let shown = format!("~{0}.claude{0}settings.json", std::path::MAIN_SEPARATOR);
-        // One question, for the one card with a change; the others end at their source.
-        assert_eq!(text.matches("Accept? [y]es, [n]o, [q]uit:").count(), 1);
-        assert!(
-            text.starts_with("token-max vibes: 3 pieces of advice the transcripts can't price.\n  None of it is measured, so none of it is a verdict. Each card names whose advice it is.\n  Nothing is written until you confirm the list at the end.\n\n  [1/3] Main-session effort  not measured\n        Advice  Main-session effort is advised against.\n        Source  https://example.com/guide\n\n  [2/3] Bash timeout cap  not measured\n        10m -> 4m\n        What    How long a foreground command may run.\n"),
-            "{text}"
-        );
-        assert!(
-            text.contains(&format!("        Change  \"env\": {{\"BASH_MAX_TIMEOUT_MS\": \"240000\"}} and \"env\": {{\"BASH_DEFAULT_TIMEOUT_MS\": \"240000\"}} in {shown}\n  Accept? [y]es, [n]o, [q]uit: \n  [3/3] Fable weekly use  not measured\n")),
-            "{text}"
-        );
-        // No card carries a verdict.
-        assert!(!text.contains("Recommended") && !text.contains("Worth considering"));
-        assert_eq!(
-            events,
-            [Event::Choose {
-                offer: 0,
-                yes: true
-            }]
-        );
-        // The yes is one change to one file, though it writes two keys.
-        let plan = owner.plan(&events).unwrap();
-        let written = crate::doctor::write(&plan).unwrap();
-        assert_eq!(written.len(), 1);
-        let settings: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(w.claude.join("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(settings, json!({"env": {MAX: "240000", DEFAULT: "240000"}}));
-    }
-
-    #[test]
-    fn a_card_rebuilt_on_an_accepted_change_replaces_its_card_in_the_walk() {
-        let w = Workspace::new();
-        std::fs::write(w.claude.join("settings.json"), "{}\n").unwrap();
-        let set = |name: &str, key: &str, value: &str| Item {
-            value: format!("none -> {value}"),
-            how: Some(How::Edit(Patch {
-                file: w
-                    .claude
-                    .join("settings.json")
-                    .to_string_lossy()
-                    .into_owned(),
-                harness: Harness::Claude,
-                edits: vec![Edit {
-                    path: vec![key.into()],
-                    value: json!(value),
-                    op: Op::Set,
-                }],
-            })),
-            ..card(name)
-        };
-        let mut advisor = set("Advisor model", "advisorModel", "opus");
-        // Unwritten by doctor, the rebuilt card waits for the walk.
-        advisor.after.push(After {
-            origins: vec![Origin::Vibe(0)],
-            item: Box::new(set("Advisor model", "advisorModel", "fable")),
-        });
-        let items = settled(
-            vec![
-                set("Main-session default", "model", "claude-opus-5-5"),
-                advisor,
-            ],
-            &[Origin::Check(0)],
-        );
-        assert_eq!(items[1].after.len(), 1);
-        // Both changes are offered: the rebuilt one is not a clash with the one it replaces.
-        // tests/cli.rs covers accepting both end to end.
-        let (walked, events, owner) = walk(&w, &items, "n\ny\n");
-        assert_eq!(walked.matches("Accept?").count(), 2, "{walked}");
-        assert!(walked.contains("none -> opus\n"), "{walked}");
-        assert!(!walked.contains("by hand"), "{walked}");
-        crate::doctor::write(&owner.plan(&events).unwrap()).unwrap();
-        let settings: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(w.claude.join("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(settings, json!({"advisorModel": "opus"}));
-        // Off a terminal, nothing is accepted, so the card stays as built.
-        let style = style(&w);
-        let hosts = [Host {
-            label: None,
-            items: &resolved(items.clone()),
-            offers: None,
-            style: &style,
-        }];
-        let text = text(&hosts, &style);
-        assert!(
-            text.contains("none -> opus") && !text.contains("fable"),
-            "{text}"
-        );
-        // Another card keeping its own value for the setting makes the rebuilt one by hand;
-        // one with the rebuilt card's value is by hand already, against the card replaced.
-        for (value, by_hand) in [("opus", true), ("fable", false)] {
-            let mut items = items.clone();
-            items.push(set("Advisor model (other)", "advisorModel", value));
-            std::fs::write(w.claude.join("settings.json"), "{}\n").unwrap();
-            let (text, _, _) = walk(&w, &items, "y\nn\nn\n");
-            let rebuilt = &text[text.find("[2/3]").unwrap()..text.find("[3/3]").unwrap()];
-            assert_eq!(rebuilt.contains("by hand"), by_hand, "{text}");
-            assert_eq!(text.matches("Accept?").count(), 2, "{text}");
-        }
-        // Two cards rebuilt on the same change are weighed together, not against the cards
-        // they replace: they agree, so the second shares the first's question.
-        let mut items = items.clone();
-        items.push(items[1].clone());
-        let (text, events, _) = walk(&w, &items, "y\ny\n");
-        assert!(!text.contains("by hand"), "{text}");
-        assert!(text.contains("The same edit as a card above."), "{text}");
-        assert_eq!(text.matches("none -> fable").count(), 2, "{text}");
-        assert_eq!(events.len(), 2);
-    }
-
-    #[test]
-    fn a_card_written_from_doctors_vibes_tab_is_gone_and_its_rebuilt_cards_apply() {
-        let rebuilt = |name: &str, on: usize| After {
-            origins: vec![Origin::Vibe(on)],
-            item: Box::new(card(&format!("{name}, rebuilt"))),
-        };
-        let mut advisor = card("Advisor");
-        advisor.after.push(rebuilt("Advisor", 0));
-        let mut waiting = card("Waiting");
-        waiting.after.push(rebuilt("Waiting", 3));
-        let items = vec![card("Default"), advisor, waiting, card("Later")];
-        let names = |items: &[Item]| items.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
-        // The default written, its card is gone and the advisor reads as built on it; the card
-        // waiting on an unwritten one keeps it, renumbered past the card gone.
-        let read = settled(items.clone(), &[Origin::Check(9), Origin::Vibe(0)]);
-        assert_eq!(names(&read), ["Advisor, rebuilt", "Waiting", "Later"]);
-        assert_eq!(read[1].after[0].origins, [Origin::Vibe(2)]);
-        // A card written as rebuilt is gone too.
-        let written = settled(items.clone(), &[Origin::Walked(1, 0), Origin::Vibe(0)]);
-        assert_eq!(names(&written), ["Waiting", "Later"]);
-        assert_eq!(written[0].after[0].origins, [Origin::Vibe(1)]);
-        // A card whose rebuilt edit is written only as another card's shared one, with the
-        // card it waits on unwritten, keeps its own advice and its wait.
-        let shared = settled(items.clone(), &[Origin::Vibe(3), Origin::Walked(1, 0)]);
-        assert_eq!(names(&shared), ["Default", "Advisor", "Waiting, rebuilt"]);
-        assert_eq!(shared[1].after[0].origins, [Origin::Vibe(0)]);
-        // A card waiting on one written only as rebuilt reads as built on it.
-        let mut items = items;
-        items[2].after[0].origins = vec![Origin::Vibe(1)];
-        let written = settled(items, &[Origin::Walked(1, 0), Origin::Vibe(0)]);
-        assert_eq!(names(&written), ["Waiting, rebuilt", "Later"]);
-    }
-
-    #[test]
-    fn a_quit_shows_no_more_cards_and_accepts_nothing_more() {
-        let w = Workspace::new();
-        std::fs::write(w.claude.join("settings.json"), "{}\n").unwrap();
-        let other = w.home.join("other.json");
-        std::fs::write(&other, "{}\n").unwrap();
-        let mut second = cap(&w, "Second cap", &[MAX], "240000");
-        if let Some(How::Edit(patch)) = &mut second.how {
-            patch.file = other.to_string_lossy().into_owned();
-        }
-        let items = [
-            cap(&w, "First cap", &[MAX], "240000"),
-            second,
-            card("Fable weekly use"),
-        ];
-        for (answers, shown, accepted) in [
-            ("q\n", 1, vec![false]),
-            // End of input is a quit.
-            ("y\n", 2, vec![true, false]),
-            ("n\ny\n", 3, vec![false, true]),
-        ] {
-            let (text, events, _) = walk(&w, &items, answers);
-            assert_eq!(text.matches("not measured").count(), shown, "{answers:?}");
-            let yes: Vec<bool> = events
-                .iter()
-                .map(|e| matches!(e, Event::Choose { yes: true, .. }))
-                .collect();
-            assert_eq!(yes, accepted, "{answers:?}");
-        }
-    }
-
-    #[test]
-    fn cards_that_share_an_edit_ask_once_and_a_clashing_or_unwritable_one_is_by_hand() {
-        let w = Workspace::new();
-        std::fs::write(w.claude.join("settings.json"), "{}\n").unwrap();
-        let items = [
-            cap(&w, "Cap", &[MAX], "240000"),
-            cap(&w, "Same cap", &[MAX], "240000"),
-            cap(&w, "Other cap", &[MAX], "3300000"),
-        ];
-        let (text, events, _) = walk(&w, &items, "y\n");
-        assert_eq!(text.matches("Accept?").count(), 1, "{text}");
-        let shown = format!("~{0}.claude{0}settings.json", std::path::MAIN_SEPARATOR);
-        assert!(
-            text.contains(&format!("in {shown}\n  The same edit as a card above.\n")),
-            "{text}"
-        );
-        assert!(
-            text.contains(&format!("        Change  by hand, since Cap wants a different value for the same setting: in {shown}, set \"env\": {{\"BASH_MAX_TIMEOUT_MS\": \"3300000\"}}\n")),
-            "{text}"
-        );
-        assert_eq!(events.len(), 1);
-        // Off a terminal the same changes are named, and nothing is asked or read.
-        let style = style(&w);
-        // Resolved where the files are, as each host does before it prints or sends them.
-        let items = resolved(items.to_vec());
-        let hosts = [Host {
-            label: Some("devbox"),
-            items: &items,
-            offers: None,
-            style: &style,
-        }];
-        let printed = super::text(&hosts, &style);
-        assert!(!printed.contains("Accept?") && !printed.contains("Nothing is written"));
-        assert_eq!(printed.matches("        Host    devbox\n").count(), 3);
-        assert_eq!(
-            printed
-                .matches(&format!(
-                    "        Change  \"env\": {{\"BASH_MAX_TIMEOUT_MS\": \"240000\"}} in {shown}\n"
-                ))
-                .count(),
-            2,
-            "{printed}"
-        );
-        assert!(
-            printed.contains("        Change  by hand, since Cap wants"),
-            "{printed}"
-        );
-        // A file that cannot take the edit leaves the walk a step by hand, with no question.
-        std::fs::write(w.claude.join("settings.json"), "not json").unwrap();
-        let (text, events, _) = walk(&w, &items[..1], "y\n");
-        assert!(text.contains("        Change  by hand, since "), "{text}");
-        assert!(!text.contains("Accept?") && !text.contains("Nothing is written"));
-        assert_eq!(events, []);
-    }
-
-    #[test]
-    fn an_extrapolated_figure_on_a_card_states_its_assumption_once() {
-        let w = Workspace::new();
-        let style = style(&w);
-        let print = |items: &[Item]| {
-            let hosts = [Host {
-                label: None,
-                items,
-                offers: None,
-                style: &style,
-            }];
-            text(&hosts, &style)
-        };
-        const ASSUMED: &str = "assuming they resemble each other";
-        // A path under ~ is no figure.
-        let exact = Item {
-            text: "It cost $2.00, set in ~/.claude/settings.json.".into(),
-            ..card("Exact")
-        };
-        assert!(!print(std::slice::from_ref(&exact)).contains(ASSUMED));
-        let sampled = Item {
-            text: "It cost ~$2.00 \u{b1} $0.50.".into(),
-            ..card("Sampled")
-        };
-        let printed = print(&[exact.clone(), sampled.clone(), sampled]);
-        assert_eq!(printed.matches(ASSUMED).count(), 1, "{printed}");
-        // A figure under a cent, or a negative one, is marked the same way.
-        for figure in ["~<$0.01", "~-$2.00", "~-<$0.01"] {
-            let small = Item {
-                text: format!("It cost {figure}, margin unknown."),
-                ..card("Small")
-            };
-            assert!(print(&[exact.clone(), small]).contains(ASSUMED), "{figure}");
-        }
-    }
-
-    #[test]
-    fn nothing_to_advise_says_so_and_quiet_cards_are_not_worth_an_offer() {
-        let w = Workspace::new();
-        let style = style(&w);
-        assert_eq!(
-            super::text(&[], &style),
-            "token-max vibes: no advice for these settings.\n"
-        );
-        let quiet = Item {
-            quiet: true,
-            ..card("Bash timeout cap")
-        };
-        assert_eq!(pending(&[quiet, card("Fable weekly use")]), 1);
-        assert_eq!(
-            hint(1),
-            "token-max vibes has 1 piece of advice the transcripts can't price."
-        );
-        let mut output = vec![];
-        // End of input is a no.
-        assert!(!offer(2, &style, &mut "".as_bytes(), &mut output).unwrap());
-        assert!(offer(2, &style, &mut "yes\n".as_bytes(), &mut output).unwrap());
-        assert!(
-            String::from_utf8(output).unwrap().starts_with(
-                "\n  token-max vibes has 2 pieces of advice the transcripts can't price. Show them? [y]es, [n]o: "
-            )
-        );
-    }
-}
+mod test;

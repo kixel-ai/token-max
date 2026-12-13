@@ -16,3 +16,7 @@ retrying the spawn.
   AMFI/codesigning or jetsam events during a looped run of the one target, or
   `dtrace -n 'proc:::signal-send /args[2] == 9/'` where SIP allows), then fix
   it in the test harness, the build, or the binary as the evidence points.
+
+## Related
+
+- [closing-stdout-flake](/quest/m0/closing-stdout-flake.md) - a one-off failure of the closed-stdout test that most likely is this kill

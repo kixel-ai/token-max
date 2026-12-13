@@ -242,4 +242,16 @@ fn remote_policy_percentage_keeps_a_t3_window_visible_but_unpriced() {
     assert_eq!(window.value, None);
     assert!(!window.applicable);
     assert!(window.comparison_unknown.is_some());
+
+    write(
+        w.claude.join("remote-settings.json"),
+        r#"{"env":{"DISABLE_TELEMETRY":"1"}}"#,
+    );
+    let data = discover(&w.scan_options().discovery).unwrap();
+    let p = data
+        .profiles
+        .iter()
+        .find(|p| p.t3.is_some() && p.harness == Harness::Claude)
+        .unwrap();
+    assert_eq!(p.compaction.default.value, Some(300000));
 }

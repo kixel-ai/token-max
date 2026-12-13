@@ -2276,7 +2276,7 @@ pub struct CompactionCheck {
     pub models: Vec<Option<Text>>,
     /// No setting names the window, so `current` is Claude Code's tuned window for the model.
     pub unset: bool,
-    /// The window a setting names when the model's context window caps it; `current` is the cap.
+    /// The configured window when the effective trigger is capped or unknown.
     pub setting: Option<i64>,
     pub baseline_cost: Cost,
     pub observed_summary_cost: Cost,

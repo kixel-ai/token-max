@@ -247,6 +247,10 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
     {
         return Some(false);
     }
+    // Restoring a server does not establish whether policy allows each of its tools.
+    if mine().flat_map(|p| &p.cached_denials).any(covered) {
+        return None;
+    }
     mine()
         .flat_map(|p| p.pretended_on.iter().map(|(_, switch)| switch))
         .any(covered)

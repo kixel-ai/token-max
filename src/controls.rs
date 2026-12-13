@@ -996,7 +996,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
 
 /// The variables a Claude window resolves from.
 const UNKNOWN_ENFORCEMENT_OFF: &str = "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT";
-const TELEMETRY_OFF: &[&str] = &[
+pub(crate) const TELEMETRY_OFF: &[&str] = &[
     "DISABLE_TELEMETRY",
     "DO_NOT_TRACK",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -1037,6 +1037,11 @@ pub struct WindowLayers {
 }
 
 impl WindowLayers {
+    /// Enrollment affects only a tuned default, never an explicit window.
+    pub(crate) fn unresolved_rollout(&mut self, why: String) {
+        self.defaults.rollout = Rollout::Unknown(why);
+    }
+
     /// Every window the settings files name, as the owner each would be, `"auto"` left out.
     pub fn windows(&self) -> &[String] {
         &self.windows
@@ -1491,6 +1496,7 @@ enum Rollout {
     #[default]
     Staged,
     On(&'static str),
+    Unknown(String),
     Gateway,
 }
 
@@ -2080,7 +2086,8 @@ fn tuned_default(
         SessionWindow::UnknownStart => unknown(
             "the first request's context is unrecorded, so a resumed long conversation or a fixed prefix that raises the 400k window cannot be ruled out",
         ),
-        SessionWindow::Ordinary => match settings.rollout {
+        SessionWindow::Ordinary => match &settings.rollout {
+            Rollout::Unknown(why) => unknown(why),
             Rollout::On(source) => (
                 Some(TUNED_400K),
                 format!(

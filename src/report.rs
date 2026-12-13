@@ -3485,10 +3485,12 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 .collect();
             out.field("Models", &models.join(", "));
             if let Some(setting) = c.setting {
-                out.field(
-                    "Window setting",
-                    &format!("{setting} tokens, capped at the model's context window"),
-                );
+                let note = if c.base.current.is_some() {
+                    "capped at the model's context window"
+                } else {
+                    "effective trigger unknown"
+                };
+                out.field("Window setting", &format!("{setting} tokens, {note}"));
             }
             out.field(
                 "Conditional TTL baseline",
@@ -8237,6 +8239,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             },
             CheckResult::Compaction(c) => {
                 let mut text = match c.setting {
+                    Some(setting) if c.base.current.is_none() => format!(
+                        "Set to {} tokens, but the effective trigger is unknown. ",
+                        count(setting)
+                    ),
                     Some(setting) => format!(
                         "Set to {} tokens, which the model's context window caps at {current}. ",
                         count(setting),

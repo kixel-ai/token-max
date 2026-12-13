@@ -701,6 +701,11 @@ impl Policy {
     }
 
     fn compaction(&self, windows: &mut crate::model::CompactionControls) {
+        if let Some(layers) = &mut windows.layers
+            && let Some(why) = self.sets(&[], crate::controls::TELEMETRY_OFF)
+        {
+            layers.unresolved_rollout(why);
+        }
         let Some(why) = self
             .sets(
                 &[
@@ -713,7 +718,12 @@ impl Policy {
                 ],
                 &[],
             )
-            .or_else(|| self.variable(crate::controls::window_environment))
+            .or_else(|| {
+                self.variable(|key| {
+                    crate::controls::window_environment(key)
+                        && !crate::controls::TELEMETRY_OFF.contains(&key)
+                })
+            })
             .or_else(|| self.provider())
         else {
             return;

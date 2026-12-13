@@ -1332,7 +1332,75 @@ pub struct Profile {
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
 }
 
+/// Files and identity discovered for one harness installation.
+pub(crate) struct ProfileSource {
+    pub id: String,
+    pub harness: Harness,
+    pub root: String,
+    pub alias: String,
+    pub histories: Vec<String>,
+    pub settings_file: String,
+}
+
 impl Profile {
+    /// Start with a single cache lifetime for all agents and no other optional controls.
+    pub(crate) fn new(
+        source: ProfileSource,
+        ttl: TtlControl,
+        compaction: CompactionControls,
+    ) -> Self {
+        Self {
+            id: source.id,
+            harness: source.harness,
+            root: source.root,
+            aliases: vec![source.alias],
+            histories: source.histories,
+            settings_file: source.settings_file,
+            ttl: PerBucket {
+                main: ttl.clone(),
+                subagent: ttl,
+            },
+            provider: None,
+            billing: None,
+            settings: Default::default(),
+            mcp_servers: vec![],
+            compaction,
+            idle: None,
+            speed: None,
+            bash: None,
+            retention: None,
+            turn_end: None,
+            plan_effort: None,
+            effort: None,
+            advisor: None,
+            allowlist: None,
+            project_files: vec![],
+            speed_directories: None,
+            idle_directories: None,
+            background: vec![],
+            background_directories: IndexMap::default(),
+            background_requests: IndexMap::default(),
+            memory: None,
+            inbound: None,
+            t3: None,
+            plugins: None,
+            skill: None,
+            agents: AgentControls::default(),
+            instruction_budget_file: None,
+            instruction_budget_unresolved: None,
+            outranking_files: vec![],
+            unreadable_project_files: vec![],
+            ttl_directories: IndexMap::default(),
+            claude_config: None,
+            updater: None,
+            codex_system_config: None,
+            switched_off: vec![],
+            pretended_on: vec![],
+            policy_off: vec![],
+            cache_stack: None,
+        }
+    }
+
     /// The price catalog its requests use when they record none: a Claude profile on
     /// Anthropic's own API prices at `anthropic`, like one on Claude Platform on AWS.
     pub fn catalog(&self) -> Option<&str> {

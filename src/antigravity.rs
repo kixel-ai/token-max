@@ -13,7 +13,6 @@
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use serde_json::{Map, Value, value::RawValue};
 
@@ -23,8 +22,8 @@ use crate::discovery::{absent, error, join};
 use crate::model::{
     Agent, AgentControls, AgentDefinition, AgyCompaction, Api, BillingPart, CompactionControls,
     ContextKind, EffortControl, EventKind, EventMeta, Few, Harness, IdleAttribution, Location,
-    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot,
-    StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
+    Millis, Origin, PartKind, Profile, ProfileSource, Request, RequestEvidence, RequestMeta,
+    Snapshot, StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, count, digest, file_path, identity, label, parse_instant};
 use crate::sessions::Native;
@@ -396,62 +395,23 @@ pub(crate) fn profile(
     threshold: Override<'_>,
 ) -> Result<Profile, ScanError> {
     let histories = transcripts(&canonical)?;
-    let unset = |reason: &str| TtlControl {
-        value: None,
-        owner: String::new(),
-        reason: reason.into(),
-        varies: false,
-    };
-    Ok(Profile {
-        id: identity(key),
-        harness: Harness::Antigravity,
-        settings_file: join(&[&canonical, "settings.json"]),
-        root: canonical,
-        aliases: vec![alias],
-        histories,
-        ttl: PerBucket {
-            main: unset("Antigravity's cache lifetime is not replayed"),
-            subagent: unset("Antigravity's cache lifetime is not replayed"),
+    Ok(Profile::new(
+        ProfileSource {
+            id: identity(key),
+            harness: Harness::Antigravity,
+            settings_file: join(&[&canonical, "settings.json"]),
+            root: canonical,
+            alias,
+            histories,
         },
-        provider: None,
-        billing: None,
-        settings: Default::default(),
-        mcp_servers: vec![],
-        compaction: compaction(threshold),
-        idle: None,
-        speed: None,
-        bash: None,
-        retention: None,
-        turn_end: None,
-        plan_effort: None,
-        effort: None,
-        advisor: None,
-        allowlist: None,
-        project_files: vec![],
-        speed_directories: None,
-        idle_directories: None,
-        background: vec![],
-        background_directories: IndexMap::default(),
-        background_requests: IndexMap::default(),
-        memory: None,
-        inbound: None,
-        t3: None,
-        plugins: None,
-        skill: None,
-        agents: AgentControls::default(),
-        instruction_budget_file: None,
-        instruction_budget_unresolved: None,
-        outranking_files: vec![],
-        unreadable_project_files: vec![],
-        ttl_directories: IndexMap::default(),
-        claude_config: None,
-        updater: None,
-        codex_system_config: None,
-        switched_off: vec![],
-        pretended_on: vec![],
-        policy_off: vec![],
-        cache_stack: None,
-    })
+        TtlControl {
+            value: None,
+            owner: String::new(),
+            reason: "Antigravity's cache lifetime is not replayed".into(),
+            varies: false,
+        },
+        compaction(threshold),
+    ))
 }
 
 /// One root's requests, conversations and subagents, ready for the reader.
@@ -488,23 +448,6 @@ struct Summary {
     agent: Option<String>,
 }
 
-/// Why the summaries could not be read, without their contents.
-fn unreadable(file: &str, e: rusqlite::Error) -> ScanError {
-    let reason = match e {
-        rusqlite::Error::SqliteFailure(e, _)
-            if matches!(
-                e.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) =>
-        {
-            "Antigravity conversation summaries are locked"
-        }
-        rusqlite::Error::SqliteFailure(_, _) => "cannot read Antigravity conversation summaries",
-        _ => "unexpected Antigravity conversation summaries shape",
-    };
-    error(reason, file, 0)
-}
-
 /// Each conversation's workspace, parent and agent, by conversation ID; empty when the root
 /// keeps no summaries.
 fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
@@ -520,39 +463,28 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
             ));
         }
     }
-    let fail = |e| unreadable(&file, e);
-    let mut db = Connection::open_with_flags(
-        &file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(fail)?;
-    // Antigravity writes while it runs; a reader waits out a write briefly, then fails loud.
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(fail)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .map_err(fail)?;
-    let tx = db.transaction().map_err(fail)?;
-    let mut found = HashMap::default();
-    {
+    crate::sqlite::Store::Antigravity.read(&file, |tx| {
+        if !crate::sqlite::has_table(tx, "conversation_summaries")? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut found = HashMap::default();
         // Titles, previews and summaries stay in SQLite.
-        let mut statement = tx
-            .prepare(
-                "SELECT conversation_id, workspace_uris, agent_name, parent_conversation_id
+        let mut statement = tx.prepare(
+            "SELECT conversation_id, workspace_uris, agent_name, parent_conversation_id
                  FROM conversation_summaries",
-            )
-            .map_err(fail)?;
-        let mut rows = statement.query([]).map_err(fail)?;
-        while let Some(row) = rows.next().map_err(fail)? {
-            let Some(id) = row.get::<_, Option<String>>(0).map_err(fail)? else {
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = row.get::<_, Option<String>>(0)? else {
                 continue;
             };
-            let uris: Option<String> = row.get(1).map_err(fail)?;
+            let uris: Option<String> = row.get(1)?;
             let cwd = uris
                 .and_then(|u| serde_json::from_str::<Vec<String>>(&u).ok())
                 .and_then(|u| u.first().and_then(|u| file_path(u)))
                 .map(Text::from);
-            let name = |index| -> Result<Option<String>, ScanError> {
-                let text: Option<String> = row.get(index).map_err(fail)?;
+            let name = |index| -> rusqlite::Result<Option<String>> {
+                let text: Option<String> = row.get(index)?;
                 Ok(text.and_then(|t| label(&Value::from(t))))
             };
             found.insert(
@@ -564,9 +496,8 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
                 },
             );
         }
-    }
-    tx.rollback().map_err(fail)?;
-    Ok(found)
+        Ok(found)
+    })
 }
 
 /// One transcript step, by the fields token-max reads; its text is skipped unread.
@@ -2519,6 +2450,9 @@ pub(crate) fn features(
 
 #[cfg(test)]
 mod skill_packages_test;
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {

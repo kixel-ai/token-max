@@ -2788,7 +2788,7 @@ pub fn opening(found: &[Found], destinations: &[String], style: &Style) -> Strin
     out.push('\n');
     out.push_str(
         &style
-            .line("About to scan this host's Claude Code and Codex transcripts for cost savings."),
+            .line("About to scan this host's Claude Code, Codex, OpenCode and Antigravity transcripts for savings."),
     );
     out.push_str(&style.dim("Replays them at public API prices; prints no prompt or reply text."));
     out.push('\n');

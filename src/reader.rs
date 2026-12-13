@@ -2943,6 +2943,9 @@ fn agreed<'a>(
     let mut matching = profiles.iter().filter(|p| ids.contains(&p.id));
     let provider = |p: &'a Profile| {
         use crate::discovery::ProjectProvider;
+        if p.provider_unresolved {
+            return None;
+        }
         match cwd.and_then(|dir| projects.get(&p.id)?.get(dir)) {
             Some(ProjectProvider::Resolved(value)) => Some(*value),
             Some(ProjectProvider::Unknown) => None,

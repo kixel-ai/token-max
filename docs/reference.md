@@ -1144,7 +1144,13 @@ Claude Code and Codex settings file, Codex's named profile files, T3 Code's
 `CLAUDE_CODE_PROMPT_CACHE_TTL`, read as unset, so each setting is at its
 documented default. Managed and system policy (`managed-settings.json`,
 `/etc/codex/config.toml`, `/etc/codex/requirements.toml`) still apply, since a
-user can't change them. What says where each CLI keeps its files stays:
+user can't change them. For every Claude Code check, a nonempty
+`remote-settings.json` in the profile replaces `managed-settings.json`.
+The scan skips the replaced file, even if malformed. An unreadable or empty
+cache leaves the file in place. The cache may be stale, so settings it
+names stay unknown. For example, a cached switch counts as neither turned
+off by policy nor restored by `--defaults`.
+What says where each CLI keeps its files stays:
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `T3CODE_HOME` and each T3 instance's home.
 So does where its requests went, which sets their prices:
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`,

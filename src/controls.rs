@@ -401,7 +401,7 @@ pub(crate) fn claude_provider(environment: &ScopedEnvironment) -> Option<&'stati
 
 /// Variables that stop Claude Code fetching its feature flags, and whether any non-empty value
 /// does, even `0`, rather than only a true one.
-const CLAUDE_FLAGS_OFF: [(&str, bool); 5] = [
+pub(crate) const CLAUDE_FLAGS_OFF: [(&str, bool); 5] = [
     ("DISABLE_TELEMETRY", true),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", true),
     ("DO_NOT_TRACK", false),

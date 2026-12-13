@@ -226,6 +226,8 @@ pub struct Plugins {
 /// Why a profile's plugins can't be read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unread {
+    /// Cached admin-console settings may override plugin discovery.
+    Policy(String),
     /// A T3 environment value token-max can't read, such as a secret, sets
     /// `CLAUDE_CODE_PLUGIN_CACHE_DIR`.
     Secret,
@@ -665,12 +667,12 @@ pub fn lsp_use(scan: &Scan, since: Option<Millis>, now: Millis) -> Vec<LspUse> {
 /// The official plugins the resolved plugins directory `dir` records, once the profile's
 /// settings' entries are known to be ones Claude Code would write.
 fn read(plugins: &Plugins, dir: Option<&str>) -> Result<IndexMap<String, Install>, Unread> {
+    plugins.managed.as_ref().map_err(Clone::clone)?;
     let dir = dir.ok_or(Unread::Secret)?;
     if !Path::new(dir).is_absolute() {
         return Err(Unread::Relative(dir.into()));
     }
     plugins.user.as_ref().map_err(Clone::clone)?;
-    plugins.managed.as_ref().map_err(Clone::clone)?;
     installs(&join(&[dir, "installed_plugins.json"]))
 }
 
@@ -738,6 +740,10 @@ pub fn items(u: &LspUse, view: &View<'_>) -> Vec<Item> {
     let home = |path: &str| crate::report::home_path(view.home, path);
     if let Some(unread) = &u.unread {
         let (text, quiet) = match unread {
+            Unread::Policy(why) => (
+                format!("{why}. No code intelligence plugin is advised."),
+                true,
+            ),
             Unread::Secret => (
                 format!(
                     "A T3 environment value token-max can't read, such as a secret, sets {CACHE_DIR}, so it can't tell which code intelligence plugins this instance has, and advises none."

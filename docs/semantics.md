@@ -23,6 +23,17 @@ its uncertainty. One window serves the whole line: its default start is the
 latest change among the line's sources. A piece of context sent by several
 sources proves nonuse when any of them sent it from its first request.
 
+Throughout these checks, Claude Code uses one managed source per profile.
+A nonempty `remote-settings.json` object in its config directory replaces the
+platform's `managed-settings.json` entirely. The scan skips that file even if
+it is malformed. An absent, empty or unreadable cache leaves the file in
+place. A cached key makes the control that reads it unknown because the
+cache may be stale. Other controls still resolve from the remaining sources.
+This applies to native and T3 profiles, including project settings, provider
+pricing, main and subagent cache lifetimes, compaction, idle, fast mode,
+background work, Bash and MCP limits, retention, plugins, subagent defaults,
+`crossSessionInbound` and the switches kept under `--defaults`.
+
 The reader freezes every selected file's length during discovery before parsing
 any transcript. It streams one newline-terminated JSON record at a time. Raw
 objects live only through that line's normalization; retained data contains
@@ -50,7 +61,7 @@ threshold, the instruction budget, memories and the model. It doesn't hold back
 switches in the user's file, which elsewhere in the profile still apply. An
 OpenCode project settings file that can't be read leaves the MCP servers and
 skills under that project with no switch and names the project. Any other rejected file in a project, and a
-user, profile or managed settings file or the Claude Code state file, still
+user, profile or active managed settings file or the Claude Code state file, still
 fails the scan. An
 OpenCode permission pattern or action over 4096 bytes leaves the skill it could
 match unresolved. Of the process environment, only the
@@ -321,9 +332,11 @@ names both defaults, unless `doctor` asked how the profile pays
 and an API answer to 5m, as a current value whose reason says it was answered. A decided replay still recommends setting the winner: it
 matches one default and replaces the other, so `savings_usd` stays null and the
 line shows the replayed gap as an upper bound. An API key in the environment does not prove that Claude
-Code accepted API billing. User settings and the platform's system managed JSON
-file retain the supplying file as owner, including settings-provided environment
-variables. Other managed delivery mechanisms are not inspected; this is a
+Code accepted API billing. User settings and the active managed file
+retain the supplying file as owner, including settings-provided environment
+variables. A cached TTL key leaves its bucket unknown, and a shared caching
+override in the cache affects both buckets. Beyond the admin-console cache
+and the managed file, this check inspects no other managed sources; this is a
 conditional replay of the observed files, not proof of effective organization
 policy. See [managed file locations](https://code.claude.com/docs/en/managed-settings),
 checked 2026-11-07. Agent frontmatter, project/CLI controls, cloud/gateway

@@ -1344,6 +1344,10 @@ pub struct Profile {
     /// Under `doctor --defaults`, the switches policy turns off, with the policy file, which
     /// keep a feature off whatever `pretended_on` restores; empty otherwise.
     pub policy_off: Vec<(String, Control)>,
+    /// Why a switch or output cap is unknown under cached admin-console policy.
+    pub unresolved_settings: IndexMap<String, String>,
+    /// A cached provider selection leaves even the implicit API price unknown.
+    pub provider_unresolved: bool,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
     /// environment, which each project's files join; None for other harnesses.
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
@@ -1414,6 +1418,8 @@ impl Profile {
             switched_off: vec![],
             pretended_on: vec![],
             policy_off: vec![],
+            unresolved_settings: IndexMap::default(),
+            provider_unresolved: false,
             cache_stack: None,
         }
     }

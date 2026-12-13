@@ -4829,6 +4829,22 @@ fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
         value,
         text,
     };
+    if let Some(p) = profile.filter(|p| p.harness == Harness::Claude) {
+        let unknown =
+            |label, key, why: &String| cap(label, key, "unknown".into(), why.clone(), None);
+        if c.name == "Bash" {
+            if let Some(why) = p.unresolved_settings.get("bashOutputMaxChars") {
+                return Some(unknown("Bash output", "bashOutputMaxChars", why));
+            }
+            if let Some(why) = p.unresolved_settings.get("BASH_MAX_OUTPUT_LENGTH") {
+                return Some(unknown("Bash output", "env.BASH_MAX_OUTPUT_LENGTH", why));
+            }
+        } else if c.name.starts_with("mcp__")
+            && let Some(why) = p.unresolved_settings.get("MAX_MCP_OUTPUT_TOKENS")
+        {
+            return Some(unknown("MCP output", "env.MAX_MCP_OUTPUT_TOKENS", why));
+        }
+    }
     Some(match c.harness {
         Harness::Claude if c.name == "Bash" => match (
             number("bashOutputMaxChars"),

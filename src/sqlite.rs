@@ -78,6 +78,9 @@ impl Store {
                     format!("{name} is not a SQLite database")
                 }
                 Some(_) => format!("cannot read {name}"),
+                None if matches!(error, rusqlite::Error::InvalidQuery) => {
+                    format!("cannot read {name}")
+                }
                 None => format!("unexpected {name} shape"),
             };
             crate::discovery::error(&reason, file, 0)

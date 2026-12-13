@@ -400,6 +400,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         bash: None,
         retention: None,
         turn_end: None,
+        plan_effort: None,
         effort: None,
         advisor: None,
         allowlist: None,

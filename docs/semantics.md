@@ -1301,7 +1301,9 @@ unresolved, with no verdict. Only active-profile shell environment
 is applied. The tool observes local files, not live session toggles, CLI
 `--settings`, server policy or availability checks. Codex gates default on in
 current documented versions; fast/priority and ultrafast use independent gates.
-Its local system/user files and requirements are inspected. Legacy
+Its local system/user files and requirements are inspected. Premium support
+uses the saved new-thread model before the top-level model. A project setting
+either model can make support uncertain. Legacy
 `profile`/`profiles` configuration is version-dependent (removed in 0.134.0);
 new `NAME.config.toml` files require an unobserved `--profile` selection. Those
 scopes and project trust/launch selection stay advisory when unresolved.
@@ -1955,16 +1957,26 @@ registry is not read, so an HKLM or HKCU lock there goes unseen: the line shows
 the level the lock replaces, and the card still offers an edit the lock
 overrides, as the model-allowlist cards do for a registry list.
 
-Codex takes `model_reasoning_effort` from the highest config layer Codex reads
-(system, user, then trusted project layers), else the model's
-`default_reasoning_level` in its cached model catalog, `models_cache.json` in
-the Codex home; the default is unknown when the catalog cannot be read or does
-not list the model. A named profile file or legacy `[profiles.NAME]` table
-that sets `model` or `model_reasoning_effort`, a project layer of unrecorded
-trust that does, or, when a named profile can change project roots or trust,
-any `.codex/config.toml` above the directory that does, makes the line
-unknown, since history does not record which applied. T3 picks the model and effort for each thread, so its lines are
-unknown.
+For new local Codex threads, the line shows the [saved default](https://developers.openai.com/codex/config-file/config-reference/).
+For each of `model` and `model_reasoning_effort` independently, the highest
+layer setting it under `[models.new_thread]` wins (system, user, then trusted
+project layers in increasing order). Only a field absent from that table
+across all layers falls back to its highest top-level setting. For example,
+a system new-thread model beats a top-level project model, while the project
+can still set the effort. With no configured model the recorded model stands
+in. With no configured effort the model's `default_reasoning_level` in
+`models_cache.json` in the Codex home applies. An unreadable catalog or
+missing model then leaves the effort unknown.
+
+Per-run CLI overrides can bypass the table. The scan neither observes those
+arguments nor infers them from recorded models. A named profile file or legacy
+`[profiles.NAME]` makes the line unknown if it sets either field or selection
+alone could bypass a new-thread field. So does a project layer of unknown
+trust setting either field, or, when a named profile can change project roots
+or trust, any such layer above the directory. T3's thread selection stays
+unknown. Details show each profile's configured `plan_mode_reasoning_effort`
+and its owner separately. History does not identify Plan-mode turns for
+separate pricing, so this setting changes no main-effort verdict or grouping.
 
 Antigravity saves one default for both, `model` in the CLI's `settings.json`,
 which `/model` and `/effort` write as the model's label, such as
@@ -2041,7 +2053,8 @@ Claude Code 2.1.198. Forks always run on the main model. Codex 0.167 applies an
 agent role file's `model`, then the `spawn_agent` call's `model`, then
 `[agents] default_subagent_model`, then the parent thread's model; a review uses
 `review_model`, else its parent's model, or the configured session model when
-no parent is recorded. A Codex subagent's parent is the
+the parent model is unrecorded. That fallback uses the same new-thread model
+precedence at the review's directory. A Codex subagent's parent is the
 thread its `session_meta` names: the spawning thread, or for a review its root
 `session_id`. Efforts follow the same order with
 Claude's `effort:` and `CLAUDE_CODE_SUBAGENT_EFFORT`, and Codex's

@@ -11,7 +11,7 @@ use crate::controls::{
     CLAUDE_PROVIDERS, CompactionSources, Env, SettingsScope, TURN_END_KEY, bash_cap_control,
     claude_background, claude_background_env, claude_inbound, claude_memory, claude_provider,
     codex_background, codex_memory, compaction_controls, highest, idle_controls, js_string,
-    members, retention_control, scoped_environment, speed_controls,
+    members, new_thread, retention_control, scoped_environment, speed_controls,
 };
 use crate::effort::{claude_effort, codex_catalog, codex_effort, latest_model};
 use crate::model::{
@@ -2095,8 +2095,13 @@ pub fn discover_claude_controls(
     Ok(providers)
 }
 
-/// Codex keys that let a profile or project file change speed, model or gates.
-const CODEX_SPEED_KEYS: [&str; 4] = ["model", "model_provider", "service_tier", "features"];
+/// Whether a profile or project file can change speed, model or gates.
+fn sets_codex_speed(config: &Map<String, Value>) -> bool {
+    new_thread(config).contains_key("model")
+        || ["model", "model_provider", "service_tier", "features"]
+            .iter()
+            .any(|key| config.contains_key(*key))
+}
 
 /// Codex's project root markers from its system and user settings, `.git` by default.
 pub(crate) fn codex_markers(
@@ -2272,7 +2277,7 @@ pub fn discover_codex_controls(
                     &file,
                     &mut profile.unreadable_project_files,
                 )?;
-                let overrides = CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k));
+                let overrides = sets_codex_speed(&config);
                 let known = profile
                     .speed_directories
                     .as_ref()
@@ -2435,8 +2440,9 @@ struct Selected {
     memory: Vec<String>,
     /// Why memories are unresolved when one does.
     memory_reason: Option<&'static str>,
-    /// Entries that set the model or its effort.
-    effort: Vec<String>,
+    /// Named profiles and whether they set the model or its effort. Even selecting
+    /// a profile without either setting bypasses the new-thread table.
+    effort: Vec<(String, bool)>,
     /// Whether one sets the project root markers or trusted projects.
     markers: bool,
 }
@@ -2453,10 +2459,14 @@ fn codex_selected(
         .then(|| profile.settings_file.clone())
         .into_iter()
         .collect();
-    let mut effort: Vec<String> = named
+    let mut effort: Vec<_> = named
         .iter()
-        .filter(|(_, p)| sets_codex_effort(members(Some(p))))
-        .map(|(name, _)| format!("{}:profiles.{name}", profile.settings_file))
+        .map(|(name, p)| {
+            (
+                format!("{}:profiles.{name}", profile.settings_file),
+                sets_codex_effort(members(Some(p))),
+            )
+        })
         .collect();
     let mut markers = false;
     for name in named_profile_files(options, &profile.root)? {
@@ -2465,9 +2475,7 @@ fn codex_selected(
         if sets_codex_memory(&config) {
             memory.push(file.clone());
         }
-        if sets_codex_effort(&config) {
-            effort.push(file);
-        }
+        effort.push((file, sets_codex_effort(&config)));
         markers |= config.contains_key("project_root_markers") || config.contains_key("projects");
     }
     Ok(Selected {
@@ -2515,19 +2523,15 @@ pub fn discover_latest_codex_controls(
             || user.contains_key("profile")
             || !members(user.get("profiles")).is_empty();
         let catalog = codex_catalog(&profile.root);
-        let mut effort = codex_effort(
-            &base_scopes,
-            &profile.settings_file,
-            catalog.as_ref(),
-            model,
-        )?;
-        let mut effort_files = selected.effort.clone();
+        let mut effort_files = Vec::new();
+        let mut layers = Vec::new();
+        let mut trusted = base_scopes.to_vec();
+        let mut broken_why = None;
         if let Some(cwd) = directory {
             let markers = codex_markers(&base_scopes, &profile.settings_file)?;
             let paths = project_directories(cwd, &markers)?;
             let root = paths.last().expect("cwd is included");
             let trust = codex_trust(&base_scopes, cwd, root);
-            let mut layers = Vec::new();
             let mut broken = vec![];
             for path in &paths {
                 if trust == Some("untrusted") {
@@ -2543,31 +2547,21 @@ pub fn discover_latest_codex_controls(
                     None => broken.push(file),
                 }
             }
-            let mut scopes = base_scopes.to_vec();
-            if trust != Some("untrusted") {
-                scopes.extend(
+            // Codex reads a project's config only once the project is trusted.
+            if trust == Some("trusted") {
+                trusted.extend(
                     layers
                         .iter()
                         .rev()
                         .map(|(file, config)| SettingsScope { config, file }),
                 );
             }
-            // Codex reads a project's config only once the project is trusted.
-            let trusted = if trust == Some("trusted") {
-                &scopes[..]
-            } else {
-                &base_scopes[..]
-            };
             let untrusted: Vec<String> = layers
                 .iter()
                 .filter(|(_, config)| trust.is_none() && sets_codex_memory(config))
                 .map(|(file, _)| file.clone())
                 .collect();
-            effort = codex_effort(trusted, &profile.settings_file, catalog.as_ref(), model)?;
-            let broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
-            if let Some(why) = &broken_why {
-                effort.unresolved = Some(why.clone());
-            }
+            broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
             effort_files.extend(
                 layers
                     .iter()
@@ -2634,13 +2628,27 @@ pub fn discover_latest_codex_controls(
                 unresolved: (!reasons.is_empty()).then(|| reasons.join("; ")),
                 overrides,
                 stored: codex_memory_stored(&profile.root),
-                ..codex_memory(trusted, &profile.settings_file)?
+                ..codex_memory(&trusted, &profile.settings_file)?
             });
         }
+        profile.plan_effort = plan_effort(&trusted)?;
+        let mut effort = codex_effort(&trusted, &profile.settings_file, catalog.as_ref(), model)?;
+        if broken_why.is_some() {
+            effort.unresolved = broken_why;
+        }
+        let has_new_thread = trusted
+            .iter()
+            .any(|s| sets_model_or_effort(new_thread(s.config)));
         note_unsettled_model(&mut effort, profile, requests);
+        effort_files.extend(
+            selected
+                .effort
+                .into_iter()
+                .filter_map(|(file, sets)| (sets || has_new_thread).then_some(file)),
+        );
         if !effort_files.is_empty() && effort.unresolved.is_none() {
             effort.unresolved = Some(format!(
-                "{} can set the model or model_reasoning_effort for some runs, and which applied is not recorded",
+                "{} can change the model or model_reasoning_effort for some runs, and which applied is not recorded",
                 effort_files.join(", ")
             ));
         }
@@ -2721,8 +2729,25 @@ fn pretend_t3_projects_on(
     Ok(())
 }
 
+/// Plan mode is a separate configured value, even when T3 selects the main effort.
+fn plan_effort(scopes: &[SettingsScope]) -> Result<Option<crate::model::Owned>, ScanError> {
+    let key = "plan_mode_reasoning_effort";
+    let Some((value, file)) = highest(scopes, key) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::model::Owned {
+        value: label(value)
+            .ok_or_else(|| crate::controls::invalid(format!("invalid {key}"), file))?,
+        owner: format!("{file}:{key}"),
+    }))
+}
+
 /// Whether a Codex config sets the model or its reasoning effort.
 fn sets_codex_effort(config: &Map<String, Value>) -> bool {
+    sets_model_or_effort(config) || sets_model_or_effort(new_thread(config))
+}
+
+fn sets_model_or_effort(config: &Map<String, Value>) -> bool {
     config.contains_key("model") || config.contains_key("model_reasoning_effort")
 }
 
@@ -2903,7 +2928,11 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
         let file = join(&[canonical, &name]);
         let config = options.settings(&file, Harness::Codex)?;
         possible.push(or_base(config.get("service_tier")));
-        if CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k)) {
+        if sets_codex_speed(&config)
+            || scopes
+                .iter()
+                .any(|s| new_thread(s.config).contains_key("model"))
+        {
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
@@ -3370,6 +3399,11 @@ pub(crate) fn profile(
         .as_ref()
         .and_then(|state| self::state(state).ok())
         .and_then(|state| updater(&state));
+    let plan_effort = if claude {
+        None
+    } else {
+        plan_effort(&speed_scopes)?
+    };
     let mut profile = Profile {
         id: identity(key),
         harness,
@@ -3388,6 +3422,7 @@ pub(crate) fn profile(
         bash,
         retention,
         turn_end,
+        plan_effort,
         effort: None,
         advisor: None,
         allowlist: None,
@@ -4028,6 +4063,75 @@ mod tests {
             built.cwd = cwd.map(|c| native_path(c).into());
             built
         }
+    }
+
+    #[test]
+    fn codex_new_thread_selection_and_trust_can_make_the_default_unknown() {
+        let w = Workspace::new();
+        let mut opts = options(&w);
+        let cwd = w.home.join("repo");
+        let project = cwd.join(".codex/config.toml");
+        let user = w.codex.join("config.toml");
+        let base = "model = 'base'\nmodel_reasoning_effort = 'low'\n";
+        write(&user, base);
+        write(&project, "[models.new_thread]\nmodel = 'project'\n");
+        let resolve = |opts: &DiscoveryOptions| {
+            let mut p = discover(opts)
+                .unwrap()
+                .profiles
+                .into_iter()
+                .find(|p| p.harness == Harness::Codex)
+                .unwrap();
+            let mut r = request(&p, Some(&cwd));
+            r.harness = Harness::Codex;
+            codex_controls(opts, std::slice::from_mut(&mut p), &[r]).unwrap();
+            p.effort.unwrap()
+        };
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains(&native_path(&project))
+        );
+        write(&project, "");
+        write(
+            w.codex.join("work.config.toml"),
+            "[models.new_thread]\nmodel_reasoning_effort = 'high'\n",
+        );
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains("work.config.toml")
+        );
+        write(
+            w.codex.join("work.config.toml"),
+            "model_provider = 'openai'\n",
+        );
+        assert_eq!(resolve(&opts).unresolved, None);
+        write(
+            &opts.codex_system_config_file,
+            "[models.new_thread]\nmodel = 'system'\nmodel_reasoning_effort = 'medium'\n",
+        );
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains("work.config.toml")
+        );
+        fs::remove_file(w.codex.join("work.config.toml")).unwrap();
+        write(
+            &user,
+            &format!(
+                "{base}[models.new_thread]\nmodel = 'user'\n[profiles.work]\nmodel_provider = 'openai'\n"
+            ),
+        );
+        assert!(resolve(&opts).unresolved.unwrap().contains("profiles.work"));
+        opts.pretend_defaults();
+        let c = resolve(&opts);
+        assert_eq!(c.unresolved, None);
+        assert_eq!(c.model.as_deref(), Some("system"));
+        assert_eq!(c.effective.as_deref(), Some("medium"));
     }
 
     #[test]
@@ -4913,7 +5017,7 @@ mod tests {
         fs::create_dir_all(root.join(".git")).unwrap();
         write(root.join(".codex/config.toml"), "service_tier=\"fast\"");
         let nearest = nested.join(".codex/config.toml");
-        write(&nearest, "service_tier=\"default\"");
+        write(&nearest, "[models.new_thread]\nmodel = 'gpt-6.2-sol'");
         let options = DiscoveryOptions {
             codex_dirs: vec![native_path(&w.codex)],
             ..options(&w)
@@ -6271,12 +6375,14 @@ mod tests {
     fn only_a_codex_profiles_own_settled_latest_request_decides_its_controls() {
         let w = Workspace::new();
         let (mine, theirs) = (w.home.join("mine"), w.home.join("theirs"));
-        let mut user = String::new();
+        let mut user = String::from("plan_mode_reasoning_effort = 'low'\n");
         for (dir, memories) in [(&mine, "true"), (&theirs, "false")] {
             fs::create_dir_all(dir.join(".git")).unwrap();
             write(
                 dir.join(".codex/config.toml"),
-                &format!("[features]\nmemories = {memories}\n"),
+                &format!(
+                    "plan_mode_reasoning_effort = 'high'\n[features]\nmemories = {memories}\n"
+                ),
             );
             user += &format!(
                 // A TOML literal key: a Windows path's backslashes are not escapes there.
@@ -6333,6 +6439,15 @@ mod tests {
             Some(native_path(&mine).as_str())
         );
         assert!(memory.value);
+        let plan = native(&data).plan_effort.unwrap();
+        assert_eq!(plan.value, "high");
+        assert_eq!(
+            plan.owner,
+            format!(
+                "{}:plan_mode_reasoning_effort",
+                native_path(mine.join(".codex/config.toml"))
+            )
+        );
         let effort = native(&data).effort.unwrap();
         assert_eq!(
             effort.model,

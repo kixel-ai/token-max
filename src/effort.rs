@@ -646,25 +646,45 @@ pub fn codex_catalog(root: &str) -> Option<IndexMap<String, CodexModel>> {
     Some(catalog)
 }
 
-/// Resolve a Codex profile's default effort: `model_reasoning_effort` in the highest config
-/// layer that sets it, else the model's default from Codex's model catalog. Scopes are the
-/// layers Codex reads, lowest first.
+fn codex_field(scopes: &[SettingsScope], key: &str) -> Result<Option<Owned>, ScanError> {
+    let Some((value, file, path)) = crate::controls::codex_default(scopes, key) else {
+        return Ok(None);
+    };
+    Ok(Some(Owned {
+        value: value
+            .as_str()
+            .ok_or_else(|| invalid(format!("invalid {path}"), file))?
+            .into(),
+        owner: format!("{file}:{path}"),
+    }))
+}
+
+/// Resolve a native Codex thread's saved defaults, falling back to the recorded model
+/// and the catalog's effort for the resulting model.
 pub fn codex_effort(
     scopes: &[SettingsScope],
     user_file: &str,
     catalog: Option<&IndexMap<String, CodexModel>>,
     recorded: Option<&str>,
 ) -> Result<EffortControl, ScanError> {
-    let (model, model_owner) = match highest(scopes, "model") {
-        Some((Value::String(m), file)) => (Some(m.clone()), format!("{file}:model")),
-        Some((_, file)) => return Err(invalid("invalid model", file)),
+    let (model, model_owner) = match codex_field(scopes, "model")? {
+        Some(Owned { value, owner }) => (Some(value), owner),
         None => (recorded.map(String::from), RECORDED.to_string()),
     };
-    let mut control = codex_on(scopes, user_file, catalog, model, model_owner.clone())?;
+    let effort = codex_field(scopes, "model_reasoning_effort")?;
+    let on = |model| {
+        codex_on(
+            effort.as_ref(),
+            user_file,
+            catalog,
+            model,
+            model_owner.clone(),
+        )
+    };
+    let mut control = on(model);
     let (pick, _) = pick(Harness::Codex).expect("Kixel picks a Codex default");
     if control.unresolved.is_none() && control.model.as_deref() != Some(pick.0) {
-        let picked = codex_on(scopes, user_file, catalog, Some(pick.0.into()), model_owner)?;
-        control.picked = Some(Box::new(picked));
+        control.picked = Some(Box::new(on(Some(pick.0.into()))));
     }
     // Codex's built-in OpenAI provider takes OpenAI's model IDs.
     control.provider = highest(scopes, "model_provider")
@@ -675,20 +695,19 @@ pub fn codex_effort(
 
 /// A Codex profile's default effort on `model`, which `model_owner` names.
 fn codex_on(
-    scopes: &[SettingsScope],
+    effort: Option<&Owned>,
     user_file: &str,
     catalog: Option<&IndexMap<String, CodexModel>>,
     model: Option<String>,
     model_owner: String,
-) -> Result<EffortControl, ScanError> {
+) -> EffortControl {
     let key = "model_reasoning_effort";
     let default = model
         .as_deref()
         .and_then(|m| catalog.and_then(|c| c.get(m)))
         .map(|m| m.default.clone());
-    let (level, owner) = match highest(scopes, key) {
-        Some((Value::String(level), file)) => (Some(level.clone()), format!("{file}:{key}")),
-        Some((_, file)) => return Err(invalid(format!("invalid {key}"), file)),
+    let (level, owner) = match effort {
+        Some(Owned { value, owner }) => (Some(value.clone()), owner.clone()),
         None => (default.clone(), format!("{user_file}:{key}{MODEL_DEFAULT}")),
     };
     let unresolved = level.is_none().then(|| match (&model, catalog) {
@@ -696,7 +715,7 @@ fn codex_on(
         (Some(_), None) => "model_reasoning_effort is unset and Codex's model catalog, models_cache.json, cannot be read for the model's default".to_string(),
         (Some(m), Some(_)) => format!("model_reasoning_effort is unset and Codex's model catalog does not list {m}"),
     });
-    Ok(EffortControl {
+    EffortControl {
         model,
         model_owner,
         effective: level.clone(),
@@ -708,7 +727,7 @@ fn codex_on(
         unresolved,
         picked: None,
         provider: None,
-    })
+    }
 }
 
 /// Inputs for the effort checks.

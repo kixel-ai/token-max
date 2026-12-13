@@ -1262,6 +1262,8 @@ pub struct Profile {
     pub retention: Option<RetentionControl>,
     /// Codex's turn-end compaction threshold; None for Claude.
     pub turn_end: Option<TurnEndControl>,
+    /// Codex's configured Plan-mode effort, independent of the main-session check.
+    pub plan_effort: Option<Owned>,
     /// The main session's default reasoning effort.
     pub effort: Option<EffortControl>,
     /// Claude Code's advisor model; None for Codex and T3, whose threads pick their own model.
@@ -1371,6 +1373,7 @@ impl Profile {
             bash: None,
             retention: None,
             turn_end: None,
+            plan_effort: None,
             effort: None,
             advisor: None,
             allowlist: None,

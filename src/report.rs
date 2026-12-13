@@ -3168,6 +3168,23 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             );
             out.field("Default", &or_unknown(c.level.as_deref()));
             out.field("Runs at", &or_unknown(c.effective.as_deref()));
+            for id in r.profiles {
+                if let Some(plan) = out
+                    .profiles
+                    .get(id.as_str())
+                    .and_then(|p| p.plan_effort.as_ref())
+                {
+                    out.field(
+                        "Plan mode",
+                        &format!(
+                            "{} configured {} ({})",
+                            out.profile_name(id),
+                            plan.value,
+                            out.home_in(&plan.owner)
+                        ),
+                    );
+                }
+            }
             if let Some(why) = &c.lowered {
                 out.field("Lowered", &out.home_in(why));
             }
@@ -12412,6 +12429,58 @@ pub(crate) mod tests {
             "{}",
             cards[1].text
         );
+    }
+
+    #[test]
+    fn codex_new_thread_plan_details_keep_one_main_effort_line() {
+        let mut report = bare();
+        let p = &mut report.scan.profiles[0];
+        p.harness = Harness::Codex;
+        let config = serde_json::json!({"model":"gpt-6.2-sol","model_reasoning_effort":"high"});
+        p.effort = Some(
+            crate::effort::codex_effort(
+                &[crate::controls::SettingsScope {
+                    config: config.as_object().unwrap(),
+                    file: "/shared/config.toml",
+                }],
+                &p.settings_file,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let mut other = p.clone();
+        other.id = "other".into();
+        other.root = "/other".into();
+        report.scan.profiles.push(other);
+        let checks = |report: &Report| {
+            crate::effort::effort_checks(&crate::effort::EffortInput {
+                scan: &report.scan,
+                catalog: &prices(),
+                since: None,
+                now: NOV1 + DAY_MS,
+            })
+        };
+        let before = checks(&report);
+        for (p, level) in report.scan.profiles.iter_mut().zip(["low", "xhigh"]) {
+            p.plan_effort = Some(crate::model::Owned {
+                value: level.into(),
+                owner: format!("/{level}/config.toml:plan_mode_reasoning_effort"),
+            });
+        }
+        let after = checks(&report);
+        assert_eq!(after.len(), 1);
+        assert_eq!(before, after);
+        report.checks = after.into_iter().map(CheckResult::Effort).collect();
+        let details = text(&report, None, true);
+        for level in ["low", "xhigh"] {
+            assert!(
+                details.contains(&format!(
+                    "{level} (/{level}/config.toml:plan_mode_reasoning_effort)"
+                )),
+                "{details}"
+            );
+        }
     }
 
     #[test]

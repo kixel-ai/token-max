@@ -630,6 +630,7 @@ fn managed_preferences_paths(os: &str) -> Vec<String> {
 /// None when no managed source in force sets it or the latest session's Claude Code
 /// predates it, the managed file's lock when that file is the source in force, and why it
 /// is unknown when a source token-max can't read, or a cache that may be stale, may set it.
+/// A nonempty cache without the lock is taken as in force, as it is for every other reader.
 ///
 /// Claude Code takes most managed keys from the first source that delivers any policy:
 /// the admin console's settings, cached in `remote-settings.json`, then an MDM profile,
@@ -651,9 +652,9 @@ fn effort_lock<'a>(
         Ok(remote) if remote.contains_key(LOCK_KEY) => unread.push(format!(
             "the admin console's settings, cached in {remote_file}, set {LOCK_KEY}, and the cache may be stale"
         )),
-        Ok(remote) if !remote.is_empty() && managed.contains_key(LOCK_KEY) => unread.push(format!(
-            "the admin console's settings, cached in {remote_file}, outrank {managed_file}:{LOCK_KEY} while they apply, and the cache may be stale"
-        )),
+        // A nonempty cache is the one managed source in force, so neither the managed file
+        // nor the sources it outranks set the lock.
+        Ok(remote) if !remote.is_empty() => return Ok(None),
         Ok(_) => {}
     }
     let drop_ins = std::path::Path::new(managed_file).with_file_name("managed-settings.d");
@@ -1511,6 +1512,13 @@ pub fn discover_latest_claude_controls(
             },
             None => (vec![], None),
         };
+        // Claude Code's own cache, which may be mid-write, decides only the lock and the
+        // allowlist, so one that can't be read leaves them unknown rather than failing the scan.
+        let remote_file = join(&[&profile.root, "remote-settings.json"]);
+        let remote = settings(&remote_file, Harness::Claude);
+        // Claude Code takes one managed source: a nonempty admin-console policy replaces the
+        // managed file, whose keys then apply nowhere.
+        let managed_applies = !matches!(&remote, Ok(remote) if !remote.is_empty());
         let scopes: Vec<SettingsScope> = std::iter::once(SettingsScope {
             config: &user,
             file: &profile.settings_file,
@@ -1520,7 +1528,7 @@ pub fn discover_latest_claude_controls(
                 .iter()
                 .map(|(file, config)| SettingsScope { config, file }),
         )
-        .chain(std::iter::once(SettingsScope {
+        .chain(managed_applies.then_some(SettingsScope {
             config: &managed,
             file: managed_file,
         }))
@@ -1529,10 +1537,6 @@ pub fn discover_latest_claude_controls(
             directory: directory.map(Into::into),
             ..claude_memory(&scopes, local_env)?
         };
-        // Claude Code's own cache, which may be mid-write, decides only the lock and the
-        // allowlist, so one that can't be read leaves them unknown rather than failing the scan.
-        let remote_file = join(&[&profile.root, "remote-settings.json"]);
-        let remote = settings(&remote_file, Harness::Claude);
         let (lock, lock_unknown) =
             match effort_lock(options, &managed, &remote, &remote_file, version) {
                 Ok(lock) => (lock, None),
@@ -5883,16 +5887,16 @@ mod tests {
             "{e:?}"
         );
         requests[0].version = Some("2.1.340".into());
-        // The admin console's cached settings outrank the file, but may be stale; one that
-        // locks it, with no managed file, is unknown too, as is one that can't be read.
-        for (file, cache) in [
-            (
-                r#"{"lockedEffortLevel":"low"}"#,
-                r#"{"cleanupPeriodDays":30}"#,
-            ),
-            ("{}", r#"{"lockedEffortLevel":"low"}"#),
-            ("{}", ""),
-        ] {
+        // A nonempty admin-console cache is the managed source in force, so the file's lock
+        // applies nowhere.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        // A cache that locks the level may be stale, so it is unknown, as is one that can't
+        // be read.
+        for (file, cache) in [("{}", r#"{"lockedEffortLevel":"low"}"#), ("{}", "")] {
             write(&managed, file);
             write(&remote, cache);
             let e = effort(&requests);
@@ -5907,10 +5911,15 @@ mod tests {
             owned(&effort(&requests)),
             (Some("medium".into()), default.clone(), None)
         );
-        fs::remove_file(&remote).unwrap();
-        // Drop-ins and an MDM profile, which token-max doesn't read, may set one.
+        // Drop-ins and an MDM profile, which token-max doesn't read, may set one, unless the
+        // cache outranks them.
         let drop_in = w.home.join("managed-settings.d/10-policy.json");
         write(&drop_in, "{}");
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        fs::remove_file(&remote).unwrap();
         let e = effort(&requests);
         assert!(
             e.unresolved
@@ -5945,6 +5954,50 @@ mod tests {
             owned(&effort(&requests)),
             (Some("medium".into()), default, None)
         );
+    }
+
+    #[test]
+    fn a_nonempty_admin_console_cache_drops_the_managed_file_from_every_control() {
+        let w = Workspace::new();
+        let managed = native_path(w.managed_settings_file());
+        write(
+            &managed,
+            r#"{"model":"claude-sonnet-5-5","effortLevel":"low","advisorModel":"opus","autoMemoryEnabled":false}"#,
+        );
+        let mut data = discover(&options(&w)).unwrap();
+        let remote = join(&[&claude(&data).root, "remote-settings.json"]);
+        let mut requests = [request(claude(&data), None)];
+        requests[0].version = Some("2.1.340".into());
+        let mut resolve = || {
+            discover_latest_claude_controls(&options(&w), &mut data.profiles, &requests).unwrap();
+            let p = claude(&data);
+            let effort = p.effort.clone().unwrap();
+            let advisor = p.advisor.clone().unwrap();
+            let memory = p.memory.clone().unwrap();
+            (
+                effort.model_owner,
+                effort.owner,
+                advisor.owner,
+                memory.owner,
+            )
+        };
+        let from_managed = |(model, effort, advisor, memory): &(String, String, String, String)| {
+            [model, effort, advisor, memory].map(|owner| owner.starts_with(&managed))
+        };
+        // The managed file decides each while it is the managed source in force: with no
+        // cache, an empty one, or one token-max can't read.
+        for cache in [None, Some("{}"), Some("")] {
+            match cache {
+                Some(cache) => write(&remote, cache),
+                None => assert!(!Path::new(&remote).exists()),
+            }
+            let owners = resolve();
+            assert_eq!(from_managed(&owners), [true; 4], "{cache:?}: {owners:?}");
+        }
+        // A cache that delivers any policy replaces it everywhere.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        let owners = resolve();
+        assert_eq!(from_managed(&owners), [false; 4], "{owners:?}");
     }
 
     #[test]

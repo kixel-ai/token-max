@@ -1072,7 +1072,11 @@ memory is on, as every other check reads today's settings. It is resolved at the
 working directory of the profile's latest main-agent request, where the user
 worked most recently, once T3 has attributed requests, so a T3 thread sharing
 the history never decides it, nor does a request whose owner T3 can't settle;
-without one, the user and managed files decide. A request T3 left open between
+without one, the user and managed files decide. Claude Code takes one managed
+source, so a nonempty admin-console cache (`remote-settings.json` in the
+profile's root) replaces the managed file, which then decides neither memory
+nor the effort, advisor and allowlist read beside it; a cache that can't be
+read leaves the managed file in place. A request T3 left open between
 the line's profiles and an owner off the line may have run under that owner's
 switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
@@ -1909,10 +1913,12 @@ HKLM registry value, then the managed file merged with `managed-settings.d`. A
 missing managed file doesn't prove no lock applies, so the lock decides the
 line only when the latest settled main-session request recorded 2.1.340 or
 later, the managed file sets it, and the admin console's cache,
-`remote-settings.json` in the profile's root, delivers no policy. The level is
+`remote-settings.json` in the profile's root, delivers no policy. A cache that
+delivers any policy but no lock is taken as in force, as it is for the model,
+effort and allowlist, so no lock applies. The level is
 unknown, and the `Main-session default` card withheld, when the cache sets the
-lock (it may be stale), delivers any policy beside a lock in the managed file,
-or can't be read; when a `managed-settings.d` JSON file or a macOS
+lock (it may be stale) or can't be read; when, with no cache policy, a
+`managed-settings.d` JSON file or a macOS
 `com.anthropic.claudecode` managed preferences file exists, since token-max
 reads neither; or when a lock may apply and the version isn't recorded. A
 model that takes no level, such as Haiku 4.5, keeps its line, but the card's

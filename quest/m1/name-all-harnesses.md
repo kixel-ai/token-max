@@ -4,10 +4,11 @@
 
 `site/public/index.html`'s doctor transcript (between its `<!-- doctor -->`
 markers, plus the results and run timing `assets/demo/site.py` writes) is real
-output of `token-max doctor` from the maintainer's hosts, so its opening
-reads the prompt naming Claude Code, Codex, OpenCode and Antigravity and lists
-each harness profile those hosts have. Its prompt line was edited by hand to
-match doctor's new wording; the rest of the transcript predates it.
+output of `token-max doctor` from the maintainer's hosts, so its prompt names
+Claude Code, Codex, OpenCode and Antigravity. Its prompt line was edited by
+hand to match doctor's new wording; the rest of the transcript predates it.
+`site/public/og.png`, the link preview, is retaken to match the page's new
+hero.
 
 ## Plan
 
@@ -19,4 +20,4 @@ read the result before committing, since it names their projects.
 
 ## Waiting
 
-- Maintainer (PC): run `assets/demo/site.py` after `cargo build --release` on the maintainer's host with its `--ssh` destinations (the usage line in the script's docstring), review the transcript for private names, and commit `site/public/` and `site/public/style.css`; check that the opening lists the OpenCode and Antigravity profiles those hosts have.
+- Maintainer (PC): run `assets/demo/site.py` after `cargo build --release` on the maintainer's host with its `--ssh` destinations (the usage line in the script's docstring) and review the transcript for private names; then retake `site/public/og.png` as `docs/releasing.md` describes and commit `site/public/`. Check that `index.html`'s prompt line is the one doctor prints.

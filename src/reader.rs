@@ -2857,14 +2857,17 @@ fn agreed<'a>(
 ) -> Option<Option<&'a str>> {
     let mut matching = profiles.iter().filter(|p| ids.contains(&p.id));
     let provider = |p: &'a Profile| {
-        cwd.and_then(|dir| projects.get(&p.id)?.get(dir))
-            .copied()
-            .unwrap_or(p.provider.as_deref())
+        use crate::discovery::ProjectProvider;
+        match cwd.and_then(|dir| projects.get(&p.id)?.get(dir)) {
+            Some(ProjectProvider::Resolved(value)) => Some(*value),
+            Some(ProjectProvider::Unknown) => None,
+            None => Some(p.provider.as_deref()),
+        }
     };
     let first = matching.next()?;
-    let mut choice = provider(first);
+    let mut choice = provider(first)?;
     for p in matching {
-        let other = provider(p);
+        let other = provider(p)?;
         if choice != other {
             if first.harness != Harness::Claude
                 || choice.unwrap_or("anthropic") != other.unwrap_or("anthropic")
@@ -3253,7 +3256,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             ),
             None if r.harness == Harness::Claude => (
                 None,
-                "shared history has conflicting current provider conditions; historical endpoint unknown",
+                "current provider settings conflict or cannot be resolved; historical endpoint unknown",
             ),
             _ => continue,
         };
@@ -5031,6 +5034,27 @@ mod tests {
             };
             assert_eq!(r.provider.as_deref(), Some(expected));
         }
+        // Unread T3 policy (including Windows) leaves the instance environment
+        // unresolved. The project override still rules out a profile fallback.
+        let mut profiles = data.profiles;
+        let r = data
+            .requests
+            .iter()
+            .find(|r| r.cwd.as_deref() == project.to_str())
+            .unwrap();
+        let p = profiles
+            .iter_mut()
+            .find(|p| r.profiles.contains(&p.id))
+            .unwrap();
+        p.t3 = crate::test_support::make_t3_profile("instance", &p.root).t3;
+        p.t3.as_mut().unwrap().settings_unresolved = true;
+        let projects =
+            discover_claude_controls(&options(&w).discovery, &mut profiles, &data.requests)
+                .unwrap();
+        assert_eq!(
+            agreed(&profiles, &r.profiles, r.cwd.as_deref(), &projects),
+            None
+        );
     }
 
     #[test]

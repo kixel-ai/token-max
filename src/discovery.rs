@@ -838,9 +838,15 @@ fn unanswer_mixed_defaults(profile: &mut Profile) {
     profile.billing = None;
 }
 
-/// Price catalog by profile and working directory. An explicit None selects the
-/// public API even if the profile selects a cloud provider elsewhere.
-pub(crate) type ProjectProviders = IndexMap<String, IndexMap<String, Option<&'static str>>>;
+/// Provider inferred at a recorded directory, including a return to the public API.
+#[derive(Debug)]
+pub(crate) enum ProjectProvider {
+    Resolved(Option<&'static str>),
+    Unknown,
+}
+
+/// Price catalog by profile and working directory.
+pub(crate) type ProjectProviders = IndexMap<String, IndexMap<String, ProjectProvider>>;
 
 /// Each existing recorded directory's cache TTLs for a Claude profile under `env`: the user,
 /// project, local and managed settings Claude Code reads there. Subagents count, since they
@@ -850,12 +856,13 @@ pub(crate) type ProjectProviders = IndexMap<String, IndexMap<String, Option<&'st
 fn directory_ttls(
     options: &DiscoveryOptions,
     profile: &mut Profile,
-    env: &Env,
+    env: Option<&Env>,
     requests: &[Request],
     providers: &mut ProjectProviders,
     known: IndexMap<String, PerBucket<TtlControl>>,
 ) -> Result<IndexMap<String, PerBucket<TtlControl>>, ScanError> {
     let mut result = known;
+    let providers = providers.entry(profile.id.clone()).or_default();
     let unread: Vec<&str> =
         directories(requests.iter().filter(|r| r.profiles.contains(&profile.id)))
             .into_iter()
@@ -878,9 +885,23 @@ fn directory_ttls(
         ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)? {
             Ok(read) => read,
             Err(broken) => {
+                providers.insert(cwd.to_string(), ProjectProvider::Unknown);
                 result.insert(cwd.to_string(), unknown_ttls(&broken));
                 continue;
             }
+        };
+        // Even when T3 policy or launch settings prevent resolving controls,
+        // a project provider override makes the profile price unsafe to assume.
+        let Some(env) = env else {
+            if [&project, &legacy, &local].iter().any(|config| {
+                let vars = members(config.get("env"));
+                CLAUDE_PROVIDERS
+                    .iter()
+                    .any(|p| vars.contains_key(p.variable))
+            }) {
+                providers.insert(cwd.to_string(), ProjectProvider::Unknown);
+            }
+            continue;
         };
         let scopes = [
             SettingsScope {
@@ -914,10 +935,7 @@ fn directory_ttls(
             scopes: Some(&scopes),
             billing: profile.billing,
         });
-        providers
-            .entry(profile.id.clone())
-            .or_default()
-            .insert(cwd.to_string(), provider);
+        providers.insert(cwd.to_string(), ProjectProvider::Resolved(provider));
         result.insert(cwd.to_string(), ttl);
     }
     Ok(result)
@@ -1824,7 +1842,7 @@ pub fn discover_claude_controls(
             providers
                 .entry(profile.id.clone())
                 .or_default()
-                .insert(cwd.to_string(), provider);
+                .insert(cwd.to_string(), ProjectProvider::Resolved(provider));
             idle.ttl = Some(ttl);
             idle.compaction = Some(compaction_controls(&CompactionSources {
                 harness: Harness::Claude,
@@ -1853,8 +1871,14 @@ pub fn discover_claude_controls(
                 Some((cwd.to_string(), idle.ttl.clone()?))
             })
             .collect();
-        profile.ttl_directories =
-            directory_ttls(options, profile, local_env, requests, &mut providers, known)?;
+        profile.ttl_directories = directory_ttls(
+            options,
+            profile,
+            Some(local_env),
+            requests,
+            &mut providers,
+            known,
+        )?;
         profile.outranking_files = outranking;
         // /cd reapplies the new env over the old one; removed keys can survive it.
         let mut session_cwds = crate::collections::HashMap::default();
@@ -1894,24 +1918,22 @@ pub fn discover_claude_controls(
         let Some(t3) = &profile.t3 else {
             continue;
         };
-        let Some(env) = t3.env.clone() else {
-            continue;
-        };
+        let env = t3.env.clone();
         let inherited = t3.inherited_window;
         let t3_file = std::path::Path::new(&t3.state)
             .join("settings.json")
             .display()
             .to_string();
         let (instance, environment) = (t3.instance.clone(), t3.environment.clone());
-        let env = &env;
         let ttls = directory_ttls(
             options,
             profile,
-            env,
+            env.as_ref(),
             requests,
             &mut providers,
             IndexMap::default(),
         )?;
+        let Some(env) = &env else { continue };
         profile.ttl_directories = ttls.clone();
         if !inherited {
             continue;

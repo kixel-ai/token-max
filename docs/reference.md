@@ -1147,7 +1147,9 @@ So does where its requests went, which sets their prices:
 `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, from the shell or a settings file's `env`, and
 Codex's `model_provider` and `model_providers`. Claude Code pricing applies
 the current project and local overrides for each recorded working directory,
-with managed settings taking precedence. The historical endpoint is unknown.
+with managed settings taking precedence. Unreadable project settings or a
+project provider override under unresolved T3 settings leave the catalog
+unknown. The historical endpoint is unknown.
 Each MCP server a Codex file declares stays declared, without its `enabled`,
 `enabled_tools` or `disabled_tools`, since a server is something installed
 rather than a setting's value. A T3 thread's model selection is T3's default,

@@ -467,14 +467,12 @@ fn later_layers<'a>(layers: &'a [Layer], file: &str) -> &'a [Layer] {
 /// Appending to an empty file would shadow an inherited list. A later list would
 /// replace the edit altogether, and an agent's own rules can allow the skill again.
 fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
-    let target = layers.iter().find(|l| l.file == file);
-    let inherited = !target.is_some_and(|l| l.config.contains_key(RULES))
-        && layers.iter().any(|l| l.config.contains_key(RULES));
-    inherited
-        || layers.iter().any(|l| agents_reallow(&l.config))
-        || later_layers(layers, file)
+    layers.iter().any(|l| agents_reallow(&l.config))
+        || layers
             .iter()
-            .any(|l| l.config.contains_key(RULES))
+            .rev()
+            .find(|l| l.config.contains_key(RULES))
+            .is_some_and(|l| l.file != file)
 }
 
 /// Whether a list of `permissions` holds a skill rule that is not a denial.
@@ -491,10 +489,9 @@ fn agents_reallow(config: &Map<String, Value>) -> bool {
     })
 }
 
-/// Whether a config read after the global ones, such as a project's, has a rule that
-/// could allow a skill the global file denies.
+/// A project list replaces the global one, even if it names no skills.
 pub(crate) fn reallows(config: &Map<String, Value>) -> bool {
-    allows(config.get(RULES)) || agents_reallow(config)
+    config.contains_key(RULES) || agents_reallow(config)
 }
 
 /// An OpenCode config with `edits` applied and the keys at `removals` deleted, keeping its
@@ -2927,7 +2924,7 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(
             repo.join("opencode.json"),
-            r#"{"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
+            r#"{"permissions":[{"action":"bash","effect":"deny"}],"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
         )
         .unwrap();
         let db = Connection::open(&file).unwrap();
@@ -2995,6 +2992,7 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["docs_x", "kept"]);
+        assert!(profile.settings.contains_key(REALLOWED));
         let calls: Vec<(&str, u64)> = scan
             .exposure
             .tool_calls

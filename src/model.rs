@@ -1378,9 +1378,27 @@ pub struct Profile {
     pub cached_denials: Vec<Control>,
     /// A cached provider selection leaves even the implicit API price unknown.
     pub provider_unresolved: bool,
+    /// Under `doctor --defaults`, each switch an OpenCode project file leaves off in a
+    /// directory this profile's sessions ran in during the window. Apart from `pretended_on`,
+    /// which every request on a line reads, since a project's file reaches only the sessions
+    /// under it. Empty otherwise.
+    pub project_resets: Vec<ProjectReset>,
+    /// Under `doctor --defaults`, an OpenCode profile's global config layers as the files
+    /// really are, which each project's skill switches resolve over; empty otherwise.
+    pub(crate) real_global: Vec<crate::opencode::Layer>,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
     /// environment, which each project's files join; None for other harnesses.
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
+}
+
+/// A switch an OpenCode project file leaves off for the sessions in one directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectReset {
+    /// The sessions' recorded working directory.
+    pub directory: String,
+    /// The project file whose declaration or permission decides the switch there.
+    pub file: String,
+    pub control: Control,
 }
 
 /// Files and identity discovered for one harness installation.
@@ -1451,6 +1469,8 @@ impl Profile {
             unresolved_settings: IndexMap::default(),
             cached_denials: vec![],
             provider_unresolved: false,
+            project_resets: vec![],
+            real_global: vec![],
             cache_stack: None,
         }
     }
@@ -1951,8 +1971,99 @@ impl<'de> Deserialize<'de> for Usd {
 pub struct Cost {
     pub known_usd: Usd,
     pub total_usd: Option<Usd>,
-    pub unknown: Vec<String>,
+    pub unknown: Vec<Unknown>,
     pub assumptions: Vec<String>,
+}
+
+/// Why a recorded request's price is unknown, as `token-max sessions` exports it.
+///
+/// The first group are catalog or pricing-rule gaps, which a catalog or token-max update may
+/// price; the rest are transcript or usage gaps, which repricing alone cannot recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpricedCode {
+    MissingCatalogRate,
+    UnsupportedCatalogTiers,
+    UnsupportedServiceTier,
+    UnsupportedSpeed,
+    UnsupportedRegion,
+    UnknownWriteBillingRules,
+    UnsupportedServerTool,
+    UnknownIterationKind,
+    UnknownModelProvider,
+    MissingUsage,
+    MissingInputForTier,
+    UnknownCacheLifetime,
+    UnverifiedCumulativeDelta,
+    MissingServerToolCoverage,
+}
+
+/// One reason part of a [`Cost`] is unknown.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unknown {
+    /// Pricing a recorded request failed.
+    Price { code: UnpricedCode, reason: String },
+    /// A counterfactual the replay could not establish.
+    Replay(String),
+}
+
+impl Unknown {
+    /// The reason in prose.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Price { reason, .. } | Self::Replay(reason) => reason,
+        }
+    }
+
+    /// The pricing failure's code; None for a replay's own gap.
+    pub fn code(&self) -> Option<UnpricedCode> {
+        match self {
+            Self::Price { code, .. } => Some(*code),
+            Self::Replay(_) => None,
+        }
+    }
+}
+
+impl AsRef<str> for Unknown {
+    fn as_ref(&self) -> &str {
+        self.reason()
+    }
+}
+
+/// Tests compare a reason alone, as the report shows it.
+#[cfg(test)]
+mod unknown_test_eq {
+    use super::Unknown;
+
+    impl PartialEq<str> for Unknown {
+        fn eq(&self, other: &str) -> bool {
+            self.reason() == other
+        }
+    }
+
+    impl PartialEq<&str> for Unknown {
+        fn eq(&self, other: &&str) -> bool {
+            self.reason() == *other
+        }
+    }
+
+    impl PartialEq<String> for Unknown {
+        fn eq(&self, other: &String) -> bool {
+            self.reason() == other
+        }
+    }
+
+    impl From<&str> for Unknown {
+        fn from(reason: &str) -> Self {
+            Unknown::Replay(reason.into())
+        }
+    }
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
 }
 
 /// An observed boundary with either linked usage or one explicit summary estimate.
@@ -3464,6 +3575,9 @@ pub struct ContextCost {
     /// Under `doctor --defaults`, for a feature the settings files turn off: every request on
     /// its line, which `estimated_usd` is scaled to from the requests that carried it.
     pub pretended_requests: Option<u64>,
+    /// Under `doctor --defaults`, the OpenCode project file whose switch this line restores,
+    /// named in place of the profile's own settings file.
+    pub setting_file: Option<String>,
 }
 
 /// The requests on a line that one set of profiles recorded, and what the piece cost in them.

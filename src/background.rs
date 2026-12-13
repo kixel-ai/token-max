@@ -16,7 +16,7 @@ use crate::cache::{observed_ttl, ttl_milliseconds};
 use crate::model::{
     Action, BackgroundCheck, BackgroundControl, BackgroundFeature, BillingPart, CheckBase, Cost,
     Coverage, Estimate, EventKind, Evidence, Harness, Millis, PartKind, Profile, Request,
-    RequestEvidence, Scan, Text, Ttl, Usage, Usd,
+    RequestEvidence, Scan, Text, Ttl, Unknown, Usage, Usd,
 };
 use crate::prices::{
     Catalog, Pairs, Sum, add_costs, known_cost, price_components, unit_rates, unknown_cost,
@@ -603,15 +603,15 @@ fn check(
             };
             for cost in [&mut costs.0, &mut costs.1] {
                 cost.total_usd = None;
-                cost.unknown.push(reason.clone());
+                cost.unknown.push(Unknown::Replay(reason.clone()));
             }
         }
         costs
     };
     // Each extrapolated over the same turns as the estimated requests.
     let whole = |e: Option<Estimate>| e.filter(|_| stand_ins.is_some() && measurable && enabled);
-    uncertainty.extend(cost.unknown.iter().cloned());
-    uncertainty.extend(lost.unknown.iter().cloned());
+    uncertainty.extend(cost.unknown.iter().map(Unknown::to_string));
+    uncertainty.extend(lost.unknown.iter().map(Unknown::to_string));
     let uncertainty: IndexSet<String> = uncertainty.into_iter().collect();
     let history_profiles: IndexSet<&String> =
         requests.iter().flat_map(|r| r.profiles.iter()).collect();

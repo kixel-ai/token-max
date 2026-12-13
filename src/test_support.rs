@@ -364,6 +364,8 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         unresolved_settings: IndexMap::default(),
         cached_denials: vec![],
         provider_unresolved: false,
+        project_resets: vec![],
+        real_global: vec![],
         cache_stack: None,
         id: id.into(),
         harness: Harness::Claude,

@@ -218,10 +218,12 @@ userinfo, resolved on the session's host, or null; repositoriesSource, recorded 
 recorded the repository, or checkout when read now from the Git checkout at cwd, which may
 have changed since the session; branches, each Git branch
 its records in the window name with the first and last time, or else the last named before
-it; start and end of its requests; models, one entry per model and reasoning effort with
+it; start and end of its requests; catalogRevision, a digest of the price catalog and pricing
+rules that priced it; models, one entry per model and reasoning effort with
 requests (each request once in every entry it reaches), inputTokens (uncached),
-cacheWriteTokens, cacheReadTokens, outputTokens, costUsd, complete and unpricedReasons, why
-a request it reaches could not be priced, each reason once, omitted when none; costUsd, the exact
+cacheWriteTokens, cacheReadTokens, outputTokens, costUsd, complete, unpricedReasons, why
+a request it reaches could not be priced, each reason once, omitted when none, and
+unpricedCodes, those reasons' stable snake_case codes, each once, omitted when none; costUsd, the exact
 total, which can differ in the last digit from adding the models' costUsd; complete;
 skippedLines, the unreadable lines in its files; deferredBytes, the bytes of unfinished
 trailing lines its snapshot left out, which a writer may finish later; files. A cost is a
@@ -4343,6 +4345,7 @@ mod tests {
         let set = |file: &std::path::Path, harness, name: &str| crate::vibes::Item {
             name: name.into(),
             value: "none -> 1".into(),
+            target: "1".into(),
             what: String::new(),
             text: String::new(),
             sources: vec![],

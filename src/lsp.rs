@@ -771,6 +771,7 @@ pub fn items(u: &LspUse, view: &View<'_>) -> Vec<Item> {
         return vec![Item {
             name: "Code intelligence".into(),
             value: String::new(),
+            target: String::new(),
             what: WHAT.into(),
             text,
             sources: vec![GUIDE.into()],
@@ -808,6 +809,7 @@ fn item(u: &LspUse, l: &LanguageUse, view: &View<'_>) -> Option<Item> {
         return Some(Item {
             name: format!("{} code intelligence", s.language),
             value: String::new(),
+            target: String::new(),
             what: WHAT.into(),
             text: format!(
                 "{} files were read or edited in {} that may have been another profile's, so token-max advises nothing on them.",
@@ -953,6 +955,7 @@ fn item(u: &LspUse, l: &LanguageUse, view: &View<'_>) -> Option<Item> {
         } else {
             String::new()
         },
+        target: if edit { "on" } else { "" }.into(),
         what: WHAT.into(),
         text,
         sources,

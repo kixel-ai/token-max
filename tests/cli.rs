@@ -4159,6 +4159,131 @@ fn custom_codex_providers_price_as_openai_equivalents() {
     }
 }
 
+/// A model's entry codes why its requests went unpriced, apart from a transcript's unread
+/// lines, and every line names the catalog revision that priced it.
+#[test]
+fn sessions_code_unpriced_requests_and_name_the_catalog_revision() {
+    let w = Workspace::new();
+    let reply = |session: &str, id: &str, second: u32, model: &str, usage: Value| {
+        let mut usage = usage;
+        usage["input_tokens"] = json!(0);
+        usage["output_tokens"] = json!(10);
+        usage["cache_read_input_tokens"] = json!(0);
+        for (key, value) in [
+            ("service_tier", "standard"),
+            ("speed", "standard"),
+            ("inference_geo", "global"),
+        ] {
+            usage[key] = json!(value);
+        }
+        json!({
+            "type": "assistant",
+            "uuid": format!("block-{id}"),
+            "sessionId": session,
+            "timestamp": format!("2026-11-01T00:00:{second:02}Z"),
+            "version": "2.1.314",
+            "message": {"id": format!("message-{id}"), "model": model, "usage": usage},
+        })
+    };
+    let fees = json!({"web_search_requests": 0, "web_fetch_requests": 0});
+    let written = |five: i64| {
+        json!({
+            "cache_creation_input_tokens": 1000,
+            "cache_creation": {"ephemeral_5m_input_tokens": five, "ephemeral_1h_input_tokens": 0},
+            "server_tool_use": fees,
+        })
+    };
+    let mut uncovered = written(1000);
+    uncovered.as_object_mut().unwrap().remove("server_tool_use");
+    let lines = |records: &[Value], tail: &str| {
+        let mut text: String = records.iter().map(|r| format!("{r}\n")).collect();
+        text.push_str(tail);
+        text
+    };
+    let projects = w.claude.join("projects/project");
+    std::fs::create_dir_all(&projects).unwrap();
+    // Priced in full, but with a line the reader cannot parse.
+    std::fs::write(
+        projects.join("priced.jsonl"),
+        lines(
+            &[reply("priced", "a", 1, "claude-opus-5-5", written(1000))],
+            "not json\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        projects.join("gaps.jsonl"),
+        lines(
+            &[
+                reply("gaps", "b", 2, "claude-unlisted", written(1000)),
+                // Both lifetimes zeroed under a nonzero total.
+                reply("gaps", "c", 3, "claude-opus-5-5", written(0)),
+                reply("gaps", "d", 4, "claude-opus-5-5", uncovered),
+            ],
+            "",
+        ),
+    )
+    .unwrap();
+    let export = |prices: &Path| {
+        let (status, stdout, stderr) = run(&mut command(
+            &w,
+            &[
+                "sessions",
+                "--claude-dir",
+                &native_path(&w.claude),
+                "--prices-file",
+                &native_path(prices),
+            ],
+        ));
+        assert_eq!((status, &*stderr), (0, ""));
+        stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<Value>>()
+    };
+    let sessions = export(&fixture("prices.json"));
+    let session = |id: &str| sessions.iter().find(|s| s["session"] == id).unwrap();
+    let priced = session("priced");
+    assert_eq!(
+        (&priced["complete"], &priced["skippedLines"]),
+        (&json!(false), &json!(1))
+    );
+    let model = &priced["models"][0];
+    assert_eq!(model["complete"], true, "{model}");
+    assert!(model.get("unpricedCodes").is_none(), "{model}");
+    assert!(model.get("unpricedReasons").is_none(), "{model}");
+    let codes: Vec<_> = session("gaps")["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["model"].clone(), m["unpricedCodes"].clone()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (json!("claude-unlisted"), json!(["missing_catalog_rate"])),
+            (
+                json!("claude-opus-5-5"),
+                json!(["unknown_cache_lifetime", "missing_server_tool_coverage"])
+            ),
+        ]
+    );
+    // One revision for one catalog, a 16-digit hex digest, and another for other rates.
+    let revision = &priced["catalogRevision"];
+    assert_eq!(&session("gaps")["catalogRevision"], revision);
+    let digits = revision.as_str().unwrap();
+    assert!(
+        digits.len() == 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{digits}"
+    );
+    assert_eq!(
+        &export(&fixture("prices.json"))[0]["catalogRevision"],
+        revision
+    );
+    let costly = support::costly_prices(&fixture("prices.json"), &w.home);
+    assert_ne!(&export(&costly)[0]["catalogRevision"], revision);
+}
+
 /// `sessions` prints the same lines for every `--since` whether its window summaries come
 /// from a cache an earlier window filled or are read fresh.
 #[test]
@@ -4307,4 +4432,175 @@ fn sessions_read_only_the_selected_harnesses() {
         stderr.contains("--harness requires claude, codex, opencode or antigravity"),
         "{stderr}"
     );
+}
+
+/// Under `--defaults`, each OpenCode project file's switch is named where it applies: a skill
+/// the sessions under it carried is a measured line naming that file, and a server two
+/// projects turn off, which none of their requests carried, is an unmeasured line per file.
+/// A project whose sessions all predate the window is not named, a project denial a global
+/// rule allows again names nothing, a global switch beside a project's measured line adds
+/// none, and an ordinary run names no project file.
+#[test]
+fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
+    let w = Workspace::new();
+    let project = |name: &str, config: Value| {
+        let dir = w.home.join(name);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
+        native_path(&dir)
+    };
+    let docs_off = json!({"type": "remote", "url": "https://docs.invalid", "disabled": true});
+    // `alpha` turned off a skill its session still listed, and both turned `docs` off.
+    let alpha = project(
+        "alpha",
+        json!({"mcp": {"servers": {"docs": docs_off}},
+            "permission": {"skill": {"listed-skill": "deny", "ruled-skill": "deny"}}}),
+    );
+    let beta = project("beta", json!({"mcp": {"servers": {"docs": docs_off}}}));
+    // The global file also turns `listed-skill` off, and its rule, which OpenCode reads after
+    // every `permission`, allows `ruled-skill` again wherever a project denies it.
+    let global = w.home.join(".config").join("opencode");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("opencode.json"),
+        json!({"permission": {"skill": {"listed-skill": "deny"}},
+            "permissions": [{"action": "skill", "resource": "ruled-skill", "effect": "allow"}]})
+        .to_string(),
+    )
+    .unwrap();
+    // `old`'s only session ran before the window, so its file reaches no line.
+    let old = project("old", json!({"mcp": {"servers": {"docs": docs_off}}}));
+    let data = w.home.join("opencode-data");
+    std::fs::create_dir_all(&data).unwrap();
+    let db = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+           version TEXT NOT NULL, time_created INTEGER NOT NULL);
+         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+           data TEXT NOT NULL);
+         CREATE TABLE instruction_state (session_id TEXT PRIMARY KEY, current_values TEXT NOT NULL);
+         CREATE TABLE instruction_blob (hash TEXT PRIMARY KEY, value TEXT);",
+    )
+    .unwrap();
+    let start = 1_793_491_200_000_i64;
+    let sessions = [
+        ("ses_alpha", &alpha, start),
+        ("ses_beta", &beta, start + 60_000),
+        ("ses_old", &old, 1_780_000_000_000),
+    ];
+    for (session, dir, time) in sessions {
+        db.execute(
+            "INSERT INTO session_v2 VALUES (?1, NULL, ?2, '2.2.0', ?3)",
+            rusqlite::params![session, dir, time],
+        )
+        .unwrap();
+        let step = json!({
+            "model": {"id": "zen-flash", "providerID": "opencode"},
+            "agent": "build",
+            "time": {"created": time + 1_000, "completed": time + 2_000},
+            "tokens": {"input": 5000, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        });
+        db.execute(
+            "INSERT INTO session_message VALUES (?1, ?2, 'assistant', 1, ?3, ?4)",
+            rusqlite::params![format!("msg_{session}"), session, time, step.to_string()],
+        )
+        .unwrap();
+    }
+    let listing = json!([{"id": "listed-skill", "name": "listed", "description": "Synthetic."}]);
+    db.execute(
+        "INSERT INTO instruction_blob VALUES ('skills', ?1)",
+        [listing.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO instruction_state VALUES ('ses_alpha', ?1)",
+        [json!({"core/skill-guidance": "skills"}).to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let prices = native_path(fixture("prices.json"));
+    let data = native_path(&data);
+    let doctor = |extra: &[&str]| {
+        let mut args = vec![
+            "doctor",
+            "--details",
+            "--since",
+            "2026-10-01",
+            "--opencode-dir",
+            &data,
+            "--prices-file",
+            &prices,
+        ];
+        args.extend(extra);
+        run(&mut command(&w, &args))
+    };
+    // The report names a file under home with the platform's separator.
+    let home = |rel: &str| {
+        format!(
+            "~{0}{1}",
+            std::path::MAIN_SEPARATOR,
+            rel.replace('/', std::path::MAIN_SEPARATOR_STR)
+        )
+    };
+    let (status, stdout, stderr) = doctor(&["--defaults"]);
+    assert_eq!(status, 1, "{stderr}{stdout}");
+    // Listed by `alpha`'s session and never used: on, and off in `alpha`'s own file.
+    let (word, heading, _) = report_line(&stdout, "Skill listed-skill");
+    assert_eq!(word, "change", "{heading}");
+    assert!(
+        stdout.contains(&format!(
+            "{}:permission.skill.listed-skill",
+            home("alpha/opencode.json")
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("\n  EDITS  {}\n", home("alpha/opencode.json"))),
+        "{stdout}"
+    );
+    // The global file's own switch for it adds no unmeasured line beside the measured one.
+    assert!(
+        !stdout.contains(&format!(
+            "{}:permission.skill.listed-skill",
+            home(".config/opencode/opencode.json")
+        )),
+        "{stdout}"
+    );
+    // The global rule allows `ruled-skill`, so `alpha`'s denial switches nothing.
+    assert!(!stdout.contains("ruled-skill"), "{stdout}");
+    // No request carried `docs`, so each file's switch is a line of its own.
+    for file in ["alpha", "beta"] {
+        let setting = format!(
+            "{}:mcp.servers.docs.disabled",
+            home(&format!("{file}/opencode.json"))
+        );
+        let line = stdout
+            .lines()
+            .find(|l| l.starts_with("    unknown  MCP server docs") && l.ends_with(&setting))
+            .unwrap_or_else(|| panic!("no {setting} line in {stdout}"));
+        assert!(line.contains(" on "), "{line}");
+        assert!(
+            stdout.contains(&format!(
+                "{} turns it off for the sessions under it, and what it costs on there is unknown.",
+                home(&format!("{file}/opencode.json"))
+            )),
+            "{stdout}"
+        );
+    }
+
+    assert!(!stdout.contains(&home("old/")), "{stdout}");
+
+    // An ordinary run reads each project file as it is and names neither.
+    let (status, stdout, stderr) = doctor(&[]);
+    assert_eq!(status, 1, "{stderr}{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "{}:permission.skill.listed-skill",
+            home(".config/opencode/opencode.json")
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(&home("alpha/")), "{stdout}");
+    assert!(!stdout.contains(&home("beta/")), "{stdout}");
 }

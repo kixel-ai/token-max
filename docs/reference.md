@@ -1163,8 +1163,19 @@ project provider override under unresolved T3 settings leave the catalog
 unknown. The historical endpoint is unknown.
 Each MCP server a Codex file declares stays declared, without its `enabled`,
 `enabled_tools` or `disabled_tools`, since a server is something installed
-rather than a setting's value. A T3 thread's model selection is T3's default,
-so fast mode is off.
+rather than a setting's value. So does each server an OpenCode global or
+project file declares, without its `enabled` or `disabled`. A switch an OpenCode
+project file leaves off, as OpenCode resolves its files (a later declaration
+of a server replaces an earlier one whole, and a skill's permission is read over
+the profile's global files and then the project's, so a global rule can still
+allow it), belongs to the profiles that ran sessions under it. A server or
+skill line names that file when it is the only project file turning the
+feature off in every directory the line's requests ran in; otherwise each
+file's switch is a line of its own whose cost on is unknown. A global file's
+switch for a feature on such a line adds no line of its own. A project whose
+files can't be read names no switch, and the coverage notes name its
+directory. A T3 thread's model selection is T3's
+default, so fast mode is off.
 
 The header ends `as a default user (--defaults)`, and `--details` says under
 it what was pretended away. Every check then runs as it would for that user,
@@ -1505,7 +1516,63 @@ could not be priced or a transcript had unreadable or unfinished lines.
 A model's entry whose requests could not all be priced lists why in
 `unpricedReasons`, each reason once, in the order first met; the field is
 omitted when every request it reaches is priced, and an exporter older than it
-omits it too. Adding the field is additive.
+omits it too. Adding the field is additive. The reasons are prose for people
+and may be reworded between versions; for example, a missing count and a
+missing rate are separate reasons (`cache reads unrecorded`,
+`cache read rate unknown`) where older versions wrote one
+(`cache reads/rate unknown`). Branch on `unpricedCodes` instead.
+
+`unpricedCodes` gives the same entry's reasons as stable codes, each once, in
+the order first met, for tools that branch on them instead of matching prose.
+It is omitted exactly when `unpricedReasons` is, and an exporter older than it
+omits it too; a consumer should read an absent field beside present
+`unpricedReasons` as unknown. A catalog or pricing-rule gap, which a newer
+catalog or token-max may price, is one of:
+
+| Code | Meaning |
+| --- | --- |
+| `missing_catalog_rate` | The catalog lists no price for the model, or no rate for a charge it made |
+| `unsupported_catalog_tiers` | The catalog's context tiers for the model are invalid or contradict the provider's documentation |
+| `unsupported_service_tier` | The request's service tier is unrecorded, conflicting, or has no supported rate |
+| `unsupported_speed` | The response speed has no verified rate |
+| `unsupported_region` | The inference region has no supported rate |
+| `unknown_write_billing_rules` | token-max has no cache-write billing rules for the model or API |
+| `unsupported_server_tool` | A server tool ran whose fee token-max cannot price |
+| `unknown_iteration_kind` | A usage iteration's kind is unknown, so its billing is |
+
+`unsupported_service_tier` also covers a request whose transcript recorded no
+tier where the rate depends on one: token-max cannot tell which rate applies,
+and a later rule may settle it, so it counts as a pricing-rule gap rather than
+missing usage. A request can name several codes when its gaps overlap, such
+as a model missing from the catalog whose writes also lack their lifetime
+split: repricing with a newer catalog clears only the first.
+
+A transcript or usage gap, which repricing alone cannot recover, is one of:
+
+| Code | Meaning |
+| --- | --- |
+| `unknown_model_provider` | The record names no model or provider to price it as |
+| `missing_usage` | The record lacks token counts a charge needs |
+| `missing_input_for_tier` | The record lacks the total input that picks a context tier |
+| `unknown_cache_lifetime` | Cache writes are recorded without their split by lifetime, as when Claude Code zeroes both lifetimes under a nonzero total |
+| `unverified_cumulative_delta` | Codex's cumulative usage gives no verified delta for the request |
+| `missing_server_tool_coverage` | The record does not say which server tools ran |
+
+A later token-max may add codes, so a consumer should treat an unknown one as
+a gap of unknown kind. Unread lines never appear here: they stay in
+`skippedLines` and `deferredBytes`, so a session can be incomplete with no
+model listing a code.
+
+`catalogRevision` is sixteen hex digits naming the price catalog and pricing
+rules that priced the session: it changes when a `--prices-file` or the bundled
+snapshot has different rates, when a `--prices-file` is read by a build whose
+bundled snapshot lists other providers (which decide whether a Codex custom
+provider is priced as OpenAI), or when a token-max build changes how it applies
+them, even under the same version, and not when the same rates are read from
+another path or at another time. Every `--ssh` destination prices with this
+host's catalog and rules, so its sessions name the same revision. A consumer
+that stored a session can reprice it when the revision differs. An exporter
+older than it omits it. Adding either field is additive.
 Compaction summaries the transcripts never recorded are not estimated here.
 
 `skippedLines` counts a session's unreadable lines. `deferredBytes` counts the

@@ -7055,6 +7055,7 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
 fn window_rescan(c: &CompactionCheck, profile: &Profile, out: &Out<'_>) -> Item {
     Item {
         value: String::new(),
+        target: String::new(),
         text: format!(
             "doctor's walk just wrote a compaction window change that can move this window. Run token-max vibes again to compare the {} cap with the settings as they are now.",
             tokens(
@@ -8690,6 +8691,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         if !ttl_changes.is_empty() {
             let rescan = Item {
                 value: String::new(),
+                target: String::new(),
                 text: "doctor's walk just wrote a main-agent cache TTL change, which moves the TTL this cap is compared with. Run token-max vibes again to compare the cap with the settings as they are now.".into(),
                 how: None,
                 quiet: false,

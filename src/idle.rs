@@ -311,7 +311,20 @@ impl<'p> Scopes<'p> {
             .compaction
             .as_ref()
             .unwrap_or(&self.profile.compaction);
-        let w = Rc::new(window_control(compaction, model));
+        let mut window = window_control(compaction, model);
+        // T3 idle replay needs the inherited trigger. Explicit window comparisons
+        // can still be priced against recorded usage, even without that trigger.
+        if self.profile.t3.is_some()
+            && window.unset
+            && window.value.is_none()
+            && let Some(tuned) = compaction.tuned.get(crate::controls::undated_model(key))
+            && tuned.trigger == crate::model::TunedTrigger::CachedRollout
+        {
+            window
+                .comparison_unknown
+                .get_or_insert_with(|| tuned.reason.clone());
+        }
+        let w = Rc::new(window);
         self.windows
             .borrow_mut()
             .entry(scope)

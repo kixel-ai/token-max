@@ -998,11 +998,28 @@ impl WindowControl {
     }
 }
 
+/// What establishes the trigger when no setting names a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunedTrigger {
+    Known(i64),
+    CachedRollout,
+    Unknown,
+}
+
+impl TunedTrigger {
+    /// The observed or documented trigger in tokens, when established.
+    pub fn tokens(self) -> Option<i64> {
+        match self {
+            Self::Known(tokens) => Some(tokens),
+            Self::CachedRollout | Self::Unknown => None,
+        }
+    }
+}
+
 /// Claude Code's window for one model when no setting names one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunedWindow {
-    /// The trigger in tokens, or None when neither a compaction nor the documented table establishes it.
-    pub value: Option<i64>,
+    pub trigger: TunedTrigger,
     pub reason: String,
     /// A context cap known to apply to only some installs sharing the setting.
     pub conflicting_cap: Option<i64>,

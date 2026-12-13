@@ -293,16 +293,29 @@ fn cached_rollout_blocks_t3_idle_only_until_the_trigger_is_known() {
     };
     let window = |scan: &mut Scan| {
         crate::controls::tune_windows(scan);
-        crate::controls::window_control(&scan.profiles[0].compaction, Some("claude-opus-5-5"))
+        let p = &scan.profiles[0];
+        let model = Some("claude-opus-5-5");
+        // Explicit candidates in the compaction check remain measurable.
+        assert_eq!(
+            crate::controls::window_control(&p.compaction, model).comparison_unknown,
+            None
+        );
+        crate::idle::Scopes::new(&crate::rows::Group::one(p)).window(None, model)
     };
     let unresolved = window(&mut scan);
     assert_eq!(unresolved.value, None);
     assert!(
         unresolved
             .comparison_unknown
+            .as_deref()
             .unwrap()
             .contains("remote-settings.json")
     );
+    let version = scan.requests[0].version.take();
+    let unversioned = window(&mut scan);
+    assert_eq!(unversioned.value, None);
+    assert_eq!(unversioned.comparison_unknown, None);
+    scan.requests[0].version = version;
     scan.events.push(event);
     let observed = window(&mut scan);
     assert_eq!(observed.value, Some(367_000));

@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 use crate::model::{
     BackgroundControl, BackgroundFeature, BashCapControl, CompactionControls, EventKind, Harness,
     IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl, Millis,
-    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedWindow,
-    WindowControl,
+    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedTrigger,
+    TunedWindow, WindowControl,
 };
 use crate::prices::premium_model;
 use crate::safe::{MAX_SAFE_INTEGER, ScanError, object};
@@ -1289,21 +1289,10 @@ pub const CAPPED_SHARED: &str =
 /// is the trigger, lowered by `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` where it applies.
 pub fn window_control(compaction: &CompactionControls, model: Option<&str>) -> WindowControl {
     let control = window_setting(compaction, model);
-    let mut control = match &compaction.percent {
+    match &compaction.percent {
         Some(percent) => lowered(compaction, percent, model.unwrap_or(""), control),
         None => control,
-    };
-    // A recorded trigger, including one under a percentage override, settles the
-    // idle replay even when the policy cache leaves rollout enrollment unknown.
-    if control.unset
-        && control.value.is_none()
-        && let Rollout::Unknown(reason) = &AutoWindow::of(compaction).rollout
-    {
-        control
-            .comparison_unknown
-            .get_or_insert_with(|| reason.clone());
     }
-    control
 }
 
 /// The trigger under `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. An explicit window below the model's
@@ -1445,8 +1434,8 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
         && let Some(tuned) = tuned
     {
         control.reason = tuned.reason.clone();
-        control.value = tuned.value;
-        control.applicable = tuned.value.is_some();
+        control.value = tuned.trigger.tokens();
+        control.applicable = control.value.is_some();
         // Tuned windows differ by model and sizing, even when their thresholds are unresolved.
         if let Some(file) = control.owner.strip_suffix(":autoCompactWindow") {
             control.owner = format!("{file}:modelSettings.{canonical}.autoCompactWindow");
@@ -1658,7 +1647,8 @@ fn extended_model(model: &str) -> Option<&str> {
     suffix.eq_ignore_ascii_case("[1m]").then_some(base)
 }
 
-fn undated_model(model: &str) -> &str {
+/// The canonical model ID shared by dated releases.
+pub(crate) fn undated_model(model: &str) -> &str {
     strip_dated(model, 8).unwrap_or(model)
 }
 
@@ -1996,9 +1986,9 @@ fn tuned_default(
     version: Option<&str>,
     settings: &AutoWindow,
     session: SessionWindow,
-) -> (Option<i64>, String) {
-    let unknown = |reason: &str| (None, reason.to_string());
-    let assumed = |tokens, reason: &str| (Some(tokens), reason.to_string());
+) -> (TunedTrigger, String) {
+    let unknown = |reason: &str| (TunedTrigger::Unknown, reason.to_string());
+    let assumed = |tokens, reason: &str| (TunedTrigger::Known(tokens), reason.to_string());
     let native = native_million(model);
     if native.is_none() && settings.unenforced && !matches!(sizing, Sizing::Unresolved(_)) {
         return unknown(
@@ -2019,7 +2009,7 @@ fn tuned_default(
         Sizing::Declared(tokens) => {
             return match context {
                 Some(value) => (
-                    Some(value),
+                    TunedTrigger::Known(value),
                     format!(
                         "assumed Claude Code compacts this unrecognized ID at CLAUDE_CODE_MAX_CONTEXT_TOKENS={tokens}"
                     ),
@@ -2060,7 +2050,7 @@ fn tuned_default(
         }
         return match context {
             Some(value) => (
-                Some(value),
+                TunedTrigger::Known(value),
                 format!(
                     "Claude Code {version} assumes a {} context for this unrecognized ID",
                     crate::report::tokens(value)
@@ -2098,9 +2088,9 @@ fn tuned_default(
             "the first request's context is unrecorded, so a resumed long conversation or a fixed prefix that raises the 400k window cannot be ruled out",
         ),
         SessionWindow::Ordinary => match &settings.rollout {
-            Rollout::Unknown(why) => unknown(why),
+            Rollout::Unknown(why) => (TunedTrigger::CachedRollout, why.clone()),
             Rollout::On(source) => (
-                Some(TUNED_400K),
+                TunedTrigger::Known(TUNED_400K),
                 format!(
                     "{source} selects the documented rollout default of a 400k window (about 367k trigger)"
                 ),
@@ -2171,7 +2161,7 @@ impl Observation<'_> {
                     .max_by_key(|trigger| trigger.event.time);
                 let (trigger, reason) = match trigger {
                     Some(trigger) => (
-                        Some(trigger.tokens),
+                        TunedTrigger::Known(trigger.tokens),
                         format!("the latest matching automatic compaction on this model triggered at {} tokens", trigger.tokens),
                     ),
                     None => tuned_default(model, sizing, context, version, settings, session),
@@ -2191,13 +2181,17 @@ impl Observation<'_> {
                     context_conflict = true;
                     context = None;
                 }
-                if trigger != other_trigger {
-                    reason = match (trigger, other_trigger) {
-                        (Some(_), None) => other_reason,
-                        (None, _) => reason,
-                        _ => "the installs that share this setting have different auto-compact defaults".into(),
-                    };
-                    trigger = None;
+                use TunedTrigger::{CachedRollout, Known, Unknown};
+                match (trigger, other_trigger) {
+                    (Known(_) | Unknown, CachedRollout) | (Known(_), Unknown) => {
+                        trigger = other_trigger;
+                        reason = other_reason;
+                    }
+                    (Known(a), Known(b)) if a != b => {
+                        trigger = Unknown;
+                        reason = "the installs that share this setting have different auto-compact defaults".into();
+                    }
+                    _ => {}
                 }
             }
             if let Some(context) = context {
@@ -2206,7 +2200,7 @@ impl Observation<'_> {
             tuned.insert(
                 model.clone(),
                 TunedWindow {
-                    value: trigger,
+                    trigger,
                     conflicting_cap: min_cap.filter(|_| context_conflict),
                     reason: format!(
                         "no setting names a window. {}",

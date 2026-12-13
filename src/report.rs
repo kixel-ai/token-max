@@ -11081,7 +11081,7 @@ pub(crate) mod tests {
         report.scan.profiles[0].compaction.tuned.insert(
             "claude-opus-5-5".into(),
             TunedWindow {
-                value: Some(1_000_000),
+                trigger: TunedTrigger::Known(1_000_000),
                 reason: "synthetic".into(),
                 conflicting_cap: None,
             },

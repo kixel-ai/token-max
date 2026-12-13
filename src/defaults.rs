@@ -125,8 +125,8 @@ pub fn check(result: &CheckResult, profile: Option<&Profile>) -> Option<Baseline
                 .iter()
                 .map(|m| {
                     let m = m.as_deref()?;
-                    let undated = crate::controls::strip_dated(m, 8).unwrap_or(m);
-                    profile.compaction.tuned.get(undated)?.value
+                    let undated = crate::controls::undated_model(m);
+                    profile.compaction.tuned.get(undated)?.trigger.tokens()
                 })
                 .collect();
             let default = match tuned.first() {

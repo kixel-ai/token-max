@@ -303,19 +303,25 @@ pub(crate) fn project_servers(layers: &[Layer]) -> Vec<(&str, Server)> {
 }
 
 /// The switches project layers, read as their files really are, leave off where they
-/// apply, each with the file that decides it: a server whose winning declaration is
-/// disabled, and a skill the merged permissions deny, owned by the last layer that sets the
-/// rule list or the skill's own permission. A later layer that declares a server again
-/// switched on leaves no reset from the file it overrides.
-pub(crate) fn project_resets(layers: &[Layer]) -> Vec<(String, Control)> {
-    let mut result: Vec<(String, Control)> = project_servers(layers)
+/// apply, each with the project file that decides it: a server whose winning declaration
+/// is disabled, and a skill the permissions deny, owned by the last layer that sets the
+/// rule list or the skill's own permission. Skills resolve over `global`'s layers and then
+/// the project's, as OpenCode reads them, so a global rule can still allow one a project
+/// denies, and a denial a global layer decides is no project's. A later layer that
+/// declares a server again switched on leaves no reset from the file it overrides.
+pub(crate) fn project_resets(global: &[Layer], project: &[Layer]) -> Vec<(String, Control)> {
+    let mut result: Vec<(String, Control)> = project_servers(project)
         .into_iter()
         .filter(|(_, s)| !s.enabled)
         .map(|(file, s)| (file.to_string(), server_off(&s)))
         .collect();
-    let config = merged(layers);
+    let layers: Vec<&Layer> = global.iter().chain(project).collect();
+    let mut config = Map::new();
+    for layer in &layers {
+        merge(&mut config, &layer.config);
+    }
     for control in switched_off(&config) {
-        let decides = |l: &&Layer| match &control.value {
+        let decides = |l: &&&Layer| match &control.value {
             ControlValue::Rule { .. } => l.config.contains_key(RULES),
             _ => {
                 let (key, rest) = control.path.split_first().expect("a skill's path");
@@ -325,9 +331,10 @@ pub(crate) fn project_resets(layers: &[Layer]) -> Vec<(String, Control)> {
             }
         };
         if feature(&control).is_some_and(|(kind, _)| kind == ContextKind::Skill)
-            && let Some(layer) = layers.iter().rev().find(decides)
+            && let Some(position) = layers.iter().rposition(|l| decides(&l))
+            && position >= global.len()
         {
-            result.push((layer.file.clone(), control));
+            result.push((layers[position].file.clone(), control));
         }
     }
     result
@@ -418,25 +425,29 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
         .filter(|s| !s.enabled)
         .map(server_off)
         .collect();
-    // OpenCode 2 reads the ordered rules after `permission`, so a legacy denial holds
-    // only where no rule could match the skill, and else the rules decide below.
     let rules = skill_rules(config.get(RULES));
-    let skills = config.get("permission").and_then(|p| p.get("skill"));
-    for (id, value) in members(skills) {
-        if value.as_str() == Some("deny")
-            && !id.contains('*')
-            && rules.iter().all(|r| glob(r.resource, id) == Some(false))
-        {
-            result.push(skill_off(id, false));
-        }
-    }
-    // A skill the last rule matching it denies, a wildcard's included.
     let named: IndexMap<&str, ()> = rules
         .iter()
         .filter(|rule| !rule.resource.contains(['*', '?']))
         .map(|rule| (rule.resource, ()))
         .collect();
-    for id in named.keys() {
+    // OpenCode 2 reads the ordered rules after `permission`, so a legacy denial holds only
+    // where no rule could match the skill; else the rules decide, and a wildcard deny among
+    // them keeps it off, switched by a rule of its own.
+    let skills = config.get("permission").and_then(|p| p.get("skill"));
+    let mut ruled = vec![];
+    for (id, value) in members(skills) {
+        if value.as_str() != Some("deny") || id.contains('*') {
+            continue;
+        }
+        if rules.iter().all(|r| glob(r.resource, id) == Some(false)) {
+            result.push(skill_off(id, false));
+        } else if !named.contains_key(id.as_str()) {
+            ruled.push(id.as_str());
+        }
+    }
+    // A skill the last rule matching it denies, a wildcard's included.
+    for id in named.keys().copied().chain(ruled) {
         if effect(&rules, id) == Some("deny") {
             result.push(skill_off(id, true));
         }
@@ -1055,6 +1066,11 @@ pub(crate) fn profile(
             .collect();
     }
     let reallowed = skills_reallowed(&layers, &settings_file);
+    // A project's skill switches resolve over these, as the files really are.
+    let real_global = match options.defaults {
+        true => real_layers(&layers.iter().map(|l| l.file.clone()).collect::<Vec<_>>())?,
+        false => vec![],
+    };
     let source = ProfileSource {
         id: identity(key),
         harness: Harness::OpenCode,
@@ -1107,6 +1123,7 @@ pub(crate) fn profile(
         outranking_files,
         switched_off: switched_off(&user),
         pretended_on,
+        real_global,
         cache_stack: Some(cache),
         ..Profile::new(source, ttl, compaction)
     })
@@ -2215,6 +2232,16 @@ mod tests {
         );
         assert_eq!(switched_off(&mixed), [skill_off("a", true)]);
         assert_eq!(switched_off(&narrow), [skill_off("z", false)]);
+        // A legacy denial a wildcard deny rule also matches stays off, by a rule.
+        let mut wildcard = mixed.clone();
+        wildcard.insert(
+            RULES.into(),
+            json!([{"action": "skill", "resource": "*", "effect": "deny"}]),
+        );
+        assert_eq!(
+            switched_off(&wildcard),
+            [skill_off("b", true), skill_off("z", true)]
+        );
         // The rule is appended after the file's own, where it wins, once.
         let off = skill_off("c", true);
         let edits = [Edit {
@@ -2932,7 +2959,7 @@ mod tests {
             .collect();
         assert_eq!(found, [("docs".to_string(), true)]);
         // Re-enabled there, `docs` leaves no reset from the file it overrides.
-        assert_eq!(project_resets(&layers), []);
+        assert_eq!(project_resets(&[], &layers), []);
     }
 
     #[test]
@@ -2954,7 +2981,7 @@ mod tests {
                     "permissions": [{"action": "skill", "resource": "ruled", "effect": "deny"}]}),
             ),
         ];
-        let resets = project_resets(&layers);
+        let resets = project_resets(&[], &layers);
         let named: Vec<(&str, ContextKind, &str)> = resets
             .iter()
             .map(|(f, c)| {
@@ -2972,6 +2999,36 @@ mod tests {
             ]
         );
         assert_eq!(resets[0].1, server_off(&servers(&layers[1].config)[0]));
+    }
+
+    #[test]
+    fn a_project_skill_switch_resolves_over_the_global_files() {
+        let layer = |file: &str, config: Value| Layer {
+            file: file.into(),
+            config: config.as_object().unwrap().clone(),
+        };
+        let global = [layer(
+            "/g/opencode.json",
+            json!({"permissions": [
+                {"action": "skill", "resource": "allowed", "effect": "allow"},
+                {"action": "skill", "resource": "global", "effect": "deny"},
+            ]}),
+        )];
+        let project = [layer(
+            "/r/opencode.json",
+            json!({"permission": {"skill": {"allowed": "deny", "global": "deny", "own": "deny"}}}),
+        )];
+        let resets = project_resets(&global, &project);
+        let named: Vec<(&str, ContextKind, &str)> = resets
+            .iter()
+            .map(|(f, c)| {
+                let (kind, name) = feature(c).unwrap();
+                (f.as_str(), kind, name)
+            })
+            .collect();
+        // The global rule read after it allows `allowed`, and the global file, not the
+        // project's, decides `global`; only `own` is the project file's.
+        assert_eq!(named, [("/r/opencode.json", ContextKind::Skill, "own")]);
     }
 
     #[test]

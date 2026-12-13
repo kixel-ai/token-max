@@ -362,6 +362,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         pretended_on: vec![],
         policy_off: vec![],
         project_resets: vec![],
+        real_global: vec![],
         cache_stack: None,
         id: id.into(),
         harness: Harness::Claude,

@@ -3431,6 +3431,7 @@ pub(crate) fn profile(
         pretended_on: vec![],
         policy_off: vec![],
         project_resets: vec![],
+        real_global: vec![],
         cache_stack: None,
     };
     // What the real file turns off, which --defaults shows on unless policy keeps it off.

@@ -4312,8 +4312,9 @@ fn sessions_read_only_the_selected_harnesses() {
 /// Under `--defaults`, each OpenCode project file's switch is named where it applies: a skill
 /// the sessions under it carried is a measured line naming that file, and a server two
 /// projects turn off, which none of their requests carried, is an unmeasured line per file.
-/// A project whose sessions all predate the window is not named, and an ordinary run names
-/// no project file.
+/// A project whose sessions all predate the window is not named, a project denial a global
+/// rule allows again names nothing, a global switch beside a project's measured line adds
+/// none, and an ordinary run names no project file.
 #[test]
 fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
     let w = Workspace::new();
@@ -4328,9 +4329,20 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
     let alpha = project(
         "alpha",
         json!({"mcp": {"servers": {"docs": docs_off}},
-            "permission": {"skill": {"listed-skill": "deny"}}}),
+            "permission": {"skill": {"listed-skill": "deny", "ruled-skill": "deny"}}}),
     );
     let beta = project("beta", json!({"mcp": {"servers": {"docs": docs_off}}}));
+    // The global file also turns `listed-skill` off, and its rule, which OpenCode reads after
+    // every `permission`, allows `ruled-skill` again wherever a project denies it.
+    let global = w.home.join(".config").join("opencode");
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("opencode.json"),
+        json!({"permission": {"skill": {"listed-skill": "deny"}},
+            "permissions": [{"action": "skill", "resource": "ruled-skill", "effect": "allow"}]})
+        .to_string(),
+    )
+    .unwrap();
     // `old`'s only session ran before the window, so its file reaches no line.
     let old = project("old", json!({"mcp": {"servers": {"docs": docs_off}}}));
     let data = w.home.join("opencode-data");
@@ -4422,6 +4434,16 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
         stdout.contains(&format!("\n  EDITS  {}\n", home("alpha/opencode.json"))),
         "{stdout}"
     );
+    // The global file's own switch for it adds no unmeasured line beside the measured one.
+    assert!(
+        !stdout.contains(&format!(
+            "{}:permission.skill.listed-skill",
+            home(".config/opencode/opencode.json")
+        )),
+        "{stdout}"
+    );
+    // The global rule allows `ruled-skill`, so `alpha`'s denial switches nothing.
+    assert!(!stdout.contains("ruled-skill"), "{stdout}");
     // No request carried `docs`, so each file's switch is a line of its own.
     for file in ["alpha", "beta"] {
         let setting = format!(

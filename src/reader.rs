@@ -22,8 +22,8 @@ use crate::discovery::{
 use crate::evidence::{self, Encoder, Entry};
 use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
-    Agent, Api, Attempt, BillingPart, CacheContext, Control, EventKind, EventMeta, Few, Harness,
-    Id, IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
+    Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
+    IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
     Profiles, Request, RequestEvidence, RequestMeta, RequestedSpeed, Scan, ScanCoverage, Settings,
     ShellCall, Snapshot, StructuralEvent, Subagent, Text, Usage,
 };
@@ -1328,9 +1328,9 @@ struct Reader {
     sessions: Sessions,
     /// Each Antigravity MCP server, skill and rule file, with its window's uses.
     antigravity: Vec<crate::antigravity::Feature>,
-    /// Under `--defaults`, the switches each OpenCode session directory's project files
-    /// leave off, which reach a profile only once T3 has settled who ran its requests.
-    opencode_resets: HashMap<String, Vec<(String, Control)>>,
+    /// Under `--defaults`, each OpenCode session directory's project files as they really
+    /// are, whose switches reach a profile only once T3 has settled who ran its requests.
+    opencode_projects: HashMap<String, Vec<crate::opencode::Layer>>,
 }
 
 /// Per-transcript reading: what a transcript's own records establish, which never depends on
@@ -1525,14 +1525,15 @@ impl Reader {
                     .map(|real| match options.defaults {
                         false => real,
                         true => {
-                            self.opencode_resets
-                                .insert(cwd.into(), crate::opencode::project_resets(&real));
-                            real.into_iter()
+                            let pretended = real
+                                .iter()
                                 .map(|l| crate::opencode::Layer {
-                                    config: crate::opencode::pretended(l.config),
-                                    ..l
+                                    config: crate::opencode::pretended(l.config.clone()),
+                                    file: l.file.clone(),
                                 })
-                                .collect()
+                                .collect();
+                            self.opencode_projects.insert(cwd.into(), real);
+                            pretended
                         }
                     });
                 match layers {
@@ -3136,7 +3137,7 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         earlier: vec![],
         sessions: Sessions::default(),
         antigravity: vec![],
-        opencode_resets: HashMap::default(),
+        opencode_projects: HashMap::default(),
     };
     let profile_roots: HashMap<String, Vec<String>> = profiles
         .iter()
@@ -3297,7 +3298,7 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         earlier,
         sessions,
         antigravity,
-        opencode_resets,
+        opencode_projects,
         ..
     } = reader;
     for (r, total_key) in legacy {
@@ -3421,32 +3422,40 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         since,
     );
     // A project's switches reach the profiles that ran its sessions in the window, as T3
-    // settled them.
+    // settled them, each resolved over that profile's own global files.
+    let mut ran: IndexSet<(usize, &str)> = IndexSet::default();
     for r in requests
         .iter()
         .filter(|r| r.harness == Harness::OpenCode && window.is_none_or(|since| r.time >= since))
     {
-        let Some((cwd, resets)) = r
+        let Some((cwd, _)) = r
             .cwd
             .as_deref()
-            .and_then(|cwd| opencode_resets.get_key_value(cwd))
+            .and_then(|cwd| opencode_projects.get_key_value(cwd))
         else {
             continue;
         };
-        for p in profiles.iter_mut().filter(|p| r.profiles.contains(&p.id)) {
-            for (file, control) in resets {
-                let reset = crate::model::ProjectReset {
-                    directory: cwd.clone(),
-                    file: file.clone(),
-                    control: control.clone(),
-                };
-                if !p.project_resets.contains(&reset) {
-                    p.project_resets.push(reset);
-                }
-            }
+        for (i, _) in profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| r.profiles.contains(&p.id))
+        {
+            ran.insert((i, cwd.as_str()));
         }
     }
-    drop(opencode_resets);
+    for (i, cwd) in ran {
+        let p = &mut profiles[i];
+        for (file, control) in
+            crate::opencode::project_resets(&p.real_global, &opencode_projects[cwd])
+        {
+            p.project_resets.push(crate::model::ProjectReset {
+                directory: cwd.into(),
+                file,
+                control,
+            });
+        }
+    }
+    drop(opencode_projects);
     // Resolve the catalog only after T3 has narrowed the possible owners.
     for r in &mut requests {
         if r.provider.is_some() {

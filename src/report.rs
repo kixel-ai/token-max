@@ -9121,8 +9121,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     }
     // Under --defaults, a feature a settings file turns off that no request in the window
     // carried: on, at a cost no transcript shows. An allowlist names no tool it leaves out.
-    // A switch is carried only by a line naming its file: an OpenCode project file's, or
-    // the profile's own, since the same switch in another file reaches other sessions.
+    // An OpenCode project file's switch is carried only by a line naming that file, since
+    // the same switch in another project reaches other sessions; the profile's own switch
+    // by any line restoring it, which a project file's measured line already prices.
     let mut seen_on: Vec<(String, &crate::model::Control)> = vec![];
     for p in &report.scan.profiles {
         let global = p.pretended_on.iter().map(|(f, k)| (f, k, false));
@@ -9139,7 +9140,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         && c.control
                             .as_ref()
                             .is_some_and(|k| crate::defaults::covers(control, k))
-                        && c.setting_file.as_deref().map(real) == project.then(|| real(file))
+                        && (!project || c.setting_file.as_deref().map(real) == Some(real(file)))
                 });
             let real_file = real(file);
             if carried

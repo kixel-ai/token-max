@@ -1349,6 +1349,9 @@ pub struct Profile {
     /// which every request on a line reads, since a project's file reaches only the sessions
     /// under it. Empty otherwise.
     pub project_resets: Vec<ProjectReset>,
+    /// Under `doctor --defaults`, an OpenCode profile's global config layers as the files
+    /// really are, which each project's skill switches resolve over; empty otherwise.
+    pub(crate) real_global: Vec<crate::opencode::Layer>,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
     /// environment, which each project's files join; None for other harnesses.
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
@@ -1430,6 +1433,7 @@ impl Profile {
             pretended_on: vec![],
             policy_off: vec![],
             project_resets: vec![],
+            real_global: vec![],
             cache_stack: None,
         }
     }

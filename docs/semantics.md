@@ -1090,7 +1090,19 @@ memory is on, as every other check reads today's settings. It is resolved at the
 working directory of the profile's latest main-agent request, where the user
 worked most recently, once T3 has attributed requests, so a T3 thread sharing
 the history never decides it, nor does a request whose owner T3 can't settle;
-without one, the user and managed files decide. A request T3 left open between
+without one, the user and managed files decide. Claude Code takes one managed
+source, so a nonempty admin-console cache (`remote-settings.json` in the
+profile's root) replaces the managed file, which then decides neither memory
+nor the effort, advisor and allowlist read beside it; a cache that can't be
+read leaves the managed file in place. A cache that sets `autoMemoryEnabled`
+or `env.CLAUDE_CODE_DISABLE_AUTO_MEMORY` leaves memory unresolved, and one
+that sets `model`, `effortLevel`, `maxEffortLevel`, `modelSettings`,
+`env.ANTHROPIC_MODEL` or `env.CLAUDE_CODE_EFFORT_LEVEL` leaves the
+main-session effort unresolved, since that policy outranks every file but the
+cache may be stale. A cached `advisorModel` leaves the advisor in force
+unknown, and a cached `model` or `env.ANTHROPIC_MODEL` leaves the main model an
+advisor ranks against unknown, so the Advisor model card suggests none. A T3 instance's memory, read from its user and managed
+files, follows the same rule. A request T3 left open between
 the line's profiles and an owner off the line may have run under that owner's
 switch, so the line's setting is unresolved and it gets no verdict. The project's
 `.claude/settings.json` and `.claude/settings.local.json` count, so `off_file`
@@ -1873,7 +1885,8 @@ Sources, checked 2026-11-08:
 The `main-effort` check resolves each line's main-session default effort
 from today's settings, read where auto memory's are: at the latest main-session
 request's working directory, or from the user and managed files when none is
-recorded. The model is `ANTHROPIC_MODEL` or the highest settings file's
+recorded, the managed file only when no admin-console cache replaces it (see
+[Auto memory](#auto-memory)). The model is `ANTHROPIC_MODEL` or the highest settings file's
 `model` for Claude, or the highest config layer's `model` for Codex, else the
 model the latest main session ran most, which a null Claude `model` also falls
 back to, its owner marked as such. A Claude alias such as `opus` resolves
@@ -1927,10 +1940,12 @@ HKLM registry value, then the managed file merged with `managed-settings.d`. A
 missing managed file doesn't prove no lock applies, so the lock decides the
 line only when the latest settled main-session request recorded 2.1.340 or
 later, the managed file sets it, and the admin console's cache,
-`remote-settings.json` in the profile's root, delivers no policy. The level is
+`remote-settings.json` in the profile's root, delivers no policy. A cache that
+delivers any policy but no lock is taken as in force, as it is for the model,
+effort and allowlist, so no lock applies. The level is
 unknown, and the `Main-session default` card withheld, when the cache sets the
-lock (it may be stale), delivers any policy beside a lock in the managed file,
-or can't be read; when a `managed-settings.d` JSON file or a macOS
+lock (it may be stale) or can't be read; when, with no cache policy, a
+`managed-settings.d` JSON file or a macOS
 `com.anthropic.claudecode` managed preferences file exists, since token-max
 reads neither; or when a lock may apply and the version isn't recorded. A
 model that takes no level, such as Haiku 4.5, keeps its line, but the card's
@@ -2133,7 +2148,7 @@ and the sources.
 ## Advisor model
 
 `Profile.advisor` is resolved where `Profile.effort` is: the user and managed
-settings, plus the project and local files of the profile's latest
+settings (the managed file only when no admin-console cache replaces it), plus the project and local files of the profile's latest
 main-session request's directory once T3 has attributed requests, with the active profile's shell environment, settings
 `env` overriding it. `advisorModel` comes from the highest scope that sets it;
 a null there sets no advisor, as a settings merge does, a non-string or a

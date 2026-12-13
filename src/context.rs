@@ -238,6 +238,10 @@ fn covering<'a>(
 /// when neither applies, so what the requests carried decides. Always None outside
 /// `--defaults`, whose profiles carry no such switches.
 fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
+    // A project file's switch, which no policy outranks, since OpenCode has none.
+    if c.setting_file.is_some() {
+        return Some(true);
+    }
     let control = c.control.as_ref()?;
     let mine = || profiles.iter().filter(|p| c.profiles.contains(&p.id));
     let covered = |switch: &Control| crate::defaults::covers(switch, control);
@@ -251,6 +255,38 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
         .flat_map(|p| p.pretended_on.iter().map(|(_, switch)| switch))
         .any(covered)
         .then_some(true)
+}
+
+/// Under `doctor --defaults`, the one OpenCode project file switch that turns off the
+/// server or skill on line `c`, with its file, when every profile on the line ran sessions
+/// under that file. A line two files switch off, or one whose profiles the file does not
+/// all reach, keeps its own setting, and each file's switch is listed apart.
+fn project_reset<'a>(c: &ContextCost, profiles: &'a [Profile]) -> Option<&'a (String, Control)> {
+    if c.harness != Harness::OpenCode {
+        return None;
+    }
+    let mine: Vec<&Profile> = profiles
+        .iter()
+        .filter(|p| c.profiles.contains(&p.id))
+        .collect();
+    let mut found: Vec<&(String, Control)> = vec![];
+    for reset in mine.iter().flat_map(|p| &p.project_resets) {
+        let (file, control) = reset;
+        let same =
+            |(f, k): &&(String, Control)| f == file && crate::defaults::same_switch(k, control);
+        if crate::opencode::feature(control) == Some((c.kind, c.name.as_str()))
+            && !found.iter().any(&same)
+            && mine
+                .iter()
+                .all(|p| p.project_resets.iter().any(|r| same(&r)))
+        {
+            found.push(reset);
+        }
+    }
+    match found.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
 }
 
 /// What scales `c`'s cost over the window under `doctor --defaults`: every request on its
@@ -1336,6 +1372,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                         description: None,
                         shares: vec![],
                         pretended_requests: None,
+                        setting_file: None,
                     },
                     shares: IndexMap::default(),
                     sample: Sample::default(),
@@ -1851,6 +1888,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             c.current = current
                 .get(&row.owner)
                 .is_some_and(|keys| keys.contains(&row.key));
+            if let Some((file, control)) = project_reset(&c, input.profiles) {
+                c.control = Some(control.clone());
+                c.setting_file = Some(file.clone());
+            }
             // Under --defaults, policy keeps a feature off whatever the latest request
             // carried, and a feature only the user's files turn off is on, as though every
             // request on its line carried it.
@@ -1981,6 +2022,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     });
     result
 }
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -3600,6 +3644,7 @@ mod tests {
             description: None,
             shares: vec![],
             pretended_requests: (requests < 3).then_some(3),
+            setting_file: None,
         };
         // The server's own part rode on the two requests that carried a tool, and its
         // discovery, which has no switch of its own, on the first.
@@ -3610,12 +3655,14 @@ mod tests {
         let discovery = ContextCost {
             kind: ContextKind::McpDiscovery,
             pretended_requests: None,
+            setting_file: None,
             ..piece("discovery", 1, 1.0, vec![])
         };
         // A tool policy keeps off, whose switch could not be proven, stays as recorded.
         let kept = ContextCost {
             kind: ContextKind::McpTool,
             pretended_requests: None,
+            setting_file: None,
             ..piece("kept", 1, 1.0, vec![])
         };
         let mut server = piece(

@@ -19,9 +19,9 @@ use crate::controls::{Env, members};
 use crate::discovery::{join, realpath, resolve};
 use crate::doctor::{Edit, Op};
 use crate::model::{
-    Agent, AgentControls, AgentDefinition, Api, BillingPart, CompactionControls, Control,
-    ControlValue, Few, Harness, Location, Millis, Owned, PartKind, Profile, ProfileSource, Request,
-    RequestEvidence, RequestMeta, Subagent, Text, Ttl, TtlControl, Usage, WindowControl,
+    Agent, AgentControls, AgentDefinition, Api, BillingPart, CompactionControls, ContextKind,
+    Control, ControlValue, Few, Harness, Location, Millis, Owned, PartKind, Profile, ProfileSource,
+    Request, RequestEvidence, RequestMeta, Subagent, Text, Ttl, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, identity, label};
 use crate::sessions::Native as Session;
@@ -164,12 +164,9 @@ pub(crate) fn layers(
     Ok(result)
 }
 
-/// The project config layers OpenCode reads for a session in `cwd`, lowest precedence first:
+/// The project config files OpenCode reads for a session in `cwd`, lowest precedence first:
 /// from the repository root, or `cwd` itself outside one, down to `cwd`.
-pub(crate) fn project_layers(
-    options: &crate::discovery::DiscoveryOptions,
-    cwd: &str,
-) -> Result<Vec<Layer>, ScanError> {
+pub(crate) fn project_files(cwd: &str) -> Result<Vec<String>, ScanError> {
     let mut result = vec![];
     if !crate::discovery::existing_directory(cwd)? {
         return Ok(result);
@@ -184,13 +181,28 @@ pub(crate) fn project_layers(
                     None => join(&[directory, name]),
                 };
                 if std::fs::metadata(&file).is_ok() {
-                    let config = options.settings(&file, Harness::OpenCode)?;
-                    result.push(Layer { file, config });
+                    result.push(file);
                 }
             }
         }
     }
     Ok(result)
+}
+
+/// Each of `files` as a layer, read with `read`.
+pub(crate) fn read_layers(
+    files: &[String],
+    read: impl Fn(&str) -> Result<Map<String, Value>, ScanError>,
+) -> Result<Vec<Layer>, ScanError> {
+    files
+        .iter()
+        .map(|file| {
+            Ok(Layer {
+                file: file.clone(),
+                config: read(file)?,
+            })
+        })
+        .collect()
 }
 
 /// Every layer merged, as OpenCode sees them.
@@ -256,16 +268,65 @@ pub(crate) fn servers(config: &Map<String, Value>) -> Vec<Server> {
         .collect()
 }
 
-/// The MCP servers project layers declare, as OpenCode resolves them: a later layer's
-/// declaration replaces an earlier one of the same name whole.
-pub(crate) fn project_servers(layers: &[Layer]) -> Vec<Server> {
-    let mut declared: IndexMap<String, Server> = IndexMap::default();
+/// The MCP servers project layers declare, as OpenCode resolves them, each with the file
+/// whose declaration won: a later layer's declaration replaces an earlier one of the same
+/// name whole.
+pub(crate) fn project_servers(layers: &[Layer]) -> Vec<(&str, Server)> {
+    let mut declared: IndexMap<String, (&str, Server)> = IndexMap::default();
     for layer in layers {
         for server in servers(&layer.config) {
-            declared.insert(server.name.clone(), server);
+            declared.insert(server.name.clone(), (layer.file.as_str(), server));
         }
     }
     declared.into_values().collect()
+}
+
+/// The switches project layers, read as their files really are, leave off where they
+/// apply, each with the file that decides it: a server whose winning declaration is
+/// disabled, and a skill the merged permissions deny, owned by the last layer that sets the
+/// rule list or the skill's own permission. A later layer that declares a server again
+/// switched on leaves no reset from the file it overrides.
+pub(crate) fn project_resets(layers: &[Layer]) -> Vec<(String, Control)> {
+    let mut result: Vec<(String, Control)> = project_servers(layers)
+        .into_iter()
+        .filter(|(_, s)| !s.enabled)
+        .map(|(file, s)| (file.to_string(), server_off(&s)))
+        .collect();
+    let config = merged(layers);
+    for control in switched_off(&config) {
+        let decides = |l: &&Layer| match &control.value {
+            ControlValue::Rule { .. } => l.config.contains_key(RULES),
+            _ => {
+                let (key, rest) = control.path.split_first().expect("a skill's path");
+                rest.iter()
+                    .fold(l.config.get(key), |v, k| v.and_then(|v| v.get(k)))
+                    .is_some()
+            }
+        };
+        if feature(&control).is_some_and(|(kind, _)| kind == ContextKind::Skill)
+            && let Some(layer) = layers.iter().rev().find(decides)
+        {
+            result.push((layer.file.clone(), control));
+        }
+    }
+    result
+}
+
+/// The server or skill an OpenCode switch turns off, by its kind and name.
+pub(crate) fn feature(control: &Control) -> Option<(ContextKind, &str)> {
+    match (control.path.as_slice(), &control.value) {
+        ([rules], ControlValue::Rule { resource, .. }) if rules == RULES => {
+            Some((ContextKind::Skill, resource))
+        }
+        ([permission, skill, id], _) if permission == "permission" && skill == "skill" => {
+            Some((ContextKind::Skill, id))
+        }
+        ([mcp, servers, name, _], _) if mcp == "mcp" && servers == "servers" => {
+            Some((ContextKind::McpServer, name))
+        }
+        ([mcp, name, _], _) if mcp == "mcp" => Some((ContextKind::McpServer, name)),
+        _ => None,
+    }
 }
 
 /// A server's `Profile::mcp_servers` entry: its key path as a JSON list, since a config
@@ -2259,13 +2320,7 @@ mod tests {
                 want.push(text(&file));
             }
         }
-        let options = w.scan_options().discovery;
-        let found: Vec<String> = project_layers(&options, &text(&sub))
-            .unwrap()
-            .into_iter()
-            .map(|l| l.file)
-            .collect();
-        assert_eq!(found, want);
+        assert_eq!(project_files(&text(&sub)).unwrap(), want);
     }
 
     #[test]
@@ -2833,9 +2888,50 @@ mod tests {
         ];
         let found: Vec<(String, bool)> = project_servers(&layers)
             .into_iter()
-            .map(|s| (s.name, s.enabled))
+            .map(|(_, s)| (s.name, s.enabled))
             .collect();
         assert_eq!(found, [("docs".to_string(), true)]);
+        // Re-enabled there, `docs` leaves no reset from the file it overrides.
+        assert_eq!(project_resets(&layers), []);
+    }
+
+    #[test]
+    fn a_project_reset_belongs_to_the_file_that_decides_it() {
+        let layer = |file: &str, config: Value| Layer {
+            file: file.into(),
+            config: config.as_object().unwrap().clone(),
+        };
+        let layers = [
+            layer(
+                "/r/opencode.json",
+                json!({"mcp": {"servers": {"docs": {"type": "remote"}}, "old": {"enabled": false}},
+                    "permission": {"skill": {"kept": "deny", "lifted": "deny"}}}),
+            ),
+            layer(
+                "/r/sub/opencode.json",
+                json!({"mcp": {"servers": {"docs": {"type": "remote", "disabled": true}}},
+                    "permission": {"skill": {"lifted": "allow"}},
+                    "permissions": [{"action": "skill", "resource": "ruled", "effect": "deny"}]}),
+            ),
+        ];
+        let resets = project_resets(&layers);
+        let named: Vec<(&str, ContextKind, &str)> = resets
+            .iter()
+            .map(|(f, c)| {
+                let (kind, name) = feature(c).unwrap();
+                (f.as_str(), kind, name)
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("/r/sub/opencode.json", ContextKind::McpServer, "docs"),
+                ("/r/opencode.json", ContextKind::McpServer, "old"),
+                ("/r/opencode.json", ContextKind::Skill, "kept"),
+                ("/r/sub/opencode.json", ContextKind::Skill, "ruled"),
+            ]
+        );
+        assert_eq!(resets[0].1, server_off(&servers(&layers[1].config)[0]));
     }
 
     #[test]

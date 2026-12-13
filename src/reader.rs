@@ -22,8 +22,8 @@ use crate::discovery::{
 use crate::evidence::{self, Encoder, Entry};
 use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
-    Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
-    IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
+    Agent, Api, Attempt, BillingPart, CacheContext, Control, EventKind, EventMeta, Few, Harness,
+    Id, IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
     Profiles, Request, RequestEvidence, RequestMeta, RequestedSpeed, Scan, ScanCoverage, Settings,
     ShellCall, Snapshot, StructuralEvent, Subagent, Text, Usage,
 };
@@ -1328,6 +1328,9 @@ struct Reader {
     sessions: Sessions,
     /// Each Antigravity MCP server, skill and rule file, with its window's uses.
     antigravity: Vec<crate::antigravity::Feature>,
+    /// Under `--defaults`, the switches each OpenCode session directory's project files
+    /// leave off, which reach a profile only once T3 has settled who ran its requests.
+    opencode_resets: HashMap<String, Vec<(String, Control)>>,
 }
 
 /// Per-transcript reading: what a transcript's own records establish, which never depends on
@@ -1515,11 +1518,29 @@ impl Reader {
                 if projects.contains_key(cwd) || unresolved.contains(&cwd) {
                     continue;
                 }
-                match crate::opencode::project_layers(options, cwd) {
+                let layers = crate::opencode::project_files(cwd).and_then(|files| {
+                    let layers = crate::opencode::read_layers(&files, |file| {
+                        options.settings(file, Harness::OpenCode)
+                    })?;
+                    // `--defaults` reads them as unset, so what they really leave off is
+                    // read beside them.
+                    if options.defaults {
+                        let real = crate::opencode::read_layers(&files, |file| {
+                            crate::discovery::settings(file, Harness::OpenCode)
+                        })?;
+                        self.opencode_resets
+                            .insert(cwd.into(), crate::opencode::project_resets(&real));
+                    }
+                    Ok(layers)
+                });
+                match layers {
                     Ok(layers) => {
                         reallowed |= layers.iter().any(|l| crate::opencode::reallows(&l.config));
                         // A project's declaration replaces the global one by name.
-                        let declared = crate::opencode::project_servers(&layers);
+                        let declared = crate::opencode::project_servers(&layers)
+                            .into_iter()
+                            .map(|(_, s)| s)
+                            .collect();
                         projects.insert(cwd, declared);
                         project_files.insert(cwd, layers);
                     }
@@ -3113,6 +3134,7 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         earlier: vec![],
         sessions: Sessions::default(),
         antigravity: vec![],
+        opencode_resets: HashMap::default(),
     };
     let profile_roots: HashMap<String, Vec<String>> = profiles
         .iter()
@@ -3273,6 +3295,7 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         earlier,
         sessions,
         antigravity,
+        opencode_resets,
         ..
     } = reader;
     for (r, total_key) in legacy {
@@ -3395,6 +3418,20 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         &snapshot_finished_at,
         since,
     );
+    // A project's switches reach the profiles that ran its sessions, as T3 settled them.
+    for r in requests.iter().filter(|r| r.harness == Harness::OpenCode) {
+        let Some(resets) = r.cwd.as_deref().and_then(|cwd| opencode_resets.get(cwd)) else {
+            continue;
+        };
+        for p in profiles.iter_mut().filter(|p| r.profiles.contains(&p.id)) {
+            for reset in resets {
+                if !p.project_resets.contains(reset) {
+                    p.project_resets.push(reset.clone());
+                }
+            }
+        }
+    }
+    drop(opencode_resets);
     // Resolve the catalog only after T3 has narrowed the possible owners.
     for r in &mut requests {
         if r.provider.is_some() {

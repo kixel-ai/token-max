@@ -1344,6 +1344,11 @@ pub struct Profile {
     /// Under `doctor --defaults`, the switches policy turns off, with the policy file, which
     /// keep a feature off whatever `pretended_on` restores; empty otherwise.
     pub policy_off: Vec<(String, Control)>,
+    /// Under `doctor --defaults`, each switch an OpenCode project file leaves off where this
+    /// profile's sessions ran, with that file. Apart from `pretended_on`, which every request
+    /// on a line reads, since a project's file reaches only the sessions under it. Empty
+    /// otherwise.
+    pub project_resets: Vec<(String, Control)>,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
     /// environment, which each project's files join; None for other harnesses.
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
@@ -1414,6 +1419,7 @@ impl Profile {
             switched_off: vec![],
             pretended_on: vec![],
             policy_off: vec![],
+            project_resets: vec![],
             cache_stack: None,
         }
     }
@@ -3424,6 +3430,9 @@ pub struct ContextCost {
     /// Under `doctor --defaults`, for a feature the settings files turn off: every request on
     /// its line, which `estimated_usd` is scaled to from the requests that carried it.
     pub pretended_requests: Option<u64>,
+    /// Under `doctor --defaults`, the OpenCode project file whose switch this line restores,
+    /// named in place of the profile's own settings file.
+    pub setting_file: Option<String>,
 }
 
 /// The requests on a line that one set of profiles recorded, and what the piece cost in them.

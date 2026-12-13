@@ -1042,6 +1042,7 @@ pub(crate) fn profile(
         bash: None,
         retention: None,
         turn_end: None,
+        plan_effort: None,
         effort: None,
         advisor: None,
         allowlist: None,

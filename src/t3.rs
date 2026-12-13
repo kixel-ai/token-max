@@ -3905,6 +3905,12 @@ mod tests {
             }}),
         );
         let mut options = w.scan_options().discovery;
+        fs::write(alternate.join("config.toml"), "plan_mode_reasoning_effort = 'low'\n[models.new_thread]\nmodel = 'native'\nmodel_reasoning_effort = 'high'\n").unwrap();
+        let mut configured = vec![];
+        discover(&options, &mut configured).unwrap();
+        let codex = t3_profile(&configured, "codex");
+        assert_eq!(codex.plan_effort.as_ref().unwrap().value, "low");
+        assert!(codex.effort.as_ref().unwrap().unresolved.is_some());
         options.pretend_defaults();
         let mut profiles = vec![];
         discover(&options, &mut profiles).unwrap();
@@ -3915,6 +3921,7 @@ mod tests {
                 .unwrap()
         };
         let codex = instance("codex");
+        assert_eq!(codex.plan_effort, None);
         // The variable that chose its home stays.
         assert_eq!(
             codex.root,

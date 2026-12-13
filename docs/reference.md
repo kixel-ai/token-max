@@ -2600,7 +2600,11 @@ The change writes the settings that decide the default, model and effort
 together in one edit to the profile's own settings file: Claude's `model` (or
 the `ANTHROPIC_MODEL` that file's `env` sets) and the level setting the pick's
 model resolves to, such as `modelSettings.claude-opus-5-5.effortLevel` or
-`env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`.
+`env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`,
+each under `[models.new_thread]` when set there, otherwise at the top level.
+These are saved defaults for new local threads. Per-run overrides go unseen.
+`doctor --details` also shows the file setting `plan_mode_reasoning_effort`
+for each configured profile. The card leaves that separate Plan-mode value alone.
 The level is resolved for the pick's model, since Claude keeps a level per
 model: moving from Fable to Opus 5.5 with no level set for Opus needs only the
 model, since Opus 5.5 defaults to `medium`. When no setting names the model,

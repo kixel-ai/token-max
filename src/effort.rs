@@ -646,18 +646,44 @@ pub fn codex_catalog(root: &str) -> Option<IndexMap<String, CodexModel>> {
     Some(catalog)
 }
 
-/// Resolve a Codex profile's default effort: `model_reasoning_effort` in the highest config
-/// layer that sets it, else the model's default from Codex's model catalog. Scopes are the
-/// layers Codex reads, lowest first.
+/// Settings that apply specifically to new local Codex threads.
+pub(crate) fn new_thread(config: &Map<String, Value>) -> &Map<String, Value> {
+    members(members(config.get("models")).get("new_thread"))
+}
+
+/// Search every layer for the new-thread field before considering any top-level value.
+fn codex_field(scopes: &[SettingsScope], key: &str) -> Result<Option<Owned>, ScanError> {
+    let nested = scopes
+        .iter()
+        .rev()
+        .find_map(|s| new_thread(s.config).get(key).map(|v| (v, s.file)));
+    let prefix = if nested.is_some() {
+        "models.new_thread."
+    } else {
+        ""
+    };
+    let Some((value, file)) = nested.or_else(|| highest(scopes, key)) else {
+        return Ok(None);
+    };
+    Ok(Some(Owned {
+        value: value
+            .as_str()
+            .ok_or_else(|| invalid(format!("invalid {prefix}{key}"), file))?
+            .into(),
+        owner: format!("{file}:{prefix}{key}"),
+    }))
+}
+
+/// Resolve a native Codex thread's saved defaults, falling back to the recorded model
+/// and the catalog's effort for the resulting model.
 pub fn codex_effort(
     scopes: &[SettingsScope],
     user_file: &str,
     catalog: Option<&IndexMap<String, CodexModel>>,
     recorded: Option<&str>,
 ) -> Result<EffortControl, ScanError> {
-    let (model, model_owner) = match highest(scopes, "model") {
-        Some((Value::String(m), file)) => (Some(m.clone()), format!("{file}:model")),
-        Some((_, file)) => return Err(invalid("invalid model", file)),
+    let (model, model_owner) = match codex_field(scopes, "model")? {
+        Some(Owned { value, owner }) => (Some(value), owner),
         None => (recorded.map(String::from), RECORDED.to_string()),
     };
     let mut control = codex_on(scopes, user_file, catalog, model, model_owner.clone())?;
@@ -686,9 +712,8 @@ fn codex_on(
         .as_deref()
         .and_then(|m| catalog.and_then(|c| c.get(m)))
         .map(|m| m.default.clone());
-    let (level, owner) = match highest(scopes, key) {
-        Some((Value::String(level), file)) => (Some(level.clone()), format!("{file}:{key}")),
-        Some((_, file)) => return Err(invalid(format!("invalid {key}"), file)),
+    let (level, owner) = match codex_field(scopes, key)? {
+        Some(Owned { value, owner }) => (Some(value), owner),
         None => (default.clone(), format!("{user_file}:{key}{MODEL_DEFAULT}")),
     };
     let unresolved = level.is_none().then(|| match (&model, catalog) {

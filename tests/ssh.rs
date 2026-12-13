@@ -1400,8 +1400,13 @@ fn sessions_from_every_host_interleave_by_first_request() {
         "[remote \"origin\"]\n\turl = https://user:SYNTHETIC_PRIVATE_TOKEN@host/o/r.git\n",
     )
     .unwrap();
+    // With no server-tool counts, so a pricing code crosses too.
     let early: String = std::fs::read_to_string(fixture("claude.jsonl"))
         .unwrap()
+        .replace(
+            r#","server_tool_use":{"web_search_requests":0,"web_fetch_requests":0}"#,
+            "",
+        )
         .replace("session-a", "session-early")
         .replace("2026-11-01", "2026-10-31")
         .replace("message-", "early-message-")
@@ -1435,6 +1440,17 @@ fn sessions_from_every_host_interleave_by_first_request() {
     );
     assert_eq!(found[0]["repositories"], json!(["https://host/o/r.git"]));
     assert_eq!(found[0]["repositoriesSource"], "checkout");
+    assert_eq!(
+        found[0]["models"][0]["unpricedCodes"],
+        json!(["missing_server_tool_coverage"])
+    );
+    // The destination prices with this host's catalog, so it names the same revision.
+    assert!(found[0]["catalogRevision"].is_string());
+    assert!(
+        found
+            .iter()
+            .all(|l| l["catalogRevision"] == found[0]["catalogRevision"])
+    );
 
     hosts.fake(
         "devbox",

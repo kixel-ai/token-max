@@ -13,8 +13,8 @@ use crate::model::{
     Action, AddedCompaction, Agent, BillingPart, CacheReplayEvidence, CheckBase, CompactionBasis,
     CompactionCharge, CompactionCheck, Cost, Coverage, EventKind, Evidence, Harness, Id, Margin,
     Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, Scalar, Scan, Setting,
-    Source, StructuralEvent, Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd, WindowBasisKind,
-    WindowControl, WindowScenario, WindowSensitivity,
+    Source, StructuralEvent, Text, Ttl, TtlCheck, Unknown, Usage, UsageEstimate, Usd,
+    WindowBasisKind, WindowControl, WindowScenario, WindowSensitivity,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, Pairs, STANDARD_ASSUMED, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS,
@@ -2682,8 +2682,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 uncertainty.insert("shared history has ambiguous profile attribution".into());
             }
             for s in &scenarios {
-                uncertainty.extend(s.comparison_cost.unknown.iter().cloned());
-                uncertainty.extend(s.cost.unknown.iter().cloned());
+                uncertainty.extend(s.comparison_cost.unknown.iter().map(Unknown::to_string));
+                uncertainty.extend(s.cost.unknown.iter().map(Unknown::to_string));
             }
             for issue in selected.iter().flat_map(|r| &r.issues) {
                 if !uncertainty.contains(&**issue) {
@@ -5206,7 +5206,7 @@ mod tests {
             let cap = c.cap.as_mut().unwrap();
             cap.comparison_cost
                 .unknown
-                .push("synthetic unpriced part".into());
+                .push(Unknown::Replay("synthetic unpriced part".into()));
             assert!(!card(&report).text.contains("costs the same"));
             // A cap the replay priced says what it costs against the current window.
             let CheckResult::Compaction(c) = &mut report.checks[index] else {

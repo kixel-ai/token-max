@@ -21,8 +21,8 @@ use crate::model::{
     Action, Agent, Api, BillingPart, Bucket, CacheReplayEvidence, CheckBase, CheckResult,
     CompactionCharge, Cost, Coverage, EventKind, Evidence, ExposureSummary, Harness,
     HistoricalCost, Id, Millis, PartKind, PerTtl, PriceSource, Report, Request, RequestEvidence,
-    RequestMeta, Scan, StructuralEvent, Text, Ttl, TtlCheck, TtlSensitivity, UnlinkedSensitivity,
-    Usage, UsageEstimate, Usd, WindowBasisKind,
+    RequestMeta, Scan, StructuralEvent, Text, Ttl, TtlCheck, TtlSensitivity, Unknown,
+    UnlinkedSensitivity, Usage, UsageEstimate, Usd, WindowBasisKind,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, PairedSavings, Pairs, Sample, Sum, add_costs, assumed_tier, price_part,
@@ -816,8 +816,8 @@ fn ttl_check(
     );
     uncertainty.extend(short.evidence.iter().map(|e| e.reason));
     uncertainty.extend(long.evidence.iter().map(|e| e.reason));
-    uncertainty.extend(cost.five_minutes.unknown.iter().map(String::as_str));
-    uncertainty.extend(cost.one_hour.unknown.iter().map(String::as_str));
+    uncertainty.extend(cost.five_minutes.unknown.iter().map(Unknown::reason));
+    uncertainty.extend(cost.one_hour.unknown.iter().map(Unknown::reason));
     let uncertainty: Vec<String> = uncertainty.into_iter().map(String::from).collect();
     Some(TtlCheck {
         base: CheckBase {
@@ -1378,7 +1378,7 @@ mod tests {
     const NOW: Millis = 1_800_000_000_000;
     const M5: Ttl = Ttl::FiveMinutes;
     const H1: Ttl = Ttl::OneHour;
-    const UNLINKED: &str = "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown";
+    const UNLINKED: &str = crate::model::NO_LINKED_USAGE;
 
     fn data(requests: Vec<Request>, events: Vec<StructuralEvent>) -> Scan {
         let mut profile = make_profile("profile", "synthetic");
@@ -2064,6 +2064,9 @@ mod tests {
             c.comparison_cost
                 .five_minutes
                 .unknown
+                .iter()
+                .map(Unknown::reason)
+                .collect::<Vec<_>>()
                 .join(" ")
                 .contains("usage is not recorded")
         );
@@ -2611,6 +2614,9 @@ mod tests {
                 c.comparison_cost
                     .five_minutes
                     .unknown
+                    .iter()
+                    .map(Unknown::reason)
+                    .collect::<Vec<_>>()
                     .join(" ")
                     .contains("bucket is not established")
             );
@@ -2620,6 +2626,9 @@ mod tests {
             report.historical[0]
                 .cost
                 .unknown
+                .iter()
+                .map(Unknown::reason)
+                .collect::<Vec<_>>()
                 .join(" ")
                 .contains("iteration semantics")
         );

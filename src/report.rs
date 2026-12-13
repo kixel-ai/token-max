@@ -19,7 +19,7 @@ use crate::model::{
     EstimateEvidence, Evidence, FableUse, FableWeek, Harness, InboundControl, InboundUse,
     KeepaliveCheck, Margin, MemoryCheck, Millis, ModelSource, PeriodStatus, Profile, Report,
     RequestEvidence, RetentionControl, ReturnTiming, Scalar, Scan, Share, SubagentCost,
-    T3IdleCheck, T3TextGeneration, Ttl, UsageEstimate, Verdict,
+    T3IdleCheck, T3TextGeneration, Ttl, Unknown, UsageEstimate, Verdict,
 };
 use crate::prices::{STANDARD_ASSUMED, TIER_SENSITIVITY, TIER_SIGNS, add_costs};
 use crate::safe::{display, iso, parse_instant, terminal_text};
@@ -1333,8 +1333,8 @@ impl<'a> Out<'a> {
     fn field(&mut self, name: &str, value: &str) {
         self.line(&format!("{name}: {value}"), 2, PLAIN);
     }
-    fn notes(&mut self, name: &str, values: &[String]) {
-        for value in values.iter().collect::<IndexSet<_>>() {
+    fn notes(&mut self, name: &str, values: &[impl AsRef<str>]) {
+        for value in values.iter().map(AsRef::as_ref).collect::<IndexSet<&str>>() {
             self.field(name, value);
         }
     }
@@ -4276,7 +4276,7 @@ fn unresolved(result: &CheckResult, r: &Common<'_>, profile: Option<&Profile>) -
             if c.scenarios
                 .iter()
                 .flat_map(|s| &s.comparison_cost.unknown)
-                .any(|u| u.contains("compaction summary"))
+                .any(|u| u.reason().contains("compaction summary"))
             {
                 return "Too few recorded compactions to model a different window.".into();
             }
@@ -4288,7 +4288,7 @@ fn unresolved(result: &CheckResult, r: &Common<'_>, profile: Option<&Profile>) -
                 .find(|s| s.coverage.priced > 0)
                 .and_then(|s| s.comparison_cost.unknown.first())
             {
-                Some(reason) => capitalize(reason) + ".",
+                Some(reason) => capitalize(reason.reason()) + ".",
                 None => "No request a different window would change has recorded usage to compare windows.".into(),
             }
         }
@@ -4342,7 +4342,7 @@ fn turn_end_unresolved(c: &crate::model::TurnEndCheck) -> String {
             .scenarios
             .iter()
             .flat_map(|s| &s.comparison_cost.unknown)
-            .find(|u| u.contains("compaction summary"));
+            .find(|u| u.reason().contains("compaction summary"));
         let undecided = [
             crate::compaction::TURN_END_UNKNOWN,
             crate::compaction::BUILT_IN_UNKNOWN,
@@ -4352,7 +4352,7 @@ fn turn_end_unresolved(c: &crate::model::TurnEndCheck) -> String {
             c.scenarios
                 .iter()
                 .flat_map(|s| &s.comparison_cost.unknown)
-                .any(|u| u.contains(reason))
+                .any(|u| u.reason().contains(reason))
         });
         return if unknown.is_some() {
             "Too few recorded compactions to model a summary at a turn's end.".into()
@@ -4372,7 +4372,7 @@ fn turn_end_unresolved(c: &crate::model::TurnEndCheck) -> String {
         .find(|s| s.savings_usd.is_none())
         .and_then(|s| s.comparison_cost.unknown.first())
     {
-        Some(reason) => capitalize(reason) + ".",
+        Some(reason) => capitalize(reason.reason()) + ".",
         None => "No threshold could be priced against the current one.".into(),
     }
 }
@@ -4425,7 +4425,7 @@ fn t3_idle_unresolved(c: &T3IdleCheck, r: &Common<'_>) -> String {
         .collect();
     let reasons: IndexSet<&str> = scenarios
         .iter()
-        .flat_map(|s| s.cost.unknown.iter().map(String::as_str))
+        .flat_map(|s| s.cost.unknown.iter().map(Unknown::reason))
         .collect();
     let first = match reasons.first() {
         Some(first) if scenarios.iter().any(|s| s.savings.is_none()) => first,

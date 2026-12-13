@@ -21,8 +21,8 @@ use crate::model::{
     Cost, Coverage, Estimate, EventKind, Evidence, Harness, Id, IdleAttribution, IdleCheck,
     IdleControl, IdleScenario, IdleSensitivity, Millis, OnOff, PartKind, PerBucket, PeriodCounts,
     PeriodKind, PeriodOutcome, PeriodStatus, Profile, Request, ReturnTiming, Scalar, Scan,
-    ScenarioWindow, StructuralEvent, Text, Ttl, TtlCheck, TtlControl, Usage, UsageEstimate, Usd,
-    WindowControl,
+    ScenarioWindow, StructuralEvent, Text, Ttl, TtlCheck, TtlControl, Unknown, Usage,
+    UsageEstimate, Usd, WindowControl,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, Pairs, Sum, add_costs, price_components, price_part, server_cost,
@@ -1851,13 +1851,14 @@ impl<'a> Profiled<'a> {
         }
         let larger_summary_delta = delta(&larger);
         let late_trigger_delta = delta(&late);
-        let unknown: IndexSet<&String> = replay
+        let unknown: IndexSet<&str> = replay
             .errors
             .iter()
-            .chain(&on.adjustment.unknown)
-            .chain(&off.adjustment.unknown)
+            .map(String::as_str)
+            .chain(on.adjustment.unknown.iter().map(Unknown::reason))
+            .chain(off.adjustment.unknown.iter().map(Unknown::reason))
             .collect();
-        let unknown: Vec<String> = unknown.into_iter().cloned().collect();
+        let unknown: Vec<String> = unknown.into_iter().map(String::from).collect();
         let (delta, coverage) = pair(&on);
         let delta_usd = delta.map(|d| d.usd);
         // Priced in full, the pairs add up to the aggregate difference.
@@ -5007,13 +5008,12 @@ mod tests {
                     .iter()
                     .all(|s| s.cost.total_usd.is_none())
             );
-            assert!(
-                comparison.scenarios.iter().all(|s| s
-                    .cost
+            assert!(comparison.scenarios.iter().all(|s| {
+                s.cost
                     .unknown
                     .iter()
-                    .any(|s| s.contains("window fallback")))
-            );
+                    .any(|s| s.reason().contains("window fallback"))
+            }));
         }
     }
 

@@ -388,7 +388,9 @@ mod tests {
         let cost = fable_cost(&catalog, &r).unwrap();
         assert_eq!(cost.total_usd, None);
         assert!(
-            cost.unknown.iter().any(|u| u.contains("no recorded model")),
+            cost.unknown
+                .iter()
+                .any(|u| u.reason().contains("no recorded model")),
             "{:?}",
             cost.unknown
         );

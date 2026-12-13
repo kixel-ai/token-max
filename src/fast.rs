@@ -5,7 +5,8 @@ use crate::collections::IndexSet;
 use crate::controls::claude_fast_support;
 use crate::model::{
     Action, BillingPart, CheckBase, Cost, CurrentPremium, Evidence, Harness, Millis,
-    ObservedPremium, PartKind, Request, RequestEvidence, Scan, SpeedCheck, SpeedControl, Text, Usd,
+    ObservedPremium, PartKind, Request, RequestEvidence, Scan, SpeedCheck, SpeedControl, Text,
+    Unknown, Usd,
 };
 use crate::prices::{Catalog, Sum, add_costs, price_components, unknown_cost, zero_cost};
 
@@ -54,13 +55,7 @@ fn with_speed(p: &BillingPart, tier: Option<&str>, speed: Option<&str>) -> Billi
 
 /// The premium of `p` over the same part at standard speed.
 fn difference(catalog: &Catalog, r: &Request, p: &BillingPart) -> Cost {
-    if r.evidence == RequestEvidence::Unknown
-        || r.issues.iter().any(|s| {
-            s.contains("no verified request delta")
-                || s.contains("usage is absent")
-                || s.contains("no linked assistant usage")
-        })
-    {
+    if r.evidence == RequestEvidence::Unknown || r.usage_gaps().next().is_some() {
         return unknown_cost("no verified billed usage for speed comparison");
     }
     let billed = price_components(catalog, r, p);
@@ -86,14 +81,14 @@ fn difference(catalog: &Catalog, r: &Request, p: &BillingPart) -> Cost {
             };
             let shared_coverage = sorted(a) == sorted(b);
             let both = a.total_usd.zip(b.total_usd);
-            let union = |x: &[String], y: &[String]| -> Vec<String> {
+            fn union<T: Clone + Eq + std::hash::Hash>(x: &[T], y: &[T]) -> Vec<T> {
                 x.iter()
                     .chain(y)
                     .cloned()
                     .collect::<IndexSet<_>>()
                     .into_iter()
                     .collect()
-            };
+            }
             Cost {
                 known_usd: if both.is_some() || shared_coverage {
                     a.known_usd - b.known_usd
@@ -307,8 +302,8 @@ fn check(
         control.reason.clone(),
         "account/server policy, availability, cloud-managed defaults, launch overrides and live session toggles not observed in local files may override these defaults".into(),
     ];
-    uncertainty.extend(observed_cost.unknown.iter().cloned());
-    uncertainty.extend(current_cost.unknown.iter().cloned());
+    uncertainty.extend(observed_cost.unknown.iter().map(Unknown::to_string));
+    uncertainty.extend(current_cost.unknown.iter().map(Unknown::to_string));
     SpeedCheck {
         base: CheckBase {
             profile: line.lead.id.clone(),
@@ -950,7 +945,17 @@ mod tests {
                 result.current_estimate.premium.known_usd.to_f64(),
                 known
             ));
-            assert!(result.observed.premium.unknown.join(" ").contains("output"));
+            assert!(
+                result
+                    .observed
+                    .premium
+                    .unknown
+                    .iter()
+                    .map(Unknown::reason)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("output")
+            );
         }
     }
 }

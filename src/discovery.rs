@@ -11,9 +11,9 @@ use crate::controls::{
     CLAUDE_PROVIDERS, CompactionSources, Env, SettingsScope, TURN_END_KEY, bash_cap_control,
     claude_background, claude_background_env, claude_inbound, claude_memory, claude_provider,
     codex_background, codex_memory, compaction_controls, highest, idle_controls, js_string,
-    members, retention_control, scoped_environment, speed_controls,
+    members, new_thread, retention_control, scoped_environment, speed_controls,
 };
-use crate::effort::{claude_effort, codex_catalog, codex_effort, latest_model, new_thread};
+use crate::effort::{claude_effort, codex_catalog, codex_effort, latest_model};
 use crate::model::{
     Agent, Allowlist, BackgroundControl, Billing, Control, ControlValue, Harness, Harnesses,
     IdleControl, InboundControl, Location, MemoryControl, PerBucket, Profile, Request, RootOrigin,
@@ -2033,8 +2033,13 @@ pub fn discover_claude_controls(
     Ok(providers)
 }
 
-/// Codex keys that let a profile or project file change speed, model or gates.
-const CODEX_SPEED_KEYS: [&str; 4] = ["model", "model_provider", "service_tier", "features"];
+/// Whether a profile or project file can change speed, model or gates.
+fn sets_codex_speed(config: &Map<String, Value>) -> bool {
+    new_thread(config).contains_key("model")
+        || ["model", "model_provider", "service_tier", "features"]
+            .iter()
+            .any(|key| config.contains_key(*key))
+}
 
 /// Codex's project root markers from its system and user settings, `.git` by default.
 pub(crate) fn codex_markers(
@@ -2210,7 +2215,7 @@ pub fn discover_codex_controls(
                     &file,
                     &mut profile.unreadable_project_files,
                 )?;
-                let overrides = CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k));
+                let overrides = sets_codex_speed(&config);
                 let known = profile
                     .speed_directories
                     .as_ref()
@@ -2861,7 +2866,11 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
         let file = join(&[canonical, &name]);
         let config = options.settings(&file, Harness::Codex)?;
         possible.push(or_base(config.get("service_tier")));
-        if CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k)) {
+        if sets_codex_speed(&config)
+            || scopes
+                .iter()
+                .any(|s| new_thread(s.config).contains_key("model"))
+        {
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
@@ -4937,7 +4946,7 @@ mod tests {
         fs::create_dir_all(root.join(".git")).unwrap();
         write(root.join(".codex/config.toml"), "service_tier=\"fast\"");
         let nearest = nested.join(".codex/config.toml");
-        write(&nearest, "service_tier=\"default\"");
+        write(&nearest, "[models.new_thread]\nmodel = 'gpt-6.2-sol'");
         let options = DiscoveryOptions {
             codex_dirs: vec![native_path(&w.codex)],
             ..options(&w)

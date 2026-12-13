@@ -164,6 +164,28 @@ pub(crate) fn highest<'a>(scopes: &[SettingsScope<'a>], key: &str) -> Option<(&'
         .find_map(|s| s.config.get(key).map(|v| (v, s.file)))
 }
 
+/// Settings that apply specifically to new local Codex threads.
+pub(crate) fn new_thread(config: &Map<String, Value>) -> &Map<String, Value> {
+    members(members(config.get("models")).get("new_thread"))
+}
+
+/// The configured value, file and path. A new-thread field in any layer wins
+/// over every top-level value, independently for model and effort.
+pub(crate) fn codex_default<'a>(
+    scopes: &[SettingsScope<'a>],
+    key: &str,
+) -> Option<(&'a Value, &'a str, String)> {
+    scopes
+        .iter()
+        .rev()
+        .find_map(|s| {
+            new_thread(s.config)
+                .get(key)
+                .map(|v| (v, s.file, format!("models.new_thread.{key}")))
+        })
+        .or_else(|| highest(scopes, key).map(|(v, file)| (v, file, key.into())))
+}
+
 /// A settings error on the first line of the file that supplied the value.
 pub(crate) fn invalid(message: impl Into<String>, file: &str) -> ScanError {
     ScanError::at(
@@ -2368,8 +2390,8 @@ pub fn speed_controls(
             }
         }
     }
-    let model = effective("model");
     if harness == Harness::Claude {
+        let model = effective("model");
         let fast = boolean("fastMode")?;
         let opt = boolean("fastModePerSessionOptIn")?;
         let env = scoped_environment(scopes, env);
@@ -2468,9 +2490,8 @@ pub fn speed_controls(
                     "custom provider speed support and ownership are unresolved",
                 ));
             }
-            let supported = model
-                .value
-                .and_then(Value::as_str)
+            let supported = codex_default(scopes, "model")
+                .and_then(|(value, _, _)| value.as_str())
                 .is_some_and(|m| premium_model(m, premium == "ultrafast"));
             Ok(result(
                 supported.then_some(premium),
@@ -3141,6 +3162,14 @@ mod tests {
             assert_eq!(claude_fast_support(Some(model)), None, "{model}");
         }
         assert_eq!(claude_fast_support(None), None);
+        let nested = speed(
+            Harness::Codex,
+            json!({"service_tier":"fast", "models":{"new_thread":{"model":"gpt-6.2-sol"}}}),
+            json!({"model":"unsupported"}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(nested.value.as_deref(), Some("fast"));
         assert!(premium_model("gpt-6.1-sol-2026-01-02", false));
         assert!(premium_model("gpt-5.4-mini", false));
         assert!(!premium_model("gpt-6-luna", true));

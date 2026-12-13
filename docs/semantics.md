@@ -1271,7 +1271,9 @@ unresolved, with no verdict. Only active-profile shell environment
 is applied. The tool observes local files, not live session toggles, CLI
 `--settings`, server policy or availability checks. Codex gates default on in
 current documented versions; fast/priority and ultrafast use independent gates.
-Its local system/user files and requirements are inspected. Legacy
+Its local system/user files and requirements are inspected. Premium support
+uses the saved new-thread model before the top-level model. A project setting
+either model can make support uncertain. Legacy
 `profile`/`profiles` configuration is version-dependent (removed in 0.134.0);
 new `NAME.config.toml` files require an unobserved `--profile` selection. Those
 scopes and project trust/launch selection stay advisory when unresolved.
@@ -2018,7 +2020,8 @@ Claude Code 2.1.198. Forks always run on the main model. Codex 0.167 applies an
 agent role file's `model`, then the `spawn_agent` call's `model`, then
 `[agents] default_subagent_model`, then the parent thread's model; a review uses
 `review_model`, else its parent's model, or the configured session model when
-no parent is recorded. A Codex subagent's parent is the
+the parent model is unrecorded. That fallback uses the same new-thread model
+precedence at the review's directory. A Codex subagent's parent is the
 thread its `session_meta` names: the spawning thread, or for a review its root
 `session_id`. Efforts follow the same order with
 Claude's `effort:` and `CLAUDE_CODE_SUBAGENT_EFFORT`, and Codex's

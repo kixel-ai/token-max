@@ -7,8 +7,8 @@
 #   assets/bench/doctor.sh run DIR BIN [cold|unchanged|append]...
 #
 # freeze reflinks ~/.claude, ~/.claude.json, ~/.codex (without worktrees or credentials),
-# OpenCode's data and, where present, T3's statev2.sqlite into DIR/home, checkpoints the T3
-# copy, refuses T3 settings that point a provider outside ~, pins the
+# OpenCode's data into DIR/home, backs up T3's statev2.sqlite there where present, refuses
+# T3 settings that point a provider outside ~, pins the
 # price catalog this checkout bundles, and cuts the last 20 lines off TRANSCRIPT (by default
 # the newest Claude transcript over 1 MB) into DIR/tail, so `append` can restore them. It
 # refuses a transcript that resolves outside DIR/home, so a symlink can never let it cut a live
@@ -68,11 +68,10 @@ freeze() {
         mkdir -p "$dir/home/.t3/userdata"
         [ ! -e ~/.t3/userdata/settings.json ] ||
             cp -a ~/.t3/userdata/settings.json "$dir/home/.t3/userdata/"
-        for file in ~/.t3/userdata/statev2.sqlite*; do
-            cp -a --reflink=always "$file" "$dir/home/.t3/userdata/"
-        done
-        nix shell nixpkgs#sqlite --command sqlite3 "$dir/home/.t3/userdata/statev2.sqlite" \
-            'PRAGMA wal_checkpoint(TRUNCATE);' >/dev/null
+        # SQLite's online backup, since T3 may be writing: copying the database and its WAL one
+        # file at a time could mix two moments.
+        nix shell nixpkgs#sqlite --command sqlite3 ~/.t3/userdata/statev2.sqlite \
+            ".backup '$dir/home/.t3/userdata/statev2.sqlite'"
     fi
     # After the copies, so every copied file predates the frozen clock.
     date -u '+%F %T' >"$dir/clock"

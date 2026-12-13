@@ -13,9 +13,8 @@
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, value::RawValue};
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::Env;
@@ -23,8 +22,8 @@ use crate::discovery::{absent, error, join};
 use crate::model::{
     Agent, AgentControls, AgentDefinition, AgyCompaction, Api, BillingPart, CompactionControls,
     ContextKind, EffortControl, EventKind, EventMeta, Few, Harness, IdleAttribution, Location,
-    Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, RequestMeta, Snapshot,
-    StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
+    Millis, Origin, PartKind, Profile, ProfileSource, Request, RequestEvidence, RequestMeta,
+    Snapshot, StructuralEvent, Subagent, Text, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, count, digest, file_path, identity, label, parse_instant};
 use crate::sessions::Native;
@@ -396,61 +395,23 @@ pub(crate) fn profile(
     threshold: Override<'_>,
 ) -> Result<Profile, ScanError> {
     let histories = transcripts(&canonical)?;
-    let unset = |reason: &str| TtlControl {
-        value: None,
-        owner: String::new(),
-        reason: reason.into(),
-        varies: false,
-    };
-    Ok(Profile {
-        id: identity(key),
-        harness: Harness::Antigravity,
-        settings_file: join(&[&canonical, "settings.json"]),
-        root: canonical,
-        aliases: vec![alias],
-        histories,
-        ttl: PerBucket {
-            main: unset("Antigravity's cache lifetime is not replayed"),
-            subagent: unset("Antigravity's cache lifetime is not replayed"),
+    Ok(Profile::new(
+        ProfileSource {
+            id: identity(key),
+            harness: Harness::Antigravity,
+            settings_file: join(&[&canonical, "settings.json"]),
+            root: canonical,
+            alias,
+            histories,
         },
-        provider: None,
-        billing: None,
-        settings: Default::default(),
-        mcp_servers: vec![],
-        compaction: compaction(threshold),
-        idle: None,
-        speed: None,
-        bash: None,
-        retention: None,
-        turn_end: None,
-        effort: None,
-        advisor: None,
-        allowlist: None,
-        project_files: vec![],
-        speed_directories: None,
-        idle_directories: None,
-        background: vec![],
-        background_directories: IndexMap::default(),
-        background_requests: IndexMap::default(),
-        memory: None,
-        inbound: None,
-        t3: None,
-        plugins: None,
-        skill: None,
-        agents: AgentControls::default(),
-        instruction_budget_file: None,
-        instruction_budget_unresolved: None,
-        outranking_files: vec![],
-        unreadable_project_files: vec![],
-        ttl_directories: IndexMap::default(),
-        claude_config: None,
-        updater: None,
-        codex_system_config: None,
-        switched_off: vec![],
-        pretended_on: vec![],
-        policy_off: vec![],
-        cache_stack: None,
-    })
+        TtlControl {
+            value: None,
+            owner: String::new(),
+            reason: "Antigravity's cache lifetime is not replayed".into(),
+            varies: false,
+        },
+        compaction(threshold),
+    ))
 }
 
 /// One root's requests, conversations and subagents, ready for the reader.
@@ -461,6 +422,8 @@ pub(crate) struct History {
     pub events: Vec<StructuralEvent>,
     /// Each conversation, with its transcript.
     pub sessions: Vec<(Native, Text)>,
+    /// Selected summary links without a corresponding transcript.
+    pub links: Vec<(String, Option<String>)>,
     pub subagents: Vec<Subagent>,
     /// Each transcript as read, with the unfinished last line it left unread.
     pub snapshots: Vec<Snapshot>,
@@ -487,23 +450,6 @@ struct Summary {
     agent: Option<String>,
 }
 
-/// Why the summaries could not be read, without their contents.
-fn unreadable(file: &str, e: rusqlite::Error) -> ScanError {
-    let reason = match e {
-        rusqlite::Error::SqliteFailure(e, _)
-            if matches!(
-                e.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            ) =>
-        {
-            "Antigravity conversation summaries are locked"
-        }
-        rusqlite::Error::SqliteFailure(_, _) => "cannot read Antigravity conversation summaries",
-        _ => "unexpected Antigravity conversation summaries shape",
-    };
-    error(reason, file, 0)
-}
-
 /// Each conversation's workspace, parent and agent, by conversation ID; empty when the root
 /// keeps no summaries.
 fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
@@ -519,39 +465,28 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
             ));
         }
     }
-    let fail = |e| unreadable(&file, e);
-    let mut db = Connection::open_with_flags(
-        &file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(fail)?;
-    // Antigravity writes while it runs; a reader waits out a write briefly, then fails loud.
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(fail)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .map_err(fail)?;
-    let tx = db.transaction().map_err(fail)?;
-    let mut found = HashMap::default();
-    {
+    crate::sqlite::Store::Antigravity.read(&file, |tx| {
+        if !crate::sqlite::has_table(tx, "conversation_summaries")? {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let mut found = HashMap::default();
         // Titles, previews and summaries stay in SQLite.
-        let mut statement = tx
-            .prepare(
-                "SELECT conversation_id, workspace_uris, agent_name, parent_conversation_id
+        let mut statement = tx.prepare(
+            "SELECT conversation_id, workspace_uris, agent_name, parent_conversation_id
                  FROM conversation_summaries",
-            )
-            .map_err(fail)?;
-        let mut rows = statement.query([]).map_err(fail)?;
-        while let Some(row) = rows.next().map_err(fail)? {
-            let Some(id) = row.get::<_, Option<String>>(0).map_err(fail)? else {
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(id) = row.get::<_, Option<String>>(0)? else {
                 continue;
             };
-            let uris: Option<String> = row.get(1).map_err(fail)?;
+            let uris: Option<String> = row.get(1)?;
             let cwd = uris
                 .and_then(|u| serde_json::from_str::<Vec<String>>(&u).ok())
                 .and_then(|u| u.first().and_then(|u| file_path(u)))
                 .map(Text::from);
-            let name = |index| -> Result<Option<String>, ScanError> {
-                let text: Option<String> = row.get(index).map_err(fail)?;
+            let name = |index| -> rusqlite::Result<Option<String>> {
+                let text: Option<String> = row.get(index)?;
                 Ok(text.and_then(|t| label(&Value::from(t))))
             };
             found.insert(
@@ -563,14 +498,13 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
                 },
             );
         }
-    }
-    tx.rollback().map_err(fail)?;
-    Ok(found)
+        Ok(found)
+    })
 }
 
 /// One transcript step, by the fields token-max reads; its text is skipped unread.
 #[derive(Deserialize)]
-struct Step {
+struct Step<'a> {
     #[serde(rename = "type")]
     kind: Option<String>,
     step_index: Option<u64>,
@@ -579,22 +513,24 @@ struct Step {
     input_tokens: Option<Value>,
     cache_read_tokens: Option<Value>,
     output_tokens: Option<Value>,
-    tool_calls: Option<Vec<StepCall>>,
+    #[serde(borrow)]
+    tool_calls: Option<&'a RawValue>,
 }
 
 /// One tool call in a step, by its name and the file it reads; its other arguments are
 /// skipped unread.
 #[derive(Deserialize)]
-struct StepCall {
-    name: Option<Value>,
-    args: Option<CallArgs>,
+struct StepCall<'a> {
+    name: Option<String>,
+    #[serde(borrow)]
+    args: Option<&'a RawValue>,
 }
 
 /// The one argument read: the file `read_file` reads.
 #[derive(Deserialize)]
 struct CallArgs {
     #[serde(rename = "Path")]
-    path: Option<Value>,
+    path: Option<String>,
 }
 
 /// The tool that reads a file, which is how Antigravity loads a skill's `SKILL.md` and a rule
@@ -847,7 +783,7 @@ fn request_id(session: &str, step: u64) -> Text {
 }
 
 /// The conversation a transcript belongs to: the `brain/<id>` directory it is under.
-fn conversation(file: &str) -> Option<&str> {
+pub(crate) fn conversation(file: &str) -> Option<&str> {
     let mut parts = file.rsplit(['/', '\\']);
     let _ = (parts.next()?, parts.next()?, parts.next()?);
     parts.next().filter(|id| !id.is_empty())
@@ -861,8 +797,22 @@ pub(crate) fn read(
     files: &[String],
     profiles: &[String],
     versions: bool,
+    selection: Option<(&[String], bool)>,
 ) -> Result<History, ScanError> {
     let summaries = summaries(root)?;
+    let mut wanted = selection.map(|(ids, descendants)| {
+        let roots = ids.iter().map(String::as_str);
+        if descendants {
+            crate::sessions::closure(
+                roots,
+                summaries
+                    .iter()
+                    .filter_map(|(id, s)| Some((s.parent.as_deref()?, id.as_str()))),
+            )
+        } else {
+            roots.collect()
+        }
+    });
     // Only a report weighs versions, so a session export reads no run log.
     let newest = if versions { newest_run(root)? } else { None };
     let profiles: crate::model::Profiles = profiles.into();
@@ -874,6 +824,9 @@ pub(crate) fn read(
         let Some(id) = conversation(file) else {
             return Err(error("unexpected Antigravity transcript path", file, 0));
         };
+        if wanted.as_mut().is_some_and(|ids| !ids.remove(id)) {
+            continue;
+        }
         let summary = summaries.get(id);
         let key: Text = identity(id).into();
         let parent = summary.and_then(|s| s.parent.clone());
@@ -928,6 +881,15 @@ pub(crate) fn read(
             created: created.unwrap_or(0),
         };
         history.sessions.push((native, file.as_str().into()));
+    }
+    if let Some(ids) = wanted
+        && matches!(selection, Some((_, true)))
+    {
+        for id in ids {
+            if let Some(summary) = summaries.get(id) {
+                history.links.push((id.to_owned(), summary.parent.clone()));
+            }
+        }
     }
     Ok(history)
 }
@@ -1009,18 +971,27 @@ fn read_transcript(
         if let Some(time) = time {
             created = Some(created.map_or(time, |c| c.min(time)));
         }
-        for call in step.tool_calls.iter().flatten() {
-            // A name the model wrote that is no identifier names no feature.
-            let Some(tool) = call.name.as_ref().and_then(label) else {
+        // Borrow the raw fields so a malformed call or argument cannot discard
+        // its siblings or the step's usage. Never materialize the argument map.
+        let calls = step
+            .tool_calls
+            .and_then(|v| serde_json::from_str::<Vec<&RawValue>>(v.get()).ok());
+        for raw in calls.into_iter().flatten() {
+            if !raw.get().starts_with('{') {
+                continue;
+            }
+            let Ok(call) = serde_json::from_str::<StepCall>(raw.get()) else {
+                continue;
+            };
+            let Some(tool) = call.name.and_then(|s| label(&Value::String(s))) else {
                 continue;
             };
             let read = call
                 .args
-                .as_ref()
-                .filter(|_| tool == READ_FILE)
-                .and_then(|a| a.path.as_ref()?.as_str())
+                .filter(|v| tool == READ_FILE && v.get().starts_with('{'))
+                .and_then(|v| serde_json::from_str::<CallArgs>(v.get()).ok()?.path)
                 // Antigravity records each argument as JSON text, such as `"\"/a/SKILL.md\""`.
-                .map(|p| serde_json::from_str::<String>(p).unwrap_or_else(|_| p.into()))
+                .map(|p| serde_json::from_str::<String>(&p).unwrap_or(p))
                 // Only a Markdown file can be a skill or rule file.
                 .filter(|p| p.ends_with(".md"));
             history.calls.push(Call {
@@ -1041,6 +1012,10 @@ fn read_transcript(
             .and_then(|m| label(&Value::from(m)))
             .map(|m| split_model(&m));
         let mut meta = shared.clone();
+        if input.is_some() && read.is_none() {
+            meta.issues
+                .push("cache_read_tokens missing; total input and cache cost unknown".into());
+        }
         let model = match recorded {
             Some((model, effort)) => {
                 only = match only {
@@ -2159,7 +2134,10 @@ fn server_of<'a>(
         })
         .collect();
     match owners.as_slice() {
-        [(server, _)] => Some(server),
+        [(server, own)] => cached
+            .get(*server)
+            .is_none_or(|tools| tools.contains(*own))
+            .then_some(server),
         _ => {
             let mut sure = owners
                 .iter()
@@ -2190,7 +2168,7 @@ fn find(at: &Inventory<'_>, history: &History) -> Result<Found, ScanError> {
 
 /// The `SKILL.md` files Antigravity loads for the user skill `name` in every conversation of
 /// `at`'s root: those its `GEMINI_HOME`s, their plugins and the root offer, else
-/// `~/.agents/skills`'.
+/// `~/.agents/skills` and `~/.agent/skills`.
 pub(crate) fn user_skill(at: &Inventory<'_>, name: &str) -> Result<Vec<String>, ScanError> {
     let found = global(at)?.found;
     Ok(found
@@ -2244,18 +2222,20 @@ fn global<'a>(at: &Inventory<'a>) -> Result<Finder<'a>, ScanError> {
     }
     // The user's cross-tool skills, unless the Gemini directory or the root, which is all that was
     // read so far, offers one by the name, wherever its manifest lists it from.
-    let shared = join(&[at.user_home, ".agents", "skills"]);
     let place = Place {
         base: at.user_home,
         fallback: None,
         bound: None,
         user_home: at.user_home,
     };
-    for item in items(Kind::Skill, &shared, None, &place)? {
-        if let Item::Skill { name, .. } = &item
-            && !finder.found.skills.contains_key(name)
-        {
-            finder.add(item, None, &mut vec![])?;
+    for dir in [".agents", ".agent"] {
+        let shared = join(&[at.user_home, dir, "skills"]);
+        for item in items(Kind::Skill, &shared, None, &place)? {
+            if let Item::Skill { name, .. } = &item
+                && !finder.found.skills.contains_key(name)
+            {
+                finder.add(item, None, &mut vec![])?;
+            }
         }
     }
     Ok(finder)
@@ -2267,7 +2247,7 @@ fn global<'a>(at: &Inventory<'a>) -> Result<Finder<'a>, ScanError> {
 /// Servers are those the config's `mcp_config.json` and each enabled plugin's declare, and
 /// those whose tools Antigravity cached under the root's `mcp/`, as the server T3 Code
 /// supplies is. Skills, rule files and plugins are those in the Gemini directory and its `config`,
-/// the root's built-in ones, `~/.agents/skills`, each enabled plugin's, and each customization
+/// the root's built-in ones, `~/.agents/skills`, `~/.agent/skills`, each enabled plugin's, and each customization
 /// root and manifest in each directory from a conversation's workspace up to its repository's
 /// root, with the rule files `GEMINI.md` and `AGENTS.md` there. Beside them, each custom
 /// agent file found the same way, with the model tier its frontmatter names, those a
@@ -2498,6 +2478,9 @@ pub(crate) fn features(
 
 #[cfg(test)]
 mod skill_packages_test;
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
@@ -2752,6 +2735,7 @@ mod tests {
             &profile.histories,
             std::slice::from_ref(&profile.id),
             true,
+            None,
         )
         .unwrap();
         (root, history)
@@ -2818,6 +2802,48 @@ mod tests {
     }
 
     #[test]
+    fn malformed_calls_and_absent_cache_counts_keep_the_step() {
+        let w = crate::test_support::Workspace::new();
+        let root = w.home.join(".gemini").join(CLI);
+        let dir = root.join("brain/odd/.system_generated/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        std::fs::write(&file,concat!(
+            r#"{"model":"gemini-4-neon-high","input_tokens":10,"cache_read_tokens":0,"output_tokens":5,"tool_calls":{}}"#, "\n",
+            r#"{"model":"gemini-4-neon-high","input_tokens":10,"output_tokens":5,"tool_calls":[42,{"name":"mcp_docs_search","args":"unknown"},{"name":"read_file","args":{"Path":"/a.md","Other":"SYNTHETIC_PRIVATE"}}]}"#, "\n"
+        )).unwrap();
+        let history = read(
+            &root.to_string_lossy(),
+            &[file.to_string_lossy().into_owned()],
+            &["p".into()],
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(history.requests.len(), 2);
+        assert_eq!(history.calls.len(), 2);
+        assert_eq!(history.calls[1].read.as_deref(), Some("/a.md"));
+        let catalog = crate::test_support::prices();
+        assert!(
+            crate::prices::price_request(&catalog, &history.requests[0])
+                .total_usd
+                .is_some()
+        );
+        let missing = &history.requests[1];
+        assert_eq!(missing.parts[0].usage.read, None);
+        assert!(
+            missing
+                .issues
+                .iter()
+                .any(|i| i.contains("cache_read_tokens"))
+        );
+        assert_eq!(
+            crate::prices::price_request(&catalog, missing).total_usd,
+            None
+        );
+    }
+
+    #[test]
     fn claude_and_gpt_oss_requests_are_priced_at_google_clouds_catalog() {
         let w = crate::test_support::Workspace::new();
         let root = w.home.join(".gemini").join(CLI);
@@ -2843,7 +2869,7 @@ mod tests {
         std::fs::write(&file, lines.concat()).unwrap();
         let root = root.to_string_lossy().into_owned();
         let files = [file.to_string_lossy().into_owned()];
-        let history = read(&root, &files, &["key".into()], true).unwrap();
+        let history = read(&root, &files, &["key".into()], true, None).unwrap();
         let catalog = crate::test_support::prices();
         let cost = |r: &Request| crate::prices::price_request(&catalog, r).total_usd;
         let [claude, checkpoint, oss, opus] = &history.requests[..] else {
@@ -2958,7 +2984,7 @@ mod tests {
             std::fs::write(file(id), text).unwrap();
         }
         let files: Vec<String> = ids.into_iter().map(file).collect();
-        let history = read(&root, &files, &["p".into()], true).unwrap();
+        let history = read(&root, &files, &["p".into()], true, None).unwrap();
         let unknown: Vec<&Request> = history
             .requests
             .iter()
@@ -3094,6 +3120,7 @@ mod tests {
                 json!([
                     {"name": "mcp_docs_search", "args": {"Query": "SYNTHETIC_PRIVATE"}},
                     {"name": "mcp_t3-code_thread_list", "args": {}},
+                    {"name": "mcp_t3-code_other", "args": {}},
                     // `a` and `a_b` could both own these; only `a_b` cached `y`.
                     {"name": "mcp_a_b_x", "args": {}},
                     {"name": "mcp_a_b_y", "args": {}},
@@ -3132,9 +3159,12 @@ mod tests {
         let w = crate::test_support::Workspace::new();
         let (root, home, sub) = customized(&w);
         let user_home = w.home.to_string_lossy().into_owned();
+        let legacy = w.home.join(".agent/skills/legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("SKILL.md"), "x").unwrap();
         let ids = vec!["p".to_string()];
         let files = transcripts(&root).unwrap();
-        let history = read(&root, &files, &ids, true).unwrap();
+        let history = read(&root, &files, &ids, true, None).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let found = |since, defaults| {
             let at = Inventory {
@@ -3164,6 +3194,7 @@ mod tests {
         assert_eq!(get(ContextKind::McpServer, "a_b").0, 1);
         // T3's server is known only by the tools Antigravity cached.
         assert_eq!(get(ContextKind::McpServer, "t3-code"), (1, vec![]));
+        assert_eq!(get(ContextKind::Skill, "legacy").0, 0);
         assert_eq!(get(ContextKind::Skill, "guide").0, 1);
         assert_eq!(get(ContextKind::Skill, "notes").0, 0);
         assert_eq!(
@@ -3484,7 +3515,7 @@ mod tests {
         write(&[&config, "plugins", "kit", "plugin.json"], "{");
 
         let ids = vec!["p".to_string()];
-        let history = read(&root, &transcripts(&root).unwrap(), &ids, true).unwrap();
+        let history = read(&root, &transcripts(&root).unwrap(), &ids, true, None).unwrap();
         assert!(!format!("{history:?}").contains("SYNTHETIC"));
         let at = Inventory {
             root: &root,
@@ -3851,28 +3882,56 @@ mod tests {
         ]);
         let text = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{text}{{\"type\":\"PLANNER_RES")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let history = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(history.requests.len(), 3);
         // Left for a later read, it leaves the conversation's export incomplete.
         let deferred = "{\"type\":\"PLANNER_RES".len() as u64;
         assert_eq!(history.snapshots[0].deferred_bytes, deferred);
         // A copied transcript's complete last record may lack its newline.
         std::fs::write(&file, text.trim_end()).unwrap();
-        let copied = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let copied = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(copied.requests.len(), 3);
         let s = &copied.snapshots[0];
         assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 0));
         // A finished line that doesn't parse, last or not, is skipped and the rest kept.
         for text in [format!("{text}{{\"type\":\n"), format!("{{\"type\":{text}")] {
             std::fs::write(&file, text).unwrap();
-            let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+            let history = read(
+                &root,
+                std::slice::from_ref(&file),
+                &["p".into()],
+                true,
+                None,
+            )
+            .unwrap();
             assert_eq!(history.requests.len(), 3);
             let s = &history.snapshots[0];
             assert_eq!((s.deferred_bytes, s.skipped_lines), (0, 1));
         }
         // A blank line is no record, and nothing is skipped.
         std::fs::write(&file, format!("\n{text}")).unwrap();
-        let history = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap();
+        let history = read(
+            &root,
+            std::slice::from_ref(&file),
+            &["p".into()],
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(history.requests.len(), 3);
         assert_eq!(history.snapshots[0].skipped_lines, 0);
         // A record that parses but counts tokens in no whole number fails the read at its line,
@@ -3885,7 +3944,14 @@ mod tests {
                 1,
             );
             std::fs::write(&file, bad).unwrap();
-            let error = read(&root, std::slice::from_ref(&file), &["p".into()], true).unwrap_err();
+            let error = read(
+                &root,
+                std::slice::from_ref(&file),
+                &["p".into()],
+                true,
+                None,
+            )
+            .unwrap_err();
             assert_eq!(error.message, "invalid Antigravity token count", "{count}");
             assert_eq!(error.location.unwrap().line, 2, "{count}");
         }

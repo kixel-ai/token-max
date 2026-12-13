@@ -20,7 +20,7 @@ use crossterm::terminal::{
 
 use crate::doctor::{
     ASKED_USD, Event, Fix, How, Kind, Proof, Reason, Style, Total, Walking, home_in, hosted_tag,
-    section_value, target, why,
+    section_value, why,
 };
 use crate::report::{Origin, UP_TO, about, count, plural, share_text};
 use crate::safe::{ScanError, terminal_text};
@@ -173,6 +173,63 @@ impl VibeRow {
     /// The offer the showing version makes.
     pub(crate) fn offer(&self) -> Option<usize> {
         self.versions[self.shown].offer
+    }
+}
+
+/// A host's card `item`, its `index`th, as the Vibes tab shows it: the card and each version
+/// rebuilt in `vibes`' walk, with the change `offers` makes for each; read-only with no offers.
+/// A step by hand names paths from `home`, as `vibes`' walk shows it.
+pub(crate) fn vibe_row(
+    host: usize,
+    host_label: Option<String>,
+    index: usize,
+    item: &VibeItem,
+    offers: Option<&crate::doctor::Offers>,
+    home: Option<&str>,
+) -> VibeRow {
+    let version = |item: &VibeItem, origin: Origin, after: Vec<Origin>| {
+        let change = offers
+            .and_then(|o| o.change(origin))
+            .filter(|_| !item.quiet);
+        let (offer, accepts) = match change {
+            Some(crate::doctor::Change::Offer(offer, fix)) => (Some(offer), fix.origins.clone()),
+            _ => (None, vec![]),
+        };
+        let mut item = item.clone();
+        // A version whose change the walk leaves by hand, such as one clashing with another
+        // card's, shows that step and why, which leaving prints.
+        if offer.is_none()
+            && !item.quiet
+            && let Some(fix) =
+                offers.and_then(|o| o.by_hand.iter().find(|f| f.origins.contains(&origin)))
+        {
+            item.how = Some(fix.how.clone());
+        }
+        if let Some(crate::doctor::How::Manual { step, .. }) = &mut item.how {
+            *step = crate::doctor::home_in(step, home);
+        }
+        VibeVersion {
+            after,
+            item,
+            offer,
+            accepts,
+        }
+    };
+    let mut versions = vec![version(item, Origin::Vibe(index), vec![])];
+    for (k, after) in item.after.iter().enumerate().filter(|(_, a)| a.walked()) {
+        versions.push(version(
+            &after.item,
+            Origin::Walked(index, k),
+            after.origins.clone(),
+        ));
+    }
+    VibeRow {
+        host,
+        host_label,
+        versions,
+        shown: 0,
+        checked: false,
+        read_only: offers.is_none(),
     }
 }
 
@@ -399,7 +456,13 @@ impl App {
                     reason.clone(),
                 ));
             }
-            for fix in &walking.offers.by_hand {
+            // `vibes`' own steps are its cards' showing versions', printed from its rows.
+            for fix in walking
+                .offers
+                .by_hand
+                .iter()
+                .filter(|_| start_tab != Tab::Vibes)
+            {
                 if let How::Manual { step, reason } = &fix.how {
                     by_hand.push((
                         label.clone(),
@@ -470,6 +533,7 @@ impl App {
                 for text in [
                     &mut item.name,
                     &mut item.value,
+                    &mut item.target,
                     &mut item.what,
                     &mut item.text,
                 ]
@@ -498,6 +562,30 @@ impl App {
     /// removals each of them leaves by hand.
     fn steps_by_hand(&self, wrote: bool) -> Vec<(Option<String>, String, String, String)> {
         let mut steps = self.by_hand.clone();
+        // `vibes`' cards, each as it shows now: a version another card's check rebuilt leaves
+        // its own step, or none.
+        let rows = self
+            .vibes
+            .iter()
+            .flatten()
+            .filter(|_| self.start_vibes_only);
+        for row in rows.filter(|r| !r.read_only && r.offer().is_none()) {
+            let item = row.item();
+            // Cards sharing one edit share its step, printed once.
+            if let Some(How::Manual { step, reason }) = &item.how
+                && !item.quiet
+                && !steps
+                    .iter()
+                    .any(|(h, _, st, r)| *h == row.host_label && st == step && r == reason)
+            {
+                steps.push((
+                    row.host_label.clone(),
+                    item.name.clone(),
+                    step.clone(),
+                    reason.clone(),
+                ));
+            }
+        }
         for m in self.groups.iter().flat_map(|g| &g.members) {
             if wrote && m.checked {
                 for (step, reason) in &m.manual {
@@ -1440,10 +1528,14 @@ impl App {
             })
             .collect();
         let value = section_value(
-            g.members
-                .iter()
-                .zip(&tags)
-                .map(|(m, tag)| (&m.fix.section, tag.as_str(), m.fix.value.as_str())),
+            g.members.iter().zip(&tags).map(|(m, tag)| {
+                (
+                    &m.fix.section,
+                    tag.as_str(),
+                    m.fix.value.as_str(),
+                    m.fix.target.as_str(),
+                )
+            }),
             self.arrow(),
         );
 
@@ -2883,6 +2975,7 @@ fn clean_fix(fix: &Fix, home: Option<&str>) -> Fix {
     for text in [
         &mut fix.name,
         &mut fix.value,
+        &mut fix.target,
         &mut fix.what,
         &mut fix.evidence,
         &mut fix.section.label,
@@ -2901,7 +2994,7 @@ fn is_unset_main_ttl(fix: &Fix) -> bool {
 /// Effective monthly saving of `fix` under the live `billing` toggle.
 pub(crate) fn effective_saving(fix: &Fix, billing: BillingMode) -> Option<f64> {
     if is_unset_main_ttl(fix) {
-        let to_1h = target(&fix.value) == "1h";
+        let to_1h = fix.target == "1h";
         return match billing {
             BillingMode::Auto => fix.saving,
             BillingMode::Api => Some(if to_1h { fix.saving? } else { 0.0 }),
@@ -3081,6 +3174,8 @@ mod tests {
         Fix {
             name: name.into(),
             value: value.into(),
+            // The fixtures write each value as `from -> to`.
+            target: value.rsplit(" -> ").next().unwrap_or_default().into(),
             suggested,
             saving: Some(usd),
             margin: None,
@@ -3283,6 +3378,7 @@ mod tests {
         VibeItem {
             name: name.into(),
             value: String::new(),
+            target: String::new(),
             what: String::new(),
             text: String::new(),
             sources: vec![],

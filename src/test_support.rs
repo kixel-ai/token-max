@@ -232,6 +232,8 @@ impl Workspace {
         ScanOptions {
             cache: None,
             summaries: None,
+            sessions: None,
+            descendants: false,
             discovery: DiscoveryOptions {
                 home: text(self.home.clone()),
                 env: Env::default(),
@@ -359,6 +361,11 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         switched_off: vec![],
         pretended_on: vec![],
         policy_off: vec![],
+        unresolved_settings: IndexMap::default(),
+        cached_denials: vec![],
+        provider_unresolved: false,
+        project_resets: vec![],
+        real_global: vec![],
         cache_stack: None,
         id: id.into(),
         harness: Harness::Claude,
@@ -399,6 +406,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         bash: None,
         retention: None,
         turn_end: None,
+        plan_effort: None,
         effort: None,
         advisor: None,
         allowlist: None,

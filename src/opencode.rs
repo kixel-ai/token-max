@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
-use rusqlite::{Connection, OpenFlags, Row, Transaction};
+use rusqlite::{Row, Transaction};
 use serde_json::{Map, Value};
 
 use crate::collections::{HashMap, HashSet, IndexMap};
@@ -19,9 +19,9 @@ use crate::controls::{Env, members};
 use crate::discovery::{join, realpath, resolve};
 use crate::doctor::{Edit, Op};
 use crate::model::{
-    Agent, AgentControls, AgentDefinition, Api, BillingPart, CompactionControls, Control,
-    ControlValue, Few, Harness, Location, Millis, Owned, PartKind, PerBucket, Profile, Request,
-    RequestEvidence, RequestMeta, Subagent, Text, Ttl, TtlControl, Usage, WindowControl,
+    Agent, AgentControls, AgentDefinition, Api, BillingPart, CompactionControls, ContextKind,
+    Control, ControlValue, Few, Harness, Location, Millis, Owned, PartKind, Profile, ProfileSource,
+    Request, RequestEvidence, RequestMeta, Subagent, Text, Ttl, TtlControl, Usage, WindowControl,
 };
 use crate::safe::{ScanError, identity, label};
 use crate::sessions::Native as Session;
@@ -74,31 +74,22 @@ pub(crate) const CONTEXT_SIZED: &str = "OpenCode 2.4.4 and later may record this
 /// that created it.
 const CONTEXT_SIZED_SINCE: Millis = 1_796_240_952_000;
 
-/// The largest single value read from the database. An assistant row holds its whole reply
-/// and tool output, which `json_extract` must load to pick out its counts; real ones reach a
-/// few megabytes.
-const VALUE_BOUND: i32 = 256 << 20;
-
-/// `$XDG_DATA_HOME`, else `~/.local/share`, as OpenCode resolves it on every platform.
-fn data_home(home: &str, env: &Env) -> String {
-    match env.get("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+fn xdg_dir(env: &Env, key: &str, fallback: &[&str]) -> String {
+    let base = match env.get(key).filter(|d| !d.is_empty()) {
         Some(dir) => resolve(dir),
-        None => join(&[home, ".local", "share"]),
-    }
+        None => join(fallback),
+    };
+    join(&[&base, "opencode"])
 }
 
 /// OpenCode's data directory, which holds `opencode.db`.
 pub(crate) fn data_dir(home: &str, env: &Env) -> String {
-    join(&[&data_home(home, env), "opencode"])
+    xdg_dir(env, "XDG_DATA_HOME", &[home, ".local", "share"])
 }
 
-/// OpenCode's global config directory: `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
+/// OpenCode's global config directory.
 pub(crate) fn config_dir(home: &str, env: &Env) -> String {
-    let base = match env.get("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
-        Some(dir) => resolve(dir),
-        None => join(&[home, ".config"]),
-    };
-    join(&[&base, "opencode"])
+    xdg_dir(env, "XDG_CONFIG_HOME", &[home, ".config"])
 }
 
 /// The global config files OpenCode merges, lowest precedence first.
@@ -173,12 +164,9 @@ pub(crate) fn layers(
     Ok(result)
 }
 
-/// The project config layers OpenCode reads for a session in `cwd`, lowest precedence first:
+/// The project config files OpenCode reads for a session in `cwd`, lowest precedence first:
 /// from the repository root, or `cwd` itself outside one, down to `cwd`.
-pub(crate) fn project_layers(
-    options: &crate::discovery::DiscoveryOptions,
-    cwd: &str,
-) -> Result<Vec<Layer>, ScanError> {
+pub(crate) fn project_files(cwd: &str) -> Result<Vec<String>, ScanError> {
     let mut result = vec![];
     if !crate::discovery::existing_directory(cwd)? {
         return Ok(result);
@@ -193,13 +181,49 @@ pub(crate) fn project_layers(
                     None => join(&[directory, name]),
                 };
                 if std::fs::metadata(&file).is_ok() {
-                    let config = options.settings(&file, Harness::OpenCode)?;
-                    result.push(Layer { file, config });
+                    result.push(file);
                 }
             }
         }
     }
     Ok(result)
+}
+
+/// Each of `files` as a layer, as the file really is.
+pub(crate) fn real_layers(files: &[String]) -> Result<Vec<Layer>, ScanError> {
+    files
+        .iter()
+        .map(|file| {
+            Ok(Layer {
+                file: file.clone(),
+                config: crate::discovery::settings(file, Harness::OpenCode)?,
+            })
+        })
+        .collect()
+}
+
+/// An OpenCode config as `--defaults` reads it: nothing but its declared MCP servers, each
+/// switched on, since a server is something installed rather than a setting's value.
+pub(crate) fn pretended(mut real: Map<String, Value>) -> Map<String, Value> {
+    let mut pretended = Map::new();
+    if let Some(Value::Object(mut mcp)) = real.remove("mcp") {
+        fn switch_on(server: &mut Value) {
+            if let Value::Object(server) = server {
+                server.remove("enabled");
+                server.remove("disabled");
+            }
+        }
+        // OpenCode 2 reads OpenCode 1's `mcp.<name>` entries beside `mcp.servers`.
+        for (name, server) in mcp.iter_mut() {
+            match (name.as_str(), server) {
+                ("servers", Value::Object(servers)) => servers.values_mut().for_each(switch_on),
+                // OpenCode 2's `mcp.timeout` has neither switch, so it passes unchanged.
+                (_, server) => switch_on(server),
+            }
+        }
+        pretended.insert("mcp".into(), Value::Object(mcp));
+    }
+    pretended
 }
 
 /// Every layer merged, as OpenCode sees them.
@@ -265,16 +289,72 @@ pub(crate) fn servers(config: &Map<String, Value>) -> Vec<Server> {
         .collect()
 }
 
-/// The MCP servers project layers declare, as OpenCode resolves them: a later layer's
-/// declaration replaces an earlier one of the same name whole.
-pub(crate) fn project_servers(layers: &[Layer]) -> Vec<Server> {
-    let mut declared: IndexMap<String, Server> = IndexMap::default();
+/// The MCP servers project layers declare, as OpenCode resolves them, each with the file
+/// whose declaration won: a later layer's declaration replaces an earlier one of the same
+/// name whole.
+pub(crate) fn project_servers(layers: &[Layer]) -> Vec<(&str, Server)> {
+    let mut declared: IndexMap<String, (&str, Server)> = IndexMap::default();
     for layer in layers {
         for server in servers(&layer.config) {
-            declared.insert(server.name.clone(), server);
+            declared.insert(server.name.clone(), (layer.file.as_str(), server));
         }
     }
     declared.into_values().collect()
+}
+
+/// The switches project layers, read as their files really are, leave off where they
+/// apply, each with the project file that decides it: a server whose winning declaration
+/// is disabled, and a skill the permissions deny, owned by the last layer that sets the
+/// rule list or the skill's own permission. Skills resolve over `global`'s layers and then
+/// the project's, as OpenCode reads them, so a global rule can still allow one a project
+/// denies, and a denial a global layer decides is no project's. A later layer that
+/// declares a server again switched on leaves no reset from the file it overrides.
+pub(crate) fn project_resets(global: &[Layer], project: &[Layer]) -> Vec<(String, Control)> {
+    let mut result: Vec<(String, Control)> = project_servers(project)
+        .into_iter()
+        .filter(|(_, s)| !s.enabled)
+        .map(|(file, s)| (file.to_string(), server_off(&s)))
+        .collect();
+    let layers: Vec<&Layer> = global.iter().chain(project).collect();
+    let mut config = Map::new();
+    for layer in &layers {
+        merge(&mut config, &layer.config);
+    }
+    for control in switched_off(&config) {
+        let decides = |l: &&&Layer| match &control.value {
+            ControlValue::Rule { .. } => l.config.contains_key(RULES),
+            _ => {
+                let (key, rest) = control.path.split_first().expect("a skill's path");
+                rest.iter()
+                    .fold(l.config.get(key), |v, k| v.and_then(|v| v.get(k)))
+                    .is_some()
+            }
+        };
+        if feature(&control).is_some_and(|(kind, _)| kind == ContextKind::Skill)
+            && let Some(position) = layers.iter().rposition(|l| decides(&l))
+            && position >= global.len()
+        {
+            result.push((layers[position].file.clone(), control));
+        }
+    }
+    result
+}
+
+/// The server or skill an OpenCode switch turns off, by its kind and name.
+pub(crate) fn feature(control: &Control) -> Option<(ContextKind, &str)> {
+    match (control.path.as_slice(), &control.value) {
+        ([rules], ControlValue::Rule { resource, .. }) if rules == RULES => {
+            Some((ContextKind::Skill, resource))
+        }
+        ([permission, skill, id], _) if permission == "permission" && skill == "skill" => {
+            Some((ContextKind::Skill, id))
+        }
+        ([mcp, servers, name, _], _) if mcp == "mcp" && servers == "servers" => {
+            Some((ContextKind::McpServer, name))
+        }
+        ([mcp, name, _], _) if mcp == "mcp" => Some((ContextKind::McpServer, name)),
+        _ => None,
+    }
 }
 
 /// A server's `Profile::mcp_servers` entry: its key path as a JSON list, since a config
@@ -345,20 +425,29 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
         .filter(|s| !s.enabled)
         .map(server_off)
         .collect();
-    let skills = config.get("permission").and_then(|p| p.get("skill"));
-    for (id, value) in members(skills) {
-        if value.as_str() == Some("deny") && !id.contains('*') {
-            result.push(skill_off(id, false));
-        }
-    }
-    // A skill the last rule matching it denies, a wildcard's included.
     let rules = skill_rules(config.get(RULES));
     let named: IndexMap<&str, ()> = rules
         .iter()
         .filter(|rule| !rule.resource.contains(['*', '?']))
         .map(|rule| (rule.resource, ()))
         .collect();
-    for id in named.keys() {
+    // OpenCode 2 reads the ordered rules after `permission`, so a legacy denial holds only
+    // where no rule could match the skill; else the rules decide, and a wildcard deny among
+    // them keeps it off, switched by a rule of its own.
+    let skills = config.get("permission").and_then(|p| p.get("skill"));
+    let mut ruled = vec![];
+    for (id, value) in members(skills) {
+        if value.as_str() != Some("deny") || id.contains('*') {
+            continue;
+        }
+        if rules.iter().all(|r| glob(r.resource, id) == Some(false)) {
+            result.push(skill_off(id, false));
+        } else if !named.contains_key(id.as_str()) {
+            ruled.push(id.as_str());
+        }
+    }
+    // A skill the last rule matching it denies, a wildcard's included.
+    for id in named.keys().copied().chain(ruled) {
         if effect(&rules, id) == Some("deny") {
             result.push(skill_off(id, true));
         }
@@ -455,17 +544,24 @@ fn glob(pattern: &str, text: &str) -> Option<bool> {
 /// The longest permission pattern or name matched, in bytes; any real one is far shorter.
 const MAX_GLOB: usize = 4096;
 
-/// Whether a rule after the one a change appends to `file`'s `permissions` could allow a
-/// skill again: an agent's own rules, which OpenCode appends after the global ones, or a
-/// layer `layers` reads after `file`. A skill switch is then left to the person.
-pub(crate) fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
-    let agents = layers.iter().any(|layer| agents_reallow(&layer.config));
-    let later = layers
+/// Without a global file yet, every loaded layer comes from OPENCODE_CONFIG.
+fn later_layers<'a>(layers: &'a [Layer], file: &str) -> &'a [Layer] {
+    let start = layers
         .iter()
-        .skip_while(|l| l.file != file)
-        .skip(1)
-        .any(|l| reallows(&l.config));
-    agents || later
+        .position(|l| l.file == file)
+        .map_or(0, |i| i + 1);
+    &layers[start..]
+}
+
+/// Appending to an empty file would shadow an inherited list. A later list would
+/// replace the edit altogether, and an agent's own rules can allow the skill again.
+fn skills_reallowed(layers: &[Layer], file: &str) -> bool {
+    layers.iter().any(|l| agents_reallow(&l.config))
+        || layers
+            .iter()
+            .rev()
+            .find(|l| l.config.contains_key(RULES))
+            .is_some_and(|l| l.file != file)
 }
 
 /// Whether a list of `permissions` holds a skill rule that is not a denial.
@@ -482,10 +578,9 @@ fn agents_reallow(config: &Map<String, Value>) -> bool {
     })
 }
 
-/// Whether a config read after the global ones, such as a project's, has a rule that
-/// could allow a skill the global file denies.
+/// A project list replaces the global one, even if it names no skills.
 pub(crate) fn reallows(config: &Map<String, Value>) -> bool {
-    allows(config.get(RULES)) || agents_reallow(config)
+    config.contains_key(RULES) || agents_reallow(config)
 }
 
 /// An OpenCode config with `edits` applied and the keys at `removals` deleted, keeping its
@@ -642,7 +737,7 @@ fn agent_controls(layers: &[Layer]) -> AgentControls {
                     entry.model = Some(selection.model);
                     entry.provider = selection.provider;
                     entry.file = layer.file.clone();
-                    entry.modified = modified(&layer.file);
+                    entry.modified = crate::subagents::modified(&layer.file);
                     entry.key = Some(key.into());
                     if selection.variant.is_some() {
                         entry.effort = selection.variant;
@@ -659,13 +754,6 @@ fn agent_controls(layers: &[Layer]) -> AgentControls {
         definitions: definitions.into_values().collect(),
         ..AgentControls::default()
     }
-}
-
-/// When a file last changed.
-fn modified(file: &str) -> Option<Millis> {
-    let time = std::fs::metadata(file).ok()?.modified().ok()?;
-    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(since.as_millis() as Millis)
 }
 
 /// The provider ID OpenCode records for requests sent straight to Anthropic, whose prompt
@@ -959,19 +1047,13 @@ pub(crate) fn profile(
     // One lifetime covers every agent, so both buckets hold it; the TTL line reads the main.
     let ttl = cache.ttl(&[]);
     let warms = cache.warms(&[]);
-    let ttl = PerBucket {
-        main: ttl.clone(),
-        subagent: ttl,
-    };
     let user = layers
         .iter()
         .find(|l| l.file == settings_file)
         .map_or_else(Map::new, |l| l.config.clone());
     // `OPENCODE_CONFIG`'s file, which overrides the global one changes are written to.
-    let outranking_files = layers
+    let outranking_files = later_layers(&layers, &settings_file)
         .iter()
-        .skip_while(|l| l.file != settings_file)
-        .skip(1)
         .filter(|l| !l.config.is_empty())
         .map(|l| l.file.clone())
         .collect();
@@ -984,16 +1066,40 @@ pub(crate) fn profile(
             .collect();
     }
     let reallowed = skills_reallowed(&layers, &settings_file);
-    Ok(Profile {
+    // A project's skill switches resolve over these, as the files really are.
+    let real_global = match options.defaults {
+        true => real_layers(&layers.iter().map(|l| l.file.clone()).collect::<Vec<_>>())?,
+        false => vec![],
+    };
+    let source = ProfileSource {
         id: identity(key),
         harness: Harness::OpenCode,
         root: canonical,
-        aliases: vec![alias],
+        alias,
         histories,
         settings_file,
-        ttl,
-        provider: None,
-        billing: None,
+    };
+    let compaction = CompactionControls {
+        default: WindowControl {
+            value: None,
+            owner: String::new(),
+            reason: "OpenCode's compaction is not replayed".into(),
+            applicable: false,
+            minimum_claude_patch: None,
+            comparison_unknown: None,
+            unset: true,
+            setting: None,
+        },
+        models: IndexMap::default(),
+        capped: false,
+        declared: None,
+        tuned: IndexMap::default(),
+        contexts: IndexMap::default(),
+        percent: None,
+        layers: None,
+        antigravity: None,
+    };
+    Ok(Profile {
         settings: [
             (
                 RULES,
@@ -1013,58 +1119,13 @@ pub(crate) fn profile(
             .filter(|s| s.enabled)
             .map(entry)
             .collect(),
-        compaction: CompactionControls {
-            default: WindowControl {
-                value: None,
-                owner: String::new(),
-                reason: "OpenCode's compaction is not replayed".into(),
-                applicable: false,
-                minimum_claude_patch: None,
-                comparison_unknown: None,
-                unset: true,
-                setting: None,
-            },
-            models: IndexMap::default(),
-            capped: false,
-            declared: None,
-            tuned: IndexMap::default(),
-            contexts: IndexMap::default(),
-            percent: None,
-            layers: None,
-            antigravity: None,
-        },
-        idle: None,
-        speed: None,
-        bash: None,
-        retention: None,
-        turn_end: None,
-        effort: None,
-        advisor: None,
-        allowlist: None,
-        project_files: vec![],
-        speed_directories: None,
-        idle_directories: None,
-        background: vec![],
-        background_directories: IndexMap::default(),
-        background_requests: IndexMap::default(),
-        memory: None,
-        inbound: None,
-        t3: None,
-        plugins: None,
-        skill: None,
         agents: agent_controls(&layers),
-        instruction_budget_file: None,
-        instruction_budget_unresolved: None,
         outranking_files,
-        unreadable_project_files: vec![],
-        ttl_directories: IndexMap::default(),
-        claude_config: None,
-        updater: None,
-        codex_system_config: None,
         switched_off: switched_off(&user),
         pretended_on,
-        policy_off: vec![],
+        real_global,
         cache_stack: Some(cache),
+        ..Profile::new(source, ttl, compaction)
     })
 }
 
@@ -1117,23 +1178,7 @@ pub(crate) struct Context {
     pub apps: Vec<(String, String)>,
 }
 
-/// Why the database could not be read, without its contents.
-fn unreadable(file: &str, error: rusqlite::Error) -> ScanError {
-    let reason = match error {
-        rusqlite::Error::SqliteFailure(e, _) => match e.code {
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
-                "OpenCode database is locked"
-            }
-            rusqlite::ErrorCode::TooBig => "OpenCode database holds a value over 256 MiB",
-            rusqlite::ErrorCode::NotADatabase => "OpenCode database is not a SQLite database",
-            _ => "cannot read OpenCode database",
-        },
-        _ => "unexpected OpenCode database shape",
-    };
-    crate::discovery::error(reason, file, 0)
-}
-
-/// A token count or time: a non-negative integer no larger than 2^53 - 1; None when absent.
+/// A token count or time: a non-negative integer no larger than 2^53 - 1; None when absent or out of range.
 fn number(row: &Row, index: usize) -> rusqlite::Result<Option<i64>> {
     use rusqlite::types::Value as Sql;
     match row.get::<_, Sql>(index)? {
@@ -1144,6 +1189,8 @@ fn number(row: &Row, index: usize) -> rusqlite::Result<Option<i64>> {
         {
             Ok(Some(f as i64))
         }
+        // A bad count leaves just that component unknown, like an absent one.
+        Sql::Integer(_) | Sql::Real(_) => Ok(None),
         _ => Err(rusqlite::Error::FromSqlConversionFailure(
             index,
             rusqlite::types::Type::Text,
@@ -1434,23 +1481,7 @@ fn server_name(name: &str) -> String {
 
 /// Read one OpenCode database through a read-only snapshot, as the profiles `profiles` share it.
 pub(crate) fn read(file: &str, profiles: &[String]) -> Result<History, ScanError> {
-    let fail = |e| unreadable(file, e);
-    let mut db = Connection::open_with_flags(
-        file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(fail)?;
-    // OpenCode writes while it runs; a reader waits out a write briefly, then fails loud.
-    db.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(fail)?;
-    db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, VALUE_BOUND)
-        .map_err(fail)?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")
-        .map_err(fail)?;
-    let tx = db.transaction().map_err(fail)?;
-    let history = read_snapshot(&tx, file, profiles).map_err(fail)?;
-    tx.rollback().map_err(fail)?;
-    Ok(history)
+    crate::sqlite::Store::OpenCode.read(file, |tx| read_snapshot(tx, file, profiles))
 }
 
 /// Every session, request, call and context the snapshot holds.
@@ -1744,6 +1775,7 @@ mod tests {
     use super::*;
     use crate::model::{ContextKind, Verdict};
     use crate::test_support::{OPENCODE_START, Workspace, opencode_database, prices};
+    use rusqlite::Connection;
     use serde_json::json;
 
     fn text(path: &std::path::Path) -> String {
@@ -1813,6 +1845,48 @@ mod tests {
         let rules = skill_rules(Some(&rules));
         assert_eq!(rules.len(), 2);
         assert_eq!(effect(&rules, "s"), None);
+    }
+
+    #[test]
+    fn invalid_counts_leave_other_database_steps_priced() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        Connection::open(&file).unwrap().execute(
+            "UPDATE session_message SET data = json_set(data, '$.tokens.input', 9007199254740992) WHERE id = 'msg_1'", []).unwrap();
+        let history = read(&text(&file), &["p".into()]).unwrap();
+        assert_eq!(history.requests.len(), 3);
+        assert_eq!(history.requests[0].parts[0].usage.input, None);
+        assert!(history.requests[1].parts[0].usage.input.is_some());
+    }
+
+    #[test]
+    fn skill_edits_respect_permissions_outside_the_target_file() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let dir = w.home.join(".config/opencode");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut options = w.scan_options().discovery;
+        let load = |o| profile(o, root.clone(), root.clone(), "k", &Inline::SHELL).unwrap();
+        let custom = w.home.join("custom.json");
+        std::fs::write(
+            &custom,
+            r#"{"permissions":[{"action":"skill","resource":"*","effect":"allow"}]}"#,
+        )
+        .unwrap();
+        options.env.insert("OPENCODE_CONFIG".into(), text(&custom));
+        let p = load(&options);
+        assert_eq!(p.outranking_files, [text(&custom)]);
+        assert!(p.settings.contains_key(REALLOWED));
+        let options = w.scan_options().discovery;
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"permissions":[{"action":"bash","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("opencode.json"), "{}").unwrap();
+        assert!(load(&options).settings.contains_key(REALLOWED));
     }
 
     #[test]
@@ -2144,6 +2218,30 @@ mod tests {
             switched_off(config.as_object().unwrap()),
             [skill_off("a", true)]
         );
+        // A legacy denial the rules read after it allow again is not off; one no rule
+        // matches still is.
+        let mut mixed = config.as_object().unwrap().clone();
+        mixed.insert(
+            "permission".into(),
+            json!({"skill": {"b": "deny", "z": "deny"}}),
+        );
+        let mut narrow = mixed.clone();
+        narrow.insert(
+            RULES.into(),
+            json!([{"action": "skill", "resource": "b", "effect": "allow"}]),
+        );
+        assert_eq!(switched_off(&mixed), [skill_off("a", true)]);
+        assert_eq!(switched_off(&narrow), [skill_off("z", false)]);
+        // A legacy denial a wildcard deny rule also matches stays off, by a rule.
+        let mut wildcard = mixed.clone();
+        wildcard.insert(
+            RULES.into(),
+            json!([{"action": "skill", "resource": "*", "effect": "deny"}]),
+        );
+        assert_eq!(
+            switched_off(&wildcard),
+            [skill_off("b", true), skill_off("z", true)]
+        );
         // The rule is appended after the file's own, where it wins, once.
         let off = skill_off("c", true);
         let edits = [Edit {
@@ -2289,13 +2387,7 @@ mod tests {
                 want.push(text(&file));
             }
         }
-        let options = w.scan_options().discovery;
-        let found: Vec<String> = project_layers(&options, &text(&sub))
-            .unwrap()
-            .into_iter()
-            .map(|l| l.file)
-            .collect();
-        assert_eq!(found, want);
+        assert_eq!(project_files(&text(&sub)).unwrap(), want);
     }
 
     #[test]
@@ -2863,9 +2955,80 @@ mod tests {
         ];
         let found: Vec<(String, bool)> = project_servers(&layers)
             .into_iter()
-            .map(|s| (s.name, s.enabled))
+            .map(|(_, s)| (s.name, s.enabled))
             .collect();
         assert_eq!(found, [("docs".to_string(), true)]);
+        // Re-enabled there, `docs` leaves no reset from the file it overrides.
+        assert_eq!(project_resets(&[], &layers), []);
+    }
+
+    #[test]
+    fn a_project_reset_belongs_to_the_file_that_decides_it() {
+        let layer = |file: &str, config: Value| Layer {
+            file: file.into(),
+            config: config.as_object().unwrap().clone(),
+        };
+        let layers = [
+            layer(
+                "/r/opencode.json",
+                json!({"mcp": {"servers": {"docs": {"type": "remote"}}, "old": {"enabled": false}},
+                    "permission": {"skill": {"kept": "deny", "lifted": "deny"}}}),
+            ),
+            layer(
+                "/r/sub/opencode.json",
+                json!({"mcp": {"servers": {"docs": {"type": "remote", "disabled": true}}},
+                    "permission": {"skill": {"lifted": "allow"}},
+                    "permissions": [{"action": "skill", "resource": "ruled", "effect": "deny"}]}),
+            ),
+        ];
+        let resets = project_resets(&[], &layers);
+        let named: Vec<(&str, ContextKind, &str)> = resets
+            .iter()
+            .map(|(f, c)| {
+                let (kind, name) = feature(c).unwrap();
+                (f.as_str(), kind, name)
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("/r/sub/opencode.json", ContextKind::McpServer, "docs"),
+                ("/r/opencode.json", ContextKind::McpServer, "old"),
+                ("/r/opencode.json", ContextKind::Skill, "kept"),
+                ("/r/sub/opencode.json", ContextKind::Skill, "ruled"),
+            ]
+        );
+        assert_eq!(resets[0].1, server_off(&servers(&layers[1].config)[0]));
+    }
+
+    #[test]
+    fn a_project_skill_switch_resolves_over_the_global_files() {
+        let layer = |file: &str, config: Value| Layer {
+            file: file.into(),
+            config: config.as_object().unwrap().clone(),
+        };
+        let global = [layer(
+            "/g/opencode.json",
+            json!({"permissions": [
+                {"action": "skill", "resource": "allowed", "effect": "allow"},
+                {"action": "skill", "resource": "global", "effect": "deny"},
+            ]}),
+        )];
+        let project = [layer(
+            "/r/opencode.json",
+            json!({"permission": {"skill": {"allowed": "deny", "global": "deny", "own": "deny"}}}),
+        )];
+        let resets = project_resets(&global, &project);
+        let named: Vec<(&str, ContextKind, &str)> = resets
+            .iter()
+            .map(|(f, c)| {
+                let (kind, name) = feature(c).unwrap();
+                (f.as_str(), kind, name)
+            })
+            .collect();
+        // The global rule read after it allows `allowed`, and the global file, not the
+        // project's, decides `global`; only `own` is the project file's.
+        assert_eq!(named, [("/r/opencode.json", ContextKind::Skill, "own")]);
     }
 
     #[test]
@@ -2876,7 +3039,7 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         std::fs::write(
             repo.join("opencode.json"),
-            r#"{"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
+            r#"{"permissions":[{"action":"bash","effect":"deny"}],"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
         )
         .unwrap();
         let db = Connection::open(&file).unwrap();
@@ -2944,6 +3107,7 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["docs_x", "kept"]);
+        assert!(profile.settings.contains_key(REALLOWED));
         let calls: Vec<(&str, u64)> = scan
             .exposure
             .tool_calls

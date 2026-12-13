@@ -5,7 +5,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::Transaction;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value, value::RawValue};
@@ -125,6 +125,31 @@ pub(crate) const UNSETTLED: &str = "T3/shared native history ownership is unreso
 
 /// What that issue adds when T3 names a possible owner outside the request's profiles.
 pub(crate) const OUTSIDE: &str = ", and T3 names an owner outside this home";
+
+/// Why a control's current value is unknown when T3 left a request open between its line
+/// and another.
+pub(crate) const OPEN_CONTROL: &str = "shared native history has unresolved T3 control ownership";
+
+/// The originator T3 Code gives the Codex sessions it starts.
+pub(crate) const CODEX_CLIENT: &str = "T3 Code";
+
+/// Whether `r` is from a Codex session T3 started, by its originator: no native profile's,
+/// even when no T3 instance was read, as under `--codex-dir`.
+pub(crate) fn started(r: &Request) -> bool {
+    r.harness == Harness::Codex && r.client.as_deref() == Some(CODEX_CLIENT)
+}
+
+/// Whether T3 could not settle `r`'s owner.
+pub(crate) fn unsettled(r: &Request) -> bool {
+    r.issues.iter().any(|i| i.starts_with(UNSETTLED))
+}
+
+/// Whether T3 left `r`'s owner open between profiles of `line` and an owner off it: a
+/// candidate no line member is, or one outside this home.
+pub(crate) fn open_beyond(r: &Request, line: &[String]) -> bool {
+    let outside = || r.issues.iter().any(|i| i.contains(OUTSIDE));
+    unsettled(r) && (outside() || r.profiles.iter().any(|p| !line.contains(p)))
+}
 
 /// Why a check of a T3 instance gives no verdict when the instance's settings owner is unknown.
 pub(crate) const UNOWNED: &str = "T3 instance is disabled or its effective control ownership is unresolved; retained historical costs do not establish an active setting to change";
@@ -651,6 +676,15 @@ pub(crate) fn discover(
     options: &DiscoveryOptions,
     profiles: &mut Vec<Profile>,
 ) -> Result<Vec<T3State>, ScanError> {
+    discover_with_policy(options, profiles, managed_policy_unresolved())
+}
+
+/// Discover instances with the machine policy probe supplied separately from user settings.
+pub(crate) fn discover_with_policy(
+    options: &DiscoveryOptions,
+    profiles: &mut Vec<Profile>,
+    policy_unresolved: bool,
+) -> Result<Vec<T3State>, ScanError> {
     let mut paths = Vec::new();
     if !options.explicit() {
         paths.push((Path::new(&options.home).join(".t3/userdata"), false));
@@ -674,7 +708,6 @@ pub(crate) fn discover(
     );
     let mut states = Vec::new();
     let mut seen = HashSet::default();
-    let policy_unresolved = managed_policy_unresolved();
     for (path, required) in paths {
         let path = absolute(path)?;
         let path = match crate::discovery::realpath(&path.to_string_lossy()) {
@@ -814,13 +847,19 @@ pub(crate) fn discover(
                             profiles.push(profile);
                         }
                         Err(exclusion) => {
-                            if exclusion.missing && enabled && named.contains(&id) {
-                                state.missing += 1;
-                            }
-                            if exclusion.unsupported {
-                                state.unsupported += 1;
-                            }
-                            state.exclusions.push(exclusion.reason);
+                            let reason = match exclusion {
+                                Excluded::Missing(reason) => {
+                                    if enabled && named.contains(&id) {
+                                        state.missing += 1;
+                                    }
+                                    reason
+                                }
+                                Excluded::Unsupported(reason) => {
+                                    state.unsupported += 1;
+                                    reason
+                                }
+                            };
+                            state.exclusions.push(reason);
                         }
                     }
                     continue;
@@ -993,6 +1032,7 @@ pub(crate) fn discover(
                     .filter(|n| (100_000..=1_000_000).contains(n))
                     .ok_or_else(|| fail("invalid T3 compaction window", &file))?;
                 profile.compaction.models.clear();
+                let policy = profile.compaction.default.comparison_unknown.take();
                 profile.compaction.default = WindowControl {
                     value: Some(value),
                     owner: format!("{owner}.config.autoCompactWindow"),
@@ -1005,6 +1045,9 @@ pub(crate) fn discover(
                     unset: false,
                     setting: None,
                 };
+                if let Some(why) = policy {
+                    profile.compaction.default.unresolve(&why);
+                }
             }
             if harness == Harness::Claude {
                 crate::controls::t3_percent(
@@ -1088,12 +1131,9 @@ pub(crate) fn discover(
 }
 
 /// Why a T3 OpenCode or Antigravity instance has no profile.
-struct Excluded {
-    reason: String,
-    /// Its data directory does not exist.
-    missing: bool,
-    /// Its history is somewhere token-max does not read.
-    unsupported: bool,
+enum Excluded {
+    Missing(String),
+    Unsupported(String),
 }
 
 /// A T3 OpenCode or Antigravity instance's profile, before its T3 side is filled in, with the
@@ -1104,14 +1144,10 @@ type SideProfile = Result<(Profile, Vec<String>), Excluded>;
 fn instance_root(id: &str, native_root: &Path) -> Result<Result<String, Excluded>, ScanError> {
     match crate::discovery::realpath(&native_root.to_string_lossy()) {
         Ok(root) => Ok(Ok(root)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(Excluded {
-            reason: format!(
-                "T3 instance {id}: native history home {} is missing",
-                native_root.display()
-            ),
-            missing: true,
-            unsupported: false,
-        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(Excluded::Missing(format!(
+            "T3 instance {id}: native history home {} is missing",
+            native_root.display()
+        )))),
         Err(_) => Err(fail("cannot inspect T3 provider home", native_root)),
     }
 }
@@ -1138,13 +1174,9 @@ fn opencode_instance(
         .map_err(|_| fail("invalid supported T3 provider controls", file))?
         .unwrap_or_default();
     if !config.server_url.trim().is_empty() {
-        return Ok(Err(Excluded {
-            reason: format!(
-                "T3 instance {id} connects to an OpenCode server at its serverUrl, whose history token-max does not read; its spend is excluded"
-            ),
-            missing: false,
-            unsupported: true,
-        }));
+        return Ok(Err(Excluded::Unsupported(format!(
+            "T3 instance {id} connects to an OpenCode server at its serverUrl, whose history token-max does not read; its spend is excluded"
+        ))));
     }
     let mut env = options.env.clone();
     // The server T3 spawns reads inline config from the instance's environment only, so this
@@ -1174,14 +1206,10 @@ fn opencode_instance(
             continue;
         }
         let Some(value) = entry.value else {
-            return Ok(Err(Excluded {
-                reason: format!(
-                    "T3 instance {id} sets {} to a secret value, so its OpenCode history is not located; its spend is excluded",
-                    entry.name
-                ),
-                missing: false,
-                unsupported: true,
-            }));
+            return Ok(Err(Excluded::Unsupported(format!(
+                "T3 instance {id} sets {} to a secret value, so its OpenCode history is not located; its spend is excluded",
+                entry.name
+            ))));
         };
         own_environment.push(entry.name.clone());
         env.insert(entry.name, value);
@@ -1269,13 +1297,10 @@ fn antigravity_instance(
     };
     let key = profile_key(state, id);
     let own = threshold.owner != crate::antigravity::OVERRIDE;
-    let mut profile = crate::antigravity::profile(root.clone(), root.clone(), &key, threshold)?;
     // T3's own path to the root names the `--gemini-dir` it gives the instance, which a
-    // symlinked root's target would not.
+    // symlinked root's target would not, so it is the one alias.
     let native = native_root.to_string_lossy().into_owned();
-    if native != root {
-        profile.aliases.push(native);
-    }
+    let mut profile = crate::antigravity::profile(root, native, &key, threshold)?;
     profile.effort = Some(thread_effort(id));
     let environment = own.then(|| crate::antigravity::OVERRIDE.to_string());
     Ok(Ok((profile, environment.into_iter().collect())))
@@ -1666,13 +1691,10 @@ const PROVIDER_TURNS: &str = concat!(
     native_turn_ref!(),
     " FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1"
 );
-// The T3 threads holding one Claude provider thread's turns, whose items the join reads.
-const TURN_THREADS: &str = "SELECT DISTINCT thread_id
+// Group the selected Claude turns by T3 thread as we find them. Looking the turns
+// up again by thread would also visit every unselected provider's turn.
+const TURN_THREADS: &str = "SELECT thread_id, provider_turn_id
  FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id=?1";
-// One T3 thread's provider turns, of every provider thread. No payload is read, so an
-// unselected provider's turn past the value bound cannot fail the join.
-const THREAD_TURNS: &str = "SELECT provider_turn_id, provider_thread_id
- FROM orchestration_v2_projection_provider_turns WHERE thread_id=?1";
 // A selected provider turn's native turn reference.
 const TURN_REF: &str = concat!(
     "SELECT ",
@@ -1773,8 +1795,11 @@ enum Unavailable {
 impl From<rusqlite::Error> for Unavailable {
     fn from(e: rusqlite::Error) -> Self {
         use rusqlite::ErrorCode::*;
-        // SQLite messages name codes, tables and columns, never row values.
-        let detail = e.to_string();
+        // Only the typed code is independent of database contents.
+        let detail = e.sqlite_error_code().map_or_else(
+            || "unexpected value shape".into(),
+            |code| format!("{code:?}"),
+        );
         match e.sqlite_error_code() {
             Some(TooBig | OutOfMemory) => Self::Budget(detail),
             Some(
@@ -2037,12 +2062,7 @@ fn metadata(
         "orchestration_v2_projection_turn_items",
         "orchestration_v2_projection_metadata",
     ] {
-        let valid: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1 AND type='table')",
-            [table],
-            |r| r.get(0),
-        )?;
-        if !valid {
+        if !crate::sqlite::has_table(tx, table)? {
             return Err(Unavailable::Schema(format!("no table {table}")));
         }
     }
@@ -2110,23 +2130,28 @@ fn metadata(
         /// An item whose provider turn names no Claude provider thread.
         orphaned: bool,
     }
-    let mut items: HashMap<((Harness, String), bool), Items> = HashMap::default();
-    let mut item_thread = tx.prepare(ITEM_THREAD)?;
+    // Group repeated native ids before probing the primary key. A native id can
+    // contribute to several roots, or to both sides of the selection window.
+    let mut lookups = Vec::new();
     for r in requests {
         if r.harness != Harness::Claude
             || threads.contains_key(&("claudeAgent", r.native_session.to_string()))
         {
             continue;
         }
-        let key = (
-            (r.harness, r.root.to_string()),
-            since.is_none_or(|s| r.time >= s),
-        );
-        for native in &r.native_turns {
-            let (start, end) = item_range(native);
-            let mut rows = item_thread.query(rusqlite::params![start, end, bound])?;
-            while let Some(row) = rows.next()? {
-                let found = items.entry(key.clone()).or_default();
+        let selected = since.is_none_or(|s| r.time >= s);
+        lookups.extend(r.native_turns.iter().map(|&id| (id, r.root, selected)));
+    }
+    lookups.sort_unstable();
+    lookups.dedup();
+    let mut items: HashMap<(&str, bool), Items> = HashMap::default();
+    let mut item_thread = tx.prepare(ITEM_THREAD)?;
+    for group in lookups.chunk_by(|a, b| a.0 == b.0) {
+        let (start, end) = item_range(group[0].0);
+        let mut rows = item_thread.query(rusqlite::params![start, end, bound])?;
+        while let Some(row) = rows.next()? {
+            for &(_, root, selected) in group {
+                let found = items.entry((root, selected)).or_default();
                 match (text_column(row, 0), text_column(row, 1).as_deref()) {
                     (Some(thread), Some("claudeAgent")) => {
                         if let std::collections::hash_map::Entry::Vacant(e) =
@@ -2179,19 +2204,18 @@ fn metadata(
     // Claude turns also join by item id, and T3 numbers item rows per T3 thread, so the join
     // walks the T3 threads holding the selected Claude provider threads' turns: each one's
     // item ids are read once and dropped before the next.
-    let mut claude_threads: HashMap<&str, &(&str, String)> = HashMap::default();
-    let mut t3_threads: HashSet<String> = HashSet::default();
+    let mut t3_threads: HashMap<String, Vec<_>> = HashMap::default();
     let mut turn_threads = tx.prepare(TURN_THREADS)?;
     for (key, list) in threads.iter().filter(|(key, _)| key.0 == "claudeAgent") {
         for thread in list {
-            claude_threads.insert(&thread.id, key);
             let mut rows = turn_threads.query([&thread.id])?;
             while let Some(row) = rows.next()? {
-                t3_threads.extend(text_column(row, 0));
+                if let (Some(t3), Some(turn)) = (text_column(row, 0), text_column(row, 1)) {
+                    t3_threads.entry(t3).or_default().push((turn, key));
+                }
             }
         }
     }
-    let mut thread_turns = tx.prepare(THREAD_TURNS)?;
     let mut turn_ref = tx.prepare(TURN_REF)?;
     let mut turn_item_rows = tx.prepare(TURN_ITEM_ROWS)?;
     let mut thread_item_ids = tx.prepare(THREAD_ITEM_IDS)?;
@@ -2201,9 +2225,9 @@ fn metadata(
         .filter(|((driver, _), _)| *driver == "claudeAgent")
         .flat_map(|(_, natives)| natives.iter().copied())
         .collect();
-    for t3 in &t3_threads {
+    for (t3, turns) in t3_threads {
         let mut keys: HashMap<i64, String> = HashMap::default();
-        let mut items = thread_item_ids.query([t3])?;
+        let mut items = thread_item_ids.query([&t3])?;
         while let Some(item) = items.next()? {
             if let Some(native) = text_column(item, 1).and_then(|i| item_key(&i))
                 && claude.contains(native.as_str())
@@ -2211,14 +2235,7 @@ fn metadata(
                 keys.insert(item.get(0)?, native);
             }
         }
-        let mut rows = thread_turns.query([t3])?;
-        while let Some(row) = rows.next()? {
-            let (Some(turn), Some(key)) = (
-                text_column(row, 0),
-                text_column(row, 1).and_then(|p| claude_threads.get(p.as_str()).copied()),
-            ) else {
-                continue;
-            };
+        for (turn, key) in turns {
             let (driver, native) =
                 turn_ref.query_row([&turn], |r| Ok((text_column(r, 0), text_column(r, 1))))?;
             if driver.as_deref() != Some(key.0) {
@@ -2239,9 +2256,9 @@ fn metadata(
     }
     let mut attempt_query = tx.prepare(ATTEMPT)?;
     let mut selections_query = tx.prepare(SELECTIONS)?;
-    let mut selections: HashMap<String, Selections> = HashMap::default();
+
     let mut turn_query = tx.prepare(TURN)?;
-    let mut turn_rows: HashMap<String, Option<TurnRow>> = HashMap::default();
+    let mut matched = Vec::new();
     let mut result = Projection {
         items_since,
         retained_since: boundary.since,
@@ -2263,8 +2280,8 @@ fn metadata(
                 .collect();
             let found = [true, false]
                 .into_iter()
-                .find_map(|selected| items.get(&(root.clone(), selected)));
-            if let Some(found) = found.filter(|_| list.is_empty()) {
+                .find_map(|selected| items.get(&(r.root, selected)));
+            if let Some(found) = found.filter(|_| r.harness == Harness::Claude && list.is_empty()) {
                 // An item proves its thread ran the request, so a thread whose owner the
                 // bound cannot confirm blocks the others rather than dropping out.
                 if found.threads.values().all(|(_, linked)| *linked) {
@@ -2281,7 +2298,6 @@ fn metadata(
         if r.native_turns.is_empty() || result.turns.contains_key(r.id) {
             continue;
         }
-        let mut matched = None;
         let mut turns: Vec<&String> = Vec::new();
         for native in &r.native_turns {
             for turn in refs
@@ -2295,94 +2311,95 @@ fn metadata(
                 }
             }
         }
-        let joined = match turns[..] {
-            [turn] => {
-                matched = Some(turn.clone());
-                if !turn_rows.contains_key(turn) {
-                    let attempt = attempt_query
-                        .query_row([turn], |row| {
-                            Ok((
-                                text_column(row, 0),
-                                text_column(row, 1),
-                                text_column(row, 2),
-                            ))
-                        })
-                        .map(Some)
-                        .or_else(|e| match e {
-                            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                            e => Err(e),
-                        })?;
-                    let row = match attempt {
-                        None => None,
-                        Some(attempt) => {
-                            let selection = match attempt {
-                                (Some(thread), Some(run), Some(attempt)) => {
-                                    if !selections.contains_key(&thread) {
-                                        let read = Selections::read(&mut selections_query, &thread);
-                                        selections.insert(thread.clone(), read);
-                                    }
-                                    selections[&thread].first(&run, &attempt)?
-                                }
-                                _ => None,
-                            };
-                            turn_query
-                                .query_row(rusqlite::params![turn, selection], |row| {
-                                    Ok(TurnRow::read(row, bound_ms))
-                                })
-                                .map(Some)
-                                .or_else(|e| match e {
-                                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                                    e => Err(e),
-                                })?
-                        }
-                    };
-                    turn_rows.insert(turn.clone(), row);
-                }
-                turn_rows[turn].as_ref().and_then(|t| t.join(r, bound_ms))
-            }
-            _ => None,
-        };
+
         result.turns.insert(
             r.id.to_string(),
             TurnMatch {
                 count: turns.len(),
-                joined,
-                turn: matched,
+                joined: None,
+                turn: match turns[..] {
+                    [turn] => {
+                        matched.push(*r);
+                        Some(turn.clone())
+                    }
+                    _ => None,
+                },
             },
         );
     }
-    // Only a uniquely joined turn's run can describe the gap after its request.
-    let candidates: HashMap<&str, guards::Candidate<'_>> = turn_rows
-        .iter()
-        .filter_map(|(turn, row)| {
-            let row = row.as_ref()?;
-            Some((
-                turn.as_str(),
-                guards::Candidate {
-                    thread: row.thread.as_deref()?,
-                    run: row.run.as_deref()?,
-                    usage_at: row.usage_updated_at.filter(|t| *t <= bound_ms),
-                    compactable: row.compactable,
-                },
-            ))
-        })
+
+    // Read each thread's selections and guards back to back. They walk the same event
+    // pages, but selections also need events before the guard log's prune boundary.
+    struct Attempt<'a> {
+        turn: &'a str,
+        run: Option<String>,
+        attempt: Option<String>,
+    }
+    let mut by_thread: HashMap<Option<String>, Vec<Attempt<'_>>> = HashMap::default();
+    let turns: HashSet<&str> = result
+        .turns
+        .values()
+        .filter_map(|m| m.turn.as_deref())
         .collect();
-    let rebuilt = guards::rebuild(tx, boundary, &candidates, bound_ms)?;
-    // Every request a turn joins still shares one evidence, now carrying the turn's guards.
-    let evidence: HashMap<&str, std::sync::Arc<T3Request>> = turn_rows
-        .iter()
-        .filter_map(|(turn, row)| {
-            let guards = rebuilt.get(turn.as_str())?;
-            let mut evidence = T3Request::clone(row.as_ref()?.evidence.as_deref()?);
-            evidence.guards = Some(guards.clone());
-            Some((turn.as_str(), std::sync::Arc::new(evidence)))
-        })
-        .collect();
-    for m in result.turns.values_mut() {
-        if let (Some(turn), Some(joined)) = (&m.turn, &mut m.joined)
-            && let Some(evidence) = evidence.get(turn.as_str())
-        {
-            joined.evidence = evidence.clone();
+    for turn in turns {
+        let mut rows = attempt_query.query([turn])?;
+        if let Some(row) = rows.next()? {
+            by_thread
+                .entry(text_column(row, 0))
+                .or_default()
+                .push(Attempt {
+                    turn,
+                    run: text_column(row, 1),
+                    attempt: text_column(row, 2),
+                });
+        }
+    }
+    let mut guards = guards::Reader::new(tx, boundary, bound_ms)?;
+    let mut turn_rows = HashMap::default();
+    for (thread, attempts) in by_thread {
+        let mut selections = None;
+        let mut rows = Vec::new();
+        for Attempt { turn, run, attempt } in attempts {
+            let selection = match (&thread, run, attempt) {
+                (Some(thread), Some(run), Some(attempt)) => selections
+                    .get_or_insert_with(|| Selections::read(&mut selections_query, thread))
+                    .first(&run, &attempt)?,
+                _ => None,
+            };
+            let mut query = turn_query.query(rusqlite::params![turn, selection])?;
+            if let Some(row) = query.next()? {
+                rows.push((turn, TurnRow::read(row, bound_ms)));
+            }
+        }
+        let candidates = rows
+            .iter()
+            .filter_map(|(turn, row)| {
+                Some((
+                    *turn,
+                    guards::Candidate {
+                        thread: row.thread.as_deref()?,
+                        run: row.run.as_deref()?,
+                        usage_at: row.usage_updated_at.filter(|t| *t <= bound_ms),
+                        compactable: row.compactable,
+                    },
+                ))
+            })
+            .collect();
+        let rebuilt = guards.rebuild(&candidates)?;
+        for (turn, mut row) in rows {
+            if let (Some(guards), Some(evidence)) = (rebuilt.get(turn), &mut row.evidence) {
+                std::sync::Arc::make_mut(evidence).guards = Some(guards.clone());
+            }
+            turn_rows.insert(turn.to_owned(), row);
+        }
+    }
+    for r in matched {
+        if let Some(m) = result.turns.get_mut(r.id) {
+            m.joined = m
+                .turn
+                .as_ref()
+                .and_then(|t| turn_rows.get(t))
+                .and_then(|row| row.join(r, bound_ms));
         }
     }
     Ok(result)
@@ -2516,29 +2533,23 @@ pub(crate) fn enrich(
             continue;
         }
         state.snapshot_started_at = Some(iso(crate::reader::now()));
-        let data = (|| {
-            let mut db = Connection::open_with_flags(
-                &path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            db.busy_timeout(std::time::Duration::ZERO)?;
-            db.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, VALUE_BOUND)?;
-            db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF;")?;
-            let tx = db.transaction()?;
-            let relevant: Vec<&NativeRequest> = projections
-                .iter()
-                .filter(|r| {
-                    r.profiles.iter().any(|id| {
-                        profiles.iter().any(|p| {
-                            &p.id == id && p.t3.as_ref().is_some_and(|t| t.state == state.path)
+        let data =
+            crate::sqlite::snapshot(&path, std::time::Duration::ZERO, Some(VALUE_BOUND), |tx| {
+                // Keep hot index pages and the current thread's events between queries.
+                // A negative cache_size is a KiB target, independent of the initial page size.
+                tx.execute_batch("PRAGMA cache_size=-32768;")?;
+                let relevant: Vec<&NativeRequest> = projections
+                    .iter()
+                    .filter(|r| {
+                        r.profiles.iter().any(|id| {
+                            profiles.iter().any(|p| {
+                                &p.id == id && p.t3.as_ref().is_some_and(|t| t.state == state.path)
+                            })
                         })
                     })
-                })
-                .collect();
-            let result = metadata(&tx, &relevant, bound, since)?;
-            tx.rollback()?;
-            Ok::<_, Unavailable>(result)
-        })();
+                    .collect();
+                metadata(tx, &relevant, bound, since)
+            });
         state.snapshot_finished_at = Some(iso(crate::reader::now()));
         let data = match data {
             Ok(data) => {
@@ -2740,11 +2751,11 @@ pub(crate) fn enrich(
                 && r.source.as_deref() == Some("repl_main_thread"))
                 || (r.harness == Harness::Codex
                     && matches!(r.source.as_deref(), Some("cli" | "exec"))
-                    && r.client.as_deref() != Some("T3 Code"));
+                    && r.client.as_deref() != Some(CODEX_CLIENT));
             // T3's Codex originator, or none: a missing label proves nothing. Claude labels
             // decide nothing, since `claude -p` from a T3 agent's shell inherits T3's.
             let t3_label = r.harness == Harness::Codex
-                && matches!(r.client.as_deref(), None | Some("T3 Code"));
+                && matches!(r.client.as_deref(), None | Some(CODEX_CLIENT));
             // T3 records a turn item for each Claude request after it began recording them.
             let recorded = r
                 .profiles
@@ -2957,7 +2968,7 @@ pub(crate) fn enrich(
         Control::Bash,
     ]
     .map(open);
-    const REASON: &str = "shared native history has unresolved T3 control ownership";
+    const REASON: &str = OPEN_CONTROL;
     for p in profiles.iter_mut() {
         if p.t3.is_some() || speed.contains(&p.id) {
             p.speed_directories = None;
@@ -3156,12 +3167,15 @@ pub(crate) fn stand_ins(
 }
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::reader::scan;
     use crate::safe::timestamp;
     use crate::test_support::{Workspace, make_request};
-    use rusqlite::params;
+    use rusqlite::{Connection, OpenFlags, params};
     use serde_json::json;
 
     fn write(path: impl AsRef<Path>, text: impl AsRef<[u8]>) {
@@ -3590,6 +3604,66 @@ mod tests {
     }
 
     #[test]
+    fn an_instance_finds_the_skill_against_the_shell_home_not_the_one_t3_injects() {
+        let w = Workspace::new();
+        let (claude, codex) = (w.home.join("t3-claude"), w.home.join("t3-codex"));
+        fs::create_dir_all(&claude).unwrap();
+        fs::create_dir_all(&codex).unwrap();
+        // With neither ~/.agents nor the shell's ~/.codex, a bare install has no Codex home.
+        fs::remove_dir_all(&w.codex).unwrap();
+        state(
+            &w,
+            json!({"providerInstances":{
+                "claudeAgent":{"driver":"claudeAgent","config":{"homePath":claude}},
+                "codex":{"driver":"codex","config":{"homePath":codex}}
+            }}),
+        );
+        let scan = scan(&w.scan_options()).unwrap();
+        for harness in [Harness::Claude, Harness::Codex] {
+            let instance = scan
+                .profiles
+                .iter()
+                .find(|p| p.harness == harness && p.t3.is_some())
+                .unwrap();
+            // T3 sets CLAUDE_CONFIG_DIR or CODEX_HOME to the instance's root, which a bare
+            // `token-max skill install` from the shell never selects.
+            assert!(!instance.skill.as_ref().unwrap().default, "{harness:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_antigravity_instance_reads_only_its_own_gemini_home() {
+        let w = Workspace::new();
+        let root = state(
+            &w,
+            json!({"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}}),
+        );
+        let home = root
+            .join("providers/antigravity")
+            .join(identity("antigravity"));
+        let target = w.home.join("elsewhere/acp");
+        crate::test_support::antigravity_root(&target);
+        // The target's parent is no Gemini home of the instance's: its config must not be read.
+        write(w.home.join("elsewhere/config/config.json"), "not json");
+        fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&target, home.join(crate::antigravity::ACP)).unwrap();
+        let scan = scan(&w.scan_options()).unwrap();
+        let instance = scan
+            .profiles
+            .iter()
+            .find(|p| p.harness == Harness::Antigravity && p.t3.is_some())
+            .unwrap();
+        assert_eq!(
+            instance.aliases,
+            [home
+                .join(crate::antigravity::ACP)
+                .to_string_lossy()
+                .into_owned()]
+        );
+    }
+
+    #[test]
     fn a_request_unresolved_in_two_states_counts_once() {
         let w = Workspace::new();
         native(&w);
@@ -3612,6 +3686,32 @@ mod tests {
         let per_state: u64 = scan.t3.iter().flat_map(|s| s.unresolved.values()).sum();
         assert_eq!(per_state, 2, "{:?}", scan.t3);
         assert_eq!(scan.coverage.t3_unattributed, 1);
+    }
+
+    #[test]
+    fn a_removed_claude_owner_keeps_public_api_pricing() {
+        let w = Workspace::new();
+        let root = state(&w, json!({}));
+        let database = db(&root);
+        seed(&database, "claudeAgent", "gone");
+        let row = json!({"type":"assistant", "uuid":"native-turn", "sessionId":"native-session",
+            "timestamp":"2026-01-01T00:00:05Z","entrypoint":"t3-code",
+            "message":{"id":"m","model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1,
+                "server_tool_use":{},"service_tier":"standard","inference_geo":"global",
+                "cache_read_input_tokens":0,"cache_creation_input_tokens":0,"speed":"standard"}}});
+        write(
+            w.claude.join("projects/p/session.jsonl"),
+            format!("{row}\n"),
+        );
+        let data = scan(&w.scan_options()).unwrap();
+        let r = &data.requests[0];
+        assert_eq!(*r.profiles, [profile_key(&data.t3[0].path, "gone")]);
+        assert_eq!(r.provider.as_deref(), Some("anthropic"));
+        assert!(
+            crate::prices::price_request(&crate::test_support::prices(), r)
+                .total_usd
+                .is_some()
+        );
     }
 
     #[test]
@@ -3799,6 +3899,12 @@ mod tests {
             }}),
         );
         let mut options = w.scan_options().discovery;
+        fs::write(alternate.join("config.toml"), "plan_mode_reasoning_effort = 'low'\n[models.new_thread]\nmodel = 'native'\nmodel_reasoning_effort = 'high'\n").unwrap();
+        let mut configured = vec![];
+        discover(&options, &mut configured).unwrap();
+        let codex = t3_profile(&configured, "codex");
+        assert_eq!(codex.plan_effort.as_ref().unwrap().value, "low");
+        assert!(codex.effort.as_ref().unwrap().unresolved.is_some());
         options.pretend_defaults();
         let mut profiles = vec![];
         discover(&options, &mut profiles).unwrap();
@@ -3809,6 +3915,7 @@ mod tests {
                 .unwrap()
         };
         let codex = instance("codex");
+        assert_eq!(codex.plan_effort, None);
         // The variable that chose its home stays.
         assert_eq!(
             codex.root,
@@ -5055,9 +5162,18 @@ mod tests {
             native_turns: vec!["msg_1:thinking"],
             ..request
         };
+        // The same item can decide ownership for more than one unmatched root.
         let other = NativeRequest {
             id: "other",
+            root: "other-root",
             native_session: "other-session",
+            native_turns: vec!["assistant-uuid", "assistant-uuid"],
+            ..request
+        };
+        let copy = NativeRequest {
+            id: "copy",
+            root: "copy-root",
+            native_session: "copy-session",
             native_turns: vec!["assistant-uuid"],
             ..request
         };
@@ -5087,6 +5203,7 @@ mod tests {
                 &tool,
                 &thinking,
                 &other,
+                &copy,
                 &stray,
                 &moved,
                 &unselected,
@@ -5100,7 +5217,10 @@ mod tests {
             assert!(data.turns[id].joined.is_some(), "{id}");
         }
         assert_eq!(data.turns["moved"].turn.as_deref(), Some("moved-turn"));
-        for id in ["other", "stray", "unselected"] {
+        for root in ["other-root", "copy-root"] {
+            assert_eq!(data.owners[&(Harness::Claude, root.into())], ["claude"]);
+        }
+        for id in ["other", "copy", "stray", "unselected"] {
             assert_eq!(data.turns[id].count, 0, "{id}");
         }
         tx.rollback().unwrap();
@@ -5169,7 +5289,6 @@ mod tests {
             (OWNER_EVENT.to_string(), 0, false),
             (PROVIDER_TURNS.to_string(), 0, false),
             (TURN_THREADS.to_string(), 0, false),
-            (THREAD_TURNS.to_string(), 0, false),
             (TURN_REF.to_string(), 0, false),
             (TURN_ITEM_ROWS.to_string(), 0, true),
             (THREAD_ITEM_IDS.to_string(), 0, true),

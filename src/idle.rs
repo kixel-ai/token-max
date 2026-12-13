@@ -21,8 +21,8 @@ use crate::model::{
     Cost, Coverage, Estimate, EventKind, Evidence, Harness, Id, IdleAttribution, IdleCheck,
     IdleControl, IdleScenario, IdleSensitivity, Millis, OnOff, PartKind, PerBucket, PeriodCounts,
     PeriodKind, PeriodOutcome, PeriodStatus, Profile, Request, ReturnTiming, Scalar, Scan,
-    ScenarioWindow, StructuralEvent, Text, Ttl, TtlCheck, TtlControl, Usage, UsageEstimate, Usd,
-    WindowControl,
+    ScenarioWindow, StructuralEvent, Text, Ttl, TtlCheck, TtlControl, Unknown, Usage,
+    UsageEstimate, Usd, WindowControl,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, Pairs, Sum, add_costs, price_components, price_part, server_cost,
@@ -311,7 +311,20 @@ impl<'p> Scopes<'p> {
             .compaction
             .as_ref()
             .unwrap_or(&self.profile.compaction);
-        let w = Rc::new(window_control(compaction, model));
+        let mut window = window_control(compaction, model);
+        // T3 idle replay needs the inherited trigger. Explicit window comparisons
+        // can still be priced against recorded usage, even without that trigger.
+        if self.profile.t3.is_some()
+            && window.unset
+            && window.value.is_none()
+            && let Some(tuned) = compaction.tuned.get(crate::controls::undated_model(key))
+            && tuned.trigger == crate::model::TunedTrigger::CachedRollout
+        {
+            window
+                .comparison_unknown
+                .get_or_insert_with(|| tuned.reason.clone());
+        }
+        let w = Rc::new(window);
         self.windows
             .borrow_mut()
             .entry(scope)
@@ -1851,13 +1864,14 @@ impl<'a> Profiled<'a> {
         }
         let larger_summary_delta = delta(&larger);
         let late_trigger_delta = delta(&late);
-        let unknown: IndexSet<&String> = replay
+        let unknown: IndexSet<&str> = replay
             .errors
             .iter()
-            .chain(&on.adjustment.unknown)
-            .chain(&off.adjustment.unknown)
+            .map(String::as_str)
+            .chain(on.adjustment.unknown.iter().map(Unknown::reason))
+            .chain(off.adjustment.unknown.iter().map(Unknown::reason))
             .collect();
-        let unknown: Vec<String> = unknown.into_iter().cloned().collect();
+        let unknown: Vec<String> = unknown.into_iter().map(String::from).collect();
         let (delta, coverage) = pair(&on);
         let delta_usd = delta.map(|d| d.usd);
         // Priced in full, the pairs add up to the aggregate difference.
@@ -2083,6 +2097,8 @@ fn profile_checks<'a>(
             summaries.requests.insert(r);
         }
     }
+    let mut installs =
+        crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
     let profiled = Profiled {
         catalog: options.catalog,
         estimates: options.estimates,
@@ -2093,9 +2109,17 @@ fn profile_checks<'a>(
         now,
         groups,
         window_events: WindowEvents::new(events.iter().copied()),
-        calibration: compaction_samples(options.catalog, &requests, &events, options.summaries),
+        calibration: compaction_samples(
+            options.catalog,
+            &requests,
+            &events,
+            options.summaries,
+            &installs,
+        ),
         split: crate::t3::Split::new(&scan.profiles, &scan.requests, &group.ids, Some(since)),
     };
+    // Only interactive installs read the native idle toggle.
+    installs.retain(|i| i.interactive);
     let scopes = &profiled.scopes;
     let current_windows = current_windows(scopes, &main);
     let recommended_windows = recommended_windows(scopes, &main, options.windows);
@@ -2178,11 +2202,6 @@ fn profile_checks<'a>(
         // Only an interactive client compacts when idle. Its install is the same binary in
         // every project, so the owner's scope picks which toggle applies but not which
         // request shows the version.
-        let installs: Vec<_> =
-            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions)
-                .into_iter()
-                .filter(|i| i.interactive)
-                .collect();
         let gate = needs.gate(&installs);
         let unlocked = c.resolved
             && c.value.is_some()
@@ -2326,7 +2345,18 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
             ..*options
         };
         let History { requests, events } = History::new(options.scan, &group);
-        let samples = compaction_samples(options.catalog, &requests, &events, options.summaries);
+        let installs = crate::version::installs(
+            &group.members,
+            requests.iter().copied(),
+            &options.scan.sessions,
+        );
+        let samples = compaction_samples(
+            options.catalog,
+            &requests,
+            &events,
+            options.summaries,
+            &installs,
+        );
         let first = requests.iter().map(|r| r.time).min();
         let since = options.since.or(first);
         let mut groups = IndexMap::default();
@@ -5007,13 +5037,12 @@ mod tests {
                     .iter()
                     .all(|s| s.cost.total_usd.is_none())
             );
-            assert!(
-                comparison.scenarios.iter().all(|s| s
-                    .cost
+            assert!(comparison.scenarios.iter().all(|s| {
+                s.cost
                     .unknown
                     .iter()
-                    .any(|s| s.contains("window fallback")))
-            );
+                    .any(|s| s.reason().contains("window fallback"))
+            }));
         }
     }
 

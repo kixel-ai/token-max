@@ -16,6 +16,8 @@ fn main() {
     }
     let analyzer = fingerprint::analyzer(&root).unwrap_or_else(|error| panic!("{error}"));
     println!("cargo:rustc-env=TOKEN_MAX_ANALYZER={analyzer}");
+    let rules = fingerprint::pricing_rules(&root).unwrap_or_else(|error| panic!("{error}"));
+    println!("cargo:rustc-env=TOKEN_MAX_PRICING_RULES={rules}");
     let revision = revision(&root).unwrap_or_default();
     println!("cargo:rustc-env=TOKEN_MAX_BUILD_REVISION={revision}");
 }

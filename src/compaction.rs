@@ -13,8 +13,8 @@ use crate::model::{
     Action, AddedCompaction, Agent, BillingPart, CacheReplayEvidence, CheckBase, CompactionBasis,
     CompactionCharge, CompactionCheck, Cost, Coverage, EventKind, Evidence, Harness, Id, Margin,
     Millis, Origin, PartKind, PerBucket, Profile, Request, RequestEvidence, Scalar, Scan, Setting,
-    Source, StructuralEvent, Text, Ttl, TtlCheck, Usage, UsageEstimate, Usd, WindowBasisKind,
-    WindowControl, WindowScenario, WindowSensitivity,
+    Source, StructuralEvent, Text, Ttl, TtlCheck, Unknown, Usage, UsageEstimate, Usd,
+    WindowBasisKind, WindowControl, WindowScenario, WindowSensitivity,
 };
 use crate::prices::{
     Catalog, PRICE_SOURCES, Pairs, STANDARD_ASSUMED, Signs, Sum, TIER_SENSITIVITY, TIER_SIGNS,
@@ -24,7 +24,11 @@ use crate::prices::{
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls, ReplayedPart, replay_parts};
 use crate::version::Needs;
 
-const SOURCES: [&str; 9] = [
+/// Window replay had to borrow a cohort from before Claude removed its draft pass.
+pub(crate) const DRAFT_ASSUMPTION: &str = "Where no matching direct summary was recorded, modeled summary costs use pre-2.1.341 Claude Code compactions from before the draft pass was removed.";
+
+const SOURCES: [&str; 10] = [
+    "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md#21341 (2026-12-12)",
     "https://code.claude.com/docs/en/model-config#context-window-and-auto-compaction (2026-11-07)",
     "https://code.claude.com/docs/en/env-vars (2026-11-18)",
     "https://code.claude.com/docs/en/model-config#default-auto-compact-thresholds (2026-12-08)",
@@ -134,6 +138,15 @@ pub struct CompactionSample<'a> {
     /// The linked request and its only compaction part.
     pub summary_request: &'a Request,
     pub summary: &'a BillingPart,
+}
+
+impl CompactionSample<'_> {
+    fn summary_version(&self) -> Option<&str> {
+        self.summary_request
+            .version
+            .as_deref()
+            .or(self.event.version.as_deref())
+    }
 }
 
 /// The conversation cohort a sample can calibrate; every field must match exactly.
@@ -265,6 +278,8 @@ impl<'a> Calibration<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct CompactionSamples<'a> {
     pub samples: Vec<CompactionSample<'a>>,
+    /// Older samples borrowed by a window replay on a direct-summary install.
+    draft_events: HashSet<&'a Id>,
     /// Each cohort's and idle key's position in `calibrations`.
     cohorts: HashMap<SampleCohort<'a>, usize>,
     keys: HashMap<SampleKey<'a>, usize>,
@@ -273,16 +288,53 @@ pub struct CompactionSamples<'a> {
 
 impl<'a> CompactionSamples<'a> {
     /// Calibrate every cohort and idle key the samples cover.
-    pub fn new(catalog: &Catalog, samples: Vec<CompactionSample<'a>>) -> Self {
+    pub fn new(
+        catalog: &Catalog,
+        mut samples: Vec<CompactionSample<'a>>,
+        installs: &[crate::version::Install<'_>],
+    ) -> Self {
         let mut calibrations = vec![];
-        let cohorts = group(catalog, &samples, &mut calibrations, |s| {
-            SampleCohort::of(s.request, s.p)
-        });
+        // Idle summaries match the historical client and version, even on upgraded installs.
         let keys = group(catalog, &samples, &mut calibrations, |s| {
             SampleKey::of(s.request, s.p)
         });
+        let mut draft_events = HashSet::default();
+        const DIRECT: Needs = Needs::claude(1, 341);
+        if !installs.is_empty()
+            && installs
+                .iter()
+                .all(|i| i.profile.harness == Harness::Claude && DIRECT.met(i.version))
+        {
+            // A new sample for one model or tier cannot replace another cohort's only evidence.
+            let direct: HashSet<_> = samples
+                .iter()
+                .filter(|s| DIRECT.met(s.summary_version()))
+                .filter_map(|s| SampleCohort::of(s.request, s.p))
+                .collect();
+            samples.retain(|s| {
+                let Some(cohort) = SampleCohort::of(s.request, s.p) else {
+                    // Unmatched prefixes still supply candidate windows.
+                    return true;
+                };
+                if direct.contains(&cohort) {
+                    return DIRECT.met(s.summary_version());
+                }
+                if s.summary_version()
+                    .and_then(crate::version::plain)
+                    .is_none()
+                {
+                    return false;
+                }
+                draft_events.insert(&s.event.id);
+                true
+            });
+        }
+        let cohorts = group(catalog, &samples, &mut calibrations, |s| {
+            SampleCohort::of(s.request, s.p)
+        });
         Self {
             samples,
+            draft_events,
             cohorts,
             keys,
             calibrations,
@@ -606,6 +658,7 @@ pub fn compaction_samples<'a>(
     requests: &[&'a Request],
     events: &[&'a StructuralEvent],
     summaries: &[CompactionCharge],
+    installs: &[crate::version::Install<'_>],
 ) -> CompactionSamples<'a> {
     let mut result = Vec::new();
     // Later duplicates win.
@@ -716,7 +769,7 @@ pub fn compaction_samples<'a>(
             summary,
         });
     }
-    CompactionSamples::new(catalog, result)
+    CompactionSamples::new(catalog, result, installs)
 }
 
 /// A summary pass over `input` tokens, `read` of them from a warm cache and the rest at
@@ -2279,7 +2332,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
         // Totals of totals: Usd sums are exact and first-seen reasons keep their order.
         let recorded_cost = add_costs([&inputs.fixed, &baseline_totals.cost()]);
         let observed_summary_cost = add_costs([&inputs.unmatched, &baseline_summaries.cost()]);
-        let calibration = compaction_samples(catalog, requests, events, options.summaries);
+        let calibration =
+            compaction_samples(catalog, requests, events, options.summaries, &installs);
         // One Antigravity percentage over models of different context windows has no one window
         // for the line to replay, show as current or replace, counting every model the line's
         // history ran, before the window too, since a replacement moves each one's threshold.
@@ -2682,8 +2736,8 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                 uncertainty.insert("shared history has ambiguous profile attribution".into());
             }
             for s in &scenarios {
-                uncertainty.extend(s.comparison_cost.unknown.iter().cloned());
-                uncertainty.extend(s.cost.unknown.iter().cloned());
+                uncertainty.extend(s.comparison_cost.unknown.iter().map(Unknown::to_string));
+                uncertainty.extend(s.cost.unknown.iter().map(Unknown::to_string));
             }
             for issue in selected.iter().flat_map(|r| &r.issues) {
                 if !uncertainty.contains(&**issue) {
@@ -2693,6 +2747,14 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
             let coverage = winning
                 .or_else(|| scenarios.iter().find(|s| Some(s.window) == control.value))
                 .map(|s| s.coverage);
+            let borrowed = recommended.is_some()
+                && !calibration.draft_events.is_empty()
+                && scenarios.iter().flat_map(|s| &s.added).any(|a| {
+                    a.summary_cost.total_usd.is_some()
+                        && a.basis
+                            .iter()
+                            .any(|b| calibration.draft_events.contains(&b.event))
+                });
             checks.push(CompactionCheck {
                 base: CheckBase {
                     profile: profile.id.clone(),
@@ -2756,6 +2818,7 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                         (recommended.is_some() && winning.is_some_and(assumes_standard))
                             .then(|| STANDARD_ASSUMED.into()),
                     )
+                    .chain(borrowed.then(|| DRAFT_ASSUMPTION.into()))
                     .chain(antigravity.then(|| fresh_assumption(&survives)))
                     .collect(),
                     uncertainty: uncertainty.into_iter().collect(),
@@ -2807,7 +2870,7 @@ fn unmeasured(
     let rows = compaction.models.iter().map(|(m, c)| (Some(m.as_str()), c));
     let antigravity = profile.harness == Harness::Antigravity;
     for (model, control) in std::iter::once((None, &compaction.default)).chain(rows) {
-        if !control.unset && (antigravity || control.value.is_some()) {
+        if !control.unset && (antigravity || control.value.is_some() || control.setting.is_some()) {
             lines
                 .entry(&control.owner)
                 .or_insert((model, control.value, control));
@@ -4453,7 +4516,7 @@ mod tests {
     ) -> CompactionSamples<'a> {
         let requests: Vec<&Request> = requests.iter().collect();
         let events: Vec<&StructuralEvent> = events.iter().collect();
-        compaction_samples(&prices(), &requests, &events, summaries)
+        compaction_samples(&prices(), &requests, &events, summaries, &[])
     }
 
     #[test]
@@ -4732,11 +4795,12 @@ mod tests {
                 }
                 let refs: Vec<&Request> = requests.iter().collect();
                 let events: Vec<&StructuralEvent> = events.iter().collect();
-                let indexed: Vec<(Id, Text)> = compaction_samples(&prices(), &refs, &events, &[])
-                    .samples
-                    .iter()
-                    .map(|s| (s.event.id.clone(), s.request.id.clone()))
-                    .collect();
+                let indexed: Vec<(Id, Text)> =
+                    compaction_samples(&prices(), &refs, &events, &[], &[])
+                        .samples
+                        .iter()
+                        .map(|s| (s.event.id.clone(), s.request.id.clone()))
+                        .collect();
                 assert_eq!(indexed, naive_samples(&refs, &events, &[]));
             }
         }
@@ -4867,7 +4931,7 @@ mod tests {
         let mut requests: Vec<&Request> = scan.requests.iter().collect();
         requests.sort_by_key(|r| r.time);
         let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-        let samples = compaction_samples(&catalog, &requests, &events, &[]);
+        let samples = compaction_samples(&catalog, &requests, &events, &[], &[]);
         let index = WindowEvents::new(events.iter().copied());
         let options = window_options(&index, &estimates, &catalog, &samples);
         let models = [Some(Text::from("claude-opus-5-5"))];
@@ -4937,6 +5001,7 @@ mod tests {
 
     /// Compaction tests, each through `analyze` (with the TTL checks it runs) and the text report.
     mod end_to_end {
+        mod direct;
         use super::{at, controls, data, near, usage, writes};
         use crate::controls::{CompactionSources, Env, compaction_controls, window_control};
         use crate::model::*;
@@ -5206,7 +5271,7 @@ mod tests {
             let cap = c.cap.as_mut().unwrap();
             cap.comparison_cost
                 .unknown
-                .push("synthetic unpriced part".into());
+                .push(Unknown::Replay("synthetic unpriced part".into()));
             assert!(!card(&report).text.contains("costs the same"));
             // A cap the replay priced says what it costs against the current window.
             let CheckResult::Compaction(c) = &mut report.checks[index] else {
@@ -6357,7 +6422,7 @@ mod tests {
             let resumed = scan.requests[resumed].id.clone();
             let requests: Vec<&Request> = scan.requests.iter().collect();
             let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[]);
+            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[], &[]);
             let [sample] = &samples.samples[..] else {
                 panic!("expected one sample");
             };
@@ -6393,7 +6458,7 @@ mod tests {
             let scan = agy_scan(&w, Some("25K"), "1.5.17");
             let requests: Vec<&Request> = scan.requests.iter().collect();
             let events: Vec<&StructuralEvent> = scan.events.iter().collect();
-            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[]);
+            let samples = super::super::compaction_samples(&prices(), &requests, &events, &[], &[]);
             let survives = super::super::fresh_survival(&requests, &samples);
             let [(model, gap)] = survives.as_slice() else {
                 panic!("{survives:?}");

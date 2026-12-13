@@ -1,4 +1,4 @@
-//! token-max replays local Claude Code and Codex transcripts against public API prices.
+//! token-max replays local Claude Code, Codex, OpenCode and Antigravity transcripts against public API prices.
 #![warn(missing_docs)]
 
 mod advisor;
@@ -46,6 +46,7 @@ mod sessions;
 mod skill;
 mod skills;
 mod slice;
+mod sqlite;
 mod ssh;
 mod subagents;
 mod t3;

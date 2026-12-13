@@ -156,7 +156,7 @@ impl Lsp {
 }
 
 /// Whether a plugin ID is one of [`SERVERS`]' official plugins.
-fn official(id: &str) -> bool {
+pub(crate) fn official(id: &str) -> bool {
     id.split_once('@').is_some_and(|(name, market)| {
         market == MARKETPLACE && SERVERS.iter().any(|s| s.plugin == name)
     })
@@ -226,6 +226,8 @@ pub struct Plugins {
 /// Why a profile's plugins can't be read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unread {
+    /// Cached admin-console settings may override plugin discovery.
+    Policy(String),
     /// A T3 environment value token-max can't read, such as a secret, sets
     /// `CLAUDE_CODE_PLUGIN_CACHE_DIR`.
     Secret,
@@ -665,12 +667,12 @@ pub fn lsp_use(scan: &Scan, since: Option<Millis>, now: Millis) -> Vec<LspUse> {
 /// The official plugins the resolved plugins directory `dir` records, once the profile's
 /// settings' entries are known to be ones Claude Code would write.
 fn read(plugins: &Plugins, dir: Option<&str>) -> Result<IndexMap<String, Install>, Unread> {
+    plugins.managed.as_ref().map_err(Clone::clone)?;
     let dir = dir.ok_or(Unread::Secret)?;
     if !Path::new(dir).is_absolute() {
         return Err(Unread::Relative(dir.into()));
     }
     plugins.user.as_ref().map_err(Clone::clone)?;
-    plugins.managed.as_ref().map_err(Clone::clone)?;
     installs(&join(&[dir, "installed_plugins.json"]))
 }
 
@@ -738,6 +740,13 @@ pub fn items(u: &LspUse, view: &View<'_>) -> Vec<Item> {
     let home = |path: &str| crate::report::home_path(view.home, path);
     if let Some(unread) = &u.unread {
         let (text, quiet) = match unread {
+            Unread::Policy(why) => (
+                format!(
+                    "{}. No code intelligence plugin is advised.",
+                    crate::report::capitalize(why)
+                ),
+                true,
+            ),
             Unread::Secret => (
                 format!(
                     "A T3 environment value token-max can't read, such as a secret, sets {CACHE_DIR}, so it can't tell which code intelligence plugins this instance has, and advises none."
@@ -762,6 +771,7 @@ pub fn items(u: &LspUse, view: &View<'_>) -> Vec<Item> {
         return vec![Item {
             name: "Code intelligence".into(),
             value: String::new(),
+            target: String::new(),
             what: WHAT.into(),
             text,
             sources: vec![GUIDE.into()],
@@ -799,6 +809,7 @@ fn item(u: &LspUse, l: &LanguageUse, view: &View<'_>) -> Option<Item> {
         return Some(Item {
             name: format!("{} code intelligence", s.language),
             value: String::new(),
+            target: String::new(),
             what: WHAT.into(),
             text: format!(
                 "{} files were read or edited in {} that may have been another profile's, so token-max advises nothing on them.",
@@ -944,6 +955,7 @@ fn item(u: &LspUse, l: &LanguageUse, view: &View<'_>) -> Option<Item> {
         } else {
             String::new()
         },
+        target: if edit { "on" } else { "" }.into(),
         what: WHAT.into(),
         text,
         sources,

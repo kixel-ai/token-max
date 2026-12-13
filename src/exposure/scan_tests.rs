@@ -2451,6 +2451,35 @@ fn claude_auto_memory_unused_is_turned_off_only_when_its_transcripts_prove_it() 
         ),
         (crate::model::Action::Change, Some(false), false)
     );
+    // A request T3 left open between this line and another, such as an instance with a
+    // switch of its own, may have run under the other's setting: no verdict, and it says why.
+    // One whose candidates are all on the line changes nothing.
+    let unsettled = |candidates: &[&str]| {
+        let mut open = data.clone();
+        let native = open.profiles[0].id.clone();
+        for r in open.requests.iter_mut() {
+            r.profiles = std::iter::once(native.clone())
+                .chain(candidates.iter().map(|c| c.to_string()))
+                .collect::<Vec<_>>()
+                .into();
+            r.issues = vec![format!("{}: synthetic", crate::t3::UNSETTLED).into()];
+        }
+        memory_check(&report(&open, 1.0), Harness::Claude).clone()
+    };
+    let open = unsettled(&["t3-other"]);
+    assert_eq!(
+        (open.base.action, open.base.recommended),
+        (crate::model::Action::Advisory, None)
+    );
+    assert!(
+        open.base
+            .uncertainty
+            .iter()
+            .any(|u| u.starts_with(crate::t3::OPEN_CONTROL)),
+        "{:?}",
+        open.base.uncertainty
+    );
+    assert_eq!(unsettled(&[]).base.action, crate::model::Action::Change);
     // An unreadable line that names a memory path could be a read or write the reader
     // lost, so memory is only worth considering off, which leaves the exit code alone.
     let mut named = data.clone();
@@ -3171,4 +3200,60 @@ fn codex_memory_summary_and_memory_tools_count_though_memories_are_off_by_defaul
     std::fs::remove_file(&project_config).unwrap();
     let (check, _) = unresolved(&scan(&w.scan_options()).unwrap());
     assert_eq!((check.base.current, check.unresolved), (Some(false), None));
+}
+
+#[test]
+fn background_mcp_spill_charges_only_the_read_back_to_the_server() {
+    let path = "/tmp/private-spill.output";
+    let notification = format!(
+        "<task-notification>\n<task-id>task</task-id>\n<tool-use-id>call</tool-use-id>\n<output-file>{path}</output-file>\n<status>completed</status>\n<summary>done</summary>\n</task-notification>"
+    );
+    let mut records = [
+        assistant(
+            0,
+            json!([{"type":"tool_use","id":"call","name":"mcp__docs__fetch","input":{}}]),
+        ),
+        attachment(1, json!({"type":"queued_command","prompt":notification})),
+        assistant(
+            2,
+            json!([
+                {"type":"tool_use","id":"read","name":"Read","input":{"file_path":path}},
+                {"type":"tool_use","id":"other","name":"Read","input":{"file_path":"/tmp/other.output"}}
+            ]),
+        ),
+        json!({"type":"user","timestamp":at(3),"sessionId":"session","message":{"content":[
+            {"type":"tool_result","tool_use_id":"read","content":"private-result"},
+            {"type":"tool_result","tool_use_id":"other","content":"abc"}
+        ]}}),
+        assistant(4, json!([])),
+    ];
+    for record in &mut records {
+        record["version"] = json!("2.1.346");
+    }
+    let data = transcript(Harness::Claude, &records, None).unwrap();
+    let e = &data.exposure;
+    let results: Vec<_> = e
+        .tool_results
+        .iter()
+        .map(|t| (t.name.as_str(), t.largest_characters))
+        .collect();
+    assert_eq!(results, [("mcp__docs", 14), ("Read", 3)]);
+    assert_eq!(kinds(e, InvocationKind::McpCall).len(), 1);
+    assert!(
+        e.components
+            .iter()
+            .any(|c| c.category == Category::McpResult
+                && c.targets == [target("mcp", "mcp__docs__fetch")])
+    );
+    assert!(!leaks(e, &[path, "private-result"]));
+    records[1]["sessionId"] = json!("unrelated");
+    let unrelated = transcript(Harness::Claude, &records, None).unwrap();
+    assert_eq!(unrelated.exposure.tool_results.len(), 1);
+    assert_eq!(unrelated.exposure.tool_results[0].name, "Read");
+
+    let rendered = text(&report(&data, 1.0));
+    assert!(
+        rendered.contains("anthropic/maxResultSizeChars"),
+        "{rendered}"
+    );
 }

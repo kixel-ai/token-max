@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 use crate::model::{
     BackgroundControl, BackgroundFeature, BashCapControl, CompactionControls, EventKind, Harness,
     IdleAttribution, IdleControl, Inbound, InboundControl, Location, MemoryControl, Millis,
-    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedWindow,
-    WindowControl,
+    PercentOverride, RetentionControl, Scan, Setting, Source, SpeedControl, TunedTrigger,
+    TunedWindow, WindowControl,
 };
 use crate::prices::premium_model;
 use crate::safe::{MAX_SAFE_INTEGER, ScanError, object};
@@ -162,6 +162,28 @@ pub(crate) fn highest<'a>(scopes: &[SettingsScope<'a>], key: &str) -> Option<(&'
         .iter()
         .rev()
         .find_map(|s| s.config.get(key).map(|v| (v, s.file)))
+}
+
+/// Settings that apply specifically to new local Codex threads.
+pub(crate) fn new_thread(config: &Map<String, Value>) -> &Map<String, Value> {
+    members(members(config.get("models")).get("new_thread"))
+}
+
+/// The configured value, file and path. A new-thread field in any layer wins
+/// over every top-level value, independently for model and effort.
+pub(crate) fn codex_default<'a>(
+    scopes: &[SettingsScope<'a>],
+    key: &str,
+) -> Option<(&'a Value, &'a str, String)> {
+    scopes
+        .iter()
+        .rev()
+        .find_map(|s| {
+            new_thread(s.config)
+                .get(key)
+                .map(|v| (v, s.file, format!("models.new_thread.{key}")))
+        })
+        .or_else(|| highest(scopes, key).map(|(v, file)| (v, file, key.into())))
 }
 
 /// A settings error on the first line of the file that supplied the value.
@@ -379,7 +401,7 @@ pub(crate) fn claude_provider(environment: &ScopedEnvironment) -> Option<&'stati
 
 /// Variables that stop Claude Code fetching its feature flags, and whether any non-empty value
 /// does, even `0`, rather than only a true one.
-const CLAUDE_FLAGS_OFF: [(&str, bool); 5] = [
+pub(crate) const CLAUDE_FLAGS_OFF: [(&str, bool); 5] = [
     ("DISABLE_TELEMETRY", true),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", true),
     ("DO_NOT_TRACK", false),
@@ -974,7 +996,7 @@ pub fn compaction_controls(sources: &CompactionSources) -> Result<CompactionCont
 
 /// The variables a Claude window resolves from.
 const UNKNOWN_ENFORCEMENT_OFF: &str = "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT";
-const TELEMETRY_OFF: &[&str] = &[
+pub(crate) const TELEMETRY_OFF: &[&str] = &[
     "DISABLE_TELEMETRY",
     "DO_NOT_TRACK",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -1015,6 +1037,11 @@ pub struct WindowLayers {
 }
 
 impl WindowLayers {
+    /// Enrollment affects only a tuned default, never an explicit window.
+    pub(crate) fn unresolved_rollout(&mut self, why: String) {
+        self.defaults.rollout = Rollout::Unknown(why);
+    }
+
     /// Every window the settings files name, as the owner each would be, `"auto"` left out.
     pub fn windows(&self) -> &[String] {
         &self.windows
@@ -1407,8 +1434,8 @@ fn window_setting(compaction: &CompactionControls, model: Option<&str>) -> Windo
         && let Some(tuned) = tuned
     {
         control.reason = tuned.reason.clone();
-        control.value = tuned.value;
-        control.applicable = tuned.value.is_some();
+        control.value = tuned.trigger.tokens();
+        control.applicable = control.value.is_some();
         // Tuned windows differ by model and sizing, even when their thresholds are unresolved.
         if let Some(file) = control.owner.strip_suffix(":autoCompactWindow") {
             control.owner = format!("{file}:modelSettings.{canonical}.autoCompactWindow");
@@ -1469,6 +1496,7 @@ enum Rollout {
     #[default]
     Staged,
     On(&'static str),
+    Unknown(String),
     Gateway,
 }
 
@@ -1619,7 +1647,8 @@ fn extended_model(model: &str) -> Option<&str> {
     suffix.eq_ignore_ascii_case("[1m]").then_some(base)
 }
 
-fn undated_model(model: &str) -> &str {
+/// The canonical model ID shared by dated releases.
+pub(crate) fn undated_model(model: &str) -> &str {
     strip_dated(model, 8).unwrap_or(model)
 }
 
@@ -1957,9 +1986,9 @@ fn tuned_default(
     version: Option<&str>,
     settings: &AutoWindow,
     session: SessionWindow,
-) -> (Option<i64>, String) {
-    let unknown = |reason: &str| (None, reason.to_string());
-    let assumed = |tokens, reason: &str| (Some(tokens), reason.to_string());
+) -> (TunedTrigger, String) {
+    let unknown = |reason: &str| (TunedTrigger::Unknown, reason.to_string());
+    let assumed = |tokens, reason: &str| (TunedTrigger::Known(tokens), reason.to_string());
     let native = native_million(model);
     if native.is_none() && settings.unenforced && !matches!(sizing, Sizing::Unresolved(_)) {
         return unknown(
@@ -1980,7 +2009,7 @@ fn tuned_default(
         Sizing::Declared(tokens) => {
             return match context {
                 Some(value) => (
-                    Some(value),
+                    TunedTrigger::Known(value),
                     format!(
                         "assumed Claude Code compacts this unrecognized ID at CLAUDE_CODE_MAX_CONTEXT_TOKENS={tokens}"
                     ),
@@ -2021,7 +2050,7 @@ fn tuned_default(
         }
         return match context {
             Some(value) => (
-                Some(value),
+                TunedTrigger::Known(value),
                 format!(
                     "Claude Code {version} assumes a {} context for this unrecognized ID",
                     crate::report::tokens(value)
@@ -2058,9 +2087,10 @@ fn tuned_default(
         SessionWindow::UnknownStart => unknown(
             "the first request's context is unrecorded, so a resumed long conversation or a fixed prefix that raises the 400k window cannot be ruled out",
         ),
-        SessionWindow::Ordinary => match settings.rollout {
+        SessionWindow::Ordinary => match &settings.rollout {
+            Rollout::Unknown(why) => (TunedTrigger::CachedRollout, why.clone()),
             Rollout::On(source) => (
-                Some(TUNED_400K),
+                TunedTrigger::Known(TUNED_400K),
                 format!(
                     "{source} selects the documented rollout default of a 400k window (about 367k trigger)"
                 ),
@@ -2131,7 +2161,7 @@ impl Observation<'_> {
                     .max_by_key(|trigger| trigger.event.time);
                 let (trigger, reason) = match trigger {
                     Some(trigger) => (
-                        Some(trigger.tokens),
+                        TunedTrigger::Known(trigger.tokens),
                         format!("the latest matching automatic compaction on this model triggered at {} tokens", trigger.tokens),
                     ),
                     None => tuned_default(model, sizing, context, version, settings, session),
@@ -2151,13 +2181,17 @@ impl Observation<'_> {
                     context_conflict = true;
                     context = None;
                 }
-                if trigger != other_trigger {
-                    reason = match (trigger, other_trigger) {
-                        (Some(_), None) => other_reason,
-                        (None, _) => reason,
-                        _ => "the installs that share this setting have different auto-compact defaults".into(),
-                    };
-                    trigger = None;
+                use TunedTrigger::{CachedRollout, Known, Unknown};
+                match (trigger, other_trigger) {
+                    (Known(_) | Unknown, CachedRollout) | (Known(_), Unknown) => {
+                        trigger = other_trigger;
+                        reason = other_reason;
+                    }
+                    (Known(a), Known(b)) if a != b => {
+                        trigger = Unknown;
+                        reason = "the installs that share this setting have different auto-compact defaults".into();
+                    }
+                    _ => {}
                 }
             }
             if let Some(context) = context {
@@ -2166,7 +2200,7 @@ impl Observation<'_> {
             tuned.insert(
                 model.clone(),
                 TunedWindow {
-                    value: trigger,
+                    trigger,
                     conflicting_cap: min_cap.filter(|_| context_conflict),
                     reason: format!(
                         "no setting names a window. {}",
@@ -2368,8 +2402,8 @@ pub fn speed_controls(
             }
         }
     }
-    let model = effective("model");
     if harness == Harness::Claude {
+        let model = effective("model");
         let fast = boolean("fastMode")?;
         let opt = boolean("fastModePerSessionOptIn")?;
         let env = scoped_environment(scopes, env);
@@ -2468,9 +2502,8 @@ pub fn speed_controls(
                     "custom provider speed support and ownership are unresolved",
                 ));
             }
-            let supported = model
-                .value
-                .and_then(Value::as_str)
+            let supported = codex_default(scopes, "model")
+                .and_then(|(value, _, _)| value.as_str())
                 .is_some_and(|m| premium_model(m, premium == "ultrafast"));
             Ok(result(
                 supported.then_some(premium),
@@ -3141,6 +3174,14 @@ mod tests {
             assert_eq!(claude_fast_support(Some(model)), None, "{model}");
         }
         assert_eq!(claude_fast_support(None), None);
+        let nested = speed(
+            Harness::Codex,
+            json!({"service_tier":"fast", "models":{"new_thread":{"model":"gpt-6.2-sol"}}}),
+            json!({"model":"unsupported"}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(nested.value.as_deref(), Some("fast"));
         assert!(premium_model("gpt-6.1-sol-2026-01-02", false));
         assert!(premium_model("gpt-5.4-mini", false));
         assert!(!premium_model("gpt-6-luna", true));

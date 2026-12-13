@@ -851,6 +851,11 @@ fn check(
 ) -> Option<KeepaliveCheck> {
     let profile = line.lead;
     let history = History::new(options.scan, line);
+    let installs = crate::version::installs(
+        &line.members,
+        history.requests.iter().copied(),
+        &options.scan.sessions,
+    );
     let requests: Vec<_> = history
         .requests
         .into_iter()
@@ -912,7 +917,13 @@ fn check(
         .into_iter()
         .filter(|e| e.kind == EventKind::Compaction)
         .collect();
-    let samples = compaction_samples(options.catalog, &requests, &all_events, options.summaries);
+    let samples = compaction_samples(
+        options.catalog,
+        &requests,
+        &all_events,
+        options.summaries,
+        &installs,
+    );
     let mut window_events = WindowEvents::new(all_events.iter().copied());
     window_events.suppress_idle(since);
     let mut groups: IndexMap<&str, Vec<&Request>> = IndexMap::default();

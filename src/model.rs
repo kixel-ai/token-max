@@ -481,6 +481,20 @@ impl Usage {
         Some(self.read? + self.write?)
     }
 
+    /// Reply tokens a later turn's prompt keeps: output less reasoning, which a harness
+    /// may drop from later turns, and zero where reasoning is not counted apart.
+    pub fn retained_reply(&self) -> i64 {
+        self.output
+            .zip(self.reasoning)
+            .map_or(0, |(output, reasoning)| (output - reasoning).max(0))
+    }
+
+    /// Reply tokens the same turn's next prompt keeps ahead of a tool result: the whole
+    /// output, since the visible reply, its tool calls and in-turn reasoning all stay.
+    pub fn same_turn_reply(&self) -> i64 {
+        self.output.unwrap_or(0).max(0)
+    }
+
     /// How much of the model's window the prompt filled.
     pub fn window(&self) -> Option<i64> {
         self.context.or(self.input)
@@ -969,15 +983,43 @@ pub struct WindowControl {
     pub comparison_unknown: Option<String>,
     /// No setting names a window, so Claude Code's tuned window for the model applies.
     pub unset: bool,
-    /// The window a setting names when the model's context window caps it; `value` is the cap.
+    /// The configured window when capped by the model or hidden by unresolved policy.
     pub setting: Option<i64>,
+}
+
+impl WindowControl {
+    /// Keep the configured window visible without using it as the effective trigger.
+    pub(crate) fn unresolve(&mut self, reason: &str) {
+        self.setting = self.value.take();
+        self.applicable = false;
+        self.unset = false;
+        self.reason = reason.into();
+        self.comparison_unknown = Some(reason.into());
+    }
+}
+
+/// What establishes the trigger when no setting names a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunedTrigger {
+    Known(i64),
+    CachedRollout,
+    Unknown,
+}
+
+impl TunedTrigger {
+    /// The observed or documented trigger in tokens, when established.
+    pub fn tokens(self) -> Option<i64> {
+        match self {
+            Self::Known(tokens) => Some(tokens),
+            Self::CachedRollout | Self::Unknown => None,
+        }
+    }
 }
 
 /// Claude Code's window for one model when no setting names one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunedWindow {
-    /// The trigger in tokens, or None when neither a compaction nor the documented table establishes it.
-    pub value: Option<i64>,
+    pub trigger: TunedTrigger,
     pub reason: String,
     /// A context cap known to apply to only some installs sharing the setting.
     pub conflicting_cap: Option<i64>,
@@ -1104,6 +1146,9 @@ pub struct AdvisorControl {
     /// The variable that sends requests through an LLM gateway, which must pass the advisor
     /// tool on intact.
     pub gateway: Option<String>,
+    /// Why the advisor in force is unknown, such as a cached admin-console policy that sets
+    /// one; None when the settings read decide it.
+    pub unresolved: Option<String>,
 }
 
 /// Claude Code's `availableModels` allowlist as the settings read now give it.
@@ -1226,7 +1271,7 @@ pub struct BashCapControl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionControl {
     /// The days in effect (30 when unset); None when the setting is not a whole number of
-    /// days of at least 1, which Claude Code rejects.
+    /// days of at least 1, or the admin-console cache sets it.
     pub days: Option<u64>,
     /// Where `cleanupPeriodDays` is set, or the user's settings file that would set it.
     pub owner: String,
@@ -1259,6 +1304,8 @@ pub struct Profile {
     pub retention: Option<RetentionControl>,
     /// Codex's turn-end compaction threshold; None for Claude.
     pub turn_end: Option<TurnEndControl>,
+    /// Codex's configured Plan-mode effort, independent of the main-session check.
+    pub plan_effort: Option<Owned>,
     /// The main session's default reasoning effort.
     pub effort: Option<EffortControl>,
     /// Claude Code's advisor model; None for Codex and T3, whose threads pick their own model.
@@ -1325,15 +1372,115 @@ pub struct Profile {
     /// Under `doctor --defaults`, the switches policy turns off, with the policy file, which
     /// keep a feature off whatever `pretended_on` restores; empty otherwise.
     pub policy_off: Vec<(String, Control)>,
+    /// Why a switch or output cap is unknown under cached admin-console policy.
+    pub unresolved_settings: IndexMap<String, String>,
+    /// Cached additive rules that may block a restoration under `--defaults`.
+    pub cached_denials: Vec<Control>,
+    /// A cached provider selection leaves even the implicit API price unknown.
+    pub provider_unresolved: bool,
+    /// Under `doctor --defaults`, each switch an OpenCode project file leaves off in a
+    /// directory this profile's sessions ran in during the window. Apart from `pretended_on`,
+    /// which every request on a line reads, since a project's file reaches only the sessions
+    /// under it. Empty otherwise.
+    pub project_resets: Vec<ProjectReset>,
+    /// Under `doctor --defaults`, an OpenCode profile's global config layers as the files
+    /// really are, which each project's skill switches resolve over; empty otherwise.
+    pub(crate) real_global: Vec<crate::opencode::Layer>,
     /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
     /// environment, which each project's files join; None for other harnesses.
     pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
 }
 
+/// A switch an OpenCode project file leaves off for the sessions in one directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectReset {
+    /// The sessions' recorded working directory.
+    pub directory: String,
+    /// The project file whose declaration or permission decides the switch there.
+    pub file: String,
+    pub control: Control,
+}
+
+/// Files and identity discovered for one harness installation.
+pub(crate) struct ProfileSource {
+    pub id: String,
+    pub harness: Harness,
+    pub root: String,
+    pub alias: String,
+    pub histories: Vec<String>,
+    pub settings_file: String,
+}
+
 impl Profile {
+    /// Start with a single cache lifetime for all agents and no other optional controls.
+    pub(crate) fn new(
+        source: ProfileSource,
+        ttl: TtlControl,
+        compaction: CompactionControls,
+    ) -> Self {
+        Self {
+            id: source.id,
+            harness: source.harness,
+            root: source.root,
+            aliases: vec![source.alias],
+            histories: source.histories,
+            settings_file: source.settings_file,
+            ttl: PerBucket {
+                main: ttl.clone(),
+                subagent: ttl,
+            },
+            provider: None,
+            billing: None,
+            settings: Default::default(),
+            mcp_servers: vec![],
+            compaction,
+            idle: None,
+            speed: None,
+            bash: None,
+            retention: None,
+            turn_end: None,
+            plan_effort: None,
+            effort: None,
+            advisor: None,
+            allowlist: None,
+            project_files: vec![],
+            speed_directories: None,
+            idle_directories: None,
+            background: vec![],
+            background_directories: IndexMap::default(),
+            background_requests: IndexMap::default(),
+            memory: None,
+            inbound: None,
+            t3: None,
+            plugins: None,
+            skill: None,
+            agents: AgentControls::default(),
+            instruction_budget_file: None,
+            instruction_budget_unresolved: None,
+            outranking_files: vec![],
+            unreadable_project_files: vec![],
+            ttl_directories: IndexMap::default(),
+            claude_config: None,
+            updater: None,
+            codex_system_config: None,
+            switched_off: vec![],
+            pretended_on: vec![],
+            policy_off: vec![],
+            unresolved_settings: IndexMap::default(),
+            cached_denials: vec![],
+            provider_unresolved: false,
+            project_resets: vec![],
+            real_global: vec![],
+            cache_stack: None,
+        }
+    }
+
     /// The price catalog its requests use when they record none: a Claude profile on
     /// Anthropic's own API prices at `anthropic`, like one on Claude Platform on AWS.
     pub fn catalog(&self) -> Option<&str> {
+        if self.provider_unresolved {
+            return None;
+        }
         self.provider
             .as_deref()
             .or((self.harness == Harness::Claude).then_some("anthropic"))
@@ -1824,8 +1971,99 @@ impl<'de> Deserialize<'de> for Usd {
 pub struct Cost {
     pub known_usd: Usd,
     pub total_usd: Option<Usd>,
-    pub unknown: Vec<String>,
+    pub unknown: Vec<Unknown>,
     pub assumptions: Vec<String>,
+}
+
+/// Why a recorded request's price is unknown, as `token-max sessions` exports it.
+///
+/// The first group are catalog or pricing-rule gaps, which a catalog or token-max update may
+/// price; the rest are transcript or usage gaps, which repricing alone cannot recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpricedCode {
+    MissingCatalogRate,
+    UnsupportedCatalogTiers,
+    UnsupportedServiceTier,
+    UnsupportedSpeed,
+    UnsupportedRegion,
+    UnknownWriteBillingRules,
+    UnsupportedServerTool,
+    UnknownIterationKind,
+    UnknownModelProvider,
+    MissingUsage,
+    MissingInputForTier,
+    UnknownCacheLifetime,
+    UnverifiedCumulativeDelta,
+    MissingServerToolCoverage,
+}
+
+/// One reason part of a [`Cost`] is unknown.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unknown {
+    /// Pricing a recorded request failed.
+    Price { code: UnpricedCode, reason: String },
+    /// A counterfactual the replay could not establish.
+    Replay(String),
+}
+
+impl Unknown {
+    /// The reason in prose.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Price { reason, .. } | Self::Replay(reason) => reason,
+        }
+    }
+
+    /// The pricing failure's code; None for a replay's own gap.
+    pub fn code(&self) -> Option<UnpricedCode> {
+        match self {
+            Self::Price { code, .. } => Some(*code),
+            Self::Replay(_) => None,
+        }
+    }
+}
+
+impl AsRef<str> for Unknown {
+    fn as_ref(&self) -> &str {
+        self.reason()
+    }
+}
+
+/// Tests compare a reason alone, as the report shows it.
+#[cfg(test)]
+mod unknown_test_eq {
+    use super::Unknown;
+
+    impl PartialEq<str> for Unknown {
+        fn eq(&self, other: &str) -> bool {
+            self.reason() == other
+        }
+    }
+
+    impl PartialEq<&str> for Unknown {
+        fn eq(&self, other: &&str) -> bool {
+            self.reason() == *other
+        }
+    }
+
+    impl PartialEq<String> for Unknown {
+        fn eq(&self, other: &String) -> bool {
+            self.reason() == other
+        }
+    }
+
+    impl From<&str> for Unknown {
+        fn from(reason: &str) -> Self {
+            Unknown::Replay(reason.into())
+        }
+    }
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
 }
 
 /// An observed boundary with either linked usage or one explicit summary estimate.
@@ -2166,7 +2404,7 @@ pub struct CompactionCheck {
     pub models: Vec<Option<Text>>,
     /// No setting names the window, so `current` is Claude Code's tuned window for the model.
     pub unset: bool,
-    /// The window a setting names when the model's context window caps it; `current` is the cap.
+    /// The configured window when the effective trigger is capped or unknown.
     pub setting: Option<i64>,
     pub baseline_cost: Cost,
     pub observed_summary_cost: Cost,
@@ -3337,6 +3575,9 @@ pub struct ContextCost {
     /// Under `doctor --defaults`, for a feature the settings files turn off: every request on
     /// its line, which `estimated_usd` is scaled to from the requests that carried it.
     pub pretended_requests: Option<u64>,
+    /// Under `doctor --defaults`, the OpenCode project file whose switch this line restores,
+    /// named in place of the profile's own settings file.
+    pub setting_file: Option<String>,
 }
 
 /// The requests on a line that one set of profiles recorded, and what the piece cost in them.
@@ -3486,6 +3727,9 @@ pub struct Replacement {
     pub present: Vec<String>,
     /// Whether CLAUDE_CODE_SUBAGENT_MODEL_FORCE applies to some run, dropping a file's model.
     pub forced: bool,
+    /// Why the agent settings of some runs no file replaces stay unresolved, so whether a
+    /// forced subagent model would drop a new file's is unknown there.
+    pub unresolved: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

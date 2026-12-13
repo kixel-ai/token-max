@@ -1171,6 +1171,14 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
     };
     let header = hosts.header();
     let profiles = r#"{"profiles":{"home":null,"roots":[]}}"#;
+    // Well under a MiB on the wire, but each empty root decodes to a whole string.
+    let roots = hosts.root.join("roots");
+    let empty = vec![r#""""#; 100_000].join(",");
+    std::fs::write(
+        &roots,
+        format!(r#"{{"profiles":{{"home":null,"roots":[{empty}]}}}}"#),
+    )
+    .unwrap();
     for (command, host, body, expected) in [
         (
             "doctor",
@@ -1186,6 +1194,12 @@ fn a_destination_that_sends_more_than_a_limit_fails_the_report() {
                 pads(1)
             ),
             "profiles: token-max sent more than 1 MiB for its profiles",
+        ),
+        (
+            "doctor",
+            "decoded",
+            format!("echo '{header}'; cat '{}'; exec sleep 600", roots.display()),
+            "decoded: token-max sent a value that decodes to more than 1 MiB for its profiles",
         ),
         (
             "doctor",
@@ -1386,8 +1400,13 @@ fn sessions_from_every_host_interleave_by_first_request() {
         "[remote \"origin\"]\n\turl = https://user:SYNTHETIC_PRIVATE_TOKEN@host/o/r.git\n",
     )
     .unwrap();
+    // With no server-tool counts, so a pricing code crosses too.
     let early: String = std::fs::read_to_string(fixture("claude.jsonl"))
         .unwrap()
+        .replace(
+            r#","server_tool_use":{"web_search_requests":0,"web_fetch_requests":0}"#,
+            "",
+        )
         .replace("session-a", "session-early")
         .replace("2026-11-01", "2026-10-31")
         .replace("message-", "early-message-")
@@ -1421,6 +1440,17 @@ fn sessions_from_every_host_interleave_by_first_request() {
     );
     assert_eq!(found[0]["repositories"], json!(["https://host/o/r.git"]));
     assert_eq!(found[0]["repositoriesSource"], "checkout");
+    assert_eq!(
+        found[0]["models"][0]["unpricedCodes"],
+        json!(["missing_server_tool_coverage"])
+    );
+    // The destination prices with this host's catalog, so it names the same revision.
+    assert!(found[0]["catalogRevision"].is_string());
+    assert!(
+        found
+            .iter()
+            .all(|l| l["catalogRevision"] == found[0]["catalogRevision"])
+    );
 
     hosts.fake(
         "devbox",
@@ -1484,6 +1514,73 @@ fn sessions_from_every_host_interleave_by_first_request() {
 
     let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
     assert!(args.contains("-- devbox sh -c"), "{args}");
+
+    // A selection crosses SSH, so the destination reads and sends only what was asked for.
+    assert_eq!(run_sessions(&["--ssh", "devbox"]).0, 0);
+    let full = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+    for (ids, expected) in [
+        (
+            &["session-early"][..],
+            &[(Some("devbox"), "session-early")][..],
+        ),
+        (
+            &["session-a", "missing"],
+            &[(None, "session-a"), (Some("devbox"), "session-a")],
+        ),
+    ] {
+        let mut args = vec!["--ssh", "devbox"];
+        for id in ids {
+            args.extend(["--session", id]);
+        }
+        let (status, stdout, stderr) = run_sessions(&args);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{ids:?}");
+        let found: Vec<_> = lines(&stdout)
+            .into_iter()
+            .map(|l| (l["host"].as_str().map(str::to_string), l["session"].clone()))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(host, id)| (host.map(str::to_string), Value::from(*id)))
+            .collect();
+        assert_eq!(found, expected, "{ids:?}");
+        let reply = std::fs::read_to_string(hosts.root.join("reply")).unwrap();
+        let sent = lines(&reply)[1]["sessions"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(sent, expected.iter().filter(|(h, _)| h.is_some()).count());
+        let args = std::fs::read_to_string(hosts.root.join("ssh.args")).unwrap();
+        assert!(args.contains(&format!("--session={}", ids[0])), "{args}");
+    }
+    // A destination that scanned for other sessions than the job names refuses it, and one
+    // that sends sessions not asked for fails the run.
+    hosts.fake(
+        "devbox",
+        &format!(
+            r#"for arg; do shift; case "$arg" in --session=*) ;; *) set -- "$@" "$arg" ;; esac; done
+'{BIN}' "$@""#
+        ),
+    );
+    std::fs::write(hosts.root.join("full"), &full).unwrap();
+    let (status, _, stderr) = run_sessions(&["--ssh", "devbox", "--session", "session-a"]);
+    assert_eq!(status, 2);
+    assert!(
+        stderr.contains("requested a different job than the destination scanned for"),
+        "{stderr}"
+    );
+    hosts.fake(
+        "devbox",
+        r#"{ IFS= read -r header; IFS= read -r outcome; } < "$TEST_ROOT/full"
+printf '%s\n' "$header"
+IFS= read -r request
+printf '%s\n' "$outcome""#,
+    );
+    let (status, stdout, stderr) = run_sessions(&["--ssh", "devbox", "--session", "session-a"]);
+    assert_eq!((status, stdout.as_str()), (2, ""));
+    assert!(
+        stderr.contains("sent sessions outside the requested selection"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -2496,4 +2593,45 @@ fn sessions_select_harnesses_on_each_host_before_scanning() {
         last.ends_with("'sessions' '--ssh-scan' '--harness' 'claude' '--harness' 'codex'"),
         "{last}"
     );
+}
+
+#[test]
+fn descendants_limit_whole_trees_across_hosts() {
+    let hosts = Hosts::new();
+    let remote = hosts.host("devbox");
+    for home in [hosts.root.join("homes/local"), remote] {
+        let project = home.join(".claude/projects/my project");
+        for (parent, child, time) in [
+            ("session-a", "middle", "2026-10-01T00:00:00Z"),
+            ("middle", "leaf", "2026-11-03T00:00:00Z"),
+        ] {
+            let dir = project.join(parent).join("subagents");
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = json!({"type":"assistant","sessionId":parent,"isSidechain":true,
+                "timestamp":time,"uuid":child,"message":{"id":format!("message-{child}"),
+                "model":"claude-opus-5-5","usage":{"input_tokens":100,"output_tokens":10}}});
+            std::fs::write(
+                dir.join(format!("agent-{child}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        }
+    }
+    for since in [None, Some("2026-11-01")] {
+        let mut args = vec!["--ssh", "devbox", "--harness", "claude"];
+        if let Some(date) = since {
+            args.extend(["--since", date]);
+        }
+        let (status, full, stderr) = run(&mut hosts.invoke("sessions", &args));
+        assert_eq!(status, 0, "{stderr}");
+        let expected: Vec<_> = lines(&full)
+            .into_iter()
+            .filter(|row| row["host"] == "devbox")
+            .collect();
+        assert_eq!(expected.len(), if since.is_some() { 2 } else { 3 });
+        args.extend(["--session", "session-a", "--descendants", "--limit", "1"]);
+        let (status, stdout, stderr) = run(&mut hosts.invoke("sessions", &args));
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(lines(&stdout), expected);
+    }
 }

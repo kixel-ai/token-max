@@ -287,7 +287,6 @@ fn codex_layer(
     };
     let agents = members(config.get("agents"));
     for (slot, value, key) in [
-        (&mut controls.session, config.get("model"), "model"),
         (
             &mut controls.review,
             config.get("review_model"),
@@ -510,28 +509,43 @@ pub fn discover(
             Harness::Claude => {
                 let user = options.settings(&profile.settings_file, Harness::Claude)?;
                 let managed_file = options.managed_settings_file.as_str();
-                let managed = settings(managed_file, Harness::Claude)?;
+                let policy = crate::discovery::Policy::read(options, &profile.root)?;
                 // A T3 instance launches Claude Code under its own environment.
                 let local_env = match &profile.t3 {
                     Some(t3) => t3.env.as_ref().unwrap_or(&empty),
                     None if active == profile.root => env,
                     None => &empty,
                 };
+                let resolve = |scopes: &[SettingsScope], definitions| {
+                    let mut agents =
+                        claude_controls(scopes, local_env, definitions, profile.t3.as_ref());
+                    if let Some(why) = policy.sets(
+                        &[],
+                        &[
+                            "CLAUDE_CODE_SUBAGENT_MODEL",
+                            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+                            "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP",
+                        ],
+                    ) {
+                        agents.model = None;
+                        agents.unresolved = Some(why);
+                    }
+                    if let Some(why) = policy.sets(&[], &["CLAUDE_CODE_SUBAGENT_EFFORT"]) {
+                        agents.effort = None;
+                        agents.effort_unresolved = Some(why);
+                    }
+                    agents
+                };
                 let user_scope = SettingsScope {
                     config: &user,
                     file: &profile.settings_file,
                 };
                 let managed_scope = SettingsScope {
-                    config: &managed,
+                    config: &policy.managed,
                     file: managed_file,
                 };
                 let own = claude_definitions(&join(&[&profile.root, "agents"]), None)?;
-                let agents = claude_controls(
-                    &[user_scope, managed_scope],
-                    local_env,
-                    own.clone(),
-                    profile.t3.as_ref(),
-                );
+                let agents = resolve(&[user_scope, managed_scope], own.clone());
                 for cwd in existing {
                     let [
                         (project_file, project),
@@ -579,8 +593,7 @@ pub fn discover(
                         }
                         definitions.extend(project_agents[&dir].iter().cloned());
                     }
-                    let scoped =
-                        claude_controls(&scopes, local_env, definitions, profile.t3.as_ref());
+                    let scoped = resolve(&scopes, definitions);
                     if scoped != agents {
                         scoped_dirs.insert(cwd, scoped);
                     }
@@ -638,6 +651,17 @@ pub fn discover(
                         file: &profile.settings_file,
                     },
                 ];
+                let session = |layers: &[SettingsScope]| {
+                    crate::controls::codex_default(layers, "model").and_then(
+                        |(value, file, key)| {
+                            Some(Owned {
+                                value: label(value)?,
+                                owner: format!("{file}:{key}"),
+                            })
+                        },
+                    )
+                };
+                agents.session = session(&scopes);
                 let markers = codex_markers(&scopes, &profile.settings_file)?;
                 for cwd in existing {
                     let paths = project_directories(&cwd, &markers)?;
@@ -649,6 +673,7 @@ pub fn discover(
                     let mut scoped = agents.clone();
                     let mut scoped_roles = roles.clone();
                     let mut broken = vec![];
+                    let mut projects = Vec::new();
                     // The project root's layer first, the working directory's last.
                     for path in paths.iter().rev() {
                         let folder = join(&[path, ".codex"]);
@@ -658,13 +683,16 @@ pub fn discover(
                             Harness::Codex,
                             &mut profile.unreadable_project_files,
                         ) {
-                            Some(config) => codex_layer(
-                                &mut scoped,
-                                &mut scoped_roles,
-                                &config,
-                                &file,
-                                &folder,
-                            )?,
+                            Some(config) => {
+                                codex_layer(
+                                    &mut scoped,
+                                    &mut scoped_roles,
+                                    &config,
+                                    &file,
+                                    &folder,
+                                )?;
+                                projects.push((file, config));
+                            }
                             None => broken.push(file),
                         }
                     }
@@ -676,6 +704,13 @@ pub fn discover(
                         scoped_dirs.insert(cwd, unresolved);
                         continue;
                     }
+                    let mut layers = scopes.to_vec();
+                    layers.extend(
+                        projects
+                            .iter()
+                            .map(|(file, config)| SettingsScope { file, config }),
+                    );
+                    scoped.session = session(&layers);
                     if scoped == agents {
                         continue;
                     }
@@ -1302,10 +1337,7 @@ fn settings_text(
                 "review_model in {}",
                 owner_file(controls.review.as_ref(), &profile.settings_file)
             ),
-            format!(
-                "model_reasoning_effort in {}, shared with its session",
-                profile.settings_file
-            ),
+            "shared with its session (models.new_thread.model_reasoning_effort, else model_reasoning_effort)".into(),
         ),
         Harness::Codex => {
             let model_file = owner_file(controls.model.as_ref(), &profile.settings_file);
@@ -1476,6 +1508,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
         let mut built_in = true;
         let (mut missing, mut present) = (IndexSet::default(), IndexSet::default());
         let mut forced = false;
+        let mut unresolved: IndexSet<String> = IndexSet::default();
         for session in runs.keys() {
             let subagent = spawns.get(session).copied();
             let all = &history[session];
@@ -1532,7 +1565,8 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                     own.is_some_and(|p| definition(scoped(&p.agents, run.cwd), kind).is_none())
                 })
             });
-            if let Some(profile) = own {
+            // Each profile sharing the run names its own settings, which can differ.
+            for &profile in &sharing {
                 let controls = scoped(&profile.agents, run.cwd);
                 let (model, effort) = settings_text(profile, controls, kind, fork, native);
                 model_settings.insert(model);
@@ -1544,6 +1578,9 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                 forced |= controls.force;
                 if let Some(d) = definition(controls, kind) {
                     present.insert(d.file.clone());
+                } else if let Some(reason) = &controls.unresolved {
+                    // An unreadable value may force the subagent model, dropping a file's.
+                    unresolved.insert(reason.clone());
                 } else if !controls.force {
                     // Where the subagent model is forced, a new file's model would be dropped.
                     // Claude Code names an agent by its frontmatter, so any unused `.md` file name works.
@@ -1566,7 +1603,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
             if settings.is_empty() {
                 "unknown".to_string()
             } else {
-                settings.join("; for other runs, ")
+                settings.join("; for other runs or profiles, ")
             }
         };
         let (model_setting, effort_setting) = (joined(model_settings), joined(effort_settings));
@@ -1643,6 +1680,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
                 missing: missing.into_iter().collect(),
                 present: present.into_iter().collect(),
                 forced,
+                unresolved: unresolved.into_iter().collect(),
             },
         });
     }
@@ -2235,6 +2273,13 @@ mod tests {
         assert_eq!(source(&shared), ModelSource::Unknown);
         shared.profiles[1].agents.unresolved = None;
         assert_eq!(source(&shared), ModelSource::Inherited);
+        // The row names each sharing profile's effort setting, not only the first's.
+        let effort = subagent_costs(&shared, &prices())[0].effort_setting.clone();
+        assert!(
+            effort.contains("CLAUDE_CODE_SUBAGENT_EFFORT")
+                && effort.contains("T3 instance t3 sets a secret"),
+            "{effort}"
+        );
         // Each run compares the controls of its own directory: an effort-only override in
         // another project leaves its model attributed; a model override where it ran doesn't.
         for r in &mut shared.requests {
@@ -2349,6 +2394,18 @@ mod tests {
                 ..Replacement::default()
             }
         );
+        // An unreadable value may force the model, so no file is asked for there either.
+        let mut unreadable = shared.clone();
+        unreadable.profiles[0].agents.force = false;
+        unreadable.profiles[0].agents.unresolved = Some("synthetic secret".into());
+        assert_eq!(
+            replacement(&unreadable),
+            Replacement {
+                missing: vec![join(&["/home/.claude-work", "agents"])],
+                unresolved: vec!["synthetic secret".into()],
+                ..Replacement::default()
+            }
+        );
         shared.profiles[1].agents.definitions = vec![defined("Explore", Some("haiku"), None)];
         assert_eq!(
             replacement(&shared),
@@ -2404,7 +2461,7 @@ mod tests {
         );
         write(
             w.codex.join("config.toml"),
-            "review_model = \"gpt-6-luna\"\n[agents]\ndefault_subagent_model = \"gpt-6-luna\"\n[agents.checker]\ndescription = \"x\"\nconfig_file = \"roles/checker.toml\"\n",
+            "model = 'old'\nreview_model = \"gpt-6-luna\"\n[models.new_thread]\nmodel = 'new'\n[agents]\ndefault_subagent_model = \"gpt-6-luna\"\n[agents.checker]\ndescription = \"x\"\nconfig_file = \"roles/checker.toml\"\n",
         );
         write(
             w.codex.join("roles/checker.toml"),
@@ -2443,6 +2500,7 @@ mod tests {
         let agents = &codex.agents;
         assert_eq!(agents.model.as_ref().unwrap().value, "gpt-6-luna");
         assert_eq!(agents.review.as_ref().unwrap().value, "gpt-6-luna");
+        assert_eq!(agents.session.as_ref().unwrap().value, "new");
         let roles: Vec<(&str, Option<&str>, Option<&str>)> = agents
             .definitions
             .iter()

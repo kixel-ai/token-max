@@ -267,6 +267,10 @@ pub struct ExposureReader {
     prefixes: HashMap<usize, TextPrefix>,
     invalidated: bool,
     pending_tools: HashMap<String, PendingTool>,
+    // A background task names its output file separately from the original MCP call.
+    // Retain only the session and path digests, server and tool identities.
+    spills: HashMap<(Text, String), (Text, PendingTool)>,
+    spill_reads: HashMap<String, (Text, PendingTool)>,
     lists: HashSet<Ids>,
     views: HashSet<Arc<ExposureView>>,
     // One shared copy of each list of reasons views give.
@@ -369,6 +373,7 @@ struct ToolCall {
 
 #[derive(Clone)]
 struct PendingTool {
+    session: Text,
     target: String,
     group: Option<String>,
     kind: InvocationKind,
@@ -588,6 +593,8 @@ impl ExposureReader {
             prefixes: HashMap::default(),
             invalidated: false,
             pending_tools: HashMap::default(),
+            spills: HashMap::default(),
+            spill_reads: HashMap::default(),
             lists: HashSet::default(),
             previous: None,
             views: HashSet::default(),
@@ -618,6 +625,8 @@ impl ExposureReader {
         self.deferred.clear();
         self.digests.clear();
         self.pending_tools.clear();
+        self.spills.clear();
+        self.spill_reads.clear();
         self.known_skills.clear();
         self.codex_skill_paths.clear();
         self.typed_skills.clear();
@@ -720,6 +729,13 @@ impl ExposureReader {
             && is(payload, "role", "developer")
         {
             self.memory_summary(payload, line.at())?;
+        }
+        if claude
+            && kind == Some("queue-operation")
+            && is(raw, "operation", "enqueue")
+            && let Some(Value::String(content)) = raw.get("content")
+        {
+            self.task_output(content);
         }
         if kind == Some("attachment") {
             self.attachment(&line)?;
@@ -1128,6 +1144,11 @@ impl ExposureReader {
         self.refs.clear();
         self.turn_aliases.clear();
         self.shapes.clear();
+        // The cache encodes the shared prefix structure itself. Only this file's views
+        // may participate, regardless of which file the worker read before it.
+        self.previous = None;
+        self.lists.clear();
+        self.interner = Interner::default();
         self.views.clear();
         self.file = Some(File {
             name: snapshot.file.clone(),
@@ -1157,6 +1178,8 @@ impl ExposureReader {
         self.deferred.clear();
         self.digests.clear();
         self.pending_tools.clear();
+        self.spills.clear();
+        self.spill_reads.clear();
         self.known_skills.clear();
         self.codex_skill_paths.clear();
         self.typed_skills.clear();
@@ -1709,6 +1732,12 @@ impl ExposureReader {
         let a = record(raw.get("attachment"))?;
         let kind = a.get("type");
         let kind_is = |expected: &str| kind.and_then(Value::as_str) == Some(expected);
+        if kind_is("queued_command")
+            && line.snapshot.harness == Harness::Claude
+            && let Some(Value::String(prompt)) = a.get("prompt")
+        {
+            self.task_output(prompt);
+        }
         if kind_is("skill_listing") {
             self.clear(Some(Category::SkillListing));
             for name in array(a.get("names"))? {
@@ -2065,6 +2094,34 @@ impl ExposureReader {
         Ok(())
     }
 
+    fn task_output(&mut self, notification: &str) {
+        let Some(body) = notification.strip_prefix("<task-notification>") else {
+            return;
+        };
+        // Only the task header can identify a file. The summary and result are free text.
+        let Some((header, _)) = body.split_once("<status>completed</status>") else {
+            return;
+        };
+        let field = |open: &str, close: &str| {
+            header
+                .lines()
+                .find_map(|line| line.strip_prefix(open)?.strip_suffix(close))
+        };
+        if let Some(call) = field("<tool-use-id>", "</tool-use-id>")
+            && let Some(path) = field("<output-file>", "</output-file>")
+            && safe::is_absolute(path)
+            && let Some(tool) = self.pending_tools.get(&identity(call))
+            && tool.session == self.session
+            && tool.kind == InvocationKind::McpCall
+            && let Some(server) = self.call_tools.get(call)
+        {
+            self.spills.insert(
+                (self.session.clone(), identity(path)),
+                (server.clone(), tool.clone()),
+            );
+        }
+    }
+
     /// Message content blocks: requested skills, tool calls and their results.
     fn contents(&mut self, line: &Line<'_>, shared: &ExposureCollector) -> Result<(), ScanError> {
         let (raw, p, kind) = (line.raw, line.payload, line.kind);
@@ -2180,6 +2237,13 @@ impl ExposureReader {
         for (v, call) in blocks.iter().zip(block_ids) {
             let b = object(v);
             let block_text = b.get("text").and_then(Value::as_str);
+            if kind == Some("user")
+                && line.snapshot.harness == Harness::Claude
+                && raw.get("isMeta") == Some(&Value::Bool(true))
+                && let Some(t) = block_text
+            {
+                self.task_output(t);
+            }
             if user && is(b, "type", "skill") {
                 let name = text(b.get("name"))?;
                 let alias = typed_aliases.get(&name.to_ascii_lowercase());
@@ -2246,25 +2310,37 @@ impl ExposureReader {
             if is(b, "type", "tool_result")
                 && let Some(Value::String(use_id)) = b.get("tool_use_id")
             {
-                self.result(use_id, b.get("content"), line.time);
                 let key = id(b.get("tool_use_id"))?;
-                if let Some(tool) = self.pending_tools.get(&key).cloned() {
+                let failed = b.get("is_error") == Some(&Value::Bool(true));
+                let read = self
+                    .spill_reads
+                    .remove(&key)
+                    .filter(|(_, tool)| !failed && tool.session == self.session)
+                    .map(|(owner, tool)| {
+                        self.call_tools.insert(use_id.clone(), owner);
+                        tool
+                    });
+                self.result(use_id, b.get("content"), line.time);
+                let is_read = read.is_some();
+                if let Some(tool) = read.or_else(|| self.pending_tools.get(&key).cloned()) {
                     let time = line
                         .time
                         .ok_or_else(|| ScanError::new("missing invocation timestamp"))?;
-                    let failed = b.get("is_error") == Some(&Value::Bool(true));
-                    let invoke = Invoke {
-                        kind: tool.kind,
-                        via: Via::Completion,
-                        status: if failed {
-                            InvocationStatus::Failed
-                        } else {
-                            InvocationStatus::Completed
-                        },
-                        call: use_id.clone(),
-                        group: tool.group.clone(),
-                    };
-                    self.invocation(tool.target.clone(), invoke, time);
+                    // Reading a spill exposes more of the result without calling MCP again.
+                    if !is_read {
+                        let invoke = Invoke {
+                            kind: tool.kind,
+                            via: Via::Completion,
+                            status: if failed {
+                                InvocationStatus::Failed
+                            } else {
+                                InvocationStatus::Completed
+                            },
+                            call: use_id.clone(),
+                            group: tool.group.clone(),
+                        };
+                        self.invocation(tool.target.clone(), invoke, time);
+                    }
                     if !failed {
                         let content = match b.get("content") {
                             Some(Value::String(s)) => Content::Text(s),
@@ -2301,6 +2377,17 @@ impl ExposureReader {
             "Write" | "Edit" | "MultiEdit" => Some(MemoryAccess::Write),
             _ => None,
         };
+        if let Some(access) = access
+            && let Some(Value::String(path)) = args.get("file_path")
+            && !self.spills.is_empty()
+            && let Some(spill) = self.spills.get(&(self.session.clone(), identity(path)))
+        {
+            if access == MemoryAccess::Read {
+                self.spill_reads.insert(identity(call), spill.clone());
+                return Ok(());
+            }
+            self.spills.remove(&(self.session.clone(), identity(path)));
+        }
         if let Some(access) = access
             && let Some(Value::String(path)) = args.get("file_path")
             && self.memory_path(path)
@@ -2344,6 +2431,7 @@ impl ExposureReader {
             target_name
         };
         let pending = PendingTool {
+            session: self.session.clone(),
             target: target(scope, target_name),
             group: group(target_name),
             kind,

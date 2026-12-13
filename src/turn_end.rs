@@ -12,8 +12,8 @@ use crate::compaction::{
 use crate::controls::TURN_END_KEY;
 use crate::model::{
     Action, CheckBase, CompactionCharge, CompactionCheck, Cost, EventKind, Evidence, Harness,
-    Millis, PerBucket, Profile, Request, Scan, Text, TurnEndCheck, UsableWindow, UsageEstimate,
-    WindowScenario,
+    Millis, PerBucket, Profile, Request, Scan, Text, TurnEndCheck, Unknown, UsableWindow,
+    UsageEstimate, WindowScenario,
 };
 use crate::prices::{Catalog, PRICE_SOURCES, Signs, TIER_SENSITIVITY, TIER_SIGNS, tier_sensitive};
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls};
@@ -163,7 +163,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         usable.iter().map(|u| (u.model.clone(), u.tokens)).collect(),
         index.carried(requests),
     );
-    let calibration = compaction_samples(catalog, requests, events, options.summaries);
+    let calibration = compaction_samples(catalog, requests, events, options.summaries, &[]);
     let window_options = WindowOptions {
         events: &index,
         estimates: options.estimates,
@@ -336,8 +336,8 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         uncertainty.insert("shared history has ambiguous profile attribution".into());
     }
     for s in &scenarios {
-        uncertainty.extend(s.comparison_cost.unknown.iter().cloned());
-        uncertainty.extend(s.cost.unknown.iter().cloned());
+        uncertainty.extend(s.comparison_cost.unknown.iter().map(Unknown::to_string));
+        uncertainty.extend(s.cost.unknown.iter().map(Unknown::to_string));
     }
     for issue in selected.iter().flat_map(|r| &r.issues) {
         uncertainty.insert(issue.to_string());
@@ -992,7 +992,7 @@ mod tests {
                 .comparison_cost
                 .unknown
                 .iter()
-                .any(|u| u.contains("Codex's built-in limit")),
+                .any(|u| u.reason().contains("Codex's built-in limit")),
             "{:?}",
             whole.comparison_cost.unknown
         );

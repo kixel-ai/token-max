@@ -9,7 +9,7 @@ use crate::exposure::{MEMORY_OUTPUT, NAMESPACE_DESCRIPTION, UNMAPPED_DELTA, code
 use crate::model::{
     Calibration, Category, Component, ContextCost, ContextKind, Control, ControlValue,
     ExposureScan, Harness, Invocation, InvocationKind, InvocationStatus, Linkage, Millis, Profile,
-    Request, ResultTotals, Snapshot, Text, Usd, Verdict, Via,
+    ProjectReset, Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
 };
 use crate::prices::{Catalog, Sample, conditional_tier, prefix_spans, pricing_assumptions};
 use crate::safe::identity;
@@ -238,6 +238,10 @@ fn covering<'a>(
 /// when neither applies, so what the requests carried decides. Always None outside
 /// `--defaults`, whose profiles carry no such switches.
 fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
+    // A project file's switch, which no policy outranks, since OpenCode has none.
+    if c.setting_file.is_some() {
+        return Some(true);
+    }
     let control = c.control.as_ref()?;
     let mine = || profiles.iter().filter(|p| c.profiles.contains(&p.id));
     let covered = |switch: &Control| crate::defaults::covers(switch, control);
@@ -247,10 +251,59 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
     {
         return Some(false);
     }
+    // Restoring a server does not establish whether policy allows each of its tools.
+    if mine().flat_map(|p| &p.cached_denials).any(covered) {
+        return None;
+    }
     mine()
         .flat_map(|p| p.pretended_on.iter().map(|(_, switch)| switch))
         .any(covered)
         .then_some(true)
+}
+
+/// Under `doctor --defaults`, the one OpenCode project file switch that turns off the
+/// server or skill on line `c` in every directory `directories` its requests ran in, with
+/// the directories that file reaches among the line's profiles' sessions. A line with a
+/// request outside such a directory, or two files that each qualify, keeps its own setting,
+/// and each file's switch is listed apart.
+fn project_reset<'a>(
+    c: &ContextCost,
+    directories: &IndexSet<Option<Text>>,
+    profiles: &'a [Profile],
+) -> Option<(&'a ProjectReset, IndexSet<&'a str>)> {
+    if c.harness != Harness::OpenCode || directories.is_empty() {
+        return None;
+    }
+    let resets: Vec<&ProjectReset> = profiles
+        .iter()
+        .filter(|p| c.profiles.contains(&p.id))
+        .flat_map(|p| &p.project_resets)
+        .filter(|r| crate::opencode::feature(&r.control) == Some((c.kind, c.name.as_str())))
+        .collect();
+    let same = |a: &ProjectReset, b: &ProjectReset| {
+        a.file == b.file && crate::defaults::same_switch(&a.control, &b.control)
+    };
+    let mut found: Vec<&ProjectReset> = vec![];
+    for &r in &resets {
+        let everywhere = || {
+            directories.iter().all(|d| {
+                d.as_deref()
+                    .is_some_and(|d| resets.iter().any(|o| same(o, r) && o.directory == d))
+            })
+        };
+        if !found.iter().any(|f| same(f, r)) && everywhere() {
+            found.push(r);
+        }
+    }
+    let [one] = found[..] else {
+        return None;
+    };
+    let reached = resets
+        .iter()
+        .filter(|o| same(o, one))
+        .map(|o| o.directory.as_str())
+        .collect();
+    Some((one, reached))
 }
 
 /// What scales `c`'s cost over the window under `doctor --defaults`: every request on its
@@ -965,9 +1018,10 @@ struct Prior<'a> {
     input: Option<i64>,
     /// Where the content it carried ends.
     content_end: Option<i64>,
-    /// Reply tokens that stay in the conversation: output less reasoning, which a
-    /// harness may drop, and zero where reasoning is not counted apart.
+    /// Reply tokens a later turn keeps ahead of new attachments (`Usage::retained_reply`).
     reply: i64,
+    /// Reply tokens a same-turn tool result follows (`Usage::same_turn_reply`).
+    same_turn: i64,
     keys: HashSet<(&'a str, usize)>,
     /// The tokenizer and the leading tools and system prompt by revision.
     prefix: (String, Vec<&'a Text>),
@@ -992,6 +1046,9 @@ struct Row {
     /// For instructions, what each priced request paid for it divided by the lines its own
     /// revision held, so a line is priced at the revision that sent it.
     per_hundred: Sample,
+    /// The working directories of an OpenCode line's requests, which decide the project
+    /// files that reach it.
+    directories: IndexSet<Option<Text>>,
     /// Whether a request carried a revision of these instructions whose size is unknown.
     size_unknown: bool,
 }
@@ -1044,6 +1101,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
+    // Those by each OpenCode session directory, which a project file's switch reaches.
+    let mut shaped_directories: HashMap<(usize, &str), u64> = HashMap::default();
     let mut ordered: Vec<_> = scan
         .requests
         .iter()
@@ -1134,6 +1193,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         if shaped {
             first_shaped.entry((owner, share)).or_insert(&*r.id);
             shaped_requests[owner] += 1;
+            if r.harness == Harness::OpenCode
+                && let Some(cwd) = r.cwd.as_deref()
+            {
+                *shaped_directories.entry((owner, cwd)).or_default() += 1;
+            }
         }
         let first = first_shaped.get(&(owner, share)) == Some(&&*r.id);
         // The pieces at the start of the input: Claude's tools and system prompt. Codex
@@ -1335,6 +1399,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                         description: None,
                         shares: vec![],
                         pretended_requests: None,
+                        setting_file: None,
                     },
                     shares: IndexMap::default(),
                     sample: Sample::default(),
@@ -1344,9 +1409,13 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     assumptions: IndexSet::default(),
                     from_start: IndexMap::default(),
                     per_hundred: Sample::default(),
+                    directories: IndexSet::default(),
                     size_unknown: false,
                 }
             });
+            if r.harness == Harness::OpenCode {
+                row.directories.insert(r.cwd.clone());
+            }
             *row.from_start.entry(share).or_default() |= first;
             row.cost.requests += 1;
             let counts = row.shares.entry(share).or_default();
@@ -1402,10 +1471,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             Prior {
                 input: end,
                 content_end,
-                reply: u
-                    .and_then(|u| Some(u.output? - u.reasoning?))
-                    .unwrap_or(0)
-                    .max(0),
+                reply: u.map_or(0, Usage::retained_reply),
+                same_turn: u.map_or(0, Usage::same_turn_reply),
                 keys: parts
                     .iter()
                     .filter_map(|x| match x.history {
@@ -1496,8 +1563,16 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     History::New => false,
                 });
                 let from = match (known, carried) {
-                    // New content follows the previous request and its reply.
-                    (Some((input, prior)), None) => (input + prior.reply) as f64,
+                    // New content follows the previous request and its reply; a new tool
+                    // result returns within the caller's turn, after its whole output.
+                    (Some((input, prior)), None) => {
+                        let reply = if piece.output {
+                            prior.same_turn
+                        } else {
+                            prior.reply
+                        };
+                        (input + reply) as f64
+                    }
                     _ => prefix_end,
                 };
                 let extent = piece
@@ -1844,6 +1919,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             c.current = current
                 .get(&row.owner)
                 .is_some_and(|keys| keys.contains(&row.key));
+            let reset = project_reset(&c, &row.directories, input.profiles);
+            if let Some((r, _)) = &reset {
+                c.control = Some(r.control.clone());
+                c.setting_file = Some(r.file.clone());
+            }
             // Under --defaults, policy keeps a feature off whatever the latest request
             // carried, and a feature only the user's files turn off is on, as though every
             // request on its line carried it.
@@ -1851,7 +1931,14 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 Some(false) => c.current = false,
                 Some(true) => {
                     c.current = true;
-                    let all = shaped_requests[row.owner];
+                    // A project file's switch reaches only the sessions under it.
+                    let all = match &reset {
+                        Some((_, reached)) => reached
+                            .iter()
+                            .filter_map(|d| shaped_directories.get(&(row.owner, *d)))
+                            .sum(),
+                        None => shaped_requests[row.owner],
+                    };
                     c.pretended_requests = (all > c.requests).then_some(all);
                 }
                 None => {}
@@ -1976,6 +2063,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
 }
 
 #[cfg(test)]
+mod test;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -1983,7 +2073,7 @@ mod tests {
     use crate::exposure::calibrate;
     use crate::model::{
         Exposure, ExposureView, Ids, Invocation, Margin, Owner, Scope, Size, TextCoverage,
-        ToolCalls, ToolResults, Usage, Via,
+        ToolCalls, ToolResults, Via,
     };
     use crate::test_support::{make_request, make_snapshot, prices};
 
@@ -3016,7 +3106,7 @@ mod tests {
         // One token per character: each request's complete text equals its input.
         let mut exposures = vec![
             exposure("r1", &[], 0, 1500),
-            exposure("r2", &[], 0, 1800),
+            exposure("r2", &[], 0, 1810),
             exposure("r3", &[], 0, 500),
             exposure("r4", &[], 0, 600),
         ];
@@ -3045,8 +3135,8 @@ mod tests {
             // New output follows the empty prefix, all inside the 1h writes.
             request("r1", 1, 0, 1500, 0),
             // Carried output lies within the previous 1,500 tokens, all cached reads;
-            // the new output follows them, inside the 1h writes.
-            request("r2", 2, 1500, 300, 0),
+            // the new output follows them and r1's 10-token reply, inside the 1h writes.
+            request("r2", 2, 1500, 310, 0),
             // After a compaction the previous input no longer bounds anything, but
             // every position is ordinary input.
             request("r3", 3, 0, 0, 500),
@@ -3070,6 +3160,52 @@ mod tests {
             (read.requests, read.priced, read.estimated_usd),
             (1, 0, None)
         );
+    }
+
+    #[test]
+    fn a_new_claude_tool_result_follows_its_callers_whole_reply() {
+        // One token per character. The caller's 100 output tokens (Claude counts no
+        // reasoning apart) stay in the next prompt, so the new 300 sit at 1,600 to
+        // 1,900, wholly in the 1h writes; after the input alone they would straddle
+        // the cached reads and stay unpriced.
+        let mut exposures = vec![exposure("r1", &[], 0, 1500), exposure("r2", &[], 0, 1900)];
+        exposures[0].results = held(1, &[("Bash", 1000, false)]);
+        exposures[1].results = held(1, &[("Bash", 1300, false)]);
+        let scan = ExposureScan {
+            requests: exposures,
+            ..ExposureScan::default()
+        };
+        let mut caller = request("r1", 1, 0, 1500, 0);
+        caller.parts[0].usage.output = Some(100);
+        let requests = vec![caller, request("r2", 2, 1600, 300, 0)];
+        let bash = row(&costs(&scan, &requests, 1.0), "Bash").clone();
+        assert_eq!((bash.requests, bash.priced), (2, 2), "{bash:?}");
+        assert!(close(
+            bash.cost_usd.to_f64(),
+            1000.0 * WRITE1H + 1000.0 * READ + 300.0 * WRITE1H
+        ));
+    }
+
+    #[test]
+    fn a_new_codex_tool_result_follows_its_callers_reasoning() {
+        // A quarter token per character: 300 tokens of new output. The caller's 100
+        // output tokens, 60 of them in-turn reasoning, stay in the next prompt, so the
+        // result starts at 1,100, past the 1,080 cached reads. Output less reasoning
+        // would start it at 1,040, straddling the reads and leaving it unpriced.
+        let mut result = chronological("r2", &[]);
+        result.results = held(1, &[("exec", 1200, false)]);
+        let scan = ExposureScan {
+            requests: vec![chronological("r1", &[]), result],
+            ..ExposureScan::default()
+        };
+        let at = |id, time, input, read| Request {
+            time,
+            ..codex(id, "gpt-6.1-sol", input, read, Some(0))
+        };
+        let requests = [at("r1", 1, 1000, 0), at("r2", 2, 1500, 1080)];
+        let exec = row(&costs(&scan, &requests, 1.0), "exec").clone();
+        assert_eq!((exec.requests, exec.priced), (1, 1), "{exec:?}");
+        assert!(close(exec.cost_usd.to_f64(), 300.0 * 2e-6));
     }
 
     /// A standard-tier Codex request on `model` that read `read` of its `input` tokens.
@@ -3547,6 +3683,7 @@ mod tests {
             description: None,
             shares: vec![],
             pretended_requests: (requests < 3).then_some(3),
+            setting_file: None,
         };
         // The server's own part rode on the two requests that carried a tool, and its
         // discovery, which has no switch of its own, on the first.
@@ -3557,12 +3694,14 @@ mod tests {
         let discovery = ContextCost {
             kind: ContextKind::McpDiscovery,
             pretended_requests: None,
+            setting_file: None,
             ..piece("discovery", 1, 1.0, vec![])
         };
         // A tool policy keeps off, whose switch could not be proven, stays as recorded.
         let kept = ContextCost {
             kind: ContextKind::McpTool,
             pretended_requests: None,
+            setting_file: None,
             ..piece("kept", 1, 1.0, vec![])
         };
         let mut server = piece(

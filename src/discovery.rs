@@ -11,7 +11,7 @@ use crate::controls::{
     CLAUDE_PROVIDERS, CompactionSources, Env, SettingsScope, TURN_END_KEY, bash_cap_control,
     claude_background, claude_background_env, claude_inbound, claude_memory, claude_provider,
     codex_background, codex_memory, compaction_controls, highest, idle_controls, js_string,
-    members, retention_control, scoped_environment, speed_controls,
+    members, new_thread, retention_control, scoped_environment, speed_controls,
 };
 use crate::effort::{claude_effort, codex_catalog, codex_effort, latest_model};
 use crate::model::{
@@ -143,40 +143,13 @@ impl DiscoveryOptions {
         .contains(&&file.to_string())
     }
 
-    /// The switches managed settings (Claude) or the system `config.toml` (Codex) turn off,
-    /// including a system MCP allowlist, which `--defaults` keeps.
-    fn policy_off(&self, harness: Harness) -> Result<Vec<(String, Control)>, ScanError> {
-        let (file, off) = match harness {
-            Harness::Claude => (
-                &self.managed_settings_file,
-                switched_off(
-                    Harness::Claude,
-                    &settings(&self.managed_settings_file, Harness::Claude)?,
-                ),
-            ),
-            Harness::Codex => {
-                let system = settings(&self.codex_system_config_file, Harness::Codex)?;
-                let mut off = switched_off(Harness::Codex, &system);
-                off.extend(allowlists(&system));
-                (&self.codex_system_config_file, off)
-            }
-            // token-max reads no OpenCode or Antigravity policy file.
-            Harness::OpenCode | Harness::Antigravity => return Ok(vec![]),
-        };
-        Ok(off.into_iter().map(|k| (file.clone(), k)).collect())
-    }
-
-    /// Under `--defaults`, add to `on` each switch `file` really turns off that policy does
+    /// Under `--defaults`, record each switch `file` really turns off that policy does
     /// not also turn off, since `--defaults` shows that feature on.
-    fn pretend_on(
-        &self,
-        harness: Harness,
-        on: &mut Vec<(String, Control)>,
-        file: &str,
-    ) -> Result<(), ScanError> {
+    fn pretend_on(&self, profile: &mut Profile, file: &str) -> Result<(), ScanError> {
         if !self.defaults {
             return Ok(());
         }
+        let harness = profile.harness;
         let config = settings(file, harness)?;
         let found = match harness {
             Harness::Claude => switched_off(harness, &config),
@@ -185,43 +158,37 @@ impl DiscoveryOptions {
                 found.extend(allowlists(&config));
                 found
             }
-            Harness::OpenCode => crate::opencode::switched_off(&config),
-            Harness::Antigravity => vec![],
+            Harness::OpenCode | Harness::Antigravity => {
+                unreachable!("only Claude and Codex use discovery's profile switches")
+            }
         };
-        self.pretend_switches_on(harness, on, file, found)
+        Self::pretend_switches_on(profile, file, found);
+        Ok(())
     }
 
     /// [`Self::pretend_on`] for a project-level `file`, where one that can't be read turns
-    /// nothing on and is recorded in `left_out`.
-    fn pretend_project_on(
-        &self,
-        harness: Harness,
-        on: &mut Vec<(String, Control)>,
-        file: &str,
-        left_out: &mut Vec<String>,
-    ) -> Result<(), ScanError> {
-        if self.defaults && settings(file, harness).is_err() {
-            leave_out(left_out, file);
+    /// nothing on and is recorded on the profile.
+    fn pretend_project_on(&self, profile: &mut Profile, file: &str) -> Result<(), ScanError> {
+        if self.defaults && settings(file, profile.harness).is_err() {
+            leave_out(&mut profile.unreadable_project_files, file);
             return Ok(());
         }
-        self.pretend_on(harness, on, file)
+        self.pretend_on(profile, file)
     }
 
-    /// Under `--defaults`, add to `on` each server the state file `file` turns off with
+    /// Under `--defaults`, record each server the state file `file` turns off with
     /// `/mcp` in the project at `cwd`, which Claude Code keys by the directory or its
     /// repository's root.
-    fn pretend_mcp_on(
-        &self,
-        on: &mut Vec<(String, Control)>,
-        file: &str,
-        cwd: &str,
-    ) -> Result<(), ScanError> {
+    fn pretend_mcp_on(&self, profile: &mut Profile, cwd: &str) -> Result<(), ScanError> {
         if !self.defaults {
             return Ok(());
         }
+        let Some(file) = profile.claude_config.clone() else {
+            return Ok(());
+        };
         let paths = project_directories(cwd, &[".git".into()])?;
         let root = paths.last().map_or(cwd, String::as_str);
-        let state = self::state(file)?;
+        let state = self::state(&file)?;
         let mut found = vec![];
         for (project, entry) in members(state.get("projects")) {
             if project != cwd && project != root {
@@ -240,19 +207,14 @@ impl DiscoveryOptions {
                 });
             }
         }
-        self.pretend_switches_on(Harness::Claude, on, file, found)
+        Self::pretend_switches_on(profile, &file, found);
+        Ok(())
     }
 
-    /// Add to `on` each of `found`, the switches `file` turns off, that policy does not also
-    /// turn off and `on` does not already hold.
-    fn pretend_switches_on(
-        &self,
-        harness: Harness,
-        on: &mut Vec<(String, Control)>,
-        file: &str,
-        found: Vec<Control>,
-    ) -> Result<(), ScanError> {
-        let policy = self.policy_off(harness)?;
+    /// Record each restored switch once, unless policy keeps it off or leaves it unknown.
+    fn pretend_switches_on(profile: &mut Profile, file: &str, found: Vec<Control>) {
+        let policy = &profile.policy_off;
+        let on = &mut profile.pretended_on;
         for control in found {
             // Two allowlists differ by what they list, so each tool is checked in context.
             let allowlist = control.path.last().is_some_and(|k| k == "enabled_tools");
@@ -263,11 +225,19 @@ impl DiscoveryOptions {
             let seen = on
                 .iter()
                 .any(|(f, k)| f == file && crate::defaults::same_switch(k, &control));
-            if !kept && !seen {
+            if !kept
+                && !seen
+                && !profile
+                    .unresolved_settings
+                    .contains_key(&control.path.join("."))
+                && !profile
+                    .cached_denials
+                    .iter()
+                    .any(|deny| crate::defaults::covers(deny, &control))
+            {
                 on.push((file.to_string(), control));
             }
         }
-        Ok(())
     }
 
     /// Whether directory flags chose the profiles, which limits the whole scan to them.
@@ -311,27 +281,7 @@ impl DiscoveryOptions {
         let mut real = settings(file, harness)?;
         let mut pretended = Map::new();
         if harness == Harness::OpenCode {
-            // A declared MCP server is something installed, so it stays, switched on.
-            if let Some(Value::Object(mut mcp)) = real.remove("mcp") {
-                fn switch_on(server: &mut Value) {
-                    if let Value::Object(server) = server {
-                        server.remove("enabled");
-                        server.remove("disabled");
-                    }
-                }
-                // OpenCode 2 reads OpenCode 1's `mcp.<name>` entries beside `mcp.servers`.
-                for (name, server) in mcp.iter_mut() {
-                    match (name.as_str(), server) {
-                        ("servers", Value::Object(servers)) => {
-                            servers.values_mut().for_each(switch_on)
-                        }
-                        // OpenCode 2's `mcp.timeout` has neither switch, so it passes unchanged.
-                        (_, server) => switch_on(server),
-                    }
-                }
-                pretended.insert("mcp".into(), Value::Object(mcp));
-            }
-            return Ok(pretended);
+            return Ok(crate::opencode::pretended(real));
         }
         if harness == Harness::Claude {
             // Which cloud the requests went to, and so how they were billed.
@@ -388,7 +338,10 @@ impl Discovery {
             .profiles
             .iter()
             .filter(|p| {
-                p.harness == Harness::Claude && p.provider.is_none() && read.contains(p.id.as_str())
+                p.harness == Harness::Claude
+                    && p.provider.is_none()
+                    && !p.provider_unresolved
+                    && read.contains(p.id.as_str())
             })
             .map(|p| p.root.as_str())
             .collect();
@@ -626,10 +579,190 @@ fn managed_preferences_paths(os: &str) -> Vec<String> {
     paths
 }
 
+/// Claude Code selects a single managed source per profile. Never open a displaced file.
+pub(crate) struct Policy {
+    file: String,
+    remote: Result<Map<String, Value>, ScanError>,
+    pub(crate) managed: Map<String, Value>,
+}
+
+impl Policy {
+    pub(crate) fn read(options: &DiscoveryOptions, root: &str) -> Result<Self, ScanError> {
+        let file = join(&[root, "remote-settings.json"]);
+        let remote = settings(&file, Harness::Claude);
+        let managed = if matches!(&remote, Ok(cache) if !cache.is_empty()) {
+            Map::new()
+        } else {
+            settings(&options.managed_settings_file, Harness::Claude)?
+        };
+        Ok(Self {
+            file,
+            remote,
+            managed,
+        })
+    }
+
+    /// Why a control is unknown when the cache sets one of its keys or variables.
+    pub(crate) fn sets(&self, keys: &[&str], variables: &[&str]) -> Option<String> {
+        let remote = self.remote.as_ref().ok()?;
+        let file = &self.file;
+        let env = members(remote.get("env"));
+        let key = keys
+            .iter()
+            .find(|k| remote.get(**k).is_some_and(|v| !v.is_null()))
+            .map(|k| k.to_string())
+            .or_else(|| {
+                variables
+                    .iter()
+                    .find(|v| env.contains_key(**v))
+                    .map(|v| format!("env.{v}"))
+            })?;
+        Some(format!(
+            "the admin console's settings, cached in {file}, set {key}, which token-max doesn't resolve, since the cache may be stale"
+        ))
+    }
+
+    fn variable(&self, matches: impl Fn(&str) -> bool) -> Option<String> {
+        let env = self.remote.as_ref().ok()?.get("env")?.as_object()?;
+        let key = env.keys().find(|key| matches(key))?;
+        self.sets(&[], &[key])
+    }
+
+    /// Compaction evidence dates the selected source even when it sets no window.
+    fn source<'a>(&'a self, managed: &'a str) -> &'a str {
+        match &self.remote {
+            Ok(remote) if !remote.is_empty() => &self.file,
+            _ => managed,
+        }
+    }
+
+    fn provider(&self) -> Option<String> {
+        self.variable(|key| CLAUDE_PROVIDERS.iter().any(|p| p.variable == key))
+    }
+
+    fn speed(&self, speed: &mut SpeedControl) {
+        if let Some(why) = self
+            .sets(
+                &["fastMode", "fastModePerSessionOptIn", "model"],
+                &[
+                    "CLAUDE_CODE_DISABLE_FAST_MODE",
+                    "ANTHROPIC_MODEL",
+                    "ANTHROPIC_BASE_URL",
+                ],
+            )
+            .or_else(|| self.provider())
+        {
+            speed.resolved = false;
+            speed.value = None;
+            speed.reason = why;
+        }
+    }
+
+    fn idle(&self, idle: &mut IdleControl) {
+        let toggle = self.sets(&["idleCompaction"], &[]);
+        let auto = self.sets(
+            &["autoCompactEnabled"],
+            &["DISABLE_AUTO_COMPACT", "DISABLE_COMPACT"],
+        );
+        let threshold = self.sets(&[], &["CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"]);
+        if toggle.is_some() {
+            idle.value = None;
+        }
+        if auto.is_some() {
+            idle.auto_compact = None;
+        }
+        if threshold.is_some() {
+            idle.threshold = None;
+        }
+        if let Some(why) = toggle.or(auto).or(threshold) {
+            idle.resolved = false;
+            idle.reason = why;
+        }
+    }
+
+    fn compaction(&self, windows: &mut crate::model::CompactionControls) {
+        if let Some(layers) = &mut windows.layers
+            && let Some(why) = self.sets(&[], crate::controls::TELEMETRY_OFF)
+        {
+            layers.unresolved_rollout(why);
+        }
+        let Some(why) = self
+            .sets(
+                &[
+                    "autoCompactWindow",
+                    "modelSettings",
+                    "autoCompactEnabled",
+                    "model",
+                    "modelOverrides",
+                    "modelPicker",
+                ],
+                &[],
+            )
+            .or_else(|| {
+                self.variable(|key| {
+                    crate::controls::window_environment(key)
+                        && !crate::controls::TELEMETRY_OFF.contains(&key)
+                })
+            })
+            .or_else(|| self.provider())
+        else {
+            return;
+        };
+        for window in std::iter::once(&mut windows.default).chain(windows.models.values_mut()) {
+            window.unresolve(&why);
+        }
+        windows.percent = None;
+    }
+
+    fn background(&self, controls: &mut [BackgroundControl]) {
+        use crate::model::BackgroundFeature::*;
+        for control in controls {
+            let why = match control.feature {
+                PromptSuggestions => self
+                    .sets(
+                        &["promptSuggestionEnabled"],
+                        &["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"],
+                    )
+                    .or_else(|| {
+                        self.variable(|key| {
+                            crate::controls::CLAUDE_FLAGS_OFF
+                                .iter()
+                                .any(|(k, _)| *k == key)
+                        })
+                    })
+                    .or_else(|| self.provider()),
+                SessionRecaps => self.sets(
+                    &["awaySummaryEnabled"],
+                    &["CLAUDE_CODE_ENABLE_AWAY_SUMMARY"],
+                ),
+                GoalCheckIns => self.sets(&[], &["CLAUDE_CODE_GOAL_CHECKIN_MINUTES"]),
+                AgentProgressSummaries => {
+                    self.sets(&[], &[crate::controls::PROGRESS_SUMMARIES_OFF])
+                }
+                AutoRecaps => continue,
+            };
+            if let Some(why) = why {
+                unresolved_background(std::slice::from_mut(control), "admin console policy", &why);
+            }
+        }
+    }
+}
+
+/// The settings and variables Claude's auto memory reads.
+const MEMORY_KEYS: (&[&str], &[&str]) =
+    (&["autoMemoryEnabled"], &["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]);
+
+/// The settings and variables Claude's main-session model and effort read.
+const EFFORT_KEYS: (&[&str], &[&str]) = (
+    &["model", "effortLevel", "maxEffortLevel", "modelSettings"],
+    &["ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"],
+);
+
 /// Settle whether Claude Code's managed `lockedEffortLevel` decides a profile's effort:
 /// None when no managed source in force sets it or the latest session's Claude Code
 /// predates it, the managed file's lock when that file is the source in force, and why it
 /// is unknown when a source token-max can't read, or a cache that may be stale, may set it.
+/// A nonempty cache without the lock is taken as in force, as it is for every other reader.
 ///
 /// Claude Code takes most managed keys from the first source that delivers any policy:
 /// the admin console's settings, cached in `remote-settings.json`, then an MDM profile,
@@ -651,9 +784,9 @@ fn effort_lock<'a>(
         Ok(remote) if remote.contains_key(LOCK_KEY) => unread.push(format!(
             "the admin console's settings, cached in {remote_file}, set {LOCK_KEY}, and the cache may be stale"
         )),
-        Ok(remote) if !remote.is_empty() && managed.contains_key(LOCK_KEY) => unread.push(format!(
-            "the admin console's settings, cached in {remote_file}, outrank {managed_file}:{LOCK_KEY} while they apply, and the cache may be stale"
-        )),
+        // A nonempty cache is the one managed source in force, so neither the managed file
+        // nor the sources it outranks set the lock.
+        Ok(remote) if !remote.is_empty() => return Ok(None),
         Ok(_) => {}
     }
     let drop_ins = std::path::Path::new(managed_file).with_file_name("managed-settings.d");
@@ -700,6 +833,7 @@ fn effort_lock<'a>(
 
 /// The settings that own a profile's TTL controls.
 struct TtlSources<'a> {
+    policy: Option<&'a Policy>,
     /// Merged effective settings, for the setting values themselves.
     config: &'a Map<String, Value>,
     env: &'a Env,
@@ -712,8 +846,9 @@ struct TtlSources<'a> {
     billing: Option<Billing>,
 }
 
-fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
+fn ttl_controls(sources: &TtlSources) -> (PerBucket<TtlControl>, Option<&'static str>) {
     let TtlSources {
+        policy,
         config,
         env,
         file,
@@ -735,6 +870,7 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
         format!("{source}:{key}")
     };
     let environment = scoped_environment(scopes, env);
+    let provider = claude_provider(&environment);
     let is = |key: &str| environment.is(key, "1");
     let env_owner = |key: &str| {
         environment
@@ -754,6 +890,26 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
         };
         let mut value = None;
         let mut owner = setting_owner(key);
+        if let Some(policy) = policy
+            && let Some(reason) = policy
+                .sets(
+                    &[key],
+                    &[
+                        variable,
+                        "DISABLE_PROMPT_CACHING",
+                        "FORCE_PROMPT_CACHING_5M",
+                        "ENABLE_PROMPT_CACHING_1H",
+                    ],
+                )
+                .or_else(|| if subagent { None } else { policy.provider() })
+        {
+            return TtlControl {
+                value: None,
+                owner: format!("{}:{key}", policy.file),
+                reason,
+                varies: false,
+            };
+        }
         let reason;
         if is("DISABLE_PROMPT_CACHING") {
             reason = "prompt caching is disabled";
@@ -775,7 +931,7 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
         } else if subagent {
             value = Some(Ttl::FiveMinutes);
             reason = "documented default; agent frontmatter and server helpers may override";
-        } else if claude_provider(&environment).is_some() {
+        } else if provider.is_some() {
             value = Some(Ttl::FiveMinutes);
             reason = "explicit cloud-provider billing default";
         } else if let Some(billing) = billing {
@@ -794,10 +950,13 @@ fn ttl_controls(sources: &TtlSources) -> PerBucket<TtlControl> {
             varies: false,
         }
     };
-    PerBucket {
-        main: bucket(false),
-        subagent: bucket(true),
-    }
+    (
+        PerBucket {
+            main: bucket(false),
+            subagent: bucket(true),
+        },
+        provider.map(|p| p.pricing),
+    )
 }
 
 /// An answered billing default holds only where every recorded project defaults the same way.
@@ -834,6 +993,16 @@ fn unanswer_mixed_defaults(profile: &mut Profile) {
     profile.billing = None;
 }
 
+/// Provider inferred at a recorded directory, including a return to the public API.
+#[derive(Debug)]
+pub(crate) enum ProjectProvider {
+    Resolved(Option<&'static str>),
+    Unknown,
+}
+
+/// Price catalog by profile and working directory.
+pub(crate) type ProjectProviders = IndexMap<String, IndexMap<String, ProjectProvider>>;
+
 /// Each existing recorded directory's cache TTLs for a Claude profile under `env`: the user,
 /// project, local and managed settings Claude Code reads there. Subagents count, since they
 /// read the same files. A missing directory runs nothing more, so it decides no current value.
@@ -841,12 +1010,15 @@ fn unanswer_mixed_defaults(profile: &mut Profile) {
 /// project settings can't be read decides none either, and is recorded on the profile.
 fn directory_ttls(
     options: &DiscoveryOptions,
+    policy: &Policy,
     profile: &mut Profile,
-    env: &Env,
+    env: Option<&Env>,
     requests: &[Request],
+    providers: &mut ProjectProviders,
     known: IndexMap<String, PerBucket<TtlControl>>,
 ) -> Result<IndexMap<String, PerBucket<TtlControl>>, ScanError> {
     let mut result = known;
+    let providers = providers.entry(profile.id.clone()).or_default();
     let unread: Vec<&str> =
         directories(requests.iter().filter(|r| r.profiles.contains(&profile.id)))
             .into_iter()
@@ -857,7 +1029,7 @@ fn directory_ttls(
     }
     let managed_file = options.managed_settings_file.as_str();
     let user = options.settings(&profile.settings_file, Harness::Claude)?;
-    let managed = settings(managed_file, Harness::Claude)?;
+    let managed = &policy.managed;
     for cwd in unread {
         if !existing_directory(cwd)? {
             continue;
@@ -869,9 +1041,23 @@ fn directory_ttls(
         ] = match claude_project_settings(cwd, options, &mut profile.unreadable_project_files)? {
             Ok(read) => read,
             Err(broken) => {
+                providers.insert(cwd.to_string(), ProjectProvider::Unknown);
                 result.insert(cwd.to_string(), unknown_ttls(&broken));
                 continue;
             }
+        };
+        // Even when T3 policy or launch settings prevent resolving controls,
+        // a project provider override makes the profile price unsafe to assume.
+        let Some(env) = env else {
+            if [&project, &legacy, &local].iter().any(|config| {
+                let vars = members(config.get("env"));
+                CLAUDE_PROVIDERS
+                    .iter()
+                    .any(|p| vars.contains_key(p.variable))
+            }) {
+                providers.insert(cwd.to_string(), ProjectProvider::Unknown);
+            }
+            continue;
         };
         let scopes = [
             SettingsScope {
@@ -891,20 +1077,22 @@ fn directory_ttls(
                 file: &local_file,
             },
             SettingsScope {
-                config: &managed,
+                config: managed,
                 file: managed_file,
             },
         ];
-        let config = merged(&[&user, &project, &legacy, &local, &managed]);
-        let ttl = ttl_controls(&TtlSources {
+        let config = merged(&[&user, &project, &legacy, &local, managed]);
+        let (ttl, provider) = ttl_controls(&TtlSources {
+            policy: Some(policy),
             config: &config,
             env,
             file: &profile.settings_file,
-            managed: &managed,
+            managed,
             managed_file,
             scopes: Some(&scopes),
             billing: profile.billing,
         });
+        providers.insert(cwd.to_string(), ProjectProvider::Resolved(provider));
         result.insert(cwd.to_string(), ttl);
     }
     Ok(result)
@@ -1235,7 +1423,7 @@ pub(crate) fn unreadable_project(files: &[String]) -> String {
 }
 
 /// The project, legacy local and local settings Claude reads at an existing `cwd`, each with
-/// its file; or, when one can't be read, each such file, also recorded in `left_out`.
+/// its file; or, when one can't be read, each such file, also recorded on the profile.
 pub(crate) fn claude_project_settings(
     cwd: &str,
     options: &DiscoveryOptions,
@@ -1285,14 +1473,11 @@ pub fn discover_inbound(
     profiles: &mut [Profile],
     requests: &[Request],
 ) -> Result<(), ScanError> {
-    // Read only for Claude profiles: a Codex-only scan never reads Claude's policy.
-    if !profiles.iter().any(|p| p.harness == Harness::Claude) {
-        return Ok(());
-    }
     let managed_file = options.managed_settings_file.as_str();
-    let managed = settings(managed_file, Harness::Claude)?;
     let t3 = t3_instances(profiles);
     for profile in profiles.iter_mut().filter(|p| p.harness == Harness::Claude) {
+        let policy = Policy::read(options, &profile.root)?;
+        let managed = &policy.managed;
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
         let directory = latest_settled(requests, profile, &t3)?.directory;
         let (repository, unresolved) = match directory {
@@ -1310,7 +1495,7 @@ pub fn discover_inbound(
             directory: directory.map(String::from),
             ..claude_inbound(
                 SettingsScope {
-                    config: &managed,
+                    config: managed,
                     file: managed_file,
                 },
                 SettingsScope {
@@ -1320,9 +1505,7 @@ pub fn discover_inbound(
                 &scopes,
             )?
         };
-        if unresolved.is_some() {
-            inbound.unresolved = unresolved;
-        }
+        inbound.unresolved = unresolved.or_else(|| policy.sets(&["crossSessionInbound"], &[]));
         profile.inbound = Some(inbound);
     }
     Ok(())
@@ -1340,17 +1523,16 @@ fn t3_instances(profiles: &[Profile]) -> HashSet<String> {
 /// Whether T3 settled that `profile` owns `r`. A request whose owner T3 can't settle keeps
 /// every candidate, so a native profile counts only requests that name no T3 instance, and
 /// an instance only those that name it alone. One T3 marked unsettled decides for no one,
-/// even when it names a single candidate.
+/// even when it names a single candidate. Nor is a Codex session T3 started, by its
+/// originator, a native profile's.
 fn owned_by(r: &Request, profile: &Profile, t3: &HashSet<String>) -> bool {
-    if !r.profiles.iter().any(|p| **p == *profile.id)
-        || r.issues.iter().any(|i| i.starts_with(crate::t3::UNSETTLED))
-    {
+    if !r.profiles.iter().any(|p| **p == *profile.id) || crate::t3::unsettled(r) {
         return false;
     }
     if profile.t3.is_some() {
         r.profiles.iter().all(|p| **p == *profile.id)
     } else {
-        !r.profiles.iter().any(|p| t3.contains(p))
+        !r.profiles.iter().any(|p| t3.contains(p)) && !crate::t3::started(r)
     }
 }
 
@@ -1441,7 +1623,7 @@ fn claude_project_configs(
 
 /// Resolve each native Claude profile's auto memory, main-session effort, advisor and model
 /// allowlist at its latest main-session request's directory; without an existing one, the
-/// user and managed files decide. It runs once T3 has attributed requests, so a T3 thread that shares the
+/// user and managed files decide. A nonempty admin-console cache replaces the managed file. It runs once T3 has attributed requests, so a T3 thread that shares the
 /// profile's history never decides them, nor does a request whose owner T3 can't settle.
 pub fn discover_latest_claude_controls(
     options: &DiscoveryOptions,
@@ -1455,15 +1637,9 @@ pub fn discover_latest_claude_controls(
     let active = realpath(&resolve(configured)).unwrap_or_default();
     let managed_file = options.managed_settings_file.as_str();
     let t3 = t3_instances(profiles);
-    let mut native = profiles
+    let native = profiles
         .iter_mut()
-        .filter(|p| p.harness == Harness::Claude && p.t3.is_none())
-        .peekable();
-    // Read only for a native Claude profile: a Codex-only scan never reads Claude's policy.
-    if native.peek().is_none() {
-        return Ok(());
-    }
-    let managed = settings(managed_file, Harness::Claude)?;
+        .filter(|p| p.harness == Harness::Claude && p.t3.is_none());
     // T3 resolves its instances' controls itself, and they get no advisor: T3 picks each
     // thread's main model, which an advisor ranks against.
     for profile in native {
@@ -1481,6 +1657,8 @@ pub fn discover_latest_claude_controls(
             },
             None => (vec![], None),
         };
+        let policy = Policy::read(options, &profile.root)?;
+        let remote_file = &policy.file;
         let scopes: Vec<SettingsScope> = std::iter::once(SettingsScope {
             config: &user,
             file: &profile.settings_file,
@@ -1491,7 +1669,7 @@ pub fn discover_latest_claude_controls(
                 .map(|(file, config)| SettingsScope { config, file }),
         )
         .chain(std::iter::once(SettingsScope {
-            config: &managed,
+            config: &policy.managed,
             file: managed_file,
         }))
         .collect();
@@ -1499,16 +1677,42 @@ pub fn discover_latest_claude_controls(
             directory: directory.map(Into::into),
             ..claude_memory(&scopes, local_env)?
         };
-        // Claude Code's own cache, which may be mid-write, decides only the lock and the
-        // allowlist, so one that can't be read leaves them unknown rather than failing the scan.
-        let remote_file = join(&[&profile.root, "remote-settings.json"]);
-        let remote = settings(&remote_file, Harness::Claude);
-        let (lock, lock_unknown) =
-            match effort_lock(options, &managed, &remote, &remote_file, version) {
-                Ok(lock) => (lock, None),
-                Err(why) => (None, Some(why)),
-            };
-        let mut effort = claude_effort(&scopes, &profile.settings_file, local_env, model, lock)?;
+        memory.unresolved = policy.sets(MEMORY_KEYS.0, MEMORY_KEYS.1);
+        let (lock, lock_unknown) = match effort_lock(
+            options,
+            &policy.managed,
+            &policy.remote,
+            remote_file,
+            version,
+        ) {
+            Ok(lock) => (lock, None),
+            Err(why) => (None, Some(why)),
+        };
+        profile.allowlist = match &policy.remote {
+            Ok(remote) => {
+                let remote = SettingsScope {
+                    config: remote,
+                    file: remote_file,
+                };
+                crate::allowlist::control(&scopes, managed_file, remote)
+            }
+            Err(_) => Some(Allowlist::Unknown(format!(
+                "the admin console's settings, cached in {remote_file}, can't be read"
+            ))),
+        };
+        // A project file that can't be read may set its own allowlist.
+        if let Some(why) = &unresolved {
+            profile.allowlist = Some(Allowlist::Unknown(why.clone()));
+        }
+        // Read before effort: the list picks the version a model alias runs as.
+        let mut effort = claude_effort(&crate::effort::ClaudeInput {
+            scopes: &scopes,
+            user_file: &profile.settings_file,
+            env: local_env,
+            recorded: model,
+            lock,
+            allowlist: profile.allowlist.as_ref(),
+        })?;
         note_unsettled_model(&mut effort, profile, requests);
         // A model that takes no level has nothing a lock could set, but the pick a card
         // would switch it to may take one.
@@ -1523,6 +1727,20 @@ pub fn discover_latest_claude_controls(
             }
             lock_unknown(&mut effort);
         }
+        // A cached model, level or cap may replace both the line's and the pick's.
+        if let Some(why) = policy
+            .sets(EFFORT_KEYS.0, EFFORT_KEYS.1)
+            .or_else(|| policy.provider())
+        {
+            if let Some(picked) = effort.picked.as_deref_mut() {
+                picked.unresolved.get_or_insert_with(|| why.clone());
+            }
+            effort.unresolved.get_or_insert(why);
+        }
+        // A cached main model leaves the one an advisor would rank against unknown.
+        if policy.sets(&["model"], &["ANTHROPIC_MODEL"]).is_some() {
+            effort.model = None;
+        }
         if let Some(why) = &unresolved {
             memory.unresolved = Some(why.clone());
             effort.unresolved = Some(why.clone());
@@ -1531,22 +1749,9 @@ pub fn discover_latest_claude_controls(
         profile.effort = Some(effort);
         // Read where effort is: the advisor card ranks against that main-session default.
         let mut advisor = crate::advisor::control(&scopes, local_env, &profile.settings_file);
-        profile.allowlist = match &remote {
-            Ok(remote) => {
-                let remote = SettingsScope {
-                    config: remote,
-                    file: &remote_file,
-                };
-                crate::allowlist::control(&scopes, managed_file, remote)
-            }
-            Err(_) => Some(Allowlist::Unknown(format!(
-                "the admin console's settings, cached in {remote_file}, can't be read"
-            ))),
-        };
-        // A project file that can't be read may set its own allowlist.
-        if let Some(why) = unresolved {
-            profile.allowlist = Some(Allowlist::Unknown(why));
-        }
+        advisor.unresolved = policy
+            .sets(&["advisorModel"], crate::advisor::VARIABLES)
+            .or_else(|| policy.provider());
         // Claude Code disables an advisor the allowlist blocks for the whole session.
         if advisor.blocked.is_none()
             && let (Some(model), Some(list)) = (&advisor.model, &profile.allowlist)
@@ -1625,7 +1830,8 @@ pub fn discover_claude_controls(
     options: &DiscoveryOptions,
     profiles: &mut [Profile],
     requests: &[Request],
-) -> Result<(), ScanError> {
+) -> Result<ProjectProviders, ScanError> {
+    let mut providers = ProjectProviders::default();
     let env = &options.env;
     let empty = Env::default();
     let default_root = join(&[&options.home, ".claude"]);
@@ -1638,7 +1844,9 @@ pub fn discover_claude_controls(
     {
         profile.background_requests.clear();
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
-        let managed = settings(managed_file, Harness::Claude)?;
+        let policy = Policy::read(options, &profile.root)?;
+        let managed_file = policy.source(managed_file);
+        let managed = &policy.managed;
         let local_env = if active == profile.root { env } else { &empty };
         let mut outranking: Vec<String> = vec![];
         if !managed.is_empty() {
@@ -1717,16 +1925,9 @@ pub fn discover_claude_controls(
                 }
             };
             for file in [&project_file, &legacy_file, &local_file] {
-                options.pretend_project_on(
-                    Harness::Claude,
-                    &mut profile.pretended_on,
-                    file,
-                    &mut profile.unreadable_project_files,
-                )?;
+                options.pretend_project_on(profile, file)?;
             }
-            if let Some(state) = &profile.claude_config {
-                options.pretend_mcp_on(&mut profile.pretended_on, state, cwd)?;
-            }
+            options.pretend_mcp_on(profile, cwd)?;
             for (file, config) in [
                 (&project_file, &project),
                 (&legacy_file, &legacy),
@@ -1760,13 +1961,16 @@ pub fn discover_claude_controls(
                     file: &local_file,
                 },
                 SettingsScope {
-                    config: &managed,
+                    config: managed,
                     file: managed_file,
                 },
             ];
-            let speed = speed_controls(Harness::Claude, &scopes, local_env)?;
+            let mut speed = speed_controls(Harness::Claude, &scopes, local_env)?;
+            policy.speed(&mut speed);
             let mut idle = idle_controls(&scopes, local_env)?;
-            let background = claude_background(&scopes, local_env)?;
+            policy.idle(&mut idle);
+            let mut background = claude_background(&scopes, local_env)?;
+            policy.background(&mut background);
             let settings_env = scoped_environment(&scopes, &empty);
             let launch_conflict = claude_background_env().any(|key| {
                 settings_env
@@ -1796,26 +2000,34 @@ pub fn discover_claude_controls(
                     .background_requests
                     .insert(request.id.clone(), controls.clone());
             }
-            let config = merged(&[&user, &project, &legacy, &local, &managed]);
+            let config = merged(&[&user, &project, &legacy, &local, managed]);
             read.push(cwd);
-            idle.ttl = Some(ttl_controls(&TtlSources {
+            let (ttl, provider) = ttl_controls(&TtlSources {
+                policy: Some(&policy),
                 config: &config,
                 env: local_env,
                 file: &profile.settings_file,
-                managed: &managed,
+                managed,
                 managed_file,
                 scopes: Some(&scopes),
                 billing: profile.billing,
-            }));
-            idle.compaction = Some(compaction_controls(&CompactionSources {
+            });
+            providers
+                .entry(profile.id.clone())
+                .or_default()
+                .insert(cwd.to_string(), ProjectProvider::Resolved(provider));
+            idle.ttl = Some(ttl);
+            let mut compaction = compaction_controls(&CompactionSources {
                 harness: Harness::Claude,
                 user: &user,
-                managed: &managed,
+                managed,
                 env: local_env,
                 file: &profile.settings_file,
                 managed_file,
                 scopes: Some(&scopes),
-            })?);
+            })?;
+            policy.compaction(&mut compaction);
+            idle.compaction = Some(compaction);
             profile
                 .background_directories
                 .insert(cwd.to_string(), background);
@@ -1834,7 +2046,15 @@ pub fn discover_claude_controls(
                 Some((cwd.to_string(), idle.ttl.clone()?))
             })
             .collect();
-        profile.ttl_directories = directory_ttls(options, profile, local_env, requests, known)?;
+        profile.ttl_directories = directory_ttls(
+            options,
+            &policy,
+            profile,
+            Some(local_env),
+            requests,
+            &mut providers,
+            known,
+        )?;
         profile.outranking_files = outranking;
         // /cd reapplies the new env over the old one; removed keys can survive it.
         let mut session_cwds = crate::collections::HashMap::default();
@@ -1874,36 +2094,45 @@ pub fn discover_claude_controls(
         let Some(t3) = &profile.t3 else {
             continue;
         };
-        let Some(env) = t3.env.clone() else {
-            continue;
-        };
+        let env = t3.env.clone();
         let inherited = t3.inherited_window;
         let t3_file = std::path::Path::new(&t3.state)
             .join("settings.json")
             .display()
             .to_string();
         let (instance, environment) = (t3.instance.clone(), t3.environment.clone());
-        let env = &env;
-        let ttls = directory_ttls(options, profile, env, requests, IndexMap::default())?;
+        let policy = Policy::read(options, &profile.root)?;
+        let ttls = directory_ttls(
+            options,
+            &policy,
+            profile,
+            env.as_ref(),
+            requests,
+            &mut providers,
+            IndexMap::default(),
+        )?;
+        let Some(env) = &env else { continue };
         profile.ttl_directories = ttls.clone();
         if !inherited {
             continue;
         }
         let user = options.settings(&profile.settings_file, Harness::Claude)?;
-        let managed = settings(managed_file, Harness::Claude)?;
+        let managed_file = policy.source(managed_file);
+        let managed = &policy.managed;
         let user_scope = SettingsScope {
             config: &user,
             file: &profile.settings_file,
         };
         let managed_scope = SettingsScope {
-            config: &managed,
+            config: managed,
             file: managed_file,
         };
         // T3 reads only the window and TTLs from a directory's control.
-        let base = IdleControl {
+        let mut base = IdleControl {
             ttl: Some(profile.ttl.clone()),
             ..idle_controls(&[user_scope, managed_scope], env)?
         };
+        policy.idle(&mut base);
         let mut directories_controls = IndexMap::default();
         // As for a native profile, a missing or unrecorded directory keeps the home's window.
         for cwd in directories(
@@ -1954,12 +2183,13 @@ pub fn discover_claude_controls(
             let mut compaction = compaction_controls(&CompactionSources {
                 harness: Harness::Claude,
                 user: &user,
-                managed: &managed,
+                managed,
                 env,
                 file: &profile.settings_file,
                 managed_file,
                 scopes: Some(&scopes),
             })?;
+            policy.compaction(&mut compaction);
             crate::controls::t3_percent(&mut compaction, &environment, &t3_file, &instance, false);
             directories_controls.insert(
                 cwd.to_string(),
@@ -1972,11 +2202,16 @@ pub fn discover_claude_controls(
         }
         profile.idle_directories = Some(directories_controls);
     }
-    Ok(())
+    Ok(providers)
 }
 
-/// Codex keys that let a profile or project file change speed, model or gates.
-const CODEX_SPEED_KEYS: [&str; 4] = ["model", "model_provider", "service_tier", "features"];
+/// Whether a profile or project file can change speed, model or gates.
+fn sets_codex_speed(config: &Map<String, Value>) -> bool {
+    new_thread(config).contains_key("model")
+        || ["model", "model_provider", "service_tier", "features"]
+            .iter()
+            .any(|key| config.contains_key(*key))
+}
 
 /// Codex's project root markers from its system and user settings, `.git` by default.
 pub(crate) fn codex_markers(
@@ -2021,6 +2256,7 @@ pub fn discover_codex_controls(
         .filter(|p| p.harness == Harness::Codex && p.t3.is_none())
     {
         pretend_named_profiles_on(options, profile)?;
+        let settings_file = profile.settings_file.clone();
         let user = options.settings(&profile.settings_file, Harness::Codex)?;
         let system = options.settings(&options.codex_system_config_file, Harness::Codex)?;
         let base_scopes = [
@@ -2030,7 +2266,7 @@ pub fn discover_codex_controls(
             },
             SettingsScope {
                 config: &user,
-                file: &profile.settings_file,
+                file: &settings_file,
             },
         ];
         let mut base = codex_background(&base_scopes)?;
@@ -2146,13 +2382,8 @@ pub fn discover_codex_controls(
                     broken.push(file);
                     continue;
                 };
-                options.pretend_project_on(
-                    Harness::Codex,
-                    &mut profile.pretended_on,
-                    &file,
-                    &mut profile.unreadable_project_files,
-                )?;
-                let overrides = CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k));
+                options.pretend_project_on(profile, &file)?;
+                let overrides = sets_codex_speed(&config);
                 let known = profile
                     .speed_directories
                     .as_ref()
@@ -2315,8 +2546,9 @@ struct Selected {
     memory: Vec<String>,
     /// Why memories are unresolved when one does.
     memory_reason: Option<&'static str>,
-    /// Entries that set the model or its effort.
-    effort: Vec<String>,
+    /// Named profiles and whether they set the model or its effort. Even selecting
+    /// a profile without either setting bypasses the new-thread table.
+    effort: Vec<(String, bool)>,
     /// Whether one sets the project root markers or trusted projects.
     markers: bool,
 }
@@ -2333,10 +2565,14 @@ fn codex_selected(
         .then(|| profile.settings_file.clone())
         .into_iter()
         .collect();
-    let mut effort: Vec<String> = named
+    let mut effort: Vec<_> = named
         .iter()
-        .filter(|(_, p)| sets_codex_effort(members(Some(p))))
-        .map(|(name, _)| format!("{}:profiles.{name}", profile.settings_file))
+        .map(|(name, p)| {
+            (
+                format!("{}:profiles.{name}", profile.settings_file),
+                sets_codex_effort(members(Some(p))),
+            )
+        })
         .collect();
     let mut markers = false;
     for name in named_profile_files(options, &profile.root)? {
@@ -2345,9 +2581,7 @@ fn codex_selected(
         if sets_codex_memory(&config) {
             memory.push(file.clone());
         }
-        if sets_codex_effort(&config) {
-            effort.push(file);
-        }
+        effort.push((file, sets_codex_effort(&config)));
         markers |= config.contains_key("project_root_markers") || config.contains_key("projects");
     }
     Ok(Selected {
@@ -2395,19 +2629,15 @@ pub fn discover_latest_codex_controls(
             || user.contains_key("profile")
             || !members(user.get("profiles")).is_empty();
         let catalog = codex_catalog(&profile.root);
-        let mut effort = codex_effort(
-            &base_scopes,
-            &profile.settings_file,
-            catalog.as_ref(),
-            model,
-        )?;
-        let mut effort_files = selected.effort.clone();
+        let mut effort_files = Vec::new();
+        let mut layers = Vec::new();
+        let mut trusted = base_scopes.to_vec();
+        let mut broken_why = None;
         if let Some(cwd) = directory {
             let markers = codex_markers(&base_scopes, &profile.settings_file)?;
             let paths = project_directories(cwd, &markers)?;
             let root = paths.last().expect("cwd is included");
             let trust = codex_trust(&base_scopes, cwd, root);
-            let mut layers = Vec::new();
             let mut broken = vec![];
             for path in &paths {
                 if trust == Some("untrusted") {
@@ -2423,31 +2653,21 @@ pub fn discover_latest_codex_controls(
                     None => broken.push(file),
                 }
             }
-            let mut scopes = base_scopes.to_vec();
-            if trust != Some("untrusted") {
-                scopes.extend(
+            // Codex reads a project's config only once the project is trusted.
+            if trust == Some("trusted") {
+                trusted.extend(
                     layers
                         .iter()
                         .rev()
                         .map(|(file, config)| SettingsScope { config, file }),
                 );
             }
-            // Codex reads a project's config only once the project is trusted.
-            let trusted = if trust == Some("trusted") {
-                &scopes[..]
-            } else {
-                &base_scopes[..]
-            };
             let untrusted: Vec<String> = layers
                 .iter()
                 .filter(|(_, config)| trust.is_none() && sets_codex_memory(config))
                 .map(|(file, _)| file.clone())
                 .collect();
-            effort = codex_effort(trusted, &profile.settings_file, catalog.as_ref(), model)?;
-            let broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
-            if let Some(why) = &broken_why {
-                effort.unresolved = Some(why.clone());
-            }
+            broken_why = (!broken.is_empty()).then(|| unreadable_project(&broken));
             effort_files.extend(
                 layers
                     .iter()
@@ -2514,13 +2734,27 @@ pub fn discover_latest_codex_controls(
                 unresolved: (!reasons.is_empty()).then(|| reasons.join("; ")),
                 overrides,
                 stored: codex_memory_stored(&profile.root),
-                ..codex_memory(trusted, &profile.settings_file)?
+                ..codex_memory(&trusted, &profile.settings_file)?
             });
         }
+        profile.plan_effort = plan_effort(&trusted)?;
+        let mut effort = codex_effort(&trusted, &profile.settings_file, catalog.as_ref(), model)?;
+        if broken_why.is_some() {
+            effort.unresolved = broken_why;
+        }
+        let has_new_thread = trusted
+            .iter()
+            .any(|s| sets_model_or_effort(new_thread(s.config)));
         note_unsettled_model(&mut effort, profile, requests);
+        effort_files.extend(
+            selected
+                .effort
+                .into_iter()
+                .filter_map(|(file, sets)| (sets || has_new_thread).then_some(file)),
+        );
         if !effort_files.is_empty() && effort.unresolved.is_none() {
             effort.unresolved = Some(format!(
-                "{} can set the model or model_reasoning_effort for some runs, and which applied is not recorded",
+                "{} can change the model or model_reasoning_effort for some runs, and which applied is not recorded",
                 effort_files.join(", ")
             ));
         }
@@ -2544,7 +2778,7 @@ fn pretend_named_profiles_on(
         let mut found = switched_off(Harness::Codex, &config);
         found.extend(allowlists(&config));
         found.retain(|k| k.path[0] != "mcp_servers" || profile.mcp_servers.contains(&k.path[1]));
-        options.pretend_switches_on(Harness::Codex, &mut profile.pretended_on, &file, found)?;
+        DiscoveryOptions::pretend_switches_on(profile, &file, found);
     }
     Ok(())
 }
@@ -2581,32 +2815,38 @@ fn pretend_t3_projects_on(
                     .iter()
                     .map(|path| join(&[path, ".codex", "config.toml"]))
                     .collect(),
-                // The OpenCode reader already left a project it can't read unresolved.
-                Harness::OpenCode => match crate::opencode::project_layers(options, &cwd) {
-                    Ok(layers) => layers.into_iter().map(|layer| layer.file).collect(),
-                    Err(_) => continue,
-                },
-                // Antigravity has no switch token-max offers.
-                Harness::Antigravity => vec![],
+                Harness::OpenCode | Harness::Antigravity => {
+                    unreachable!("only Claude and Codex use discovery's profile switches")
+                }
             };
             for file in &files {
-                options.pretend_project_on(
-                    harness,
-                    &mut profile.pretended_on,
-                    file,
-                    &mut profile.unreadable_project_files,
-                )?;
+                options.pretend_project_on(profile, file)?;
             }
-            if let Some(state) = &profile.claude_config {
-                options.pretend_mcp_on(&mut profile.pretended_on, state, &cwd)?;
-            }
+            options.pretend_mcp_on(profile, &cwd)?;
         }
     }
     Ok(())
 }
 
+/// Plan mode is a separate configured value, even when T3 selects the main effort.
+fn plan_effort(scopes: &[SettingsScope]) -> Result<Option<crate::model::Owned>, ScanError> {
+    let key = "plan_mode_reasoning_effort";
+    let Some((value, file)) = highest(scopes, key) else {
+        return Ok(None);
+    };
+    Ok(Some(crate::model::Owned {
+        value: label(value)
+            .ok_or_else(|| crate::controls::invalid(format!("invalid {key}"), file))?,
+        owner: format!("{file}:{key}"),
+    }))
+}
+
 /// Whether a Codex config sets the model or its reasoning effort.
 fn sets_codex_effort(config: &Map<String, Value>) -> bool {
+    sets_model_or_effort(config) || sets_model_or_effort(new_thread(config))
+}
+
+fn sets_model_or_effort(config: &Map<String, Value>) -> bool {
     config.contains_key("model") || config.contains_key("model_reasoning_effort")
 }
 
@@ -2787,7 +3027,11 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
         let file = join(&[canonical, &name]);
         let config = options.settings(&file, Harness::Codex)?;
         possible.push(or_base(config.get("service_tier")));
-        if CODEX_SPEED_KEYS.iter().any(|k| config.contains_key(*k)) {
+        if sets_codex_speed(&config)
+            || scopes
+                .iter()
+                .any(|s| new_thread(s.config).contains_key("model"))
+        {
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
@@ -3009,14 +3253,17 @@ pub(crate) fn profile(
     ]);
     let user = options.settings(&settings_file, harness)?;
     let managed_file = options.managed_settings_file.as_str();
-    let managed = if claude {
-        settings(managed_file, Harness::Claude)?
-    } else {
-        Map::new()
-    };
+    let policy = claude
+        .then(|| Policy::read(options, &canonical))
+        .transpose()?;
+    let managed_file = policy
+        .as_ref()
+        .map_or(managed_file, |p| p.source(managed_file));
+    let empty_managed = Map::new();
+    let managed = policy.as_ref().map_or(&empty_managed, |p| &p.managed);
     let combined;
     let config = if claude {
-        combined = merged(&[&user, &managed]);
+        combined = merged(&[&user, managed]);
         &combined
     } else {
         &user
@@ -3063,7 +3310,7 @@ pub(crate) fn profile(
                 file: &settings_file,
             },
             SettingsScope {
-                config: &managed,
+                config: managed,
                 file: managed_file,
             },
         ]
@@ -3094,7 +3341,7 @@ pub(crate) fn profile(
                 file: &settings_file,
             },
             SettingsScope {
-                config: &managed,
+                config: managed,
                 file: managed_file,
             },
         )
@@ -3136,14 +3383,16 @@ pub(crate) fn profile(
         }
     }
     // Only a Claude profile on the Anthropic API has a billing-dependent default.
-    let billing = (claude && provider.is_none())
+    let provider_unresolved = policy.as_ref().and_then(Policy::provider).is_some();
+    let billing = (claude && !provider_unresolved && provider.is_none())
         .then(|| options.billing.get(&canonical).copied())
         .flatten();
-    let ttl = ttl_controls(&TtlSources {
+    let (ttl, _) = ttl_controls(&TtlSources {
+        policy: policy.as_ref(),
         config,
         env: local_env,
         file: &settings_file,
-        managed: &managed,
+        managed,
         managed_file,
         scopes: None,
         billing,
@@ -3176,7 +3425,7 @@ pub(crate) fn profile(
     let compaction = compaction_controls(&CompactionSources {
         harness,
         user: &user,
-        managed: &managed,
+        managed,
         env: local_env,
         file: &settings_file,
         managed_file,
@@ -3190,7 +3439,7 @@ pub(crate) fn profile(
                     file: &settings_file,
                 },
                 SettingsScope {
-                    config: &managed,
+                    config: managed,
                     file: managed_file,
                 },
             ],
@@ -3205,7 +3454,13 @@ pub(crate) fn profile(
         codex_background(&speed_scopes)?
     };
     let memory = if claude {
-        claude_memory(&speed_scopes, local_env)?
+        // T3 instances keep this; native profiles resolve theirs again at their latest session.
+        MemoryControl {
+            unresolved: policy
+                .as_ref()
+                .and_then(|p| p.sets(MEMORY_KEYS.0, MEMORY_KEYS.1)),
+            ..claude_memory(&speed_scopes, local_env)?
+        }
     } else {
         MemoryControl {
             stored: codex_memory_stored(&canonical),
@@ -3232,26 +3487,12 @@ pub(crate) fn profile(
             // Without the variable, a shell reaches only the default home.
             named: explicit
                 || !realpath(&join(&[&options.home, ".claude"])).is_ok_and(|d| d == canonical),
-            denied: crate::lsp::denies_lsp(&[(&managed, managed_file), (&user, &settings_file)]),
+            denied: crate::lsp::denies_lsp(&[(managed, managed_file), (&user, &settings_file)]),
             home: options.home.clone(),
             user: crate::lsp::enabled_entries(&user, &settings_file),
-            managed: crate::lsp::enabled_entries(&managed, managed_file),
+            managed: crate::lsp::enabled_entries(managed, managed_file),
         }
     });
-    // `--defaults`, whose report has no cards, looks for no skill.
-    let skill = (options.skills && !options.defaults).then(|| {
-        // The home `token-max skill install` selects, which reads an empty variable as unset.
-        let installer = options.env.get(variable).filter(|v| !v.is_empty());
-        let installer = resolve(installer.unwrap_or(&default_root));
-        let installer = realpath(&installer).unwrap_or(installer);
-        let homes = crate::skill::Homes {
-            user: &options.home,
-            active: &installer,
-            gemini: &[],
-        };
-        crate::skill::found(harness, &canonical, &homes)
-    });
-    let skill = skill.flatten();
     let claude_config = claude.then(|| claude_config(&options.home, &canonical, explicit));
     // Claude Code rewrites its state file while it runs, so one that doesn't parse now
     // leaves the install unknown, as a missing one does, rather than failing the scan.
@@ -3259,6 +3500,11 @@ pub(crate) fn profile(
         .as_ref()
         .and_then(|state| self::state(state).ok())
         .and_then(|state| updater(&state));
+    let plan_effort = if claude {
+        None
+    } else {
+        plan_effort(&speed_scopes)?
+    };
     let mut profile = Profile {
         id: identity(key),
         harness,
@@ -3277,6 +3523,7 @@ pub(crate) fn profile(
         bash,
         retention,
         turn_end,
+        plan_effort,
         effort: None,
         advisor: None,
         allowlist: None,
@@ -3290,7 +3537,8 @@ pub(crate) fn profile(
         inbound: None,
         t3: None,
         plugins,
-        skill,
+        // Discovery looks once every profile, T3's included, is known.
+        skill: None,
         agents: crate::model::AgentControls::default(),
         instruction_budget_file,
         instruction_budget_unresolved: None,
@@ -3303,14 +3551,109 @@ pub(crate) fn profile(
         switched_off: switched_off(harness, &user),
         pretended_on: vec![],
         policy_off: vec![],
+        unresolved_settings: IndexMap::default(),
+        cached_denials: vec![],
+        provider_unresolved,
+        project_resets: vec![],
+        real_global: vec![],
         cache_stack: None,
     };
+    if let Some(policy) = &policy {
+        if let Some(speed) = &mut profile.speed {
+            policy.speed(speed);
+        }
+        if let Some(idle) = &mut profile.idle {
+            policy.idle(idle);
+        }
+        policy.compaction(&mut profile.compaction);
+        policy.background(&mut profile.background);
+        if let Some(bash) = &mut profile.bash {
+            bash.unresolved = policy.sets(&[], &["BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"]);
+        }
+        if let Some(retention) = &mut profile.retention
+            && policy.sets(&["cleanupPeriodDays"], &[]).is_some()
+        {
+            retention.days = None;
+            retention.owner = format!("{}:cleanupPeriodDays", policy.file);
+        }
+        if let Some(plugins) = &mut profile.plugins {
+            let cache = policy.sets(&[], &[crate::lsp::CACHE_DIR]);
+            if cache.is_some() {
+                plugins.dir = None;
+                plugins.cache_dir = None;
+            }
+            let cached = policy.remote.as_ref().ok();
+            let plugin = cached.is_some_and(|r| {
+                members(r.get("enabledPlugins"))
+                    .keys()
+                    .any(|id| crate::lsp::official(id))
+            });
+            let denied =
+                cached.is_some_and(|r| crate::lsp::denies_lsp(&[(r, &policy.file)]).is_some());
+            if let Some(why) = cache.or_else(|| {
+                if plugin {
+                    policy.sets(&["enabledPlugins"], &[])
+                } else if denied {
+                    policy.sets(&["permissions"], &[])
+                } else {
+                    None
+                }
+            }) {
+                plugins.managed = Err(crate::lsp::Unread::Policy(why));
+            }
+        }
+        for key in [
+            "enableArtifact",
+            "enableWorkflows",
+            "syncClaudeAiSkills",
+            "bashOutputMaxChars",
+        ] {
+            if let Some(why) = policy.sets(&[key], &[]) {
+                profile.unresolved_settings.insert(key.into(), why);
+            }
+        }
+        if let Ok(remote) = &policy.remote {
+            if let Some(why) = policy.sets(&["skillOverrides"], &[]) {
+                for skill in members(remote.get("skillOverrides")).keys() {
+                    profile
+                        .unresolved_settings
+                        .insert(format!("skillOverrides.{skill}"), why.clone());
+                }
+            }
+            // Deny rules add together. Only a matching cached rule could prevent
+            // --defaults restoring a user rule or a server disabled through /mcp.
+            if options.defaults {
+                profile.cached_denials = switched_off(harness, remote)
+                    .into_iter()
+                    .filter(|c| c.append)
+                    .collect();
+            }
+        }
+        for key in ["BASH_MAX_OUTPUT_LENGTH", "MAX_MCP_OUTPUT_TOKENS"] {
+            if let Some(why) = policy.sets(&[], &[key]) {
+                profile.unresolved_settings.insert(key.into(), why);
+            }
+        }
+        profile
+            .switched_off
+            .retain(|k| !profile.unresolved_settings.contains_key(&k.path.join(".")));
+        profile.settings.retain(|key, _| {
+            !profile.unresolved_settings.contains_key(key) && policy.sets(&[key], &[]).is_none()
+        });
+    }
     // What the real file turns off, which --defaults shows on unless policy keeps it off.
     if options.defaults {
-        profile.policy_off = options.policy_off(harness)?;
+        let (file, off) = if claude {
+            (managed_file, switched_off(harness, managed))
+        } else {
+            let mut off = switched_off(harness, &system);
+            off.extend(allowlists(&system));
+            (system_file, off)
+        };
+        profile.policy_off = off.into_iter().map(|k| (file.to_string(), k)).collect();
     }
     let file = profile.settings_file.clone();
-    options.pretend_on(harness, &mut profile.pretended_on, &file)?;
+    options.pretend_on(&mut profile, &file)?;
     Ok(profile)
 }
 
@@ -3631,18 +3974,37 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let mut profiles: Vec<Profile> = profiles.into_values().collect();
     let t3 = crate::t3::discover(options, &mut profiles)?;
-    // OpenCode and Antigravity, native or T3's, read the token-audit skill from `~/.agents`,
-    // which a bare install writes when it, the shell's Codex home or either's default
-    // directory exists; Antigravity reads its own copies first. Only the card looks.
+    // Each profile, T3's included, finds the token-audit skill against the homes a bare
+    // `token-max skill install` from the shell writes, never one T3 injects. OpenCode and
+    // Antigravity read it from `~/.agents`, which a bare install writes when it, the shell's
+    // Codex home or either's default directory exists; Antigravity reads its own copies
+    // first. Only the card looks, so `--defaults` reads none.
     if options.skills && !options.defaults {
-        let codex = env.get("CODEX_HOME").filter(|v| !v.is_empty());
-        let codex = resolve(
-            codex
-                .map_or_else(|| join(&[home, ".codex"]), Clone::clone)
-                .as_str(),
+        // The install reads an empty variable as unset.
+        let installer = |variable: &str, default: &str| {
+            let dir = env.get(variable).filter(|v| !v.is_empty());
+            let dir = resolve(
+                dir.map_or_else(|| join(&[home, default]), Clone::clone)
+                    .as_str(),
+            );
+            realpath(&dir).unwrap_or(dir)
+        };
+        let (claude, codex) = (
+            installer("CLAUDE_CONFIG_DIR", ".claude"),
+            installer("CODEX_HOME", ".codex"),
         );
         for profile in &mut profiles {
-            if !matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
+            if matches!(profile.harness, Harness::Claude | Harness::Codex) {
+                let homes = crate::skill::Homes {
+                    user: home,
+                    active: if profile.harness == Harness::Claude {
+                        &claude
+                    } else {
+                        &codex
+                    },
+                    gemini: &[],
+                };
+                profile.skill = crate::skill::found(profile.harness, &profile.root, &homes);
                 continue;
             }
             // Each path that names a native Antigravity root sits in the GEMINI_HOME it
@@ -3694,6 +4056,7 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
 
 #[cfg(test)]
 mod tests {
+    mod test;
     use super::*;
 
     /// Both Codex passes, as the reader runs them around T3's attribution.
@@ -3897,6 +4260,75 @@ mod tests {
             built.cwd = cwd.map(|c| native_path(c).into());
             built
         }
+    }
+
+    #[test]
+    fn codex_new_thread_selection_and_trust_can_make_the_default_unknown() {
+        let w = Workspace::new();
+        let mut opts = options(&w);
+        let cwd = w.home.join("repo");
+        let project = cwd.join(".codex/config.toml");
+        let user = w.codex.join("config.toml");
+        let base = "model = 'base'\nmodel_reasoning_effort = 'low'\n";
+        write(&user, base);
+        write(&project, "[models.new_thread]\nmodel = 'project'\n");
+        let resolve = |opts: &DiscoveryOptions| {
+            let mut p = discover(opts)
+                .unwrap()
+                .profiles
+                .into_iter()
+                .find(|p| p.harness == Harness::Codex)
+                .unwrap();
+            let mut r = request(&p, Some(&cwd));
+            r.harness = Harness::Codex;
+            codex_controls(opts, std::slice::from_mut(&mut p), &[r]).unwrap();
+            p.effort.unwrap()
+        };
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains(&native_path(&project))
+        );
+        write(&project, "");
+        write(
+            w.codex.join("work.config.toml"),
+            "[models.new_thread]\nmodel_reasoning_effort = 'high'\n",
+        );
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains("work.config.toml")
+        );
+        write(
+            w.codex.join("work.config.toml"),
+            "model_provider = 'openai'\n",
+        );
+        assert_eq!(resolve(&opts).unresolved, None);
+        write(
+            &opts.codex_system_config_file,
+            "[models.new_thread]\nmodel = 'system'\nmodel_reasoning_effort = 'medium'\n",
+        );
+        assert!(
+            resolve(&opts)
+                .unresolved
+                .unwrap()
+                .contains("work.config.toml")
+        );
+        fs::remove_file(w.codex.join("work.config.toml")).unwrap();
+        write(
+            &user,
+            &format!(
+                "{base}[models.new_thread]\nmodel = 'user'\n[profiles.work]\nmodel_provider = 'openai'\n"
+            ),
+        );
+        assert!(resolve(&opts).unresolved.unwrap().contains("profiles.work"));
+        opts.pretend_defaults();
+        let c = resolve(&opts);
+        assert_eq!(c.unresolved, None);
+        assert_eq!(c.model.as_deref(), Some("system"));
+        assert_eq!(c.effective.as_deref(), Some("medium"));
     }
 
     #[test]
@@ -4782,7 +5214,7 @@ mod tests {
         fs::create_dir_all(root.join(".git")).unwrap();
         write(root.join(".codex/config.toml"), "service_tier=\"fast\"");
         let nearest = nested.join(".codex/config.toml");
-        write(&nearest, "service_tier=\"default\"");
+        write(&nearest, "[models.new_thread]\nmodel = 'gpt-6.2-sol'");
         let options = DiscoveryOptions {
             codex_dirs: vec![native_path(&w.codex)],
             ..options(&w)
@@ -5821,16 +6253,16 @@ mod tests {
             "{e:?}"
         );
         requests[0].version = Some("2.1.340".into());
-        // The admin console's cached settings outrank the file, but may be stale; one that
-        // locks it, with no managed file, is unknown too, as is one that can't be read.
-        for (file, cache) in [
-            (
-                r#"{"lockedEffortLevel":"low"}"#,
-                r#"{"cleanupPeriodDays":30}"#,
-            ),
-            ("{}", r#"{"lockedEffortLevel":"low"}"#),
-            ("{}", ""),
-        ] {
+        // A nonempty admin-console cache is the managed source in force, so the file's lock
+        // applies nowhere.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        assert_eq!(
+            owned(&effort(&requests)),
+            (Some("medium".into()), default.clone(), None)
+        );
+        // A cache that locks the level may be stale, so it is unknown, as is one that can't
+        // be read.
+        for (file, cache) in [("{}", r#"{"lockedEffortLevel":"low"}"#), ("{}", "")] {
             write(&managed, file);
             write(&remote, cache);
             let e = effort(&requests);
@@ -5839,16 +6271,16 @@ mod tests {
                 "{cache}: {e:?}"
             );
         }
-        // A cache that sets other keys, with no lock in the file, keeps the precedence.
         write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        // Drop-ins and an MDM profile, which token-max doesn't read, may set one, unless the
+        // cache outranks them.
+        let drop_in = w.home.join("managed-settings.d/10-policy.json");
+        write(&drop_in, "{}");
         assert_eq!(
             owned(&effort(&requests)),
             (Some("medium".into()), default.clone(), None)
         );
         fs::remove_file(&remote).unwrap();
-        // Drop-ins and an MDM profile, which token-max doesn't read, may set one.
-        let drop_in = w.home.join("managed-settings.d/10-policy.json");
-        write(&drop_in, "{}");
         let e = effort(&requests);
         assert!(
             e.unresolved
@@ -5883,6 +6315,91 @@ mod tests {
             owned(&effort(&requests)),
             (Some("medium".into()), default, None)
         );
+    }
+
+    #[test]
+    fn a_nonempty_admin_console_cache_drops_the_managed_file_from_every_control() {
+        let w = Workspace::new();
+        let managed = native_path(w.managed_settings_file());
+        write(
+            &managed,
+            r#"{"model":"claude-sonnet-5-5","effortLevel":"low","advisorModel":"opus","autoMemoryEnabled":false,"availableModels":["sonnet","opus"]}"#,
+        );
+        let mut data = discover(&options(&w)).unwrap();
+        let root = claude(&data).root.clone();
+        let remote = join(&[&root, "remote-settings.json"]);
+        let mut requests = [request(claude(&data), None)];
+        requests[0].version = Some("2.1.340".into());
+        let resolve = |data: &mut Discovery| {
+            discover_latest_claude_controls(&options(&w), &mut data.profiles, &requests).unwrap();
+            let p = claude(data);
+            let effort = p.effort.clone().unwrap();
+            let advisor = p.advisor.clone().unwrap();
+            let memory = p.memory.clone().unwrap();
+            let allowlist = match &p.allowlist {
+                Some(crate::model::Allowlist::Read { owners, .. }) => owners.join(" "),
+                other => format!("{other:?}"),
+            };
+            [
+                effort.model_owner,
+                effort.owner,
+                advisor.owner,
+                memory.owner,
+                allowlist,
+            ]
+        };
+        let from_managed = |owners: &[String; 5]| owners.clone().map(|o| o.starts_with(&managed));
+        // The managed file decides each while it is the managed source in force: with no
+        // cache, an empty one, or one token-max can't read.
+        // An unreadable cache leaves the allowlist unknown instead.
+        for (cache, expected) in [
+            (None, [true; 5]),
+            (Some("{}"), [true; 5]),
+            (Some(""), [true, true, true, true, false]),
+        ] {
+            match cache {
+                Some(cache) => write(&remote, cache),
+                None => assert!(!Path::new(&remote).exists()),
+            }
+            let owners = resolve(&mut data);
+            assert_eq!(from_managed(&owners), expected, "{cache:?}: {owners:?}");
+        }
+        // A cache that delivers any policy replaces it everywhere, T3's memory included.
+        write(&remote, r#"{"cleanupPeriodDays":30}"#);
+        let owners = resolve(&mut data);
+        assert_eq!(from_managed(&owners), [false; 5], "{owners:?}");
+        let t3 = |options: &DiscoveryOptions| {
+            profile(options, Harness::Claude, root.clone(), root.clone(), "t3")
+                .unwrap()
+                .memory
+                .unwrap()
+        };
+        assert!(!t3(&options(&w)).owner.starts_with(&managed));
+        fs::remove_file(&remote).unwrap();
+        assert!(t3(&options(&w)).owner.starts_with(&managed));
+        // A cache that sets what a control reads leaves it unknown, since it may be stale.
+        write(
+            &remote,
+            r#"{"autoMemoryEnabled":true,"advisorModel":"fable","env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+        );
+        let unknown = |why: &Option<String>| {
+            why.as_ref()
+                .is_some_and(|w| w.contains(&remote) && w.contains("may be stale"))
+        };
+        let unknown_advisor = |p: &Profile| unknown(&p.advisor.as_ref().unwrap().unresolved);
+        resolve(&mut data);
+        let p = claude(&data);
+        assert!(unknown_advisor(p), "{p:?}");
+        // The main model an advisor ranks against stays known unless the cache sets it.
+        assert!(p.effort.as_ref().unwrap().model.is_some(), "{p:?}");
+        assert!(unknown(&p.memory.as_ref().unwrap().unresolved), "{p:?}");
+        assert!(unknown(&p.effort.as_ref().unwrap().unresolved), "{p:?}");
+        assert!(unknown(&t3(&options(&w)).unresolved));
+        write(&remote, r#"{"env":{"ANTHROPIC_MODEL":"opus"}}"#);
+        resolve(&mut data);
+        let p = claude(&data);
+        assert_eq!(p.effort.as_ref().unwrap().model, None, "{p:?}");
+        assert!(!unknown_advisor(p), "{p:?}");
     }
 
     #[test]
@@ -6055,12 +6572,14 @@ mod tests {
     fn only_a_codex_profiles_own_settled_latest_request_decides_its_controls() {
         let w = Workspace::new();
         let (mine, theirs) = (w.home.join("mine"), w.home.join("theirs"));
-        let mut user = String::new();
+        let mut user = String::from("plan_mode_reasoning_effort = 'low'\n");
         for (dir, memories) in [(&mine, "true"), (&theirs, "false")] {
             fs::create_dir_all(dir.join(".git")).unwrap();
             write(
                 dir.join(".codex/config.toml"),
-                &format!("[features]\nmemories = {memories}\n"),
+                &format!(
+                    "plan_mode_reasoning_effort = 'high'\n[features]\nmemories = {memories}\n"
+                ),
             );
             user += &format!(
                 // A TOML literal key: a Windows path's backslashes are not escapes there.
@@ -6117,10 +6636,36 @@ mod tests {
             Some(native_path(&mine).as_str())
         );
         assert!(memory.value);
+        let plan = native(&data).plan_effort.unwrap();
+        assert_eq!(plan.value, "high");
+        assert_eq!(
+            plan.owner,
+            format!(
+                "{}:plan_mode_reasoning_effort",
+                native_path(mine.join(".codex/config.toml"))
+            )
+        );
         let effort = native(&data).effort.unwrap();
         assert_eq!(
             effort.model,
             Some(requests[0].model.clone().unwrap().to_string())
+        );
+
+        // A session T3 started names T3 as its originator: under `--codex-dir`, which reads
+        // no T3 instance, it still decides nothing for the native profile.
+        let mut started = codex(request(&profile, Some(&theirs)), 4, &[&id]);
+        started.client = Some(crate::t3::CODEX_CLIENT.into());
+        let mut data = discover(&options(&w)).unwrap();
+        codex_controls(
+            &options(&w),
+            &mut data.profiles,
+            &[requests[0].clone(), started],
+        )
+        .unwrap();
+        let memory = native(&data).memory.unwrap();
+        assert_eq!(
+            memory.directory.as_deref(),
+            Some(native_path(&mine).as_str())
         );
 
         // With only an unsettled request, the user and system files decide.

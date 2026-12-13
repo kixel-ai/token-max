@@ -195,6 +195,8 @@ Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --harness NAME          Select claude, codex, opencode or antigravity (repeatable)
+  --session ID            Select the session with this native ID (repeatable)
+  --descendants           Include all generations of children of --session IDs
   --repo DIR              Select sessions for the Git checkout at DIR
   --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
@@ -216,10 +218,12 @@ userinfo, resolved on the session's host, or null; repositoriesSource, recorded 
 recorded the repository, or checkout when read now from the Git checkout at cwd, which may
 have changed since the session; branches, each Git branch
 its records in the window name with the first and last time, or else the last named before
-it; start and end of its requests; models, one entry per model and reasoning effort with
+it; start and end of its requests; catalogRevision, a digest of the price catalog and pricing
+rules that priced it; models, one entry per model and reasoning effort with
 requests (each request once in every entry it reaches), inputTokens (uncached),
-cacheWriteTokens, cacheReadTokens, outputTokens, costUsd, complete and unpricedReasons, why
-a request it reaches could not be priced, each reason once, omitted when none; costUsd, the exact
+cacheWriteTokens, cacheReadTokens, outputTokens, costUsd, complete, unpricedReasons, why
+a request it reaches could not be priced, each reason once, omitted when none, and
+unpricedCodes, those reasons' stable snake_case codes, each once, omitted when none; costUsd, the exact
 total, which can differ in the last digit from adding the models' costUsd; complete;
 skippedLines, the unreadable lines in its files; deferredBytes, the bytes of unfinished
 trailing lines its snapshot left out, which a writer may finish later; files. A cost is a
@@ -229,6 +233,13 @@ not 0.
 
 With --repo, recorded repositories and current checkouts can both match, as in audit.
 SSH destinations can match only plain network remotes.
+
+With --session, native IDs match exactly. Add --descendants to follow parent links,
+including reviews but excluding forks. Then --limit counts matching roots across hosts
+and keeps their trees together. Each printed session has the
+same totals as without it; an ID no session has prints nothing. Claude Code and Codex read
+only the transcripts those sessions name and those joined to them, and Antigravity only
+their conversations, whatever the window.
 
 This host is always included, and directory flags select its profiles only.
 Each SSH destination exports its own sessions with this host's prices, and only its session
@@ -1126,6 +1137,8 @@ struct Values {
     repo: Option<String>,
     limit: Option<String>,
     harnesses: Vec<String>,
+    sessions: Vec<String>,
+    descendants: bool,
     all: bool,
     plain: bool,
     details: bool,
@@ -1163,6 +1176,8 @@ impl Values {
             "repo" => One(&mut self.repo),
             "limit" => One(&mut self.limit),
             "harness" => Repeat(&mut self.harnesses),
+            "session" => Repeat(&mut self.sessions),
+            "descendants" => Flag(&mut self.descendants),
             "claude-dir" => Repeat(&mut self.claude_dirs),
             "codex-dir" => Repeat(&mut self.codex_dirs),
             "opencode-dir" => Repeat(&mut self.opencode_dirs),
@@ -1248,7 +1263,7 @@ impl Options {
             }
             "all" => (matches!(self, Audit), "audit"),
             "repo" => (matches!(self, Sessions | Audit), "sessions or audit"),
-            "harness" => (matches!(self, Sessions), "sessions"),
+            "harness" | "session" | "descendants" => (matches!(self, Sessions), "sessions"),
             "details" | "defaults" | "max-cost-per-use" | "diff" | "changes-only" | "check" => {
                 (matches!(self, Doctor), "doctor")
             }
@@ -1351,7 +1366,14 @@ fn parse(args: &[String], options: Options) -> Result<Values, ScanError> {
             // A destination discovers only the harnesses selected, before its job arrives.
             if !matches!(
                 name,
-                "ssh-scan" | "since" | "defaults" | "harness" | "help" | "version"
+                "ssh-scan"
+                    | "since"
+                    | "defaults"
+                    | "harness"
+                    | "session"
+                    | "descendants"
+                    | "help"
+                    | "version"
             ) {
                 ssh_conflict.get_or_insert(name);
             }
@@ -1931,10 +1953,34 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
             })
             .collect::<Result<_, _>>()?,
     };
+    let descendants = values.descendants;
+    let targets = match values.sessions.is_empty() {
+        true if descendants => return Err(ScanError::new("--descendants requires --session")),
+        true => None,
+        false => {
+            let mut ids = vec![];
+            for id in std::mem::take(&mut values.sessions) {
+                // Only a native ID can match, and the export reads no other.
+                let id = crate::safe::label(&serde_json::Value::from(id))
+                    .ok_or_else(|| ScanError::new("--session requires a native session ID"))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Some(ids)
+        }
+    };
     if values.ssh_scan {
         return Ok((
             Output::Written,
-            ssh::serve(since, Scope::Sessions { harnesses }),
+            ssh::serve(
+                since,
+                Scope::Sessions {
+                    harnesses,
+                    sessions: targets,
+                    descendants,
+                },
+            ),
         ));
     }
     let limit = positive_limit(values.limit.as_deref())?;
@@ -1958,6 +2004,8 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
             harnesses,
             limit,
             remotes,
+            sessions: targets.clone(),
+            descendants,
         },
         home: None,
         progress: None,
@@ -1983,9 +2031,14 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
     }
     // Stable, so a tie keeps each host's own order, then the order hosts were selected in.
     sessions.sort_by_key(|(start, _)| *start);
-    let skip = limit.map_or(0, |limit| sessions.len().saturating_sub(limit));
+    crate::sessions::limit(
+        &mut sessions,
+        limit,
+        targets.as_deref().filter(|_| descendants),
+    );
     let mut lines = vec![];
-    for (_, session) in sessions.into_iter().skip(skip) {
+    for (_, mut session) in sessions {
+        session.via = None;
         write_json(&mut lines, &session)
             .map_err(|_| ScanError::new("analysis failed; no report produced"))?;
     }
@@ -2626,9 +2679,21 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         shown.panel = panel;
         Arc::new(shown)
     });
-    let scope = match job {
-        Job::Report { vibes, .. } => Scope::Report { defaults, vibes },
-        Job::Sessions { harnesses, .. } => Scope::Sessions { harnesses },
+    let scope = match &job {
+        Job::Report { vibes, .. } => Scope::Report {
+            defaults,
+            vibes: *vibes,
+        },
+        Job::Sessions {
+            harnesses,
+            sessions,
+            descendants,
+            ..
+        } => Scope::Sessions {
+            harnesses: *harnesses,
+            sessions: sessions.clone(),
+            descendants: *descendants,
+        },
         Job::Audit { .. } => Scope::Audit,
     };
     // Only a report's card asks whether the token-audit skill is installed.
@@ -2690,6 +2755,7 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
         hosts.push(Some(destination.clone()));
         let shown = shown.clone();
         let may_ask = ask.is_some();
+        let scope = scope.clone();
         thread::spawn(move || {
             let audit = || {
                 let cancelled = || ScanError::new("cancelled; no report produced");
@@ -2765,6 +2831,17 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
             discovery,
             since,
             reach: scope.reach(),
+            descendants: matches!(
+                scope,
+                Scope::Sessions {
+                    descendants: true,
+                    ..
+                }
+            ),
+            sessions: match &scope {
+                Scope::Sessions { sessions, .. } => sessions.clone(),
+                _ => None,
+            },
             // Counting costs the scan time, so only a progress line has it count.
             reading: progress.map(|_| reading.clone()),
         };
@@ -2895,12 +2972,18 @@ fn gather(run: Gather<'_>) -> Result<Vec<(Option<String>, Reply)>, ScanError> {
                             )?))
                         }
                         Job::Sessions {
-                            harnesses, limit, ..
+                            harnesses,
+                            limit,
+                            sessions,
+                            descendants,
+                            ..
                         } => {
                             let options = SessionOptions {
                                 filter,
                                 harnesses: *harnesses,
                                 limit: *limit,
+                                sessions: sessions.as_deref(),
+                                descendants: *descendants,
                             };
                             Reply::Sessions(export(&scan, catalog, &options)?)
                         }
@@ -3718,45 +3801,14 @@ fn run_tui(walk: Walk) -> Result<(), ScanError> {
                 };
                 let items = self.vibes_items.get(host_idx).and_then(Option::as_ref);
                 for (item_idx, item) in items.unwrap_or(&host.items).iter().enumerate() {
-                    // Each version as `vibes`' walk would ask it, with the change it offers.
-                    let version = |item: &Item, origin: Origin, after: Vec<Origin>| {
-                        let change = offers
-                            .and_then(|o| o.change(origin))
-                            .filter(|_| !item.quiet);
-                        let (offer, accepts) = match change {
-                            Some(crate::doctor::Change::Offer(offer, fix)) => {
-                                (Some(offer), fix.origins.clone())
-                            }
-                            _ => (None, vec![]),
-                        };
-                        // A step by hand names paths from `~`, as `vibes`' walk shows it.
-                        let mut item = item.clone();
-                        if let Some(crate::doctor::How::Manual { step, .. }) = &mut item.how {
-                            *step = crate::doctor::home_in(step, host.style.home.as_deref());
-                        }
-                        tui::VibeVersion {
-                            after,
-                            item,
-                            offer,
-                            accepts,
-                        }
-                    };
-                    let mut versions = vec![version(item, Origin::Vibe(item_idx), vec![])];
-                    for (k, after) in item.after.iter().enumerate().filter(|(_, a)| a.walked()) {
-                        versions.push(version(
-                            &after.item,
-                            Origin::Walked(item_idx, k),
-                            after.origins.clone(),
-                        ));
-                    }
-                    rows.push(VibeRow {
-                        host: host_idx,
-                        host_label: host.label.clone(),
-                        versions,
-                        shown: 0,
-                        checked: false,
-                        read_only: offers.is_none(),
-                    });
+                    rows.push(tui::vibe_row(
+                        host_idx,
+                        host.label.clone(),
+                        item_idx,
+                        item,
+                        offers,
+                        host.style.home.as_deref(),
+                    ));
                 }
             }
             Ok(rows)
@@ -4293,6 +4345,7 @@ mod tests {
         let set = |file: &std::path::Path, harness, name: &str| crate::vibes::Item {
             name: name.into(),
             value: "none -> 1".into(),
+            target: "1".into(),
             what: String::new(),
             text: String::new(),
             sources: vec![],

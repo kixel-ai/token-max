@@ -80,7 +80,7 @@ pub fn fable_use(
     let eligible: Vec<&str> = scan
         .profiles
         .iter()
-        .filter(|p| p.harness == Harness::Claude && p.provider.is_none())
+        .filter(|p| p.harness == Harness::Claude && p.provider.is_none() && !p.provider_unresolved)
         .map(|p| p.id.as_str())
         .collect();
     // Profiles that share a home's settings file share its line.
@@ -388,7 +388,9 @@ mod tests {
         let cost = fable_cost(&catalog, &r).unwrap();
         assert_eq!(cost.total_usd, None);
         assert!(
-            cost.unknown.iter().any(|u| u.contains("no recorded model")),
+            cost.unknown
+                .iter()
+                .any(|u| u.reason().contains("no recorded model")),
             "{:?}",
             cost.unknown
         );

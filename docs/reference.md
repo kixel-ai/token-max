@@ -96,7 +96,7 @@ run, and the analysis always runs again, so the cache changes only how long a
 run takes, never its report. Deleting the directory is always safe: the next
 run reads every transcript. `sessions`, `audit` and the scans on `--ssh`
 destinations keep none, though they keep the [window summaries](#session-export) that choose which
-transcripts a `--since` window reads.
+transcripts a `--since` window or a `--session` selection reads.
 
 ## Applying changes
 
@@ -283,7 +283,10 @@ its own advice and sources;
 an SSH destination's show without a box, since asking it for them would swap
 its offers, so `token-max vibes` applies them. A card that another card's
 change rebuilds, such as the advisor card once an Opus main default is
-checked, shows its rebuilt version, as the walk would ask it after a yes.
+checked, shows its rebuilt version, as the walk would ask it after a yes. So
+does a card whose clash with another card's change a rebuilt card ends or
+starts: it is offered as weighed beside the rebuilt cards while the change
+they wait on is checked, and as read when it is unchecked or declined.
 
 `Enter` shows the checked edits as the diff the confirm above describes, its
 long lines wrapped. `y` writes them; `Esc` goes back and `q` leaves with
@@ -370,7 +373,9 @@ a declared key and a plugin or connector give one prefix, a recorded tool's
 name holds another `__` after the server's, the Claude Code is older, or
 `deniedMcpServers` is not a list, the walk names
 the step to take by hand instead: remove it from `.mcp.json`, uninstall the
-plugin, disconnect the connector at claude.ai, or remove it where it is
+plugin (naming how to start each Claude Code whose requests carried the
+server, while every profile on the line still counts for name collisions and
+versions), disconnect the connector at claude.ai, or remove it where it is
 configured. Where only the Claude Code is older, the step also offers
 [upgrading it](#harness-upgrades). `disableClaudeAiConnectors` is never offered, since it turns off
 every connector, including ones added later.
@@ -515,7 +520,9 @@ rule appended to `permissions` when a global file orders its permissions there,
 since the last matching rule wins, and with `permission.skill.<id> = "deny"`
 otherwise. When a rule OpenCode reads later could allow the skill again, an
 agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
-sessions ran in, the skill's line offers no switch. An MCP server is turned off with `disabled: true` under
+sessions ran in, the skill's line offers no switch. The same applies when
+editing the global file would shadow another file's permissions list, or a
+later list would replace the edit. An MCP server is turned off with `disabled: true` under
 `mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
 the shape its file declares it; a file may mix both, and `mcp.servers` wins a
 name both declare. That switch is the whole offer: the walk offers no removal or
@@ -584,8 +591,8 @@ them:
 - The Gemini directory, `~/.gemini` or a T3 instance's `--gemini-dir`:
   `GEMINI.md` and `AGENTS.md` in it and in its `config/`, which
   is a customization root, with `config/mcp_config.json`; `antigravity-cli/skills`;
-  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills`,
-  the user's cross-tool skills, unless the Gemini directory or the profile offers a
+  the profile's `builtin/skills` and `builtin/plugins`; and `~/.agents/skills` followed by
+  the legacy `~/.agent/skills`, the user's cross-tool skills, unless the Gemini directory or the profile offers a
   skill of that name, wherever its manifest lists it from.
 - Each directory from a conversation's workspace up to its repository's root:
   `GEMINI.md`, `AGENTS.md`, and the customization roots `.agents/`, `.agent/`,
@@ -619,7 +626,8 @@ rather than loading on use, among its `enabledTools` when it lists them.
 
 A server's uses are its `mcp_<server>_<tool>` calls, including those whose tools
 Antigravity cached in the profile's `mcp/` with no setting declaring it, as T3
-Code's `t3-code` is. A skill's uses are `read_file` calls on its `SKILL.md`. An
+Code's `t3-code` is. When a server has a tool cache, the call must match a
+tool in it. A skill's uses are `read_file` calls on its `SKILL.md`. An
 `always_on` rule file's uses are the window's conversations it applies to now,
 every one for the Gemini directory's and its plugins' and those in the
 workspace for a workspace's, with no date, since the file's history is not
@@ -1136,17 +1144,38 @@ Claude Code and Codex settings file, Codex's named profile files, T3 Code's
 `CLAUDE_CODE_PROMPT_CACHE_TTL`, read as unset, so each setting is at its
 documented default. Managed and system policy (`managed-settings.json`,
 `/etc/codex/config.toml`, `/etc/codex/requirements.toml`) still apply, since a
-user can't change them. What says where each CLI keeps its files stays:
+user can't change them. For every Claude Code check, a nonempty
+`remote-settings.json` in the profile replaces `managed-settings.json`.
+The scan skips the replaced file, even if malformed. An unreadable or empty
+cache leaves the file in place. The cache may be stale, so settings it
+names stay unknown. For example, a cached switch counts as neither turned
+off by policy nor restored by `--defaults`.
+What says where each CLI keeps its files stays:
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `T3CODE_HOME` and each T3 instance's home.
 So does where its requests went, which sets their prices:
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`,
 `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_ANTHROPIC_AWS` and
 `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, from the shell or a settings file's `env`, and
-Codex's `model_provider` and `model_providers`.
+Codex's `model_provider` and `model_providers`. Claude Code pricing applies
+the current project and local overrides for each recorded working directory,
+with managed settings taking precedence. Unreadable project settings or a
+project provider override under unresolved T3 settings leave the catalog
+unknown. The historical endpoint is unknown.
 Each MCP server a Codex file declares stays declared, without its `enabled`,
 `enabled_tools` or `disabled_tools`, since a server is something installed
-rather than a setting's value. A T3 thread's model selection is T3's default,
-so fast mode is off.
+rather than a setting's value. So does each server an OpenCode global or
+project file declares, without its `enabled` or `disabled`. A switch an OpenCode
+project file leaves off, as OpenCode resolves its files (a later declaration
+of a server replaces an earlier one whole, and a skill's permission is read over
+the profile's global files and then the project's, so a global rule can still
+allow it), belongs to the profiles that ran sessions under it. A server or
+skill line names that file when it is the only project file turning the
+feature off in every directory the line's requests ran in; otherwise each
+file's switch is a line of its own whose cost on is unknown. A global file's
+switch for a feature on such a line adds no line of its own. A project whose
+files can't be read names no switch, and the coverage notes name its
+directory. A T3 thread's model selection is T3's
+default, so fast mode is off.
 
 The header ends `as a default user (--defaults)`, and `--details` says under
 it what was pretended away. Every check then runs as it would for that user,
@@ -1424,7 +1453,7 @@ overlapping changes may save less.
 
 `token-max sessions` prints each session's usage at public API prices, one
 JSON object per line, for tools that tie sessions to their own records, such
-as moq-dev/quest's `quest usage`. It takes `--since`, the profile and price
+as kixel-ai/quest's `quest usage`. It takes `--since`, the profile and price
 options, and `--ssh` as `doctor` does;
 `token-max sessions --help` lists every field.
 
@@ -1432,6 +1461,7 @@ options, and `--ssh` as `doctor` does;
 token-max sessions --since 2026-11-01
 token-max sessions --repo ~/src/project --ssh devbox
 token-max sessions --since 7d --harness codex --limit 20
+token-max sessions --descendants --session 019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b --ssh devbox
 ```
 
 `--harness` accepts `claude`, `codex`, `opencode` or `antigravity`, and repeats
@@ -1446,9 +1476,31 @@ same [repository matching](#transcript-audit) as `audit`. If a session matches
 through its checkout, the export still shows the recorded repository when it has
 one. Omitting `--repo` leaves repository selection unrestricted.
 `--limit N` keeps the newest N matching sessions across all hosts, measured by
-their first request in the selected window. Each host scans its selected history
+their first request in the selected window. By default each host scans its selected history
 and sends at most its newest N matching rows. The coordinator merges those rows,
 keeps the newest N overall, and prints them oldest first.
+`--session ID` repeats to select several sessions by their native ID, the
+`session` field. By default only sessions whose ID matches exactly are printed,
+each with the line an export without `--session` would print for it, and an ID
+no session has prints nothing, as `--since` and `--repo` leave out what they
+don't select. A Claude subagent's ID is its `agentId`, or its transcript's name
+without `agent-` when its records name none. A session found on several hosts is
+printed once for each, and `--harness` keeps only the selected harnesses'
+sessions. Each `--ssh` destination is sent the
+IDs and applies the same selection locally. An ID must be one a harness could
+have written: letters, digits and `_.:/@<>+-`, up to 160 bytes; give one that
+starts with `-` as `--session=ID`.
+
+`--descendants` requires `--session`. It follows `parent` links through all
+generations on the same host and harness, including Claude Code subagents,
+Codex spawned threads and reviews, and OpenCode and Antigravity children.
+A Codex fork stays separate. Its copied requests still count only once.
+Overlapping trees print each session once. With `--limit N`, the newest N
+matching roots across hosts bring their whole trees, so more than N rows
+can print. Each requested ID can count as a root, even inside another tree.
+A limited export ranks only roots with a matching row in the window.
+The usual time and repository filters still apply to each row.
+A child can appear even when its immediate parent has no usage in the window.
 
 A Claude subagent, and a Codex review or spawned thread, is a session of its
 own that names the session it came from. Each session lists its native ID,
@@ -1464,7 +1516,63 @@ could not be priced or a transcript had unreadable or unfinished lines.
 A model's entry whose requests could not all be priced lists why in
 `unpricedReasons`, each reason once, in the order first met; the field is
 omitted when every request it reaches is priced, and an exporter older than it
-omits it too. Adding the field is additive.
+omits it too. Adding the field is additive. The reasons are prose for people
+and may be reworded between versions; for example, a missing count and a
+missing rate are separate reasons (`cache reads unrecorded`,
+`cache read rate unknown`) where older versions wrote one
+(`cache reads/rate unknown`). Branch on `unpricedCodes` instead.
+
+`unpricedCodes` gives the same entry's reasons as stable codes, each once, in
+the order first met, for tools that branch on them instead of matching prose.
+It is omitted exactly when `unpricedReasons` is, and an exporter older than it
+omits it too; a consumer should read an absent field beside present
+`unpricedReasons` as unknown. A catalog or pricing-rule gap, which a newer
+catalog or token-max may price, is one of:
+
+| Code | Meaning |
+| --- | --- |
+| `missing_catalog_rate` | The catalog lists no price for the model, or no rate for a charge it made |
+| `unsupported_catalog_tiers` | The catalog's context tiers for the model are invalid or contradict the provider's documentation |
+| `unsupported_service_tier` | The request's service tier is unrecorded, conflicting, or has no supported rate |
+| `unsupported_speed` | The response speed has no verified rate |
+| `unsupported_region` | The inference region has no supported rate |
+| `unknown_write_billing_rules` | token-max has no cache-write billing rules for the model or API |
+| `unsupported_server_tool` | A server tool ran whose fee token-max cannot price |
+| `unknown_iteration_kind` | A usage iteration's kind is unknown, so its billing is |
+
+`unsupported_service_tier` also covers a request whose transcript recorded no
+tier where the rate depends on one: token-max cannot tell which rate applies,
+and a later rule may settle it, so it counts as a pricing-rule gap rather than
+missing usage. A request can name several codes when its gaps overlap, such
+as a model missing from the catalog whose writes also lack their lifetime
+split: repricing with a newer catalog clears only the first.
+
+A transcript or usage gap, which repricing alone cannot recover, is one of:
+
+| Code | Meaning |
+| --- | --- |
+| `unknown_model_provider` | The record names no model or provider to price it as |
+| `missing_usage` | The record lacks token counts a charge needs |
+| `missing_input_for_tier` | The record lacks the total input that picks a context tier |
+| `unknown_cache_lifetime` | Cache writes are recorded without their split by lifetime, as when Claude Code zeroes both lifetimes under a nonzero total |
+| `unverified_cumulative_delta` | Codex's cumulative usage gives no verified delta for the request |
+| `missing_server_tool_coverage` | The record does not say which server tools ran |
+
+A later token-max may add codes, so a consumer should treat an unknown one as
+a gap of unknown kind. Unread lines never appear here: they stay in
+`skippedLines` and `deferredBytes`, so a session can be incomplete with no
+model listing a code.
+
+`catalogRevision` is sixteen hex digits naming the price catalog and pricing
+rules that priced the session: it changes when a `--prices-file` or the bundled
+snapshot has different rates, when a `--prices-file` is read by a build whose
+bundled snapshot lists other providers (which decide whether a Codex custom
+provider is priced as OpenAI), or when a token-max build changes how it applies
+them, even under the same version, and not when the same rates are read from
+another path or at another time. Every `--ssh` destination prices with this
+host's catalog and rules, so its sessions name the same revision. A consumer
+that stored a session can reprice it when the revision differs. An exporter
+older than it omits it. Adding either field is additive.
 Compaction summaries the transcripts never recorded are not estimated here.
 
 `skippedLines` counts a session's unreadable lines. `deferredBytes` counts the
@@ -1492,6 +1600,19 @@ are not used, since a clock change or a copy can leave a transcript's earlier
 than the records inside. A malformed record in a transcript left unread does not
 fail the export. `doctor` reads every transcript, since its checks use the
 history before the window too.
+
+`--session` chooses the same way, starting instead from the Claude Code and
+Codex transcripts that name one of the IDs, or, for a Claude subagent, are
+named for it, and then reading whatever shares an identifier with those: its
+parent's transcript, its subagents', a fork's source, a resumed session's
+earlier transcript. A Claude subagent's records name its parent's session, so
+selecting one subagent also reads the parent's other subagents. With `--since` too, only the selected sessions' transcripts
+start the choice, so a wide window reads no unrelated session in it, and the
+window then bounds which of their requests count. Identifiers are compared by
+their 64-bit hashes, so another identifier sharing one can only make a
+transcript read; the printed lines match IDs exactly. Antigravity reads only
+the selected conversations' transcripts, and OpenCode its whole database, as
+without `--session`.
 
 What that first scan finds in each Claude Code and Codex transcript holds for
 any `--since`, so `sessions`, `audit` and the scans on `--ssh` destinations keep
@@ -1756,15 +1877,11 @@ whose earlier release's copy Antigravity loads in a `skills/token-audit`
 directory, quoted when its path needs it. Such a copy that is a link is named
 for removal first, since the install never writes through a link. One a
 manifest names elsewhere is to be replaced where it is, or the manifest
-changed, since others may read it. A bare `token-max skill install` joins it
-only when Codex or OpenCode is missing the skill, or an Antigravity home loads
-none or loads `~/.agents/skills/token-audit/SKILL.md`'s earlier copy, since a bare install also writes `~/.agents` and refuses the whole run
-when the copy there differs; the shell's own Claude Code home then rides along
-with it rather than being named, but a T3 instance's never does. When no home
-needs naming, `npx skills add` is offered beside it. When Codex, OpenCode or Antigravity is missing it and neither `~/.agents` nor the shell's
-Codex home (`CODEX_HOME` or `~/.codex`) exists, and the profile is Codex's, a
-T3 instance's, or one a directory flag selected, the step first creates
-`~/.agents`, which a bare install then writes. A host with only OpenCode or
+changed, since others may read it. When Codex, OpenCode or Antigravity
+needs the shared copy, the card names `--claude-dir ~/.agents` and asks to
+create that directory if absent. This leaves an edited Claude Code copy alone.
+When the shell's Claude Code home also needs the skill, a bare install covers
+both. When no home needs naming, the card also offers `npx skills add`. A host with only OpenCode or
 Antigravity gets the card too: the audit reads only Claude Code's and Codex's
 transcripts, but the skill there can audit them on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
@@ -1787,6 +1904,14 @@ compaction resolves each directory's TTL instead. A project directory that no
 longer exists runs nothing more and decides nothing. An unset main TTL
 whose billing is unknown stays pinnable while every project leaves it to the same
 setting.
+
+`ENABLE_PROMPT_CACHING_1H` sets 1h for the main agent and subagents alike, below
+each bucket's own `promptCacheTtl` or `subagentPromptCacheTtl`. A line it owns
+keeps naming it, and its change sets the bucket's own key instead, which
+outranks the variable for that bucket alone; the line says so. Set in the
+profile's own settings file, the key goes in that file. Set elsewhere, such
+as in managed settings or the shell, the variable may reach profiles that each
+read their own settings, so setting the key in each is a step by hand.
 
 Unlinked API attempts stay in coverage. A TTL comparison may estimate input from
 matching adjacent measured requests, including growing-context retry geometry
@@ -2106,8 +2231,11 @@ and scan never leave it, and this host never holds more than its own scan.
 A destination may not be trustworthy, so this host reads at most 16 MiB of
 its report, its `vibes` advice or a walk's preview, 64 MiB of its audit
 findings, 256 MiB of its session lines, 1 MiB of its profiles or of the files it wrote, and 1 KiB of its
-header. A destination that sends more fails the run, naming the limit it
-passed. For scale, a report from a host with ten gigabytes of transcripts is
+header. Each value's lists and maps are also charged the inline size of
+every entry they decode into, against the same limit, so many tiny entries
+can't decode into far more than was sent; memory stays within a small
+multiple of the limit, not exactly under it. A destination that sends more fails the run, naming
+the limit it passed. For scale, a report from a host with ten gigabytes of transcripts is
 about 170 KB, and all of that host's session lines about 12 MB.
 When a destination reports an error, this host names the destination and the
 command you invoked. The message comes from a failure category, with a generic
@@ -2556,7 +2684,11 @@ The change writes the settings that decide the default, model and effort
 together in one edit to the profile's own settings file: Claude's `model` (or
 the `ANTHROPIC_MODEL` that file's `env` sets) and the level setting the pick's
 model resolves to, such as `modelSettings.claude-opus-5-5.effortLevel` or
-`env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`.
+`env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`,
+each under `[models.new_thread]` when set there, otherwise at the top level.
+These are saved defaults for new local threads. Per-run overrides go unseen.
+`doctor --details` also shows the file setting `plan_mode_reasoning_effort`
+for each configured profile. The card leaves that separate Plan-mode value alone.
 The level is resolved for the pick's model, since Claude keeps a level per
 model: moving from Fable to Opus 5.5 with no level set for Opus needs only the
 model, since Opus 5.5 defaults to `medium`. When no setting names the model,
@@ -2739,7 +2871,10 @@ disabled T3 instance gets no card. When `installed_plugins.json` or an
 isn't a file, the card says so in place of its advice, and nothing else fails;
 a T3 value for the plugins directory that token-max can't read, such as a
 secret, or a relative `CLAUDE_CODE_PLUGIN_CACHE_DIR`, which claude reads from
-wherever it starts, leaves a quiet card saying so. The `sessions` export never reads
+wherever it starts, leaves a quiet card saying so. So does a cached admin-console
+setting for the plugin directory, an official language server plugin, or a
+rule denying `LSP`. Unrelated plugins and deny rules leave the advice alone.
+The `sessions` export never reads
 plugins. Claude Code's own recommendation dialog settings are not read.
 
 ## Main-session effort
@@ -2809,7 +2944,9 @@ has one the card says so and advises nothing. A file counts only with the
 `name` and `description` Claude Code requires. Where
 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` applies, per profile and project, it drops
 an agent file's model, so the card says the tip doesn't apply to those runs and
-asks for no file there. A run of an agent file
+asks for no file there; where agent settings are unresolved, such as a T3
+instance's unreadable subagent variable, whether a file's model would apply is unknown, and the
+card says so and asks for no file there either. A run of an agent file
 named `Explore`, which replaces the built-in, gets none. Other types get no card:
 the guide splits subagents by whether they search or edit, which the
 transcripts don't record.
@@ -2880,6 +3017,12 @@ edit would move the main model, the advisor card says what accepting it would
 change, such as a Fable advisor instead of Opus for a Sonnet user taking the
 Opus default. On a terminal, a yes to that edit rebuilds the advisor card
 against the accepted model before it is asked; a no leaves the card as built.
+Any profile's default card whose edit writes the main model this card ranks
+against rebuilds it, such as one writing a file this profile reads as its
+project's, and the rebuilt card takes the written file as the model's owner:
+a project's file then owning it leaves the suggestion by hand, even when the
+profile runs that model already. When several
+such cards' edits reach it, the one whose write wins comes first.
 
 The card says no advisor would load, and offers no edit, when the settings or
 environment read set `CLAUDE_CODE_DISABLE_ADVISOR_TOOL`, send requests to
@@ -2912,7 +3055,10 @@ list blocks is not offered, and the card says so. When the list permits only
 some versions of the suggested alias's family, such as `claude-opus-5` for
 `opus`, Claude Code runs the alias on the newest of them on the Anthropic API,
 so the card still offers it and says so, unless the pairing table takes none
-of those versions for the main model. A rebuilt card, after a yes to the
+of those versions for the main model. A suggested advisor is weighed against
+the list of every profile its edit reaches, such as one that reads the
+edited file as its project's and sets no `advisorModel` above it, each
+paired with that profile's own main model. A rebuilt card, after a yes to the
 Main-session default card's edit, follows the same rules, and a set alias
 narrowed to versions the table doesn't pair is advice with no edit.
 
@@ -2921,12 +3067,24 @@ narrowed to versions the table doesn't pair is advice with no edit.
 Claude Code's [`availableModels`](https://code.claude.com/docs/en/model-config#restrict-model-selection)
 restricts the models a setting can name. The model cards read it where the
 advisor is read. A list in the managed settings file applies on its own;
-otherwise the user, project and local lists are concatenated. An empty list
+otherwise the user, project and local lists are concatenated. Claude Code
+takes one managed source, so a nonempty admin-console cache replaces the
+managed file, whose `availableModels`, `deniedModels` and
+`availableModelsMatch` then apply nowhere, while user, project and local
+lists still do. An empty list
 blocks every model a setting names. An entry is a family such as `sonnet`, a
 version prefix such as `claude-opus-5`, which also permits the IDs that
 extend it, such as `claude-opus-5-5`, or a full model ID; a version prefix or
 full ID in a family turns off that family's own entry. A family alias whose
 family the list narrows that way runs on the newest version the list permits.
+The [Main-session default](#main-session-default) card resolves a `model`
+alias the same way, judging one such as `opusplan` by its family: to the
+newest version the list names exactly (a dated snapshot counts) when no
+version prefix of the same or a newer major could reach past it, else to the latest session's recorded version when the list
+permits it. A version prefix may reach versions token-max doesn't know, so
+under one of the same or a newer major with no permitted recorded version, or
+a list that blocks the alias's family, the default is unknown: that card is
+left out, and the Advisor model card says why.
 
 A list in the admin console's settings, which Claude Code caches in
 `remote-settings.json` in its config directory, outranks the managed file.

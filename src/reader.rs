@@ -19,7 +19,7 @@ use crate::discovery::{
     Discovery, DiscoveryOptions, discover, discover_claude_controls, discover_codex_controls,
     structural_settings,
 };
-use crate::evidence::Encoder;
+use crate::evidence::{self, Encoder, Entry};
 use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
     Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
@@ -27,7 +27,7 @@ use crate::model::{
     Profiles, Request, RequestEvidence, RequestMeta, RequestedSpeed, Scan, ScanCoverage, Settings,
     ShellCall, Snapshot, StructuralEvent, Subagent, Text, Usage,
 };
-use crate::prices::Catalog;
+use crate::prices::{Catalog, NO_LINKED_USAGE, NO_REQUEST_DELTA, USAGE_ABSENT};
 use crate::safe::{
     MAX_SAFE_INTEGER, ScanError, count, digest, id, identity, iso, label, object, timestamp, truthy,
 };
@@ -55,6 +55,13 @@ pub struct ScanOptions {
     /// holds, to choose the transcripts it reads without reading the unchanged ones again;
     /// None reads every transcript to choose.
     pub summaries: Option<std::path::PathBuf>,
+    /// With a window reach, read only what these native session IDs depend on: the Claude
+    /// Code and Codex transcripts naming them or joined to those, and the Antigravity
+    /// conversations they name. Other sessions may then be partial or missing; None reads
+    /// every session.
+    pub sessions: Option<Vec<String>>,
+    /// Include conversations spawned by the selected sessions.
+    pub descendants: bool,
 }
 
 /// Which transcripts a scan reads.
@@ -311,8 +318,13 @@ fn usage_of(u: &Map<String, Value>, harness: Harness) -> Result<Usage, ScanError
             Ok(None)
         }
     };
-    let write5m = lifetime(creation, "ephemeral_5m_input_tokens", claude)?;
-    let write1h = lifetime(creation, "ephemeral_1h_input_tokens", claude)?;
+    let mut write5m = lifetime(creation, "ephemeral_5m_input_tokens", claude)?;
+    let mut write1h = lifetime(creation, "ephemeral_1h_input_tokens", claude)?;
+    // Some gateways (seen with `devin/claude-*` models) zero both lifetimes under a nonzero
+    // write total; that split was never recorded, so it is unknown rather than contradictory.
+    if write.is_some_and(|w| w > 0) && write5m == Some(0) && write1h == Some(0) {
+        (write5m, write1h) = (None, None);
+    }
     let write30m = lifetime(writes, "ttl_30m_tokens", !claude)?;
     let write12h = lifetime(writes, "ttl_12h_tokens", !claude)?;
     let input = count(u.get("input_tokens"))?;
@@ -1316,6 +1328,9 @@ struct Reader {
     sessions: Sessions,
     /// Each Antigravity MCP server, skill and rule file, with its window's uses.
     antigravity: Vec<crate::antigravity::Feature>,
+    /// Under `--defaults`, each OpenCode session directory's project files as they really
+    /// are, whose switches reach a profile only once T3 has settled who ran its requests.
+    opencode_projects: HashMap<String, Vec<crate::opencode::Layer>>,
 }
 
 /// Per-transcript reading: what a transcript's own records establish, which never depends on
@@ -1487,7 +1502,7 @@ impl Reader {
             let history = crate::opencode::read(&file, &ids)?;
             let file: Text = file.into();
             for session in &history.sessions {
-                self.sessions.recorded(session, &file);
+                self.sessions.recorded(Harness::OpenCode, session, &file);
                 native.opencode(&session.key, &session.id, session.parent.as_deref());
             }
             // The project files each session's directory reads. A server one declares replaces
@@ -1503,11 +1518,32 @@ impl Reader {
                 if projects.contains_key(cwd) || unresolved.contains(&cwd) {
                     continue;
                 }
-                match crate::opencode::project_layers(options, cwd) {
+                // Each file is read once: `--defaults` pretends its switches away, and what it
+                // really leaves off is kept beside it.
+                let layers = crate::opencode::project_files(cwd)
+                    .and_then(|files| crate::opencode::real_layers(&files))
+                    .map(|real| match options.defaults {
+                        false => real,
+                        true => {
+                            let pretended = real
+                                .iter()
+                                .map(|l| crate::opencode::Layer {
+                                    config: crate::opencode::pretended(l.config.clone()),
+                                    file: l.file.clone(),
+                                })
+                                .collect();
+                            self.opencode_projects.insert(cwd.into(), real);
+                            pretended
+                        }
+                    });
+                match layers {
                     Ok(layers) => {
                         reallowed |= layers.iter().any(|l| crate::opencode::reallows(&l.config));
                         // A project's declaration replaces the global one by name.
-                        let declared = crate::opencode::project_servers(&layers);
+                        let declared = crate::opencode::project_servers(&layers)
+                            .into_iter()
+                            .map(|(_, s)| s)
+                            .collect();
                         projects.insert(cwd, declared);
                         project_files.insert(cwd, layers);
                     }
@@ -1631,6 +1667,7 @@ impl Reader {
         home: &str,
         snapshots: &mut Vec<Snapshot>,
         report: Option<bool>,
+        conversations: Option<(&[String], bool)>,
     ) -> Result<(), ScanError> {
         // Each root's transcripts, every Gemini directory a path its profiles were selected by sits
         // in, and the profiles that read it.
@@ -1655,7 +1692,8 @@ impl Reader {
         let mut newest: Vec<(String, Option<Text>)> = vec![];
         for (root, (files, homes, ids)) in roots {
             let homes: Vec<String> = homes.into_iter().collect();
-            let history = crate::antigravity::read(root, files, &ids, report.is_some())?;
+            let history =
+                crate::antigravity::read(root, files, &ids, report.is_some(), conversations)?;
             newest.push((root.to_string(), history.newest.clone()));
             // Only a report lists the features; a session export reads no settings.
             if let Some(defaults) = report {
@@ -1671,8 +1709,9 @@ impl Reader {
                 self.antigravity.extend(features);
                 agents.push((ids, controls));
             }
+            self.sessions.antigravity_links(history.links);
             for (session, file) in &history.sessions {
-                self.sessions.recorded(session, file);
+                self.sessions.recorded(Harness::Antigravity, session, file);
             }
             for subagent in history.subagents {
                 self.spawned(subagent);
@@ -1754,35 +1793,104 @@ fn emit(reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text, effect: Ef
     reader.apply(file, effect);
 }
 
+/// A speculative file sees no earlier files. It needs only its own merged replies to
+/// price later records. A streaming file applies each record to the live scan immediately.
+enum Destination<'a, 'p> {
+    Buffer(&'a ExposureCollector, &'a mut Requests),
+    Stream(
+        &'a mut Reader,
+        &'a mut Option<Encoder>,
+        &'a mut Progress<'p>,
+    ),
+}
+
+struct Progress<'a> {
+    reading: Option<&'a Reading>,
+    profiles: &'a [Profile],
+    finished: u64,
+    pace: Pace,
+}
+
+impl Progress<'_> {
+    fn update(&mut self, reader: &mut Reader, position: u64) {
+        let Some(reading) = self.reading else { return };
+        reading
+            .read
+            .store(self.finished + position, Ordering::Relaxed);
+        let now = Instant::now();
+        let catalog = reading.catalog.get();
+        #[cfg(not(test))]
+        let every_record = false;
+        #[cfg(test)]
+        let every_record = reading.every_record;
+        if every_record || self.pace.due(now, catalog.is_some()) {
+            reader.count(reading, catalog, self.profiles);
+            self.pace.counted(now, Instant::now(), catalog.is_some());
+        }
+    }
+}
+
 impl Normalizer {
-    /// Apply the effects read so far, in order.
+    fn new(options: &evidence::Reading, profiles: &[Profile]) -> Self {
+        let mut exposure = ExposureReader::new(options.since);
+        exposure.roots(profiles);
+        Self {
+            since: options.since,
+            replay: options.replay,
+            t3: options.t3,
+            exposure,
+            keep: false,
+            strings: Interner::default(),
+            effects: vec![],
+        }
+    }
+
     fn flush(&mut self, reader: &mut Reader, kept: &mut Option<Encoder>, file: &Text) {
         for effect in self.effects.drain(..) {
             emit(reader, kept, file, effect);
         }
     }
 
-    /// Apply a Claude reply now and return its merged request, whose billing prices the
-    /// transcript's later records. That merge reads the copy earlier transcripts left, so the
-    /// copy is a lookup.
+    /// A Claude reply prices later records with its merged billing. Keep the original
+    /// effect in the same position regardless of where the merge takes place.
     fn reply<'r>(
         &mut self,
-        reader: &'r mut Reader,
-        kept: &mut Option<Encoder>,
+        dest: &'r mut Destination<'_, '_>,
         file: &Text,
-        mut r: Request,
+        r: Request,
     ) -> &'r Request {
-        self.flush(reader, kept, file);
-        if self.keep {
-            self.strings.request(&mut r);
-            if !self.exposure.lookups.replies.contains_key(&r.id) {
-                let prior = reader.request(&r.id).cloned();
-                self.exposure.lookups.replies.insert(r.id.clone(), prior);
+        let id = r.id.clone();
+        self.stage(dest, r);
+        match dest {
+            Destination::Buffer(_, replies) => &replies.list[replies.ids[&id]],
+            Destination::Stream(reader, kept, _) => {
+                self.flush(reader, kept, file);
+                reader.request(&id).expect("an applied request is held")
             }
         }
-        let id = r.id.clone();
-        emit(reader, kept, file, Effect::Request(r));
-        reader.request(&id).expect("an applied request is held")
+    }
+
+    /// Queue a request a later reply in this transcript can merge into, recording what the
+    /// scan held under its id before this transcript's own copies reached it.
+    fn stage(&mut self, dest: &mut Destination<'_, '_>, mut r: Request) {
+        if self.keep {
+            self.strings.request(&mut r);
+        }
+        let prior = self.exposure.lookups.replies.entry(r.id.clone());
+        match dest {
+            Destination::Buffer(_, replies) => {
+                // Even an uncached result depends on this id being new to the scan.
+                prior.or_insert(None);
+                self.effects.push(Effect::Request(r.clone()));
+                add(replies, &mut self.strings, r);
+            }
+            Destination::Stream(reader, kept, _) => {
+                if kept.is_some() {
+                    prior.or_insert_with(|| reader.request(&r.id).cloned());
+                }
+                self.effects.push(Effect::Request(r));
+            }
+        }
     }
 
     // Shared within a transcript the cache keeps, so its entry stores each shared value once.
@@ -1829,8 +1937,7 @@ impl Normalizer {
 
     fn consume(
         &mut self,
-        reader: &mut Reader,
-        kept: &mut Option<Encoder>,
+        dest: &mut Destination<'_, '_>,
         snapshot: &Snapshot,
         file: &mut FileState,
         raw: &Map<String, Value>,
@@ -1841,9 +1948,11 @@ impl Normalizer {
             (Some(time), Some(since)) => time >= since,
             _ => true,
         };
-        let observed = self
-            .exposure
-            .observe(raw, snapshot, location, &reader.exposure);
+        let shared = match dest {
+            Destination::Buffer(shared, _) => *shared,
+            Destination::Stream(reader, ..) => &reader.exposure,
+        };
+        let observed = self.exposure.observe(raw, snapshot, location, shared);
         self.effects
             .extend(self.exposure.effects.drain(..).map(Effect::Exposure));
         if let Err(error) = observed {
@@ -1864,7 +1973,7 @@ impl Normalizer {
                     location,
                     time,
                 };
-                self.claude(reader, kept, file, at, retained)
+                self.claude(dest, file, at, retained)
             }
             Harness::Codex => self.codex(snapshot, file, raw, location, time, retained),
             Harness::OpenCode | Harness::Antigravity => {
@@ -1889,7 +1998,8 @@ impl Normalizer {
             r.evidence = RequestEvidence::Unknown;
             r.issues
                 .push("pre-window record is invalid; cache predecessor remains unknown".into());
-            self.add(r);
+            // A later reply naming this record's location shares its id.
+            self.stage(dest, r);
         }
         self.effects.push(Effect::Session(Record {
             session: file.context.session.clone(),
@@ -1910,8 +2020,7 @@ impl Normalizer {
 
     fn claude(
         &mut self,
-        reader: &mut Reader,
-        kept: &mut Option<Encoder>,
+        dest: &mut Destination<'_, '_>,
         file: &mut FileState,
         at: RecordAt,
         selected: bool,
@@ -2041,10 +2150,7 @@ impl Normalizer {
                 geo: text(member(params, "inference_geo")),
             }];
             pending.evidence = RequestEvidence::Unknown;
-            pending.issues.push(
-                "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown"
-                    .into(),
-            );
+            pending.issues.push(NO_LINKED_USAGE.into());
             if self.keep {
                 self.strings.request(&mut pending);
             }
@@ -2109,10 +2215,10 @@ impl Normalizer {
             };
             if !truthy(m.get("usage")) {
                 r.evidence = RequestEvidence::Unknown;
-                r.issues.push("request usage is absent".into());
+                r.issues.push(USAGE_ABSENT.into());
             }
             let request_id = r.id.clone();
-            let merged = self.reply(reader, kept, &location.file, r);
+            let merged = self.reply(dest, &location.file, r);
             // A later boundary uses the reply's merged billing metadata, even before --since.
             let mut pricing = crate::prices::claude_proxy_pricing(merged);
             context.model = pricing.model.clone();
@@ -2540,9 +2646,7 @@ impl Normalizer {
             if u.is_none() {
                 u = Some(Usage::default());
                 r.evidence = RequestEvidence::Unknown;
-                r.issues.push(
-                    "cumulative usage has no verified request delta after start/reset".into(),
-                );
+                r.issues.push(NO_REQUEST_DELTA.into());
             }
             r.parts = vec![BillingPart {
                 kind: PartKind::Message,
@@ -2847,22 +2951,44 @@ fn fill_part(part: &mut BillingPart, other: &BillingPart, harness: Harness) {
     }
 }
 
-/// The profiles among `all` that a history is shared by.
-fn sharing<'a>(all: &'a [Profile], ids: &[String]) -> Vec<&'a Profile> {
-    all.iter().filter(|p| ids.contains(&p.id)).collect()
-}
-
-/// The single provider these profiles agree on, if they agree, or else the price catalog they
-/// share, such as Anthropic's API and Claude Platform on AWS.
-fn agreed(profiles: &[&Profile]) -> Option<Option<String>> {
-    let first = profiles.first()?;
-    if profiles.iter().all(|p| p.provider == first.provider) {
-        return Some(first.provider.clone());
+/// Profiles sharing a transcript must agree on its directory's catalog. An
+/// implicit Anthropic API and an explicit Anthropic route share prices.
+fn agreed<'a>(
+    profiles: &'a [Profile],
+    ids: &[String],
+    cwd: Option<&str>,
+    projects: &crate::discovery::ProjectProviders,
+) -> Option<Option<&'a str>> {
+    let mut matching = profiles.iter().filter(|p| ids.contains(&p.id));
+    let provider = |p: &'a Profile| {
+        use crate::discovery::ProjectProvider;
+        if p.provider_unresolved {
+            return None;
+        }
+        match cwd.and_then(|dir| projects.get(&p.id)?.get(dir)) {
+            Some(ProjectProvider::Resolved(value)) => Some(*value),
+            Some(ProjectProvider::Unknown) => None,
+            None => Some(p.provider.as_deref()),
+        }
+    };
+    // A removed T3 owner has no current profile. As in the live tally, Claude
+    // still has a public API equivalent and other harnesses keep no default.
+    let Some(first) = matching.next() else {
+        return Some(None);
+    };
+    let mut choice = provider(first)?;
+    for p in matching {
+        let other = provider(p)?;
+        if choice != other {
+            if first.harness != Harness::Claude
+                || choice.unwrap_or("anthropic") != other.unwrap_or("anthropic")
+            {
+                return None;
+            }
+            choice = Some("anthropic");
+        }
     }
-    profiles
-        .iter()
-        .all(|p| p.catalog() == first.catalog())
-        .then(|| first.catalog().map(String::from))
+    Some(choice)
 }
 
 pub(crate) fn now() -> Millis {
@@ -2872,8 +2998,87 @@ pub(crate) fn now() -> Millis {
         .as_millis() as Millis
 }
 
+/// Bound both the input retained indirectly by effects and the effect slots themselves.
+/// Dense files can produce a session effect for every few bytes of input.
+const SPECULATE_BYTES: u64 = 16 << 20;
+const EFFECT_LIMIT: usize = (4 << 20) / std::mem::size_of::<Effect>();
+
+enum Source {
+    Cached(Entry<Effect>),
+    Fresh(Entry<Effect>, File),
+    Failed(ScanError, crate::exposure::Lookups),
+    Stream,
+}
+
+impl Normalizer {
+    fn speculate(&mut self, mut snapshot: Snapshot) -> Source {
+        let dest = Destination::Buffer(&ExposureCollector::new(), &mut Requests::default());
+        let result = self.read(&mut snapshot, dest);
+        let lookups = std::mem::take(&mut self.exposure.lookups);
+        let effects = std::mem::take(&mut self.effects);
+        match result {
+            Ok(Some(handle)) => Source::Fresh(
+                Entry {
+                    counts: evidence::Counts::of(&snapshot),
+                    lookups,
+                    effects,
+                },
+                handle,
+            ),
+            Ok(None) => Source::Stream,
+            Err(error) => Source::Failed(error, lookups),
+        }
+    }
+
+    /// None hands an oversized result back to the streaming path.
+    fn read(
+        &mut self,
+        snapshot: &mut Snapshot,
+        mut dest: Destination<'_, '_>,
+    ) -> Result<Option<File>, ScanError> {
+        self.strings = Interner::default();
+        // Records update the snapshot's counters while records are consumed against its metadata.
+        let view = snapshot.clone();
+        let mut file = FileState::new(&view, &mut self.strings);
+        let mut ids = ToolIds::default();
+        let mut records = read_snapshot(snapshot)?;
+        let mut drained = 0;
+        while let Some(record) = records.next() {
+            let (raw, location) = record?;
+            // A line too long to read could have changed what prices the records after it,
+            // which then stay unpriced rather than inherit an earlier model.
+            if records.drained != drained {
+                drained = records.drained;
+                file.context.forget_pricing();
+            }
+            self.consume(&mut dest, &view, &mut file, &raw, &location)
+                .map_err(|error| ScanError::at(error.message, location.clone()))?;
+            ids.observe(&raw, view.harness);
+            match &mut dest {
+                Destination::Buffer(..) if self.effects.len() > EFFECT_LIMIT => return Ok(None),
+                Destination::Buffer(..) => {}
+                Destination::Stream(reader, kept, progress) => {
+                    self.flush(reader, kept, &location.file);
+                    progress.update(reader, records.position);
+                }
+            }
+        }
+        let handle = records.handle;
+        snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
+        Ok(Some(handle))
+    }
+}
+
 /// Parse request and structural metadata, deduplicating streams and inherited history.
 pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
+    #[cfg(test)]
+    if options.reading.as_ref().is_some_and(|r| r.every_record) {
+        return scan_with_limit(options, 0);
+    }
+    scan_with_limit(options, SPECULATE_BYTES)
+}
+
+fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError> {
     let since = options.since;
     // A reused counter shows no progress from an earlier scan.
     if let Some(reading) = &options.reading {
@@ -2892,9 +3097,16 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         mut t3,
     } = discover(&options.discovery)?;
     let snapshot_finished_at = iso(now());
-    if let (Reach::Window | Reach::Replay, Some(since)) = (options.reach, since) {
+    // A session selection seeds alone, so a wide window adds no unrelated transcript; the
+    // window then bounds the requests read from the selected ones.
+    let seed = match (options.reach, &options.sessions, since) {
+        (Reach::History, ..) | (_, None, None) => None,
+        (_, Some(ids), _) => Some(crate::window::Seed::Sessions(ids)),
+        (_, None, Some(since)) => Some(crate::window::Seed::Since(since)),
+    };
+    if let Some(seed) = seed {
         let mut reads =
-            crate::window::reads(&snapshots, since, options.summaries.as_deref())?.into_iter();
+            crate::window::reads(&snapshots, seed, options.summaries.as_deref())?.into_iter();
         snapshots.retain(|_| reads.next().expect("one per snapshot"));
     }
     // Counted after the window drops transcripts, so the total is what this pass reads.
@@ -2902,15 +3114,6 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         let total = snapshots.iter().map(|s| s.bytes).sum();
         reading.total.store(total, Ordering::Relaxed);
     }
-    let mut normalizer = Normalizer {
-        since,
-        replay: options.reach == Reach::Replay,
-        t3: profiles.iter().any(|p| p.t3.is_some()),
-        exposure: ExposureReader::new(since),
-        keep: false,
-        strings: Interner::default(),
-        effects: vec![],
-    };
     let mut reader = Reader {
         since,
         exposure: ExposureCollector::new(),
@@ -2932,8 +3135,8 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         earlier: vec![],
         sessions: Sessions::default(),
         antigravity: vec![],
+        opencode_projects: HashMap::default(),
     };
-    normalizer.exposure.roots(&profiles);
     let profile_roots: HashMap<String, Vec<String>> = profiles
         .iter()
         .map(|p| {
@@ -2941,110 +3144,94 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
             (p.id.clone(), roots.collect())
         })
         .collect();
-    let keyed = Arc::new(crate::evidence::Reading {
+    let keyed = Arc::new(evidence::Reading {
         since,
-        replay: normalizer.replay,
-        t3: normalizer.t3,
+        replay: options.reach == Reach::Replay,
+        t3: profiles.iter().any(|p| p.t3.is_some()),
         roots: profile_roots,
     });
-    let mut cache = options.cache.clone().map(crate::evidence::Cache::new);
-    let mut ahead = cache
-        .as_ref()
-        .map(|cache| cache.ahead::<Effect>(snapshots.clone(), keyed.clone()));
+    let mut cache = options.cache.clone().map(evidence::Cache::new);
     let started = SystemTime::now();
-    // Bytes in the transcripts already read.
-    let mut finished = 0;
-    let mut pace = Pace::new(Instant::now());
+    let mut normalizer = Normalizer::new(&keyed, &profiles);
+    let mut progress = Progress {
+        reading: options.reading.as_deref(),
+        profiles: &profiles,
+        finished: 0,
+        pace: Pace::new(Instant::now()),
+    };
+    let mut ahead = evidence::Ahead::new(snapshots.clone(), || {
+        let mut loader = cache.as_ref().map(evidence::Cache::loader);
+        let mut worker = Normalizer::new(&keyed, &profiles);
+        let keyed = keyed.clone();
+        move |snapshot| {
+            let key = loader
+                .as_ref()
+                .and_then(|_| evidence::Stat::of(snapshot))
+                .map(|stat| evidence::Key::of(snapshot, &keyed, stat));
+            let hit = key.as_ref().and_then(|key| loader.as_mut()?.load(key));
+            let source = match hit {
+                Some(entry) => Source::Cached(entry),
+                None if snapshot.bytes <= limit => {
+                    worker.keep = key.as_ref().is_some_and(|key| key.settled(started));
+                    worker.speculate(snapshot.clone())
+                }
+                None => Source::Stream,
+            };
+            (key, source)
+        }
+    });
     for snapshot in &mut snapshots {
-        let (key, entry) = match &mut ahead {
-            Some(ahead) => ahead.next().expect("one read per transcript"),
-            None => (None, None),
-        };
+        let (key, source) = ahead.next().expect("one read per transcript");
         if let (Some(cache), Some(key)) = (&mut cache, &key) {
             cache.used(key);
         }
-        // An entry holds only while what it read from earlier transcripts is unchanged.
-        if let Some(entry) = entry.filter(|entry| reader.holds(&entry.lookups)) {
-            #[cfg(test)]
-            crate::evidence::HITS.with(|h| h.set(h.get() + 1));
-            let file = Text::from(snapshot.file.as_str());
-            for effect in entry.effects {
-                reader.apply(&file, effect);
-            }
-            entry.counts.restore(snapshot);
-            finished += snapshot.bytes;
-            if let Some(reading) = &options.reading {
-                reading.read.store(finished, Ordering::Relaxed);
-                let now = Instant::now();
-                let catalog = reading.catalog.get();
-                if pace.due(now, catalog.is_some()) {
-                    reader.count(reading, catalog, &profiles);
-                    pace.counted(now, Instant::now(), catalog.is_some());
-                }
-            }
-            continue;
-        }
-        // Each transcript's effects are kept as they are applied, for its entry.
+        let file = Text::from(snapshot.file.as_str());
         let mut kept = key
             .as_ref()
             .filter(|key| key.settled(started))
-            .map(|_| crate::evidence::Encoder::default());
-        normalizer.keep = kept.is_some();
-        normalizer.strings = Interner::default();
-        normalizer.exposure.lookups = Default::default();
-        // Records update the snapshot's counters while records are consumed against its metadata.
-        let view = snapshot.clone();
-        let mut file = FileState::new(&view, &mut normalizer.strings);
-        let mut ids = ToolIds::default();
-        let mut records = read_snapshot(snapshot)?;
-        let mut drained = 0;
-        while let Some(record) = records.next() {
-            let (raw, location) = record?;
-            // A line too long to read could have changed what prices the records after it,
-            // which then stay unpriced rather than inherit an earlier model.
-            if records.drained != drained {
-                drained = records.drained;
-                file.context.forget_pricing();
-            }
-            normalizer
-                .consume(&mut reader, &mut kept, &view, &mut file, &raw, &location)
-                .map_err(|error| ScanError::at(error.message, location.clone()))?;
-            normalizer.flush(&mut reader, &mut kept, &location.file);
-            ids.observe(&raw, view.harness);
-            // Counted by the chunk, so one large transcript still moves the bar.
-            if let Some(reading) = &options.reading {
-                let read = finished + records.position;
-                reading.read.store(read, Ordering::Relaxed);
-                let now = Instant::now();
-                let catalog = reading.catalog.get();
-                #[cfg(not(test))]
-                let every_record = false;
+            .map(|_| Encoder::default());
+        let fresh = match source {
+            Source::Cached(entry) if reader.holds(&entry.lookups) => {
                 #[cfg(test)]
-                let every_record = reading.every_record;
-                if every_record || pace.due(now, catalog.is_some()) {
-                    reader.count(reading, catalog, &profiles);
-                    pace.counted(now, Instant::now(), catalog.is_some());
+                evidence::HITS.with(|h| h.set(h.get() + 1));
+                for effect in entry.effects {
+                    reader.apply(&file, effect);
                 }
+                entry.counts.restore(snapshot);
+                None
             }
-        }
-        // Stat the reading handle itself, so a replacement since discovery can't stand in.
-        let read = kept
-            .as_ref()
-            .and_then(|_| crate::evidence::Stat::of_file(records.handle(), &view));
-        drop(records);
-        snapshot.unreadable.finish(&ids, snapshot.skipped_lines);
-        // Kept only when the transcript was the same file, unchanged, from discovery through
-        // reading.
-        if let (Some(cache), Some(key), Some(kept), Some(read)) = (&mut cache, &key, kept, read)
-            && crate::evidence::Key::of(snapshot, &keyed, read) == *key
+            Source::Fresh(entry, handle) if reader.holds(&entry.lookups) => {
+                for effect in entry.effects {
+                    emit(&mut reader, &mut kept, &file, effect);
+                }
+                entry.counts.restore(snapshot);
+                Some((entry.lookups, handle))
+            }
+            Source::Failed(error, lookups) if reader.holds(&lookups) => return Err(error),
+            // No speculative effects or counts have reached the scan. Read once against
+            // the actual preceding transcripts, including on a stale cache hit.
+            stale => {
+                drop(stale);
+                normalizer.keep = kept.is_some();
+                let dest = Destination::Stream(&mut reader, &mut kept, &mut progress);
+                let handle = normalizer
+                    .read(snapshot, dest)?
+                    .expect("streaming never buffers");
+                Some((std::mem::take(&mut normalizer.exposure.lookups), handle))
+            }
+        };
+        // Kept only when the reading handle shows the same file, unchanged, from discovery
+        // through reading, so a replacement since discovery can't stand in.
+        if let (Some(cache), Some(key), Some(kept), Some((lookups, handle))) =
+            (&mut cache, &key, kept, fresh)
+            && evidence::Stat::of_file(&handle, snapshot)
+                .is_some_and(|read| evidence::Key::of(snapshot, &keyed, read) == *key)
         {
-            let counts = crate::evidence::Counts::of(snapshot);
-            cache.store(key, &counts, &normalizer.exposure.lookups, kept);
+            let counts = evidence::Counts::of(snapshot);
+            cache.store(key, &counts, &lookups, kept);
         }
-        finished += snapshot.bytes;
-        if let Some(reading) = &options.reading {
-            reading.read.store(finished, Ordering::Relaxed);
-        }
+        progress.finished += snapshot.bytes;
+        progress.update(&mut reader, 0);
     }
     drop(ahead);
     if let Some(cache) = cache {
@@ -3077,11 +3264,17 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         }
         // A report reads every transcript; its features read `--defaults`.
         let report = (options.reach == Reach::History).then_some(options.discovery.defaults);
+        // Each conversation is its own transcript, which no other session's requests join.
+        let conversations = options
+            .sessions
+            .as_deref()
+            .filter(|_| options.reach != Reach::History);
         reader.antigravity(
             &mut profiles,
             &options.discovery.home,
             &mut snapshots,
             report,
+            conversations.map(|ids| (ids, options.descendants)),
         )?;
     }
     if let Some(reading) = &options.reading {
@@ -3103,6 +3296,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         earlier,
         sessions,
         antigravity,
+        opencode_projects,
         ..
     } = reader;
     for (r, total_key) in legacy {
@@ -3183,63 +3377,13 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         if matches!(r.source.as_deref(), Some("compact" | "compaction")) {
             r.mark_compaction(true);
         }
-        if r.provider.is_none()
-            && let Some(Some(provider)) = agreed(&sharing(&profiles, &r.profiles))
-        {
-            r.provider = Some(strings.text(&provider));
-            r.issues.push(
-                strings.text("provider inferred from current profile settings applied to history"),
-            );
-        }
-        if r.harness == Harness::Claude && r.provider.is_none() {
-            if sharing(&profiles, &r.profiles)
-                .iter()
-                .all(|p| p.provider.is_none())
-            {
-                r.provider = Some(strings.text("anthropic"));
-                r.issues.push(
-                    strings
-                        .text("public Anthropic API equivalent; historical endpoint not recorded"),
-                );
-            } else {
-                r.issues.push(strings.text(
-                    "shared history has conflicting current provider conditions; historical endpoint unknown",
-                ));
-            }
-        }
         r.locations.shrink_to_fit();
-        strings.meta(&mut r.meta);
     }
-    // The provider an event's pricing is filled with depends only on its shared fields, so
-    // fill each shared copy once. Each entry keeps its source alive, so no other copy can
-    // reuse the address it is keyed by.
-    let mut filled: HashMap<usize, (Arc<EventMeta>, Arc<EventMeta>)> = HashMap::default();
     for e in &mut events {
         if let Some(reference) = e.request.as_deref().and_then(|r| r.strip_prefix("ref:")) {
             e.request = ref_to_request.get(reference).cloned();
         }
-        if e.harness == Harness::Claude
-            && let Some(pricing) = &e.pricing
-            && pricing.provider.is_none()
-            && let Some(provider) = agreed(&sharing(&profiles, &e.profiles))
-        {
-            let (_, shared) = filled
-                .entry(Arc::as_ptr(&e.meta) as usize)
-                .or_insert_with(|| {
-                    let provider = provider.unwrap_or_else(|| "anthropic".into());
-                    let mut meta = (*e.meta).clone();
-                    meta.pricing = Some(Arc::new(Pricing {
-                        provider: Some(strings.text(&provider)),
-                        ..(**pricing).clone()
-                    }));
-                    let mut shared = Arc::new(meta);
-                    strings.event_meta(&mut shared);
-                    (e.meta.clone(), shared)
-                });
-            e.meta = shared.clone();
-        }
     }
-    drop(filled);
     attribute_idle(&mut events, &event_ids, &compact_parents, &notice_parents);
     drop((
         event_ids,
@@ -3257,7 +3401,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     // Request IDs are a harness name and a hex digest, where byte order is locale order.
     requests.sort_by_cached_key(|r| (r.time, r.id.clone()));
     events.sort_by_cached_key(|e| e.time);
-    discover_claude_controls(&options.discovery, &mut profiles, &requests)?;
+    let projects = discover_claude_controls(&options.discovery, &mut profiles, &requests)?;
     discover_codex_controls(&options.discovery, &mut profiles, &requests)?;
     crate::subagents::discover(&options.discovery, &mut profiles, &requests, &earlier)?;
     // T3's database is read by the sessions the transcripts name, so only after them.
@@ -3275,6 +3419,92 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
         &snapshot_finished_at,
         since,
     );
+    // A project's switches reach the profiles that ran its sessions in the window, as T3
+    // settled them, each resolved over that profile's own global files.
+    let mut ran: IndexSet<(usize, &str)> = IndexSet::default();
+    for r in requests
+        .iter()
+        .filter(|r| r.harness == Harness::OpenCode && window.is_none_or(|since| r.time >= since))
+    {
+        let Some((cwd, _)) = r
+            .cwd
+            .as_deref()
+            .and_then(|cwd| opencode_projects.get_key_value(cwd))
+        else {
+            continue;
+        };
+        for (i, _) in profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| r.profiles.contains(&p.id))
+        {
+            ran.insert((i, cwd.as_str()));
+        }
+    }
+    for (i, cwd) in ran {
+        let p = &mut profiles[i];
+        for (file, control) in
+            crate::opencode::project_resets(&p.real_global, &opencode_projects[cwd])
+        {
+            p.project_resets.push(crate::model::ProjectReset {
+                directory: cwd.into(),
+                file,
+                control,
+            });
+        }
+    }
+    drop(opencode_projects);
+    // Resolve the catalog only after T3 has narrowed the possible owners.
+    for r in &mut requests {
+        if r.provider.is_some() {
+            continue;
+        }
+        let (provider, issue) = match agreed(&profiles, &r.profiles, r.cwd.as_deref(), &projects) {
+            Some(Some(p)) => (
+                Some(p),
+                "provider inferred from current profile settings applied to history",
+            ),
+            Some(None) if r.harness == Harness::Claude => (
+                Some("anthropic"),
+                "public Anthropic API equivalent; historical endpoint not recorded",
+            ),
+            None if r.harness == Harness::Claude => (
+                None,
+                "current provider settings conflict or cannot be resolved; historical endpoint unknown",
+            ),
+            _ => continue,
+        };
+        r.provider = provider.map(|p| strings.text(p));
+        r.issues.push(strings.text(issue));
+        strings.meta(&mut r.meta);
+    }
+    // The provider an event's pricing is filled with depends only on its shared fields, so
+    // fill each shared copy once. Each entry keeps its source alive, so no other copy can
+    // reuse the address it is keyed by.
+    let mut filled: HashMap<usize, (Arc<EventMeta>, Arc<EventMeta>)> = HashMap::default();
+    for e in &mut events {
+        if e.harness == Harness::Claude
+            && let Some(pricing) = &e.pricing
+            && pricing.provider.is_none()
+            && let Some(provider) = agreed(&profiles, &e.profiles, e.cwd.as_deref(), &projects)
+        {
+            let (_, shared) = filled
+                .entry(Arc::as_ptr(&e.meta) as usize)
+                .or_insert_with(|| {
+                    let provider = provider.unwrap_or("anthropic");
+                    let mut meta = (*e.meta).clone();
+                    meta.pricing = Some(Arc::new(Pricing {
+                        provider: Some(strings.text(provider)),
+                        ..(**pricing).clone()
+                    }));
+                    let mut shared = Arc::new(meta);
+                    strings.event_meta(&mut shared);
+                    (e.meta.clone(), shared)
+                });
+            e.meta = shared.clone();
+        }
+    }
+    drop(filled);
     if let Some(reading) = &options.reading {
         reading.step(None);
         // Linking request records can move a request's time or profiles, and T3 can move a
@@ -3293,7 +3523,7 @@ pub fn scan(options: &ScanOptions) -> Result<Scan, ScanError> {
     )?;
     crate::discovery::discover_latest_codex_controls(&options.discovery, &mut profiles, &requests)?;
     crate::discovery::discover_instructions(&mut profiles, &requests, window)?;
-    // What T3 changed holds its own copy of the shared fields; share them again.
+    // Share the fields linked records, provider inference and T3 attribution changed.
     for r in &mut requests {
         if Arc::strong_count(&r.meta) == 1 {
             strings.meta(&mut r.meta);
@@ -4529,6 +4759,12 @@ mod tests {
             usage(&split, Harness::Claude).map_err(|e| e.message),
             Err("cache write lifetime counts disagree with total".into())
         );
+        let unsplit = json!({
+            "cache_creation_input_tokens": 3,
+            "cache_creation": { "ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0 },
+        });
+        let u = usage(&unsplit, Harness::Claude).unwrap();
+        assert_eq!((u.write, u.write5m, u.write1h), (Some(3), None, None));
     }
 
     #[test]
@@ -4995,6 +5231,53 @@ mod tests {
     }
 
     #[test]
+    fn a_project_selects_its_own_claude_catalog() {
+        let w = Workspace::new();
+        let project = w.home.join("project");
+        write(
+            project.join(".claude/settings.json"),
+            r#"{"env":{"CLAUDE_CODE_USE_VERTEX":"1"}}"#,
+        );
+        let mut cloud = assistant("cloud", "one");
+        cloud["cwd"] = json!(project);
+        write(
+            w.claude.join("projects/project/main.jsonl"),
+            jsonl(&[cloud, assistant("plain", "two")]),
+        );
+        let data = scan(&options(&w)).unwrap();
+        assert_eq!(data.requests.len(), 2);
+        for r in &data.requests {
+            let expected = if r.cwd.as_deref() == project.to_str() {
+                "google-vertex-anthropic"
+            } else {
+                "anthropic"
+            };
+            assert_eq!(r.provider.as_deref(), Some(expected));
+        }
+        // Unread T3 policy (including Windows) leaves the instance environment
+        // unresolved. The project override still rules out a profile fallback.
+        let mut profiles = data.profiles;
+        let r = data
+            .requests
+            .iter()
+            .find(|r| r.cwd.as_deref() == project.to_str())
+            .unwrap();
+        let p = profiles
+            .iter_mut()
+            .find(|p| r.profiles.contains(&p.id))
+            .unwrap();
+        p.t3 = crate::test_support::make_t3_profile("instance", &p.root).t3;
+        p.t3.as_mut().unwrap().settings_unresolved = true;
+        let projects =
+            discover_claude_controls(&options(&w).discovery, &mut profiles, &data.requests)
+                .unwrap();
+        assert_eq!(
+            agreed(&profiles, &r.profiles, r.cwd.as_deref(), &projects),
+            None
+        );
+    }
+
+    #[test]
     fn a_custom_base_url_proxy_is_priced_as_the_public_anthropic_api() {
         let w = Workspace::new();
         let settings = json!({ "env": { "ANTHROPIC_BASE_URL": "https://proxy.invalid" } });
@@ -5186,7 +5469,7 @@ pub(crate) mod cache_tests {
 
     /// Write `text` to `path` and date it `step` seconds after a fixed past instant, so the
     /// scan keeps it and each step's change has its own time.
-    fn put(path: &Path, text: &str, step: u64) {
+    pub(super) fn put(path: &Path, text: &str, step: u64) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
         date(path, step);
@@ -5199,7 +5482,7 @@ pub(crate) mod cache_tests {
     }
 
     /// The scan without its snapshot times, which differ between any two scans.
-    fn timeless(mut scan: Scan) -> Scan {
+    pub(super) fn timeless(mut scan: Scan) -> Scan {
         scan.snapshot_started_at.clear();
         scan.snapshot_finished_at.clear();
         for state in &mut scan.t3 {
@@ -5212,7 +5495,7 @@ pub(crate) mod cache_tests {
     /// Scan with and without `cache`, twice with it, and require the same scan each time;
     /// returns how many transcripts the second cached scan reused.
     pub(crate) fn same(w: &Workspace, cache: &Path) -> u64 {
-        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let fresh = timeless(scan_with_limit(&w.scan_options(), 0).unwrap());
         let options = ScanOptions {
             cache: Some(cache.to_path_buf()),
             ..w.scan_options()
@@ -5225,7 +5508,7 @@ pub(crate) mod cache_tests {
         crate::evidence::HITS.with(|h| h.replace(0))
     }
 
-    fn lines(name: &str) -> String {
+    pub(super) fn lines(name: &str) -> String {
         std::fs::read_to_string(crate::test_support::fixture_path(name)).unwrap()
     }
 
@@ -5347,7 +5630,7 @@ pub(crate) mod cache_tests {
             .min_by_key(|p| std::fs::metadata(p).unwrap().len())
             .unwrap();
         let whole = std::fs::read(&smallest).unwrap();
-        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let fresh = timeless(scan_with_limit(&w.scan_options(), 0).unwrap());
         let options = ScanOptions {
             cache: Some(cache.clone()),
             ..w.scan_options()
@@ -5444,7 +5727,7 @@ pub(crate) mod cache_tests {
 
         // Scans sharing the cache at once each see a whole entry or none.
         put(&claude, &lines("claude.jsonl"), 8);
-        let fresh = timeless(scan(&w.scan_options()).unwrap());
+        let fresh = timeless(scan_with_limit(&w.scan_options(), 0).unwrap());
         std::thread::scope(|s| {
             let scans: Vec<_> = (0..4)
                 .map(|_| {
@@ -5466,3 +5749,6 @@ pub(crate) mod cache_tests {
         assert_eq!(same(&w, &cache), total);
     }
 }
+
+#[cfg(test)]
+mod test;

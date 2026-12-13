@@ -54,116 +54,47 @@ fn walk(root: &Path, name: &str, found: &mut Vec<(String, PathBuf)>) -> io::Resu
 pub fn analyzer(root: &Path) -> io::Result<String> {
     let mut hash = Sha256::new();
     for (name, path) in inputs(root)? {
-        let bytes = std::fs::read(&path).map_err(|error| {
-            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-        })?;
-        // A Windows checkout may convert line endings, which must not change what another
-        // platform's build of the same commit fingerprints.
-        let mut text = Vec::with_capacity(bytes.len());
-        for (index, byte) in bytes.iter().enumerate() {
-            if *byte != b'\r' || bytes.get(index + 1) != Some(&b'\n') {
-                text.push(*byte);
-            }
-        }
         // Each field is framed by its length, so no two sets of files share a digest by
         // moving text between them.
-        for field in [name.as_bytes(), &text] {
+        for field in [name.as_bytes(), &text(&path)?] {
             hash.update((field.len() as u64).to_le_bytes());
             hash.update(field);
         }
     }
+    Ok(hex(&hash.finalize()[..6]))
+}
+
+/// The digest of the rules that apply catalog prices to requests, `src/prices.rs` under
+/// `root`: sixteen hex digits.
+pub fn pricing_rules(root: &Path) -> io::Result<String> {
+    let digest = Sha256::digest(text(&root.join("src/prices.rs"))?);
+    Ok(hex(&digest[..8]))
+}
+
+/// The file at `path`, without a Windows checkout's carriage returns, which must not change
+/// what another platform's build of the same commit fingerprints.
+fn text(path: &Path) -> io::Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    let mut text = Vec::with_capacity(bytes.len());
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\r' || bytes.get(index + 1) != Some(&b'\n') {
+            text.push(*byte);
+        }
+    }
+    Ok(text)
+}
+
+fn hex(bytes: &[u8]) -> String {
     let mut digest = String::new();
-    for byte in &hash.finalize()[..6] {
+    for byte in bytes {
         write!(digest, "{byte:02x}").expect("writing to a String");
     }
-    Ok(digest)
+    digest
 }
 
+// A path, since `build.rs` includes this file from the crate root, where rustfmt would look
+// for `test.rs` beside it.
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::analyzer;
-    use crate::test_support::Workspace;
-
-    /// A tree of the inputs, each file holding its own name unless `edit` says otherwise.
-    fn tree(root: &Path, edit: &[(&str, &str)]) {
-        for name in [
-            "build.rs",
-            "Cargo.toml",
-            "Cargo.lock",
-            "skills/token-audit/SKILL.md",
-            "src/lib.rs",
-            "src/wire.rs",
-            "src/skill/audit.md",
-        ] {
-            let text = edit
-                .iter()
-                .find(|(edited, _)| *edited == name)
-                .map_or(name, |(_, text)| text);
-            let path = root.join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-    }
-
-    fn fingerprint(edit: &[(&str, &str)]) -> String {
-        let w = Workspace::new();
-        tree(&w.home, edit);
-        analyzer(&w.home).unwrap()
-    }
-
-    #[test]
-    fn any_input_changes_the_fingerprint() {
-        let base = fingerprint(&[]);
-        assert_eq!(base, fingerprint(&[]));
-        assert_eq!(base.len(), 12);
-        // Beyond the files the wire carries, `wire.rs` here, so an analyzer change under an
-        // unchanged wire still differs.
-        for name in [
-            "src/lib.rs",
-            "src/skill/audit.md",
-            "Cargo.toml",
-            "Cargo.lock",
-            "build.rs",
-            "skills/token-audit/SKILL.md",
-        ] {
-            assert_ne!(base, fingerprint(&[(name, "changed")]), "{name}");
-        }
-    }
-
-    #[test]
-    fn line_endings_and_hidden_files_do_not_change_it() {
-        let w = Workspace::new();
-        let dir = &w.home;
-        tree(dir, &[("src/lib.rs", "a\nb\n")]);
-        let lf = analyzer(dir).unwrap();
-        std::fs::write(dir.join("src/lib.rs"), "a\r\nb\r\n").unwrap();
-        std::fs::write(dir.join("src/.DS_Store"), "noise").unwrap();
-        assert_eq!(analyzer(dir).unwrap(), lf);
-        // A lone carriage return is text.
-        std::fs::write(dir.join("src/lib.rs"), "a\rb\n").unwrap();
-        assert_ne!(analyzer(dir).unwrap(), lf);
-    }
-
-    #[test]
-    fn text_moved_between_files_is_a_different_build() {
-        assert_ne!(
-            fingerprint(&[("src/lib.rs", "ab"), ("src/wire.rs", "c")]),
-            fingerprint(&[("src/lib.rs", "a"), ("src/wire.rs", "bc")])
-        );
-    }
-
-    #[test]
-    fn a_packaged_crate_matches_its_checkout() {
-        let (checkout, packaged) = (Workspace::new(), Workspace::new());
-        let (checkout, packaged) = (&checkout.home, &packaged.home);
-        tree(checkout, &[("Cargo.toml", "original")]);
-        // `cargo package` rewrites the manifest and keeps the original beside it.
-        tree(packaged, &[("Cargo.toml", "rewritten")]);
-        std::fs::write(packaged.join("Cargo.toml.orig"), "original").unwrap();
-        assert_eq!(analyzer(checkout).unwrap(), analyzer(packaged).unwrap());
-        std::fs::write(packaged.join("Cargo.toml.orig"), "edited").unwrap();
-        assert_ne!(analyzer(checkout).unwrap(), analyzer(packaged).unwrap());
-    }
-}
+#[path = "fingerprint/test.rs"]
+mod test;

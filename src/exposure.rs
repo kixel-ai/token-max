@@ -1727,11 +1727,13 @@ impl ExposureReader {
         let a = record(raw.get("attachment"))?;
         let kind = a.get("type");
         let kind_is = |expected: &str| kind.and_then(Value::as_str) == Some(expected);
-        if kind_is("queued_command") && line.snapshot.harness == Harness::Claude {
-            if let Some(Value::String(prompt)) = a.get("prompt") {
-                self.task_output(prompt);
-            }
-        } else if kind_is("skill_listing") {
+        if kind_is("queued_command")
+            && line.snapshot.harness == Harness::Claude
+            && let Some(Value::String(prompt)) = a.get("prompt")
+        {
+            self.task_output(prompt);
+        }
+        if kind_is("skill_listing") {
             self.clear(Some(Category::SkillListing));
             for name in array(a.get("names"))? {
                 self.know_skill(text(Some(name))?);
@@ -2199,13 +2201,6 @@ impl ExposureReader {
                         .entry(name.to_ascii_lowercase())
                         .or_insert_with(|| format!("{call}:{offset}"));
                 }
-            }
-            if kind == Some("user")
-                && line.snapshot.harness == Harness::Claude
-                && raw.get("isMeta") == Some(&Value::Bool(true))
-                && let Some(t) = block_text
-            {
-                self.task_output(t);
             }
             if user && is(b, "type", "skill") {
                 self.typed_skills

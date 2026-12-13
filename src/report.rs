@@ -4844,14 +4844,14 @@ fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
                 "MCP output",
                 "env.MAX_MCP_OUTPUT_TOKENS",
                 format!("{n} tokens"),
-                format!("MAX_MCP_OUTPUT_TOKENS is {n} tokens. {MCP_SPILL}"),
+                format!("MAX_MCP_OUTPUT_TOKENS is {n} tokens"),
                 Some(MCP_OUTPUT_DEFAULT),
             ),
             None => cap(
                 "MCP output",
                 "env.MAX_MCP_OUTPUT_TOKENS",
                 "unset".into(),
-                format!("MAX_MCP_OUTPUT_TOKENS is unset, so {MCP_OUTPUT_DEFAULT}. {MCP_SPILL}"),
+                format!("MAX_MCP_OUTPUT_TOKENS is unset, so {MCP_OUTPUT_DEFAULT}"),
                 None,
             ),
         },
@@ -9277,6 +9277,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     ),
                     cap.text
                 );
+                if cap.key == "env.MAX_MCP_OUTPUT_TOKENS" {
+                    let _ = write!(
+                        row.evidence,
+                        " {MCP_SPILL}. Result sizes include reads of saved output."
+                    );
+                }
                 row
             }
             None => {
@@ -13143,7 +13149,7 @@ pub(crate) mod tests {
                     "unknown".into(),
                     "MCP output 50,000 tokens costs $6 <1%".into(),
                     format!(
-                        "{cap} Its largest result was 900 characters. MAX_MCP_OUTPUT_TOKENS is 50,000 tokens. Since Claude Code 2.1.346, background MCP results over 50,000 characters spill to disk unless the tool raises anthropic/maxResultSizeChars."
+                        "{cap} Its largest result was 900 characters. MAX_MCP_OUTPUT_TOKENS is 50,000 tokens. Since Claude Code 2.1.346, background MCP results over 50,000 characters spill to disk unless the tool raises anthropic/maxResultSizeChars. Result sizes include reads of saved output."
                     )
                 ),
             ]

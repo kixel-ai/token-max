@@ -42,6 +42,27 @@ fn direct_summaries_follow_the_latest_install() {
             .any(|a| a.contains("pre-2.1.341"))
     );
 
+    // A historical idle gap still uses its exact client and version even though a
+    // window change on that same request would use the new install's summaries.
+    let requests: Vec<_> = scan.requests.iter().collect();
+    let events: Vec<_> = scan.events.iter().collect();
+    let installs = crate::version::installs(
+        &[&scan.profiles[0]],
+        requests.iter().copied(),
+        &scan.sessions,
+    );
+    let samples =
+        crate::compaction::compaction_samples(&prices(), &requests, &events, &[], &installs);
+    let old = requests[0];
+    assert_eq!(
+        samples.idle(old, &old.parts[0]).unwrap().median.output,
+        2000
+    );
+    assert_eq!(
+        samples.cohort(old, &old.parts[0]).unwrap().median.output,
+        4000
+    );
+
     scan.requests.last_mut().unwrap().version = Some("2.1.340".into());
     let older = check(&scan);
     assert_eq!(window(&older, 100000).added[0].basis.len(), 2);

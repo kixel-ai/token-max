@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collections::{HashMap, HashSet, IndexMap};
-use crate::model::{Harness, Harnesses, Millis, Request, Scan, Text, Usd};
+use crate::model::{Harness, Harnesses, Millis, Request, Scan, Text, UnpricedCode, Usd};
 use crate::prices::{Catalog, add_costs, price_part, request_evidence, server_cost};
 use crate::reader::CodexThread;
 use crate::repository::{Address, Filter, Scope, Source};
@@ -364,6 +364,9 @@ pub struct ModelUsage {
     /// Why some charge in the row is unpriced, first seen first; empty when `complete`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpriced_reasons: Vec<String>,
+    /// The codes of `unpriced_reasons`, each once, first seen first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpriced_codes: Vec<UnpricedCode>,
 }
 
 /// One session's priced usage: one line of `token-max sessions`.
@@ -389,6 +392,8 @@ pub struct Session {
     pub branches: Vec<BranchSpan>,
     pub start: String,
     pub end: String,
+    /// The catalog and pricing rules that priced the session (see [`Catalog::revision`]).
+    pub catalog_revision: String,
     pub models: Vec<ModelUsage>,
     /// The exact total of the models' costs, which can differ in the last digit from adding
     /// their rounded values.
@@ -591,6 +596,7 @@ pub fn export(
         end: Millis,
         rows: IndexMap<(Option<&'a str>, Option<&'a str>), ModelUsage>,
     }
+    let revision = catalog.revision();
     let facts = &scan.sessions.facts;
     // A filtered-out session can still connect two visible sessions.
     let mut parents = HashMap::default();
@@ -656,6 +662,7 @@ pub fn export(
                 cost_usd: Usd::ZERO,
                 complete: true,
                 unpriced_reasons: vec![],
+                unpriced_codes: vec![],
             });
             let u = &p.usage;
             let read = u.read.unwrap_or(0);
@@ -669,9 +676,16 @@ pub fn export(
             // unpriced; every row it reaches says why.
             if evidence.total_usd.is_none() {
                 row.complete = false;
-                for reason in &evidence.unknown {
-                    if !row.unpriced_reasons.contains(reason) {
-                        row.unpriced_reasons.push(reason.clone());
+                for unknown in &evidence.unknown {
+                    let reason = unknown.reason();
+                    if !row.unpriced_reasons.iter().any(|r| r == reason) {
+                        row.unpriced_reasons.push(reason.to_string());
+                    }
+                    // Every gap pricing finds has a code; only a replay's counterfactual lacks one.
+                    if let Some(code) = unknown.code()
+                        && !row.unpriced_codes.contains(&code)
+                    {
+                        row.unpriced_codes.push(code);
                     }
                 }
             }
@@ -740,6 +754,7 @@ pub fn export(
                 .collect(),
             start: iso(totals.start),
             end: iso(totals.end),
+            catalog_revision: revision.clone(),
             cost_usd: models.iter().map(|m| m.cost_usd).sum(),
             complete: models.iter().all(|m| m.complete) && skipped_lines == 0 && deferred == 0,
             models,

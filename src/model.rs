@@ -1911,8 +1911,99 @@ impl<'de> Deserialize<'de> for Usd {
 pub struct Cost {
     pub known_usd: Usd,
     pub total_usd: Option<Usd>,
-    pub unknown: Vec<String>,
+    pub unknown: Vec<Unknown>,
     pub assumptions: Vec<String>,
+}
+
+/// Why a recorded request's price is unknown, as `token-max sessions` exports it.
+///
+/// The first group are catalog or pricing-rule gaps, which a catalog or token-max update may
+/// price; the rest are transcript or usage gaps, which repricing alone cannot recover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnpricedCode {
+    MissingCatalogRate,
+    UnsupportedCatalogTiers,
+    UnsupportedServiceTier,
+    UnsupportedSpeed,
+    UnsupportedRegion,
+    UnknownWriteBillingRules,
+    UnsupportedServerTool,
+    UnknownIterationKind,
+    UnknownModelProvider,
+    MissingUsage,
+    MissingInputForTier,
+    UnknownCacheLifetime,
+    UnverifiedCumulativeDelta,
+    MissingServerToolCoverage,
+}
+
+/// One reason part of a [`Cost`] is unknown.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Unknown {
+    /// Pricing a recorded request failed.
+    Price { code: UnpricedCode, reason: String },
+    /// A counterfactual the replay could not establish.
+    Replay(String),
+}
+
+impl Unknown {
+    /// The reason in prose.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Price { reason, .. } | Self::Replay(reason) => reason,
+        }
+    }
+
+    /// The pricing failure's code; None for a replay's own gap.
+    pub fn code(&self) -> Option<UnpricedCode> {
+        match self {
+            Self::Price { code, .. } => Some(*code),
+            Self::Replay(_) => None,
+        }
+    }
+}
+
+impl AsRef<str> for Unknown {
+    fn as_ref(&self) -> &str {
+        self.reason()
+    }
+}
+
+/// Tests compare a reason alone, as the report shows it.
+#[cfg(test)]
+mod unknown_test_eq {
+    use super::Unknown;
+
+    impl PartialEq<str> for Unknown {
+        fn eq(&self, other: &str) -> bool {
+            self.reason() == other
+        }
+    }
+
+    impl PartialEq<&str> for Unknown {
+        fn eq(&self, other: &&str) -> bool {
+            self.reason() == *other
+        }
+    }
+
+    impl PartialEq<String> for Unknown {
+        fn eq(&self, other: &String) -> bool {
+            self.reason() == other
+        }
+    }
+
+    impl From<&str> for Unknown {
+        fn from(reason: &str) -> Self {
+            Unknown::Replay(reason.into())
+        }
+    }
+}
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
 }
 
 /// An observed boundary with either linked usage or one explicit summary estimate.

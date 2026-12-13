@@ -27,7 +27,7 @@ use crate::model::{
     Profiles, Request, RequestEvidence, RequestMeta, RequestedSpeed, Scan, ScanCoverage, Settings,
     ShellCall, Snapshot, StructuralEvent, Subagent, Text, Usage,
 };
-use crate::prices::Catalog;
+use crate::prices::{Catalog, NO_LINKED_USAGE, NO_REQUEST_DELTA, USAGE_ABSENT};
 use crate::safe::{
     MAX_SAFE_INTEGER, ScanError, count, digest, id, identity, iso, label, object, timestamp, truthy,
 };
@@ -2126,10 +2126,7 @@ impl Normalizer {
                 geo: text(member(params, "inference_geo")),
             }];
             pending.evidence = RequestEvidence::Unknown;
-            pending.issues.push(
-                "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown"
-                    .into(),
-            );
+            pending.issues.push(NO_LINKED_USAGE.into());
             if self.keep {
                 self.strings.request(&mut pending);
             }
@@ -2194,7 +2191,7 @@ impl Normalizer {
             };
             if !truthy(m.get("usage")) {
                 r.evidence = RequestEvidence::Unknown;
-                r.issues.push("request usage is absent".into());
+                r.issues.push(USAGE_ABSENT.into());
             }
             let request_id = r.id.clone();
             let merged = self.reply(dest, &location.file, r);
@@ -2625,9 +2622,7 @@ impl Normalizer {
             if u.is_none() {
                 u = Some(Usage::default());
                 r.evidence = RequestEvidence::Unknown;
-                r.issues.push(
-                    "cumulative usage has no verified request delta after start/reset".into(),
-                );
+                r.issues.push(NO_REQUEST_DELTA.into());
             }
             r.parts = vec![BillingPart {
                 kind: PartKind::Message,

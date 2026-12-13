@@ -23,6 +23,7 @@ fn session(files: serde_json::Value) -> serde_json::Value {
         "branches": [{"name": "main", "first": "2026-12-01T10:00:00Z", "last": "2026-12-01T11:00:00Z"}],
         "start": "2026-12-01T10:00:00Z",
         "end": "2026-12-01T11:00:00Z",
+        "catalogRevision": "0123456789abcdef",
         "models": [{
             "model": "claude-opus-5-5",
             "effort": "high",

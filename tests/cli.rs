@@ -4398,22 +4398,36 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
         args.extend(extra);
         run(&mut command(&w, &args))
     };
+    // The report names a file under home with the platform's separator.
+    let home = |rel: &str| {
+        format!(
+            "~{0}{1}",
+            std::path::MAIN_SEPARATOR,
+            rel.replace('/', std::path::MAIN_SEPARATOR_STR)
+        )
+    };
     let (status, stdout, stderr) = doctor(&["--defaults"]);
     assert_eq!(status, 1, "{stderr}{stdout}");
     // Listed by `alpha`'s session and never used: on, and off in `alpha`'s own file.
     let (word, heading, _) = report_line(&stdout, "Skill listed-skill");
     assert_eq!(word, "change", "{heading}");
     assert!(
-        stdout.contains("~/alpha/opencode.json:permission.skill.listed-skill"),
+        stdout.contains(&format!(
+            "{}:permission.skill.listed-skill",
+            home("alpha/opencode.json")
+        )),
         "{stdout}"
     );
     assert!(
-        stdout.contains("\n  EDITS  ~/alpha/opencode.json\n"),
+        stdout.contains(&format!("\n  EDITS  {}\n", home("alpha/opencode.json"))),
         "{stdout}"
     );
     // No request carried `docs`, so each file's switch is a line of its own.
     for file in ["alpha", "beta"] {
-        let setting = format!("~/{file}/opencode.json:mcp.servers.docs.disabled");
+        let setting = format!(
+            "{}:mcp.servers.docs.disabled",
+            home(&format!("{file}/opencode.json"))
+        );
         let line = stdout
             .lines()
             .find(|l| l.starts_with("    unknown  MCP server docs") && l.ends_with(&setting))
@@ -4421,21 +4435,25 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
         assert!(line.contains(" on "), "{line}");
         assert!(
             stdout.contains(&format!(
-                "~/{file}/opencode.json turns it off for the sessions under it, and what it costs on there is unknown."
+                "{} turns it off for the sessions under it, and what it costs on there is unknown.",
+                home(&format!("{file}/opencode.json"))
             )),
             "{stdout}"
         );
     }
 
-    assert!(!stdout.contains("~/old/"), "{stdout}");
+    assert!(!stdout.contains(&home("old/")), "{stdout}");
 
     // An ordinary run reads each project file as it is and names neither.
     let (status, stdout, stderr) = doctor(&[]);
     assert_eq!(status, 1, "{stderr}{stdout}");
     assert!(
-        stdout.contains("~/.config/opencode/opencode.json:permission.skill.listed-skill"),
+        stdout.contains(&format!(
+            "{}:permission.skill.listed-skill",
+            home(".config/opencode/opencode.json")
+        )),
         "{stdout}"
     );
-    assert!(!stdout.contains("~/alpha/"), "{stdout}");
-    assert!(!stdout.contains("~/beta/"), "{stdout}");
+    assert!(!stdout.contains(&home("alpha/")), "{stdout}");
+    assert!(!stdout.contains(&home("beta/")), "{stdout}");
 }

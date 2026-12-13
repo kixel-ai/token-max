@@ -418,14 +418,19 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
         .filter(|s| !s.enabled)
         .map(server_off)
         .collect();
+    // OpenCode 2 reads the ordered rules after `permission`, so a legacy denial holds
+    // only where no rule could match the skill, and else the rules decide below.
+    let rules = skill_rules(config.get(RULES));
     let skills = config.get("permission").and_then(|p| p.get("skill"));
     for (id, value) in members(skills) {
-        if value.as_str() == Some("deny") && !id.contains('*') {
+        if value.as_str() == Some("deny")
+            && !id.contains('*')
+            && rules.iter().all(|r| glob(r.resource, id) == Some(false))
+        {
             result.push(skill_off(id, false));
         }
     }
     // A skill the last rule matching it denies, a wildcard's included.
-    let rules = skill_rules(config.get(RULES));
     let named: IndexMap<&str, ()> = rules
         .iter()
         .filter(|rule| !rule.resource.contains(['*', '?']))
@@ -2196,6 +2201,20 @@ mod tests {
             switched_off(config.as_object().unwrap()),
             [skill_off("a", true)]
         );
+        // A legacy denial the rules read after it allow again is not off; one no rule
+        // matches still is.
+        let mut mixed = config.as_object().unwrap().clone();
+        mixed.insert(
+            "permission".into(),
+            json!({"skill": {"b": "deny", "z": "deny"}}),
+        );
+        let mut narrow = mixed.clone();
+        narrow.insert(
+            RULES.into(),
+            json!([{"action": "skill", "resource": "b", "effect": "allow"}]),
+        );
+        assert_eq!(switched_off(&mixed), [skill_off("a", true)]);
+        assert_eq!(switched_off(&narrow), [skill_off("z", false)]);
         // The rule is appended after the file's own, where it wins, once.
         let off = skill_off("c", true);
         let edits = [Edit {

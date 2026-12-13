@@ -725,6 +725,7 @@ fn check(
 mod tests {
     use super::*;
     use crate::model::StructuralEvent;
+    use crate::owner::SettingOwner;
     use crate::test_support::{
         ClaudeUsage, claude_usage, make_event, make_profile, make_request, prices,
     };
@@ -735,7 +736,7 @@ mod tests {
             value: Some(value),
             reason: "synthetic current controls applied to history".into(),
             scope: None,
-            owner: "/synthetic/.claude/settings.json:key".into(),
+            owner: SettingOwner::key("/synthetic/.claude/settings.json", "key"),
             off: "\"key\": false".into(),
             off_file: Some("/synthetic/.claude/settings.json".into()),
         }
@@ -803,11 +804,17 @@ mod tests {
     fn distinct_project_controls_charge_only_their_requests_and_keep_unknown_scopes_advisory() {
         let mut s = turns(&[(BackgroundFeature::PromptSuggestions, true)]);
         let mut on = control(BackgroundFeature::PromptSuggestions, true);
-        on.owner = "/synthetic/a/.claude/settings.json:promptSuggestionEnabled".into();
+        on.owner = SettingOwner::key(
+            "/synthetic/a/.claude/settings.json",
+            "promptSuggestionEnabled",
+        );
         on.off_file = Some("/synthetic/a/.claude/settings.json".into());
         let mut off = on.clone();
         off.value = Some(false);
-        off.owner = "/synthetic/b/.claude/settings.json:promptSuggestionEnabled".into();
+        off.owner = SettingOwner::key(
+            "/synthetic/b/.claude/settings.json",
+            "promptSuggestionEnabled",
+        );
         off.off_file = Some("/synthetic/b/.claude/settings.json".into());
         let mut unknown = on.clone();
         unknown.value = None;
@@ -1172,7 +1179,7 @@ mod tests {
         let mut s = turns(&[(BackgroundFeature::AgentProgressSummaries, true)]);
         let project = control(BackgroundFeature::AgentProgressSummaries, true);
         let mut worktree = project.clone();
-        worktree.owner = "/synthetic/worktree".into();
+        worktree.owner = SettingOwner::file("/synthetic/worktree");
         s.profiles[0].background_directories.extend([
             ("/synthetic/a".into(), vec![project]),
             ("/synthetic/worktree".into(), vec![worktree]),

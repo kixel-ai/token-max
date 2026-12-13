@@ -1366,6 +1366,7 @@ mod tests {
         Attempt, EstimateEvidence, KnownState, Margin, PrefixEvidence, ReplayOutcome, ScanCoverage,
         Snapshot,
     };
+    use crate::owner::SettingOwner;
     use crate::reader::{ScanOptions, scan, usage};
     use crate::report::{ReportOptions, rendered as format_report};
     use crate::test_support::{
@@ -1389,11 +1390,11 @@ mod tests {
             (Bucket::Subagent, "subagentPromptCacheTtl"),
         ] {
             let ttl = profile.ttl.get_mut(bucket);
-            ttl.owner = format!("settings.json:{key}");
+            ttl.owner = SettingOwner::key("settings.json", key);
             ttl.reason = "current user setting".into();
         }
         let window = &mut profile.compaction.default;
-        window.owner = "synthetic".into();
+        window.owner = SettingOwner::file("synthetic");
         window.reason = "unknown".into();
         window.applicable = false;
         let n = requests.len() as u64;
@@ -1544,7 +1545,8 @@ mod tests {
                 (Bucket::Main, "promptCacheTtl"),
                 (Bucket::Subagent, "subagentPromptCacheTtl"),
             ] {
-                p.ttl.get_mut(bucket).owner = format!("/synthetic/.claude/settings.json:{key}");
+                p.ttl.get_mut(bucket).owner =
+                    SettingOwner::key("/synthetic/.claude/settings.json", key);
             }
         };
         let main = |s: &Scan| -> Vec<TtlCheck> {
@@ -1578,7 +1580,7 @@ mod tests {
         let one = total(&alone[0].cost.one_hour).unwrap();
         assert!((total(&line.cost.one_hour).unwrap() - 2.0 * one).abs() < 1e-10);
         // An instance whose TTL another owner sets keeps a line of its own.
-        both.profiles[1].ttl.main.owner = "T3 instance agent: launch environment".into();
+        both.profiles[1].ttl.main.owner = SettingOwner::thread("agent", "launch environment");
         let split = main(&both);
         let lines: Vec<&[String]> = split.iter().map(|c| c.base.profiles.as_slice()).collect();
         assert_eq!(

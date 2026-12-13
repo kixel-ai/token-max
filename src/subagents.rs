@@ -4,6 +4,7 @@
 //! work after a weaker subagent lands in requests no transcript attributes to it, so no
 //! saving can be claimed and nothing is recommended.
 
+use crate::owner::SettingOwner;
 use std::fs;
 use std::time::UNIX_EPOCH;
 
@@ -282,7 +283,7 @@ fn codex_layer(
     let owned = |value: Option<&Value>, key: &str| {
         value.and_then(label).map(|value| Owned {
             value,
-            owner: format!("{file}:{key}"),
+            owner: SettingOwner::key(file, key),
         })
     };
     let agents = members(config.get("agents"));
@@ -428,7 +429,7 @@ fn claude_controls(
 fn t3_owned(
     controls: &mut AgentControls,
     t3: &crate::model::T3Instance,
-    owners: &HashMap<String, String>,
+    owners: &HashMap<String, SettingOwner>,
 ) {
     let file = join(&[&t3.state, "settings.json"]);
     // An entry the instance sets with no readable value, such as a secret or one under
@@ -463,11 +464,10 @@ fn t3_owned(
         .into_iter()
         .flatten()
     {
-        if t3.environment.contains(&owned.owner) {
-            owned.owner = format!(
-                "{file}:providerInstances.{}.environment.{}",
-                t3.instance, owned.owner
-            );
+        if let Some(variable) = owned.owner.variable()
+            && t3.environment.iter().any(|v| v == variable)
+        {
+            owned.owner = SettingOwner::instance_env(&file, &t3.instance, variable);
         }
     }
 }
@@ -656,7 +656,7 @@ pub fn discover(
                         |(value, file, key)| {
                             Some(Owned {
                                 value: label(value)?,
-                                owner: format!("{file}:{key}"),
+                                owner: SettingOwner::key(file, key),
                             })
                         },
                     )
@@ -1246,7 +1246,7 @@ fn antigravity_source(
 /// The file a Codex setting's owner names, else `fallback`.
 fn owner_file<'a>(owned: Option<&'a Owned>, fallback: &'a str) -> &'a str {
     owned
-        .and_then(|o| o.owner.rsplit_once(':'))
+        .and_then(|o| o.owner.setting())
         .map_or(fallback, |(file, _)| file)
 }
 
@@ -1718,13 +1718,16 @@ mod tests {
         let scope = |config| [SettingsScope { config, file }];
         let controls = claude_controls(&scope(&none), &env, vec![], Some(&t3));
         assert_eq!(
-            controls.effort.unwrap().owner,
+            controls.effort.unwrap().owner.to_string(),
             format!(
                 "{}:providerInstances.agent.environment.CLAUDE_CODE_SUBAGENT_EFFORT",
                 join(&[&t3.state, "settings.json"])
             )
         );
-        assert_eq!(controls.model.unwrap().owner, "CLAUDE_CODE_SUBAGENT_MODEL");
+        assert_eq!(
+            controls.model.unwrap().owner.to_string(),
+            "CLAUDE_CODE_SUBAGENT_MODEL"
+        );
         // A key the instance sets that its readable environment lacks is a secret. When the
         // model and effort are both secret, the effort text names both entries.
         t3.environment = crate::t3::SUBAGENT_ENVIRONMENT
@@ -1990,7 +1993,7 @@ mod tests {
         let setting = AgentControls {
             model: Some(Owned {
                 value: "sonnet".into(),
-                owner: "settings.json:env.CLAUDE_CODE_SUBAGENT_MODEL".into(),
+                owner: SettingOwner::key("settings.json", "env.CLAUDE_CODE_SUBAGENT_MODEL"),
             }),
             ..AgentControls::default()
         };
@@ -2075,7 +2078,7 @@ mod tests {
         );
         controls.model = Some(Owned {
             value: "gpt-6-luna".into(),
-            owner: "config.toml:agents.default_subagent_model".into(),
+            owner: SettingOwner::key("config.toml", "agents.default_subagent_model"),
         });
         assert_eq!(
             codex_source(&r, &controls, "explorer").0,
@@ -2137,7 +2140,7 @@ mod tests {
         );
         controls.session = Some(Owned {
             value: "gpt-6.1-sol".into(),
-            owner: "config.toml:model".into(),
+            owner: SettingOwner::key("config.toml", "model"),
         });
         assert_eq!(
             codex_source(&review, &controls, "review").0,
@@ -2267,7 +2270,7 @@ mod tests {
         shared.profiles.push(t3);
         shared.profiles[0].agents.effort = Some(Owned {
             value: "max".into(),
-            owner: "CLAUDE_CODE_SUBAGENT_EFFORT".into(),
+            owner: SettingOwner::env("CLAUDE_CODE_SUBAGENT_EFFORT"),
         });
         let source = |scan: &Scan| subagent_costs(scan, &prices())[0].sources[0].source;
         assert_eq!(source(&shared), ModelSource::Unknown);
@@ -2288,7 +2291,7 @@ mod tests {
         let mut elsewhere = shared.profiles[0].agents.clone();
         elsewhere.effort = Some(Owned {
             value: "low".into(),
-            owner: "/synthetic/other/.claude/settings.json".into(),
+            owner: SettingOwner::file("/synthetic/other/.claude/settings.json"),
         });
         shared.profiles[0]
             .agents
@@ -2297,7 +2300,7 @@ mod tests {
         assert_eq!(source(&shared), ModelSource::Inherited);
         elsewhere.model = Some(Owned {
             value: "claude-haiku-5-5".into(),
-            owner: "/synthetic/run/.claude/settings.json".into(),
+            owner: SettingOwner::file("/synthetic/run/.claude/settings.json"),
         });
         shared.profiles[0]
             .agents
@@ -2307,7 +2310,7 @@ mod tests {
         shared.profiles[0].agents.directories.clear();
         shared.profiles[1].agents.model = Some(Owned {
             value: "claude-haiku-5-5".into(),
-            owner: "CLAUDE_CODE_SUBAGENT_MODEL".into(),
+            owner: SettingOwner::env("CLAUDE_CODE_SUBAGENT_MODEL"),
         });
         assert_eq!(source(&shared), ModelSource::Unknown);
         // Already on the cheapest model: nothing to reprice.
@@ -2580,7 +2583,7 @@ mod tests {
         let setting = inside.model.as_ref().unwrap();
         assert_eq!(setting.value, "haiku");
         let file = path(&project.join(".claude").join("settings.json"));
-        assert!(setting.owner.starts_with(&file), "{setting:?}");
+        assert!(setting.owner.to_string().starts_with(&file), "{setting:?}");
         assert_eq!(
             definition(inside, "reviewer").unwrap().model.as_deref(),
             Some("sonnet")

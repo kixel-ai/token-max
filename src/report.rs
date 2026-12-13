@@ -1,5 +1,6 @@
 //! The terminal report: one verdict per setting by default, summarized evidence in details.
 
+use crate::owner::{Note, SettingOwner, Site};
 use std::fmt::Write as _;
 
 use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
@@ -296,7 +297,7 @@ struct Common<'a> {
     action: Action,
     current: Option<Setting<'a>>,
     recommended: Option<Setting<'a>>,
-    owner: &'a str,
+    owner: &'a SettingOwner,
     since: Option<Millis>,
     until: Option<Millis>,
     window_basis: &'a str,
@@ -472,14 +473,11 @@ fn default_pair(model: Option<&str>, level: Option<&str>) -> String {
 /// The settings file and key a profile's `model` owner names, null or not, or that the
 /// Main-session default card's edit writes for a recorded model, the profile's own
 /// `settings_file`; None for an owner outside any file.
-fn model_setting(owner: &str, settings_file: &str) -> Option<(String, String)> {
-    if owner == crate::effort::RECORDED {
+fn model_setting(owner: &SettingOwner, settings_file: &str) -> Option<(String, String)> {
+    if owner.site == Site::Recorded {
         return Some((settings_file.into(), "model".into()));
     }
-    let (file, key) = owner
-        .strip_suffix(crate::effort::NULL_MODEL)
-        .unwrap_or(owner)
-        .rsplit_once(':')?;
+    let (file, key) = owner.setting()?;
     Some((file.into(), key.into()))
 }
 
@@ -528,7 +526,7 @@ fn sets_advisor<'a>(out: &Out<'a>, file: &str) -> Vec<&'a Profile> {
         .filter(|p| {
             p.advisor.as_ref().is_some_and(|a| {
                 a.owner
-                    .rsplit_once(':')
+                    .setting()
                     .is_some_and(|owner| reaches(p, owner, file, "advisorModel"))
             })
         })
@@ -689,7 +687,7 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
     };
     let mut text = format!(
         "Subagents default to {level} on {model} when neither the call nor the agent's definition names an effort. Set in {}.",
-        out.home(&effort.owner)
+        out.home(&effort.owner.to_string())
     );
     if let Some(why) = &p.agents.unresolved {
         let _ = write!(
@@ -846,12 +844,12 @@ fn effort_evidence(e: &EffortCheck, mark: Mark, out: &Out<'_>) -> String {
     if let (Some(model), Some(level)) = (&c.model, &c.level) {
         let mut text = if level == "auto" {
             format!("No level is sent to {model}")
-        } else if c.owner.ends_with(crate::effort::MODEL_DEFAULT) {
+        } else if c.owner.notes.contains(&Note::ModelDefault) {
             format!("{model} defaults to {level}")
         } else {
             format!("The default is set to {level} on {model}")
         };
-        if crate::effort::recorded(&c.model_owner) {
+        if c.model_owner.recorded() {
             text += ", the model the latest session ran";
         }
         if let Some(why) = &c.lowered {
@@ -867,7 +865,7 @@ fn effort_evidence(e: &EffortCheck, mark: Mark, out: &Out<'_>) -> String {
             "A Claude Enterprise per-role cap, which no local file records, could lower it.".into(),
         );
     }
-    parts.push(format!("Set in {}.", out.home(&e.base.owner)));
+    parts.push(format!("Set in {}.", out.home(&e.base.owner.to_string())));
     parts.join(" ")
 }
 
@@ -2272,7 +2270,7 @@ fn t3_text_generation(report: &Report, out: &Out<'_>) -> Vec<String> {
             g.selection.instance,
             g.selection.model,
             g.resolution,
-            out.home(&g.owner)
+            out.home(&g.owner.to_string())
         );
         line.push_str(&t3_overrides(g));
         line
@@ -3132,7 +3130,7 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
     } else {
         out.field("Profile", &out.profile_name(r.profile));
     }
-    out.field("Owner", &display(r.owner));
+    out.field("Owner", &display(&r.owner.to_string()));
     out.field("Current", &setting(r.current));
     out.field("Suggested", &setting(r.recommended));
     out.field("Reason", &reason(result, &r));
@@ -3175,7 +3173,7 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 &format!(
                     "{} ({})",
                     or_unknown(c.model.as_deref()),
-                    out.home_in(&c.model_owner)
+                    out.home_in(&c.model_owner.to_string())
                 ),
             );
             out.field("Default", &or_unknown(c.level.as_deref()));
@@ -3192,7 +3190,7 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                             "{} configured {} ({})",
                             out.profile_name(id),
                             plan.value,
-                            out.home_in(&plan.owner)
+                            out.home_in(&plan.owner.to_string())
                         ),
                     );
                 }
@@ -3573,7 +3571,7 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
             "Next",
             &format!(
                 "Review evidence with --details, then update {} yourself.",
-                display(r.owner)
+                display(&r.owner.to_string())
             ),
         );
     }
@@ -4150,7 +4148,10 @@ fn keepalive_unresolved(k: &KeepaliveCheck, r: &Common<'_>) -> String {
                 margin,
                 "/mo"
             ),
-            r.owner.strip_prefix("no setting: ").unwrap_or(r.owner),
+            match &r.owner.site {
+                Site::NoSetting(why) => why.to_string(),
+                _ => r.owner.to_string(),
+            },
             assumed_tier(r)
         );
     }
@@ -6420,7 +6421,7 @@ fn advisor_row(u: &AdvisorUse, control: Option<&AdvisorControl>, out: &Out<'_>) 
                     "No settings file read sets it now, and none would load from these settings: {b}."
                 ),
             };
-            (set, out.home(&control.owner))
+            (set, out.home(&control.owner.to_string()))
         }
         AdvisorLine::T3 { owner } => (
             format!(
@@ -6471,11 +6472,12 @@ fn advisor_item(
     } else {
         ""
     };
-    let file = control
+    let (file, _) = control
         .owner
-        .strip_suffix(":advisorModel")
-        .unwrap_or(&control.owner);
-    let owner = effort.map_or("", |e| e.model_owner.as_str());
+        .setting()
+        .expect("advisorModel is a file setting");
+    let unknown = SettingOwner::default();
+    let owner = effort.map_or(&unknown, |e| &e.model_owner);
     // A suggested advisor is written where `advisorModel` is owned, which every profile that
     // reads it there also takes, so each one's allowlist can keep it from being offered.
     let reached = {
@@ -6487,7 +6489,7 @@ fn advisor_item(
     // that names the card's reaches it, else the one it resolved.
     let shares_main = |o: &Profile| {
         o.id == p.id
-            || (!crate::effort::recorded(owner)
+            || (!owner.recorded()
                 && model_setting(owner, &p.settings_file)
                     .is_some_and(|(file, key)| sets_model(o, &file, &key)))
     };
@@ -6621,7 +6623,7 @@ fn advisor_item(
                     );
                     None
                 } else {
-                    if crate::effort::recorded(owner) {
+                    if owner.recorded() {
                         text += " No setting names the main model, so a session's /model or --model choice may run another one; the advisor pairs with whichever runs, where that model accepts it.";
                     }
                     text += " A project whose own settings pick another main model takes this advisor too, where that model accepts it.";
@@ -6715,7 +6717,7 @@ fn written_default(
     }
     Some(EffortControl {
         model: Some(model.into()),
-        model_owner: format!("{file}:{key}"),
+        model_owner: SettingOwner::key(file, key),
         unresolved: None,
         ..control.clone()
     })
@@ -6751,10 +6753,13 @@ fn default_note(item: &Item, rebuilt: &Item, name: &str, model: &str) -> Option<
 /// The project settings file in `owner`, a setting's owner such as `<file>:model` or
 /// `<file>:env.ANTHROPIC_MODEL`: one in a `.claude` directory other than `user_file`'s.
 /// None for the user's file, managed settings, the environment or a recorded model.
-fn project_file<'a>(owner: &'a str, user_file: &str) -> Option<&'a str> {
-    let file = owner
-        .strip_suffix(":model")
-        .or_else(|| owner.strip_suffix(":env.ANTHROPIC_MODEL"))?;
+fn project_file<'a>(owner: &'a SettingOwner, user_file: &str) -> Option<&'a str> {
+    if owner.recorded() {
+        return None;
+    }
+    let (file, "model" | "env.ANTHROPIC_MODEL") = owner.setting()? else {
+        return None;
+    };
     let project = !crate::discovery::same_file(file, user_file)
         && std::path::Path::new(file)
             .parent()
@@ -6794,7 +6799,7 @@ fn bash_item(cap: &BashCap, profile: &str, how: Option<How>, out: &Out<'_>) -> I
     let ttl = cap.ttl.map_or("unknown", Ttl::as_str);
     // An edit to the user file changes nothing where a project sets the cap itself.
     const UNREAD: &str = "Project and local settings, which override it, are not read.";
-    let set_in = format!("Set in {}. {UNREAD}", out.home(&cap.owner));
+    let set_in = format!("Set in {}. {UNREAD}", out.home(&cap.owner.to_string()));
     // Where the compared TTL came from: the setting, or the lifetime a request wrote.
     let basis = cap.ttl_basis.as_str();
     const BACKGROUND: &str = "A command past the cap is not killed: it keeps running in the background, where Claude checks on it in later turns.";
@@ -6956,7 +6961,7 @@ fn window_item(c: &CompactionCheck, profile: &Profile, doctor: Doctor, out: &Out
                 format!(
                     "token-max could not resolve this window, so it cannot tell whether it is above the {} window Kixel caps it at. Set by {}.",
                     tokens(cap),
-                    out.home(&c.base.owner)
+                    out.home(&c.base.owner.to_string())
                 )
             };
             return item;
@@ -7302,9 +7307,13 @@ fn retention_item(
 ) -> Item {
     let (to, kept) = (plural(RETENTION_DAYS, "day"), plural(days, "day"));
     // Where the sweep reads the days from: a file's key, or the key the default would go in.
-    let set_in = match control.owner.strip_suffix(" (default)") {
-        Some(owner) => format!("Not set; it would go in {}.", out.home(owner)),
-        None => format!("Set in {}.", out.home(&control.owner)),
+    let set_in = if control.owner.notes.contains(&Note::Default) {
+        format!(
+            "Not set; it would go in {}.",
+            out.home(&control.owner.site.to_string())
+        )
+    } else {
+        format!("Set in {}.", out.home(&control.owner.to_string()))
     };
     let held = if disk > 0 {
         format!(" The transcripts token-max read take {} today.", size(disk))
@@ -7677,7 +7686,7 @@ pub(crate) fn context_tally(context: &[ContextCost], scan: &Scan, now: Millis) -
 /// The settings file a piece's switch lives in: its first profile's.
 fn piece_file(c: &ContextCost, out: &Out<'_>) -> String {
     if let Some(file) = &c.setting_file {
-        return out.home(file);
+        return out.home(&file.path);
     }
     out.profiles
         .get(first_profile(c))
@@ -8220,7 +8229,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             }
             None => String::new(),
         };
-        let set_in = format!("{official}Set in {}.", out.home(r.owner));
+        let set_in = format!("{official}Set in {}.", out.home(&r.owner.to_string()));
         let held = held_back(r);
         row.upgrade = held.as_ref().map(|(upgrade, _)| upgrade.clone());
         let unknown = || {
@@ -8498,7 +8507,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         "{} {} Candidate owner: {}. {official}Verify ownership before using: {}.",
                         not_enough(background_unknown(b)),
                         b.reason,
-                        out.home(r.owner),
+                        out.home(&r.owner.to_string()),
                         background_off(b, out)
                     ),
                     _ => format!(
@@ -8623,9 +8632,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             }
         }
         // Why nothing can be set is evidence, under details.
-        row.setting = match r.owner.starts_with("no setting") {
+        row.setting = match matches!(r.owner.site, Site::NoSetting(_)) {
             true => "no setting".into(),
-            false => out.home(r.owner),
+            false => out.home(&r.owner.to_string()),
         };
         row
     };
@@ -8732,7 +8741,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             .iter()
             .find(|p| p.id == cap.profile)
             .and_then(|profile| crate::doctor::bash_how(cap, profile));
-        let profile = tag(&cap.profiles, &|_| cap.owner.clone(), out);
+        let profile = tag(&cap.profiles, &|_| cap.owner.to_string(), out);
         let mut item = bash_item(cap, &profile, how, out);
         // A main-agent TTL change the walk writes moves the TTL this cap is compared with,
         // which the scan can't replay, so the card asks for a fresh one.
@@ -8769,7 +8778,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     let owned = |p: &Profile| {
         p.retention
             .as_ref()
-            .map_or_else(String::new, |r| r.owner.clone())
+            .map_or_else(String::new, |r| r.owner.to_string())
     };
     let retained = report.scan.profiles.iter().filter(|p| retention_settled(p));
     for line in crate::rows::groups(retained, owned) {
@@ -8919,7 +8928,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         p.agents
             .effort
             .as_ref()
-            .map_or_else(String::new, |e| e.owner.clone())
+            .map_or_else(String::new, |e| e.owner.to_string())
     };
     let set = report
         .scan
@@ -9154,7 +9163,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     let mut seen_on: Vec<(String, &crate::model::Control)> = vec![];
     for p in &report.scan.profiles {
         let global = p.pretended_on.iter().map(|(f, k)| (f, k, false));
-        let project = p.project_resets.iter().map(|r| (&r.file, &r.control, true));
+        let project = p
+            .project_resets
+            .iter()
+            .map(|r| (&r.file.path, &r.control, true));
         for (file, control, project) in global.chain(project) {
             // A server recommended off hides its tools' lines, which still say what was sent.
             let carried = report
@@ -9167,7 +9179,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         && c.control
                             .as_ref()
                             .is_some_and(|k| crate::defaults::covers(control, k))
-                        && (!project || c.setting_file.as_deref().map(real) == Some(real(file)))
+                        && (!project
+                            || c.setting_file.as_ref().map(|f| real(&f.path)) == Some(real(file)))
                 });
             let real_file = real(file);
             if carried
@@ -9188,7 +9201,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         && q.pretended_on
                             .iter()
                             .map(|(f, k)| (f, k))
-                            .chain(q.project_resets.iter().map(|r| (&r.file, &r.control)))
+                            .chain(q.project_resets.iter().map(|r| (&r.file.path, &r.control)))
                             .any(|(f, k)| {
                                 real(f) == real_file && crate::defaults::same_switch(k, control)
                             })
@@ -9291,11 +9304,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 "T3 writes thread titles, branch names, PR text and other generated text in ephemeral sessions that keep no native records"
             ),
             g.resolution,
-            out.home(&g.owner)
+            out.home(&g.owner.to_string())
         );
         text.push_str(&t3_overrides(g));
         row.evidence = text;
-        row.setting = out.home(&g.owner);
+        row.setting = out.home(&g.owner.to_string());
         rows.push(row);
     }
     let instructions = setting_rows(&report.context)
@@ -9552,7 +9565,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     let advisor_owner = |p: &Profile| {
         p.advisor
             .as_ref()
-            .map_or_else(String::new, |a| a.owner.clone())
+            .map_or_else(String::new, |a| a.owner.to_string())
     };
     for u in &report.advisor {
         let row = match &u.line {
@@ -10004,7 +10017,7 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
             }
             Some(control) => {
                 let file = match &c.setting_file {
-                    Some(file) => out.home(file),
+                    Some(file) => out.home(&file.path),
                     None => report
                         .scan
                         .profiles
@@ -10074,7 +10087,8 @@ pub(crate) mod tests {
         assert!(!retention_settled(&native));
         native.retention = Some(RetentionControl {
             days: Some(30),
-            owner: format!("{ROOT}/settings.json:cleanupPeriodDays (default)"),
+            owner: SettingOwner::key(&format!("{ROOT}/settings.json"), "cleanupPeriodDays")
+                .with(crate::owner::Note::Default),
         });
         assert!(retention_settled(&native));
         let mut t3 = crate::test_support::make_t3_profile("t3", ROOT);
@@ -10116,7 +10130,7 @@ pub(crate) mod tests {
             action,
             current,
             recommended,
-            owner: format!("{ROOT}/settings.json:promptCacheTtl"),
+            owner: SettingOwner::key(&format!("{ROOT}/settings.json"), "promptCacheTtl"),
             since: Some(NOV1),
             until: Some(NOV1 + 30 * DAY_MS),
             window_basis: "explicit --since".into(),
@@ -10291,7 +10305,7 @@ pub(crate) mod tests {
                 subagent: Some(Ttl::FiveMinutes),
             },
             windows: vec![ScenarioWindow {
-                owner: "default".into(),
+                owner: SettingOwner::file("default"),
                 models: vec![Some("claude-opus-5-5".into()), None],
                 current: Some(200_000),
                 value: Some(200_000),
@@ -10637,18 +10651,18 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let mut window = check_base(Action::Advisory, Some(200_000), None);
-        window.owner = format!("{ROOT}/settings.json:autoCompactWindow");
+        window.owner = SettingOwner::key(&format!("{ROOT}/settings.json"), "autoCompactWindow");
         window.evidence = Evidence::Estimated;
         let mut window_keep = check_base(Action::Keep, Some(1_000_000), Some(1_000_000));
         window_keep.owner = window.owner.clone();
         let mut idle = check_base(Action::Advisory, Some(true), None);
-        idle.owner = format!("{ROOT}/settings.json:idleCompaction");
+        idle.owner = SettingOwner::key(&format!("{ROOT}/settings.json"), "idleCompaction");
         let mut fast = check_base(
             Action::Keep,
             Some("standard".to_string()),
             Some("standard".to_string()),
         );
-        fast.owner = format!("{ROOT}/settings.json:fastMode");
+        fast.owner = SettingOwner::key(&format!("{ROOT}/settings.json"), "fastMode");
         fast.savings_usd = None;
         fast.monthly_savings_usd = None;
         let checks = vec![
@@ -10667,7 +10681,9 @@ pub(crate) mod tests {
             speed_check(fast, "explicit fastMode false"),
             {
                 let mut base = check_base(Action::Advisory, Some(true), Some(false));
-                base.owner = format!("{ROOT}/settings.json:autoMemoryEnabled (default)");
+                base.owner =
+                    SettingOwner::key(&format!("{ROOT}/settings.json"), "autoMemoryEnabled")
+                        .with(Note::Default);
                 base.evidence = Evidence::Estimated;
                 base.coverage = None;
                 CheckResult::Memory(MemoryCheck {
@@ -10791,7 +10807,7 @@ pub(crate) mod tests {
             Some("standard".to_string()),
         );
         fast.profile = "another-profile".into();
-        fast.owner = "/synthetic/second-profile/config.toml:service_tier".into();
+        fast.owner = SettingOwner::key("/synthetic/second-profile/config.toml", "service_tier");
         fast.savings_usd = None;
         fast.monthly_savings_usd = None;
         report
@@ -11415,16 +11431,16 @@ pub(crate) mod tests {
         unused.use_unproven = true;
         assert_eq!(memory_uses(&unused), "no recorded reads or writes");
         // A different effort changes the output, so its saving is never measured.
-        let effort = |level: &str, owner: &str| {
+        let effort = |level: &str, owner: &SettingOwner| {
             let (level, effective) = level.split_once('>').unwrap_or((level, level));
             CheckResult::Effort(EffortCheck {
                 base: check_base(Action::Keep, Some(effective.to_string()), None),
                 harness: Harness::Claude,
                 control: EffortControl {
                     model: Some("claude-opus-5-5".into()),
-                    model_owner: "synthetic".into(),
+                    model_owner: SettingOwner::file("synthetic"),
                     level: Some(level.into()),
-                    owner: owner.into(),
+                    owner: owner.clone(),
                     effective: Some(effective.into()),
                     lowered: None,
                     caps: vec![],
@@ -11438,16 +11454,17 @@ pub(crate) mod tests {
                 estimate: None,
             })
         };
-        let set = format!("{ROOT}/settings.json:effortLevel");
+        let set = SettingOwner::key(&format!("{ROOT}/settings.json"), "effortLevel");
+        let default = set.clone().with(Note::ModelDefault);
         assert_eq!(
             saving(&effort("high", &set)),
             Some(("medium".into(), Saving::NotMeasured))
         );
         assert_eq!(saving(&effort("medium", &set)), None);
-        assert_eq!(saving(&effort("medium", "x (the model's default)")), None);
+        assert_eq!(saving(&effort("medium", &default)), None);
         // A cap that lowers the default runs below it, whatever names the level.
         assert_eq!(
-            saving(&effort("medium>low", "x (the model's default)")),
+            saving(&effort("medium>low", &default)),
             Some(("medium".into(), Saving::NotMeasured))
         );
     }
@@ -11542,8 +11559,10 @@ pub(crate) mod tests {
     fn a_capped_window_names_the_setting_and_the_effective_window() {
         let mut report = synthetic();
         let mut base = check_base(Action::Keep, Some(200_000), Some(200_000));
-        base.owner =
-            format!("{ROOT}/settings.json:modelSettings.claude-opus-5-5.autoCompactWindow");
+        base.owner = SettingOwner::key(
+            &format!("{ROOT}/settings.json"),
+            "modelSettings.claude-opus-5-5.autoCompactWindow",
+        );
         let mut check = compaction_check(base);
         if let CheckResult::Compaction(c) = &mut check {
             c.setting = Some(400_000);
@@ -11564,8 +11583,10 @@ pub(crate) mod tests {
         )));
         // A change names the effective window, not the arrow to the new one.
         let mut base = check_base(Action::Change, Some(200_000), Some(100_000));
-        base.owner =
-            format!("{ROOT}/settings.json:modelSettings.claude-opus-5-5.autoCompactWindow");
+        base.owner = SettingOwner::key(
+            &format!("{ROOT}/settings.json"),
+            "modelSettings.claude-opus-5-5.autoCompactWindow",
+        );
         base.savings_usd = Some(1.0);
         base.assumptions.push(STANDARD_ASSUMED.into());
         let mut check = compaction_check(base);
@@ -11676,7 +11697,7 @@ pub(crate) mod tests {
     fn an_extrapolated_idle_change_names_its_priced_sessions() {
         let mut report = synthetic();
         let mut base = check_base(Action::Change, Some(false), Some(true));
-        base.owner = format!("{ROOT}/settings.json:idleCompaction");
+        base.owner = SettingOwner::key(&format!("{ROOT}/settings.json"), "idleCompaction");
         base.evidence = Evidence::Estimated;
         base.savings_usd = Some(30.0);
         base.monthly_savings_usd = Some(30.0);
@@ -12013,7 +12034,7 @@ pub(crate) mod tests {
         // An unset main TTL, which Claude Code resolves by how the request is paid for.
         report.scan.profiles[0].ttl.main = TtlControl {
             value: None,
-            owner: format!("{ROOT}/settings.json:promptCacheTtl"),
+            owner: SettingOwner::key(&format!("{ROOT}/settings.json"), "promptCacheTtl"),
             reason: TTL_BILLING_UNKNOWN.into(),
             varies: false,
         };
@@ -12024,7 +12045,8 @@ pub(crate) mod tests {
             let mut base = check_base(Action::Keep, Some(on), Some(on));
             base.profile = profile.into();
             base.profiles = vec![profile.into()];
-            base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
+            base.owner =
+                SettingOwner::key(&format!("{ROOT}/settings.json"), "promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
                 held: None,
                 base,
@@ -12047,8 +12069,10 @@ pub(crate) mod tests {
             {
                 let mut window = check_base(Action::Keep, Some(1_000_000), Some(1_000_000));
                 window.profile = "another-profile".into();
-                window.owner =
-                    "/synthetic/second-profile/config.toml:model_auto_compact_token_limit".into();
+                window.owner = SettingOwner::key(
+                    "/synthetic/second-profile/config.toml",
+                    "model_auto_compact_token_limit",
+                );
                 compaction_check(window)
             },
         ]);
@@ -12159,13 +12183,13 @@ pub(crate) mod tests {
             ),
             ("env.ENABLE_PROMPT_CACHING_1H", &["promptCacheTtl"][..]),
         ] {
-            ttl_mut(&mut report).base.owner = format!("{file}:{owner}");
+            ttl_mut(&mut report).base.owner = SettingOwner::key(&file, owner);
             assert_eq!(how(&report, ttl), set(path, json!("1h")), "{owner}");
         }
         // The 1h flag stays the row's owner, and the row and a step by hand say the change
         // writes the bucket's own key, which outranks the flag for that bucket alone.
         let flag = "which outranks ENABLE_PROMPT_CACHING_1H for the main agent alone";
-        ttl_mut(&mut report).base.owner = format!("{file}:env.ENABLE_PROMPT_CACHING_1H");
+        ttl_mut(&mut report).base.owner = SettingOwner::key(&file, "env.ENABLE_PROMPT_CACHING_1H");
         let line = report_line(&text(&report, None, true), ttl);
         assert_eq!(line.setting, format!("{file}:env.ENABLE_PROMPT_CACHING_1H"));
         assert!(
@@ -12178,15 +12202,18 @@ pub(crate) mod tests {
         // settings files of their own, so the key is set in each by hand, saying why.
         for (owner, set) in [
             (
-                "/synthetic/Work (1)/.claude/settings.json:env.ENABLE_PROMPT_CACHING_1H",
+                SettingOwner::key(
+                    "/synthetic/Work (1)/.claude/settings.json",
+                    "env.ENABLE_PROMPT_CACHING_1H",
+                ),
                 "/synthetic/Work (1)/.claude/settings.json sets ENABLE_PROMPT_CACHING_1H outside",
             ),
             (
-                "ENABLE_PROMPT_CACHING_1H",
+                SettingOwner::env("ENABLE_PROMPT_CACHING_1H"),
                 "ENABLE_PROMPT_CACHING_1H is set in the environment, unlike",
             ),
         ] {
-            ttl_mut(&mut report).base.owner = owner.into();
+            ttl_mut(&mut report).base.owner = owner;
             match how(&report, ttl) {
                 How::Manual { step, reason } => {
                     assert_eq!(
@@ -12206,20 +12233,22 @@ pub(crate) mod tests {
         assert_eq!(
             crate::doctor::ttl_override(
                 crate::model::Bucket::Subagent,
-                "/a (b)/settings.json:env.ENABLE_PROMPT_CACHING_1H (note)"
+                &SettingOwner::key("/a (b)/settings.json", "env.ENABLE_PROMPT_CACHING_1H")
+                    .with(Note::Default)
             )
             .as_deref(),
             Some("which outranks ENABLE_PROMPT_CACHING_1H for subagents alone")
         );
-        ttl_mut(&mut report).base.owner = "CLAUDE_CODE_PROMPT_CACHE_TTL".into();
+        ttl_mut(&mut report).base.owner = SettingOwner::env("CLAUDE_CODE_PROMPT_CACHE_TTL");
         assert_eq!(
             by_hand(how(&report, ttl)),
             format!(
                 "the CLAUDE_CODE_PROMPT_CACHE_TTL environment variable sets it and outranks {file}; change it where it is exported"
             )
         );
-        let project = "/synthetic/project/.claude/settings.json:promptCacheTtl";
-        ttl_mut(&mut report).base.owner = project.into();
+        let project =
+            SettingOwner::key("/synthetic/project/.claude/settings.json", "promptCacheTtl");
+        ttl_mut(&mut report).base.owner = project.clone();
         assert_eq!(
             by_hand(how(&report, ttl)),
             format!("{project} sets it; token-max edits only {file}")
@@ -12227,8 +12256,8 @@ pub(crate) mod tests {
 
         // A model's own row, whose ID may hold dots, under a sizing note.
         let mut window = check_base(Action::Change, Some(967_000), Some(400_000));
-        window.owner =
-            format!("{file}:modelSettings.claude-opus-4.5.autoCompactWindow (capped at 200000)");
+        window.owner = SettingOwner::key(&file, "modelSettings.claude-opus-4.5.autoCompactWindow")
+            .with(crate::owner::Note::Capped(200000));
         report.checks.push(compaction_check(window));
         assert_eq!(
             how(&report, "Auto-compact window"),
@@ -12240,7 +12269,7 @@ pub(crate) mod tests {
 
         // Two lines that want one setting at different values leave it to the person.
         let mut on = check_base(Action::Change, Some(false), Some(true));
-        on.owner = format!("{file}:idleCompaction");
+        on.owner = SettingOwner::key(&file, "idleCompaction");
         let off = CheckBase {
             current: Some(true),
             recommended: Some(false),
@@ -12306,10 +12335,10 @@ pub(crate) mod tests {
         use crate::model::Owned;
         use serde_json::json;
         let file = format!("{ROOT}/settings.json");
-        let variable = format!("{file}:env.CLAUDE_CODE_SUBAGENT_EFFORT");
+        let variable = SettingOwner::key(&file, "env.CLAUDE_CODE_SUBAGENT_EFFORT");
         // The card for a subagent effort set by `owner`, with the latest request on `version`
         // from a native install's interactive client.
-        let card = |harness: Harness, level: Option<&str>, owner: &str, version: &str| {
+        let card = |harness: Harness, level: Option<&str>, owner: &SettingOwner, version: &str| {
             let mut report = synthetic();
             report.scan.profiles[0].updater = Some("claude update");
             for r in &mut report.scan.requests {
@@ -12321,7 +12350,7 @@ pub(crate) mod tests {
             p.harness = harness;
             p.agents.effort = level.map(|value| Owned {
                 value: value.into(),
-                owner: owner.into(),
+                owner: owner.clone(),
             });
             for r in &mut report.scan.requests {
                 r.version = Some(version.into());
@@ -12331,7 +12360,7 @@ pub(crate) mod tests {
         let said = |card: &Item| format!("{} {}", card.text, card.sources.join(" "));
 
         // Unset, subagents follow the main session, which its own card covers.
-        assert!(card(Harness::Claude, None, "", "2.1.316").is_none());
+        assert!(card(Harness::Claude, None, &SettingOwner::default(), "2.1.316").is_none());
 
         // Past high: the provider's guidance, and the edit to high where the variable is set.
         let c = card(Harness::Claude, Some("max"), &variable, "2.1.316").expect("a card");
@@ -12373,7 +12402,7 @@ pub(crate) mod tests {
         let c = card(
             Harness::Claude,
             Some("xhigh"),
-            "CLAUDE_CODE_SUBAGENT_EFFORT",
+            &SettingOwner::env("CLAUDE_CODE_SUBAGENT_EFFORT"),
             "2.1.316",
         )
         .expect("a card");
@@ -12427,8 +12456,10 @@ pub(crate) mod tests {
         assert!(matches!(c.how, Some(How::Edit(_))), "{:?}", c.how);
 
         // A T3 instance's own environment entry is a step by hand naming its list.
-        let entry = format!(
-            "{ROOT}/t3/settings.json:providerInstances.claudeAgent.environment.CLAUDE_CODE_SUBAGENT_EFFORT"
+        let entry = SettingOwner::instance_env(
+            &format!("{ROOT}/t3/settings.json"),
+            "claudeAgent",
+            "CLAUDE_CODE_SUBAGENT_EFFORT",
         );
         let c = card(Harness::Claude, Some("max"), &entry, "2.1.316").expect("a card");
         let Some(How::Manual { step, .. }) = &c.how else {
@@ -12469,7 +12500,7 @@ pub(crate) mod tests {
         }
 
         // Codex: its own guidance, the edit in config.toml, and no version gate.
-        let toml = format!("{file}:agents.default_subagent_reasoning_effort");
+        let toml = SettingOwner::key(&file, "agents.default_subagent_reasoning_effort");
         let c = card(Harness::Codex, Some("xhigh"), &toml, "0.1.0").expect("a card");
         let text = said(&c);
         assert!(text.contains("OpenAI's reasoning guide"), "{text}");
@@ -12529,7 +12560,7 @@ pub(crate) mod tests {
             });
             p.agents.model = Some(Owned {
                 value: model.into(),
-                owner: "CLAUDE_CODE_SUBAGENT_MODEL".into(),
+                owner: SettingOwner::env("CLAUDE_CODE_SUBAGENT_MODEL"),
             });
         }
         let cards = all_named(&report, "Subagent default");
@@ -12607,7 +12638,10 @@ pub(crate) mod tests {
         for (p, level) in report.scan.profiles.iter_mut().zip(["low", "xhigh"]) {
             p.plan_effort = Some(crate::model::Owned {
                 value: level.into(),
-                owner: format!("/{level}/config.toml:plan_mode_reasoning_effort"),
+                owner: SettingOwner::key(
+                    &format!("/{level}/config.toml"),
+                    "plan_mode_reasoning_effort",
+                ),
             });
         }
         let after = checks(&report);
@@ -12656,11 +12690,11 @@ pub(crate) mod tests {
             let line = report_line(&text, "Main-session effort");
             (line, card, fixes(&report, false).is_empty())
         };
-        let control = |model: &str, level: &str, owner: &str| EffortControl {
+        let control = |model: &str, level: &str, owner: &SettingOwner| EffortControl {
             model: Some(model.into()),
-            model_owner: format!("{file}:model"),
+            model_owner: SettingOwner::key(&file, "model"),
             level: Some(level.into()),
-            owner: owner.into(),
+            owner: owner.clone(),
             effective: Some(level.into()),
             lowered: None,
             caps: vec![],
@@ -12669,8 +12703,8 @@ pub(crate) mod tests {
             picked: None,
             provider: None,
         };
-        let owner = format!("{file}:env.CLAUDE_CODE_EFFORT_LEVEL");
-        let toml = "/synthetic/home/.codex/config.toml";
+        let owner = SettingOwner::key(&file, "env.CLAUDE_CODE_EFFORT_LEVEL");
+        let toml = &SettingOwner::file("/synthetic/home/.codex/config.toml");
 
         // Every known level is a cost with no verdict, never offered.
         for (harness, model, level) in [
@@ -12779,7 +12813,7 @@ pub(crate) mod tests {
                 ..control(
                     "claude-opus-5-5",
                     "low",
-                    &format!("{file}:modelSettings.claude-opus-5-5.maxEffortLevel"),
+                    &SettingOwner::key(&file, "modelSettings.claude-opus-5-5.maxEffortLevel"),
                 )
             },
         );
@@ -12818,7 +12852,7 @@ pub(crate) mod tests {
             p.effort = Some(EffortControl {
                 caps: vec![crate::model::Owned {
                     value: "low".into(),
-                    owner: format!("/{id}/settings.json:maxEffortLevel"),
+                    owner: SettingOwner::key(&format!("/{id}/settings.json"), "maxEffortLevel"),
                 }],
                 ..control("claude-opus-5-5", "high", &owner)
             });
@@ -13932,16 +13966,16 @@ pub(crate) mod tests {
             p.settings_file = file.clone();
             p.advisor = Some(AdvisorControl {
                 model: model.map(Into::into),
-                owner: format!("{file}:advisorModel"),
+                owner: SettingOwner::key(&file, "advisorModel"),
                 blocked: blocked.map(Into::into),
                 gateway: None,
                 unresolved: None,
             });
             p.effort = Some(crate::model::EffortControl {
                 model: main.map(Into::into),
-                model_owner: format!("{file}:model"),
+                model_owner: SettingOwner::key(&file, "model"),
                 level: None,
-                owner: String::new(),
+                owner: SettingOwner::default(),
                 effective: None,
                 lowered: None,
                 caps: vec![],
@@ -14003,7 +14037,7 @@ pub(crate) mod tests {
         let project = "/synthetic/repo/.claude/settings.json";
         for key in ["model", "env.ANTHROPIC_MODEL"] {
             report.scan.profiles[0].effort.as_mut().unwrap().model_owner =
-                format!("{project}:{key}");
+                SettingOwner::key(project, key);
             let c = card(&report);
             assert_eq!((c.how, c.quiet), (None, false));
             assert!(
@@ -14015,7 +14049,7 @@ pub(crate) mod tests {
             );
         }
         report.scan.profiles[0].effort.as_mut().unwrap().model_owner =
-            format!("{file}:env.ANTHROPIC_MODEL");
+            SettingOwner::key(&file, "env.ANTHROPIC_MODEL");
         let c = card(&report);
         assert!(matches!(c.how, Some(How::Edit(_))));
         assert!(c.text.contains(
@@ -14024,8 +14058,8 @@ pub(crate) mod tests {
         // A model the latest session ran, with no model set or a null one, still gets the
         // edit, saying a session's own choice may run another model.
         for owner in [
-            crate::effort::RECORDED.to_string(),
-            format!("{project}:model{}", crate::effort::NULL_MODEL),
+            SettingOwner::new(Site::Recorded),
+            SettingOwner::key(project, "model").with(Note::NullModel),
         ] {
             report.scan.profiles[0].effort.as_mut().unwrap().model_owner = owner;
             let c = card(&report);
@@ -14244,61 +14278,62 @@ pub(crate) mod tests {
         // profiles' model owners and the second's settings file, which `owners` names if not
         // the file's `model` and `file`, and the project files it reads: the first default
         // card and the advisor card.
-        let line = |allowlist: Option<Allowlist>,
-                    advisor: Option<&str>,
-                    other: Option<(Option<Allowlist>, &str)>,
-                    owners: Option<(&str, &str, &str, &[&str])>| {
-            let mut report = bare();
-            let p = &mut report.scan.profiles[0];
-            p.settings_file = file.clone();
-            p.allowlist = allowlist;
-            p.advisor = Some(crate::model::AdvisorControl {
-                model: advisor.map(Into::into),
-                owner: format!("{file}:advisorModel"),
-                blocked: None,
-                gateway: None,
-                unresolved: None,
-            });
-            p.effort = Some(EffortControl {
-                model: Some("claude-sonnet-5-5".into()),
-                model_owner: format!("{file}:model"),
-                level: Some("medium".into()),
-                owner: format!("{file}:env.CLAUDE_CODE_EFFORT_LEVEL"),
-                effective: Some("medium".into()),
-                lowered: None,
-                caps: vec![],
-                default: None,
-                unresolved: None,
-                picked: None,
-                provider: None,
-            });
-            if let Some((allowlist, effort)) = other {
-                let mut other = report.scan.profiles[0].clone();
-                other.id = "other".into();
-                other.allowlist = allowlist;
-                other.effort.as_mut().unwrap().owner = effort.into();
-                report.scan.profiles.push(other);
-            }
-            if let Some((first, second, settings_file, project)) = owners {
-                for (p, owner) in report.scan.profiles.iter_mut().zip([first, second]) {
-                    p.effort.as_mut().unwrap().model_owner = owner.into();
+        let line =
+            |allowlist: Option<Allowlist>,
+             advisor: Option<&str>,
+             other: Option<(Option<Allowlist>, SettingOwner)>,
+             owners: Option<(&SettingOwner, &SettingOwner, &str, &[&str])>| {
+                let mut report = bare();
+                let p = &mut report.scan.profiles[0];
+                p.settings_file = file.clone();
+                p.allowlist = allowlist;
+                p.advisor = Some(crate::model::AdvisorControl {
+                    model: advisor.map(Into::into),
+                    owner: SettingOwner::key(&file, "advisorModel"),
+                    blocked: None,
+                    gateway: None,
+                    unresolved: None,
+                });
+                p.effort = Some(EffortControl {
+                    model: Some("claude-sonnet-5-5".into()),
+                    model_owner: SettingOwner::key(&file, "model"),
+                    level: Some("medium".into()),
+                    owner: SettingOwner::key(&file, "env.CLAUDE_CODE_EFFORT_LEVEL"),
+                    effective: Some("medium".into()),
+                    lowered: None,
+                    caps: vec![],
+                    default: None,
+                    unresolved: None,
+                    picked: None,
+                    provider: None,
+                });
+                if let Some((allowlist, effort)) = other {
+                    let mut other = report.scan.profiles[0].clone();
+                    other.id = "other".into();
+                    other.allowlist = allowlist;
+                    other.effort.as_mut().unwrap().owner = effort;
+                    report.scan.profiles.push(other);
                 }
-                report.scan.profiles[1].settings_file = settings_file.into();
-                report.scan.profiles[1].project_files =
-                    project.iter().map(|f| f.to_string()).collect();
-            }
-            let checks = effort_checks(&EffortInput {
-                scan: &report.scan,
-                catalog: &prices(),
-                since: None,
-                now: NOV1 + DAY_MS,
-            });
-            report.checks = checks.into_iter().map(CheckResult::Effort).collect();
-            (
-                named(&report, "Main-session default").unwrap(),
-                named(&report, "Advisor model").unwrap(),
-            )
-        };
+                if let Some((first, second, settings_file, project)) = owners {
+                    for (p, owner) in report.scan.profiles.iter_mut().zip([first, second]) {
+                        p.effort.as_mut().unwrap().model_owner = owner.clone();
+                    }
+                    report.scan.profiles[1].settings_file = settings_file.into();
+                    report.scan.profiles[1].project_files =
+                        project.iter().map(|f| f.to_string()).collect();
+                }
+                let checks = effort_checks(&EffortInput {
+                    scan: &report.scan,
+                    catalog: &prices(),
+                    since: None,
+                    now: NOV1 + DAY_MS,
+                });
+                report.checks = checks.into_iter().map(CheckResult::Effort).collect();
+                (
+                    named(&report, "Main-session default").unwrap(),
+                    named(&report, "Advisor model").unwrap(),
+                )
+            };
         let cards = |allowlist: Option<Allowlist>| line(allowlist, None, None, None);
         let read = |entries: &[&str]| {
             Some(Allowlist::Read {
@@ -14353,9 +14388,12 @@ pub(crate) mod tests {
         );
         // A profile on the default's line whose list blocks the pick keeps it unoffered, as
         // does one on another line whose model the same setting names.
-        let level = format!("{file}:env.CLAUDE_CODE_EFFORT_LEVEL");
-        for effort in [level.as_str(), "/elsewhere/settings.json:effortLevel"] {
-            let (default, _) = line(None, None, Some((read(&["sonnet"]), effort)), None);
+        let level = SettingOwner::key(&file, "env.CLAUDE_CODE_EFFORT_LEVEL");
+        for effort in [
+            level,
+            SettingOwner::key("/elsewhere/settings.json", "effortLevel"),
+        ] {
+            let (default, _) = line(None, None, Some((read(&["sonnet"]), effort.clone())), None);
             assert_eq!((&default.how, default.quiet), (&None, true), "{effort}");
         }
         // So does one whose model the same setting names as a null the edit replaces, through
@@ -14366,46 +14404,46 @@ pub(crate) mod tests {
         let real = w.home.join("settings.json");
         std::fs::write(&real, "{}").unwrap();
         let real = real.display().to_string();
-        let null = format!("{real}:model{}", crate::effort::NULL_MODEL);
-        let recorded = crate::effort::RECORDED;
+        let null = SettingOwner::key(&real, "model").with(Note::NullModel);
+        let recorded = &SettingOwner::new(Site::Recorded);
         let elsewhere = "/elsewhere/settings.json";
         let local = "/elsewhere/.claude/settings.local.json";
-        let own = format!("{elsewhere}:model");
-        let above = format!("{local}:model");
-        let env_set = format!("{file}:env.ANTHROPIC_MODEL");
-        let env_own = format!("{elsewhere}:env.ANTHROPIC_MODEL");
-        let env_above = format!("{local}:env.ANTHROPIC_MODEL");
+        let own = SettingOwner::key(elsewhere, "model");
+        let above = SettingOwner::key(local, "model");
+        let env_set = SettingOwner::key(&file, "env.ANTHROPIC_MODEL");
+        let env_own = SettingOwner::key(elsewhere, "env.ANTHROPIC_MODEL");
+        let env_above = SettingOwner::key(local, "env.ANTHROPIC_MODEL");
         let reads: &[&str] = &[file.as_str(), local];
         let again: &[&str] = &[file.as_str(), local, file.as_str()];
         let mut cases = vec![
-            ((null.as_str(), null.as_str(), file.as_str(), &[][..]), true),
+            ((&null, &null, file.as_str(), &[][..]), true),
             ((recorded, recorded, file.as_str(), &[]), true),
             ((recorded, recorded, elsewhere, &[]), false),
             ((recorded, recorded, elsewhere, reads), true),
-            ((recorded, own.as_str(), elsewhere, reads), true),
-            ((recorded, above.as_str(), elsewhere, reads), false),
+            ((recorded, &own, elsewhere, reads), true),
+            ((recorded, &above, elsewhere, reads), false),
             // A file read again above the one naming the model ranks at its last read.
-            ((recorded, above.as_str(), elsewhere, again), true),
+            ((recorded, &above, elsewhere, again), true),
             // ANTHROPIC_MODEL in a file read above another's outranks it, but not below it.
-            ((env_set.as_str(), env_own.as_str(), elsewhere, reads), true),
-            (
-                (env_set.as_str(), env_above.as_str(), elsewhere, reads),
-                false,
-            ),
+            ((&env_set, &env_own, elsewhere, reads), true),
+            ((&env_set, &env_above, elsewhere, reads), false),
         ];
-        let set = format!("{real}:model");
-        let env = format!("{real}:env.ANTHROPIC_MODEL");
-        cases.push(((set.as_str(), env.as_str(), file.as_str(), &[]), false));
+        let set = SettingOwner::key(&real, "model");
+        let env = SettingOwner::key(&real, "env.ANTHROPIC_MODEL");
+        cases.push(((&set, &env, file.as_str(), &[]), false));
         #[cfg(unix)]
         let link = {
             let link = w.home.join("link.json");
             std::os::unix::fs::symlink(&real, &link).unwrap();
-            format!("{}:model", link.display())
+            SettingOwner::key(&link.to_string_lossy(), "model")
         };
         #[cfg(unix)]
-        cases.push(((set.as_str(), link.as_str(), file.as_str(), &[]), true));
+        cases.push(((&set, &link, file.as_str(), &[]), true));
         for (owners, blocked) in cases {
-            let other = Some((read(&["sonnet"]), "/elsewhere/settings.json:effortLevel"));
+            let other = Some((
+                read(&["sonnet"]),
+                SettingOwner::key("/elsewhere/settings.json", "effortLevel"),
+            ));
             let (default, _) = line(None, None, other, Some(owners));
             assert_eq!(default.how.is_none(), blocked, "{owners:?}");
         }
@@ -14443,16 +14481,16 @@ pub(crate) mod tests {
         p.settings_file = file.clone();
         p.advisor = Some(AdvisorControl {
             model: None,
-            owner: format!("{file}:advisorModel"),
+            owner: SettingOwner::key(&file, "advisorModel"),
             blocked: None,
             gateway: None,
             unresolved: None,
         });
         p.effort = Some(EffortControl {
             model: Some("claude-sonnet-5-5".into()),
-            model_owner: crate::effort::RECORDED.into(),
+            model_owner: SettingOwner::new(Site::Recorded),
             level: Some("medium".into()),
-            owner: format!("{file}:env.CLAUDE_CODE_EFFORT_LEVEL"),
+            owner: SettingOwner::key(&file, "env.CLAUDE_CODE_EFFORT_LEVEL"),
             effective: Some("medium".into()),
             lowered: None,
             caps: vec![],
@@ -14466,9 +14504,9 @@ pub(crate) mod tests {
         other.settings_file = elsewhere.into();
         other.project_files = vec![file.clone()];
         other.allowlist = allowlist;
-        other.effort.as_mut().unwrap().owner = format!("{elsewhere}:effortLevel");
+        other.effort.as_mut().unwrap().owner = SettingOwner::key(elsewhere, "effortLevel");
         other.effort.as_mut().unwrap().model = Some(other_main.into());
-        other.advisor.as_mut().unwrap().owner = format!("{elsewhere}:advisorModel");
+        other.advisor.as_mut().unwrap().owner = SettingOwner::key(elsewhere, "advisorModel");
         report.scan.profiles.push(other);
         let checks = effort_checks(&EffortInput {
             scan: &report.scan,
@@ -14658,7 +14696,10 @@ pub(crate) mod tests {
         std::fs::write(w.claude.join("settings.json"), "{}").unwrap();
         let user = w.claude.join("settings.json").display().to_string();
         let project = |dir: &std::path::Path| {
-            format!("{}:model", dir.join(".claude/settings.json").display())
+            SettingOwner::key(
+                &dir.join(".claude/settings.json").to_string_lossy(),
+                "model",
+            )
         };
         // The latest session ran in a directory that links to the home, so its project file
         // is the user's.
@@ -14860,7 +14901,7 @@ pub(crate) mod tests {
         let m = memory(&mut report);
         let owner = std::mem::replace(
             &mut m.base.owner,
-            format!("{settings}:autoMemoryEnabled (default)"),
+            SettingOwner::key(&settings, "autoMemoryEnabled").with(Note::Default),
         );
         let measured = m.base.monthly_savings_usd.replace(0.5);
         let item = card(&report);
@@ -15793,7 +15834,9 @@ pub(crate) mod tests {
             "long-profile-name-".repeat(8)
         );
         report.scan.profiles[0].root = root.clone();
-        change.base.owner = format!("{root}/settings.json (env.CLAUDE_CODE_PROMPT_CACHE_TTL)");
+        change.base.owner = SettingOwner::file(format!(
+            "{root}/settings.json (env.CLAUDE_CODE_PROMPT_CACHE_TTL)"
+        ));
         let other = Profile {
             id: "another-profile".into(),
             root: "/synthetic/second-profile".into(),
@@ -15804,7 +15847,7 @@ pub(crate) mod tests {
         advisory.base.profiles = vec![other.id.clone()];
         let values = [
             root,
-            change.base.owner.clone(),
+            change.base.owner.to_string(),
             other.root,
             advisory.base.baseline.clone(),
         ]
@@ -15933,7 +15976,7 @@ pub(crate) mod tests {
         let result = result.clone();
         for i in 0..12 {
             let mut copy = result.clone();
-            copy.base.owner = format!("synthetic-advisory-{i}");
+            copy.base.owner = SettingOwner::file(format!("synthetic-advisory-{i}"));
             copy.base.action = Action::Advisory;
             copy.base.evidence = Evidence::Unknown;
             copy.base.current = None;
@@ -15994,7 +16037,7 @@ pub(crate) mod tests {
         let mut report = synthetic_report();
         let hostile = "synthetic\x1b]8;;https://invalid\x07\r\n\t\u{9b}31m\u{202e}reversed\u{2066}\u{200e}\u{200f}\u{61c}";
         let result = ttl_mut(&mut report);
-        result.base.owner = hostile.into();
+        result.base.owner = SettingOwner::file(hostile);
         result.base.baseline = hostile.into();
         result.base.assumptions.push(hostile.into());
         result.base.uncertainty.push(hostile.into());
@@ -16031,10 +16074,10 @@ pub(crate) mod tests {
         project.base.action = Action::Advisory;
         project.base.current = None;
         project.base.recommended = None;
-        project.base.owner = "/synthetic/project/.codex/config.toml".into();
+        project.base.owner = SettingOwner::file("/synthetic/project/.codex/config.toml");
         project.reason = "synthetic project override ownership is unresolved".into();
         let mut vanished = project.clone();
-        vanished.base.owner = "/synthetic/gone/.claude/settings.json".into();
+        vanished.base.owner = SettingOwner::file("/synthetic/gone/.claude/settings.json");
         vanished.reason =
             "recorded working directory no longer exists; current ownership unresolved".into();
         report.checks.push(CheckResult::Speed(project));
@@ -16077,7 +16120,8 @@ pub(crate) mod tests {
         // A kept scope's cost is within --max-cost-per-use, so it sits in EVERYTHING ELSE.
         let scope = |action: Action, current: Option<bool>, usd: Option<f64>, directory: &str| {
             let mut base = check_base(action, current, None);
-            base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
+            base.owner =
+                SettingOwner::key(&format!("{ROOT}/settings.json"), "promptSuggestionEnabled");
             base.savings_usd = usd;
             base.monthly_savings_usd = usd;
             CheckResult::Background(BackgroundCheck {
@@ -16112,8 +16156,10 @@ pub(crate) mod tests {
             .checks
             .retain(|c| !matches!(c, CheckResult::Background(_)));
         let mut base = check_base(Action::Advisory, Some(true), None);
-        base.owner =
-            format!("{ROOT}/settings.json:env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES");
+        base.owner = SettingOwner::key(
+            &format!("{ROOT}/settings.json"),
+            "env.CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES",
+        );
         base.evidence = Evidence::Guidance;
         base.savings_usd = None;
         base.monthly_savings_usd = None;
@@ -16179,7 +16225,8 @@ pub(crate) mod tests {
         let mut report = synthetic_report();
         let group = |scope: Option<&str>, directories: &[Option<&str>]| {
             let mut base = check_base(Action::Advisory, None, None);
-            base.owner = format!("{ROOT}/settings.json:promptSuggestionEnabled");
+            base.owner =
+                SettingOwner::key(&format!("{ROOT}/settings.json"), "promptSuggestionEnabled");
             CheckResult::Background(BackgroundCheck {
                 held: None,
                 base,
@@ -16646,8 +16693,10 @@ pub(crate) mod tests {
             for c in &mut report.checks {
                 if let CheckResult::Ttl(t) = c
                     && t.base.profile == p.id
+                    && let Site::Key { file: at, .. } = &mut t.base.owner.site
+                    && at.path == old
                 {
-                    t.base.owner = t.base.owner.replace(&old, &file);
+                    at.path.clone_from(&file);
                 }
             }
             moved.push((file, old));
@@ -16677,7 +16726,8 @@ pub(crate) mod tests {
         sub.base.action = Action::Change;
         sub.base.recommended = Some(Ttl::FiveMinutes);
         sub.base.monthly_savings_usd = Some(10.0);
-        sub.base.owner = format!("{ROOT}/settings.json:subagentPromptCacheTtl");
+        sub.base.owner =
+            SettingOwner::key(&format!("{ROOT}/settings.json"), "subagentPromptCacheTtl");
         // While its file refuses the edits, as the walk would, each stays its own step.
         let refused = text(&report, None, false);
         assert_eq!(
@@ -16753,7 +16803,7 @@ pub(crate) mod tests {
         let mut copy = main.clone();
         copy.base.profile = "other".into();
         copy.base.profiles = vec!["other".into()];
-        copy.base.owner = "/synthetic/other/settings.json:promptCacheTtl".into();
+        copy.base.owner = SettingOwner::key("/synthetic/other/settings.json", "promptCacheTtl");
         report.checks.push(CheckResult::Ttl(copy));
         let (_w, shown) = writable(&mut report);
         let plain = shown(text(&report, None, false));

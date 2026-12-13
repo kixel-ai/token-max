@@ -1373,7 +1373,7 @@ mod tests {
         };
         let unset = resolve(json!({}), json!({})).unwrap();
         assert_eq!((unset.percent, unset.unset), (0, true));
-        assert_eq!(unset.owner, format!("{FILE}:{TURN_END_KEY}"));
+        assert_eq!(unset.owner.to_string(), format!("{FILE}:{TURN_END_KEY}"));
         let system = resolve(json!({ TURN_END_KEY: 60 }), json!({})).unwrap();
         assert_eq!((system.percent, system.unset), (60, false));
         let user = resolve(json!({ TURN_END_KEY: 60 }), json!({ TURN_END_KEY: 0 })).unwrap();
@@ -1423,7 +1423,7 @@ mod tests {
                 (Action::Advisory, Evidence::Unknown, None, None)
             );
             assert_eq!(base.requests, 0);
-            assert!(base.owner.starts_with(FILE));
+            assert!(base.owner.to_string().starts_with(FILE));
         }
         assert!(window.scenarios.is_empty() && turn.scenarios.is_empty());
 

@@ -93,7 +93,7 @@ fn opencode_project_resets_reach_only_the_profiles_that_ran_there() {
                 .iter()
                 .map(|r| {
                     let name = crate::opencode::feature(&r.control).map(|(_, n)| n.to_string());
-                    (r.file.clone(), name)
+                    (r.file.path.clone(), name)
                 })
                 .collect()
         };

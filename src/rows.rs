@@ -131,13 +131,13 @@ pub fn settings_key(profile: &Profile) -> String {
 fn window_owner(profile: &Profile) -> String {
     let c = &profile.compaction;
     let percent = c.percent.as_ref().map(|p| format!("percent {:?}", p.value));
-    std::iter::once(c.default.owner.as_str())
-        .chain(c.models.values().map(|m| m.owner.as_str()))
-        .chain(percent.as_deref())
+    std::iter::once(c.default.owner.to_string())
+        .chain(c.models.values().map(|m| m.owner.to_string()))
+        .chain(percent)
         .chain(
             c.percent
                 .iter()
-                .flat_map(|p| p.owners.iter().map(String::as_str)),
+                .flat_map(|p| p.owners.iter().map(ToString::to_string)),
         )
         .collect::<Vec<_>>()
         .join("\n")
@@ -174,6 +174,7 @@ pub fn compaction_owner(profile: &Profile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner::SettingOwner;
     use crate::test_support::{make_profile, make_t3_profile as t3};
 
     fn ids(groups: &[Group<'_>]) -> Vec<Vec<String>> {
@@ -190,7 +191,11 @@ mod tests {
         );
         agent.compaction.percent = Some(crate::model::PercentOverride {
             value: Some(50.0),
-            owners: vec!["/t3/settings.json:providerInstances.agent.environment.X".into()],
+            owners: vec![SettingOwner::instance_env(
+                "/t3/settings.json",
+                "agent",
+                "X",
+            )],
             ..Default::default()
         });
         assert_eq!(
@@ -205,7 +210,7 @@ mod tests {
         let agent = t3("agent", "/home/.claude");
         let other = make_profile("other", "/home/.claude-work");
         let profiles = [native, agent, other];
-        let by_file = groups(&profiles, |p| p.ttl.main.owner.clone());
+        let by_file = groups(&profiles, |p| p.ttl.main.owner.to_string());
         assert_eq!(ids(&by_file), [vec!["native", "agent"], vec!["other"]]);
         assert_eq!(by_file[0].lead.id, "native");
         assert!(by_file[0].covers(&["x".into(), "agent".into()]));
@@ -230,7 +235,8 @@ mod tests {
         off.ttl.main.value = None;
         // An environment TTL another owner sets changes the window replay, not its owner.
         let mut env = t3("env", "/home/.claude");
-        env.ttl.subagent.owner = "T3 instance env: CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL".into();
+        env.ttl.subagent.owner =
+            SettingOwner::thread("env", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL");
         let profiles = [native, off, env];
         assert_eq!(
             ids(&groups(&profiles, |p| ttl_owner(p, Bucket::Main))),
@@ -289,7 +295,7 @@ mod tests {
             unresolve(agent.t3.as_mut().unwrap());
             let profiles = [make_profile("native", "/home/.claude"), agent];
             assert_eq!(
-                ids(&groups(&profiles, |p| p.ttl.main.owner.clone())),
+                ids(&groups(&profiles, |p| p.ttl.main.owner.to_string())),
                 [["native"], ["agent"]]
             );
         }

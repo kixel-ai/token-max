@@ -851,7 +851,7 @@ fn renders_priced_compaction_windows_alongside_ttl_checks() {
         "Added compaction",
         "Geometry basis",
         "compaction loses detail",
-        &result.base.owner,
+        &result.base.owner.to_string(),
     ] {
         assert!(stdout.contains(value), "{value}");
     }

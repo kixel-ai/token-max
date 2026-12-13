@@ -2685,7 +2685,7 @@ fn claude_auto_memory_turned_off_is_kept_off() {
             instance: "claudeAgent".into(),
             enabled: true,
             idle_mode: crate::model::T3IdleMode::Off,
-            idle_owner: "synthetic".into(),
+            idle_owner: crate::owner::SettingOwner::file("synthetic"),
             settings_unresolved: true,
             limitations: vec![],
             env: None,

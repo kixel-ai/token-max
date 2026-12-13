@@ -355,26 +355,17 @@ impl Stat {
     /// The stat of `file`, open at the snapshot's path, as it is now; None when it can't be
     /// inspected or is no longer the file the snapshot froze.
     pub(crate) fn of_file(file: &std::fs::File, snapshot: &crate::model::Snapshot) -> Option<Self> {
-        let mut stat = Self::current(file)?;
-        if (stat.device, stat.inode) != (snapshot.device, snapshot.inode)
-            || stat.bytes < snapshot.bytes
-        {
-            return None;
-        }
-        // The key covers the frozen prefix even if an active session has appended since.
-        stat.bytes = snapshot.bytes;
-        Some(stat)
-    }
-
-    fn current(file: &std::fs::File) -> Option<Self> {
         // Identity and times come from one handle, so a file swapped in between can't lend its
         // times to the snapshot's identity.
         let info = file.metadata().ok()?;
         let (device, inode) = crate::reader::file_identity(file).ok()?;
+        if (device, inode) != (snapshot.device, snapshot.inode) || info.len() < snapshot.bytes {
+            return None;
+        }
         Some(Stat {
             device,
             inode,
-            bytes: info.len(),
+            bytes: snapshot.bytes,
             times: crate::model::FileTimes::of(&info)?,
         })
     }

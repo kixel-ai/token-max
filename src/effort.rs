@@ -833,7 +833,9 @@ fn check(
     if let Some(why) = &control.unresolved {
         uncertainty.push(why.clone());
     }
-    let enterprise = profile.harness == Harness::Claude && profile.provider.is_none();
+    let enterprise = profile.harness == Harness::Claude
+        && profile.provider.is_none()
+        && !profile.provider_unresolved;
     if enterprise {
         uncertainty.push("a Claude Enterprise per-role effort cap, which no local file records, could lower the level further".into());
     }

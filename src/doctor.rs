@@ -769,6 +769,13 @@ fn switch(members: &[&Profile], edit: Edit, defaults: bool) -> How {
         harness: profile.harness,
         edits: vec![edit],
     };
+    let key = patch.edits[0].path.join(".");
+    if let Some(reason) = members.iter().find_map(|m| m.unresolved_settings.get(&key)) {
+        return How::Manual {
+            step: format!("check admin-console policy before changing {key}"),
+            reason: reason.clone(),
+        };
+    }
     let owners = members
         .iter()
         .map(|m| outranking(m, &patch.edits[0], defaults))
@@ -849,6 +856,12 @@ fn outranking(profile: &Profile, edit: &Edit, defaults: bool) -> Result<Vec<Stri
 /// Any such file counts, even one that a higher file overrides back: the maintainer chose
 /// to keep offering the switch in that case rather than resolve each chain here.
 pub(crate) fn outranked(profile: &Profile, control: &Control) -> bool {
+    if profile
+        .unresolved_settings
+        .contains_key(&control.path.join("."))
+    {
+        return true;
+    }
     let edit = Edit::from(control);
     // Claude's deny rules from every file apply together.
     if profile.harness == Harness::Claude && edit.op == Op::Append {

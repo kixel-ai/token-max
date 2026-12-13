@@ -2870,7 +2870,7 @@ fn unmeasured(
     let rows = compaction.models.iter().map(|(m, c)| (Some(m.as_str()), c));
     let antigravity = profile.harness == Harness::Antigravity;
     for (model, control) in std::iter::once((None, &compaction.default)).chain(rows) {
-        if !control.unset && (antigravity || control.value.is_some()) {
+        if !control.unset && (antigravity || control.value.is_some() || control.setting.is_some()) {
             lines
                 .entry(&control.owner)
                 .or_insert((model, control.value, control));

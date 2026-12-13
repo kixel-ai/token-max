@@ -983,15 +983,43 @@ pub struct WindowControl {
     pub comparison_unknown: Option<String>,
     /// No setting names a window, so Claude Code's tuned window for the model applies.
     pub unset: bool,
-    /// The window a setting names when the model's context window caps it; `value` is the cap.
+    /// The configured window when capped by the model or hidden by unresolved policy.
     pub setting: Option<i64>,
+}
+
+impl WindowControl {
+    /// Keep the configured window visible without using it as the effective trigger.
+    pub(crate) fn unresolve(&mut self, reason: &str) {
+        self.setting = self.value.take();
+        self.applicable = false;
+        self.unset = false;
+        self.reason = reason.into();
+        self.comparison_unknown = Some(reason.into());
+    }
+}
+
+/// What establishes the trigger when no setting names a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunedTrigger {
+    Known(i64),
+    CachedRollout,
+    Unknown,
+}
+
+impl TunedTrigger {
+    /// The observed or documented trigger in tokens, when established.
+    pub fn tokens(self) -> Option<i64> {
+        match self {
+            Self::Known(tokens) => Some(tokens),
+            Self::CachedRollout | Self::Unknown => None,
+        }
+    }
 }
 
 /// Claude Code's window for one model when no setting names one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TunedWindow {
-    /// The trigger in tokens, or None when neither a compaction nor the documented table establishes it.
-    pub value: Option<i64>,
+    pub trigger: TunedTrigger,
     pub reason: String,
     /// A context cap known to apply to only some installs sharing the setting.
     pub conflicting_cap: Option<i64>,
@@ -1243,7 +1271,7 @@ pub struct BashCapControl {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionControl {
     /// The days in effect (30 when unset); None when the setting is not a whole number of
-    /// days of at least 1, which Claude Code rejects.
+    /// days of at least 1, or the admin-console cache sets it.
     pub days: Option<u64>,
     /// Where `cleanupPeriodDays` is set, or the user's settings file that would set it.
     pub owner: String,
@@ -1344,6 +1372,12 @@ pub struct Profile {
     /// Under `doctor --defaults`, the switches policy turns off, with the policy file, which
     /// keep a feature off whatever `pretended_on` restores; empty otherwise.
     pub policy_off: Vec<(String, Control)>,
+    /// Why a switch or output cap is unknown under cached admin-console policy.
+    pub unresolved_settings: IndexMap<String, String>,
+    /// Cached additive rules that may block a restoration under `--defaults`.
+    pub cached_denials: Vec<Control>,
+    /// A cached provider selection leaves even the implicit API price unknown.
+    pub provider_unresolved: bool,
     /// Under `doctor --defaults`, each switch an OpenCode project file leaves off in a
     /// directory this profile's sessions ran in during the window. Apart from `pretended_on`,
     /// which every request on a line reads, since a project's file reaches only the sessions
@@ -1432,6 +1466,9 @@ impl Profile {
             switched_off: vec![],
             pretended_on: vec![],
             policy_off: vec![],
+            unresolved_settings: IndexMap::default(),
+            cached_denials: vec![],
+            provider_unresolved: false,
             project_resets: vec![],
             real_global: vec![],
             cache_stack: None,
@@ -1441,6 +1478,9 @@ impl Profile {
     /// The price catalog its requests use when they record none: a Claude profile on
     /// Anthropic's own API prices at `anthropic`, like one on Claude Platform on AWS.
     pub fn catalog(&self) -> Option<&str> {
+        if self.provider_unresolved {
+            return None;
+        }
         self.provider
             .as_deref()
             .or((self.harness == Harness::Claude).then_some("anthropic"))
@@ -2364,7 +2404,7 @@ pub struct CompactionCheck {
     pub models: Vec<Option<Text>>,
     /// No setting names the window, so `current` is Claude Code's tuned window for the model.
     pub unset: bool,
-    /// The window a setting names when the model's context window caps it; `current` is the cap.
+    /// The configured window when the effective trigger is capped or unknown.
     pub setting: Option<i64>,
     pub baseline_cost: Cost,
     pub observed_summary_cost: Cost,

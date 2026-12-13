@@ -676,6 +676,15 @@ pub(crate) fn discover(
     options: &DiscoveryOptions,
     profiles: &mut Vec<Profile>,
 ) -> Result<Vec<T3State>, ScanError> {
+    discover_with_policy(options, profiles, managed_policy_unresolved())
+}
+
+/// Discover instances with the machine policy probe supplied separately from user settings.
+pub(crate) fn discover_with_policy(
+    options: &DiscoveryOptions,
+    profiles: &mut Vec<Profile>,
+    policy_unresolved: bool,
+) -> Result<Vec<T3State>, ScanError> {
     let mut paths = Vec::new();
     if !options.explicit() {
         paths.push((Path::new(&options.home).join(".t3/userdata"), false));
@@ -699,7 +708,6 @@ pub(crate) fn discover(
     );
     let mut states = Vec::new();
     let mut seen = HashSet::default();
-    let policy_unresolved = managed_policy_unresolved();
     for (path, required) in paths {
         let path = absolute(path)?;
         let path = match crate::discovery::realpath(&path.to_string_lossy()) {
@@ -1024,6 +1032,7 @@ pub(crate) fn discover(
                     .filter(|n| (100_000..=1_000_000).contains(n))
                     .ok_or_else(|| fail("invalid T3 compaction window", &file))?;
                 profile.compaction.models.clear();
+                let policy = profile.compaction.default.comparison_unknown.take();
                 profile.compaction.default = WindowControl {
                     value: Some(value),
                     owner: format!("{owner}.config.autoCompactWindow"),
@@ -1036,6 +1045,9 @@ pub(crate) fn discover(
                     unset: false,
                     setting: None,
                 };
+                if let Some(why) = policy {
+                    profile.compaction.default.unresolve(&why);
+                }
             }
             if harness == Harness::Claude {
                 crate::controls::t3_percent(

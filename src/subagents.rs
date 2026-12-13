@@ -509,28 +509,43 @@ pub fn discover(
             Harness::Claude => {
                 let user = options.settings(&profile.settings_file, Harness::Claude)?;
                 let managed_file = options.managed_settings_file.as_str();
-                let managed = settings(managed_file, Harness::Claude)?;
+                let policy = crate::discovery::Policy::read(options, &profile.root)?;
                 // A T3 instance launches Claude Code under its own environment.
                 let local_env = match &profile.t3 {
                     Some(t3) => t3.env.as_ref().unwrap_or(&empty),
                     None if active == profile.root => env,
                     None => &empty,
                 };
+                let resolve = |scopes: &[SettingsScope], definitions| {
+                    let mut agents =
+                        claude_controls(scopes, local_env, definitions, profile.t3.as_ref());
+                    if let Some(why) = policy.sets(
+                        &[],
+                        &[
+                            "CLAUDE_CODE_SUBAGENT_MODEL",
+                            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+                            "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP",
+                        ],
+                    ) {
+                        agents.model = None;
+                        agents.unresolved = Some(why);
+                    }
+                    if let Some(why) = policy.sets(&[], &["CLAUDE_CODE_SUBAGENT_EFFORT"]) {
+                        agents.effort = None;
+                        agents.effort_unresolved = Some(why);
+                    }
+                    agents
+                };
                 let user_scope = SettingsScope {
                     config: &user,
                     file: &profile.settings_file,
                 };
                 let managed_scope = SettingsScope {
-                    config: &managed,
+                    config: &policy.managed,
                     file: managed_file,
                 };
                 let own = claude_definitions(&join(&[&profile.root, "agents"]), None)?;
-                let agents = claude_controls(
-                    &[user_scope, managed_scope],
-                    local_env,
-                    own.clone(),
-                    profile.t3.as_ref(),
-                );
+                let agents = resolve(&[user_scope, managed_scope], own.clone());
                 for cwd in existing {
                     let [
                         (project_file, project),
@@ -578,8 +593,7 @@ pub fn discover(
                         }
                         definitions.extend(project_agents[&dir].iter().cloned());
                     }
-                    let scoped =
-                        claude_controls(&scopes, local_env, definitions, profile.t3.as_ref());
+                    let scoped = resolve(&scopes, definitions);
                     if scoped != agents {
                         scoped_dirs.insert(cwd, scoped);
                     }

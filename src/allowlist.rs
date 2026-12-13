@@ -38,7 +38,7 @@ pub fn control(
             remote.file
         )));
     }
-    // The caller leaves the managed file out of `scopes` when the admin console replaces it.
+    // The managed scope is empty when the admin console replaces it.
     let managed = scopes.iter().find(|s| s.file == managed_file);
     if let Some((m, key)) =
         managed.and_then(|m| UNRESOLVED.into_iter().find(|k| sets(m, k)).map(|k| (m, k)))

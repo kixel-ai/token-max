@@ -3497,10 +3497,12 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                 .collect();
             out.field("Models", &models.join(", "));
             if let Some(setting) = c.setting {
-                out.field(
-                    "Window setting",
-                    &format!("{setting} tokens, capped at the model's context window"),
-                );
+                let note = if c.base.current.is_some() {
+                    "capped at the model's context window"
+                } else {
+                    "effective trigger unknown"
+                };
+                out.field("Window setting", &format!("{setting} tokens, {note}"));
             }
             out.field(
                 "Conditional TTL baseline",
@@ -4841,6 +4843,27 @@ fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
         value,
         text,
     };
+    for p in report
+        .scan
+        .profiles
+        .iter()
+        .filter(|p| p.harness == Harness::Claude && c.profiles.contains(&p.id))
+    {
+        let unknown =
+            |label, key, why: &String| cap(label, key, "unknown".into(), capitalize(why), None);
+        if c.name == "Bash" {
+            if let Some(why) = p.unresolved_settings.get("bashOutputMaxChars") {
+                return Some(unknown("Bash output", "bashOutputMaxChars", why));
+            }
+            if let Some(why) = p.unresolved_settings.get("BASH_MAX_OUTPUT_LENGTH") {
+                return Some(unknown("Bash output", "env.BASH_MAX_OUTPUT_LENGTH", why));
+            }
+        } else if c.name.starts_with("mcp__")
+            && let Some(why) = p.unresolved_settings.get("MAX_MCP_OUTPUT_TOKENS")
+        {
+            return Some(unknown("MCP output", "env.MAX_MCP_OUTPUT_TOKENS", why));
+        }
+    }
     Some(match c.harness {
         Harness::Claude if c.name == "Bash" => match (
             number("bashOutputMaxChars"),
@@ -8257,6 +8280,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             },
             CheckResult::Compaction(c) => {
                 let mut text = match c.setting {
+                    Some(setting) if c.base.current.is_none() => format!(
+                        "Set to {} tokens, but the effective trigger is unknown. ",
+                        count(setting)
+                    ),
                     Some(setting) => format!(
                         "Set to {} tokens, which the model's context window caps at {current}. ",
                         count(setting),
@@ -11169,7 +11196,7 @@ pub(crate) mod tests {
         report.scan.profiles[0].compaction.tuned.insert(
             "claude-opus-5-5".into(),
             TunedWindow {
-                value: Some(1_000_000),
+                trigger: TunedTrigger::Known(1_000_000),
                 reason: "synthetic".into(),
                 conflicting_cap: None,
             },

@@ -5,6 +5,10 @@
 "anthracite-org/magnum-v4-72b": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"magnum","release_date":"2024-10-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32000},"cost":{"input":3.174,"output":5.29}},
 "mistralai/mistral-saba": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"mistral","release_date":"2025-02-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32768},"cost":{"input":0.2116,"output":0.6348,"cache_read":0.02116}},
 "mistralai/mixtral-8x22b-instruct": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"mixtral","release_date":"2024-04-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":65536},"cost":{"input":2.116,"output":6.348,"cache_read":0.2116}},
+"openai/gpt-5": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":1.25,"output":10,"cache_read":0.125}},
+"openai/gpt-5-mini": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-mini","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.25,"output":2,"cache_read":0.025}},
+"openai/gpt-5-nano": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-nano","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.05,"output":0.4,"cache_read":0.005}},
+"openai/gpt-5-pro": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-pro","release_date":"2025-10-06","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":15.87,"output":126.96}},
 "stepfun/step-5-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":1.058,"output":2.8566,"cache_read":0.0529}},
 "tencent/hy4-preview": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.882372,"output":2.646058,"cache_read":0.044436}},
 "undi95/remm-slerp-l2-13b": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"remm","release_date":"2023-07-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":6144},"cost":{"input":0.529,"output":0.7935}}
@@ -35,13 +39,30 @@
 "cloudflare-ai-gateway": {
 "unbiased/pareto": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"pareto","release_date":"2026-09-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":2.5,"output":7.5,"cache_read":0.25}}
 },
+"cloudflare-workers-ai": {
+"@cf/cloudflare/clef-2": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"clef","release_date":"2026-12-10","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":65536},"cost":{"input":0.24,"output":0}}
+},
 "concentrate": {
 "gpt-5": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"gpt","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":1.25,"output":10,"cache_read":0.125}},
 "inkling": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"inkling","release_date":"2026-07-15","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":1.2,"output":5,"cache_read":0.27}},
 "o3": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"o","release_date":"2025-04-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":2,"output":8,"cache_read":0.5}}
 },
+"databricks": {
+"databricks-gpt-5": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":1.25,"output":10,"cache_read":0.125}},
+"databricks-gpt-5-mini": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-mini","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.25,"output":2,"cache_read":0.025}},
+"databricks-gpt-5-nano": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-nano","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.05,"output":0.4,"cache_read":0.005}}
+},
+"deepinfra": {
+"Sao10K/L3-8B-Lunaris-v1-Turbo": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"lunaris","release_date":"2024-08-13","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":8192},"cost":{"input":0.04,"output":0.05}},
+"Sao10K/L3.1-70B-Euryale-v2.2": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"euryale","release_date":"2024-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.85,"output":0.85}},
+"ibm-granite/granite-4.2-8b": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"granite","release_date":"2026-08-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.06,"output":0.25,"cache_read":0.015}}
+},
 "digitalocean": {
 "openai-gpt-image-1.5": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt-image","release_date":"2025-11-25","tool_call":false,"status":"deprecated","modalities":{"output":["text","image"]},"limit":{"context":0},"cost":{"input":5,"output":10,"cache_read":1}}
+},
+"edenai": {
+"o3": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"o","release_date":"2025-04-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":2,"output":8,"cache_read":0.5}},
+"o3-pro": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"o-pro","release_date":"2025-06-10","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":20,"output":80}}
 },
 "hetzner": {
 "Qwen/Qwen3.6-35B-A3B-FP8": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"qwen","release_date":"2026-04-17","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0,"cache_read":0}},
@@ -174,9 +195,23 @@
 "inclusionai/ling-3.0-tiny:thinking": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"ling-tiny","release_date":"2026-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.015,"output":0.045,"cache_read":0.003}},
 "kitani/evolve-beta": {"fetched_at":"2026-12-01T19:50:35.000Z","release_date":"2026-11-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":0,"output":0}},
 "meituan/longcat-2.5-preview": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"longcat","release_date":"2026-09-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":0.7875,"output":3.0975,"cache_read":0.01575}},
+"minimax/minimax-m2": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"minimax-m","release_date":"2025-10-27","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":0.17,"output":1.53,"cache_read":0.085}},
 "minimax/minimax-m2.7-turbo": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"minimax-m","release_date":"2026-03-18","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":204800},"cost":{"input":0.6,"output":2.4,"cache_read":0.3}},
+"mistralai/mistral-large": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"mistral-large","release_date":"2024-02-26","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":128000},"cost":{"input":2.006,"output":6.001,"cache_read":0.2}},
+"mistralai/mistral-medium-3": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"mistral-medium","release_date":"2025-05-07","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.44,"output":2.2,"cache_read":0.044}},
+"mistralai/mistral-saba": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"mistral","release_date":"2025-02-17","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32768},"cost":{"input":0.1989,"output":0.595,"cache_read":0.09945}},
+"mistralai/mixtral-8x22b-instruct-v0.1": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"mixtral","release_date":"2024-04-17","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":65536},"cost":{"input":2,"output":6,"cache_read":0.2}},
+"moondream/moondream3-preview": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"moondream","release_date":"2026-10-16","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32000},"cost":{"input":0.3,"output":2.5,"cache_read":0.15}},
+"moondream/moondream3.1-9b-a2b": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"moondream","release_date":"2026-07-07","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32000},"cost":{"input":0.3,"output":2.5,"cache_read":0.15}},
 "nex-agi/nex-n2.5-mini": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"nex-n-mini","release_date":"2026-09-22","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.025,"output":0.1,"cache_read":0.0025}},
 "nex-agi/nex-n2.5-pro": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"nex-n-pro","release_date":"2026-09-22","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.075,"output":0.25,"cache_read":0.015}},
+"nex-agi/nex-n2.6": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"nex-n","release_date":"2026-11-10","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.15,"output":0.5,"cache_read":0.03}},
+"openai/gpt-5": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":1.25,"output":10,"cache_read":0.125}},
+"openai/gpt-5-nano": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-nano","release_date":"2025-08-07","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.05,"output":0.4,"cache_read":0.005}},
+"openai/gpt-5-pro": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-pro","release_date":"2025-10-06","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":15,"output":120,"cache_read":1.5}},
+"openai/o3": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"o","release_date":"2025-04-16","tool_call":false,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":2,"output":8,"cache_read":0.5}},
+"qwen/qwen3-235b-a22b-thinking-2507": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"qwen","release_date":"2025-07-25","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.3,"output":0.5,"cache_read":0.15}},
+"speakleash/bielik-11b-v3.0-instruct": {"fetched_at":"2026-12-11T20:15:09.000Z","release_date":"2026-10-15","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":32768},"cost":{"input":0.48,"output":0.48,"cache_read":0.24}},
 "tencent/hy4-preview": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.7506,"output":2.2509,"cache_read":0.0378}},
 "upstage/solar-mini4": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"solar-mini","release_date":"2026-09-22","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":524288},"cost":{"input":0.05,"output":0.2,"cache_read":0.005}},
 "upstage/solar-mini4:thinking": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"solar-mini","release_date":"2026-09-22","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":524288},"cost":{"input":0.05,"output":0.2,"cache_read":0.005}},
@@ -196,8 +231,14 @@
 },
 "openai": {
 "chatgpt-image-latest": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt-image","release_date":"2025-12-16","tool_call":false,"status":"deprecated","modalities":{"output":["text","image"]},"limit":{"context":0},"cost":{"input":5,"output":10,"cache_read":1.25}},
+"gpt-5": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":1.25,"output":10,"cache_read":0.125}},
+"gpt-5-mini": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-mini","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.25,"output":2,"cache_read":0.025}},
+"gpt-5-nano": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-nano","release_date":"2025-08-07","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":0.05,"output":0.4,"cache_read":0.005}},
+"gpt-5-pro": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"gpt-pro","release_date":"2025-10-06","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":400000},"cost":{"input":15,"output":120}},
 "gpt-image-1-mini": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt-image-mini","release_date":"2025-09-26","tool_call":false,"status":"deprecated","modalities":{"output":["text","image"]},"limit":{"context":0}},
-"gpt-image-1.5": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt-image","release_date":"2025-11-25","tool_call":false,"status":"deprecated","modalities":{"output":["text","image"]},"limit":{"context":0},"cost":{"input":5,"output":10,"cache_read":1.25}}
+"gpt-image-1.5": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"gpt-image","release_date":"2025-11-25","tool_call":false,"status":"deprecated","modalities":{"output":["text","image"]},"limit":{"context":0},"cost":{"input":5,"output":10,"cache_read":1.25}},
+"o3": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"o","release_date":"2025-04-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":2,"output":8,"cache_read":0.5}},
+"o3-pro": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"o-pro","release_date":"2025-06-10","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":200000},"cost":{"input":20,"output":80}}
 },
 "opencode": {
 "kimi-k2.7-code": {"fetched_at":"2026-11-30T19:02:48.000Z","family":"kimi-code","release_date":"2026-06-12","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0.95,"output":4,"cache_read":0.19}}
@@ -242,6 +283,13 @@
 "deepseek-ai/DeepSeek-V4-Pro-0813": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"deepseek-pro","release_date":"2026-08-13","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.6,"output":1.9,"cache_read":0.03}},
 "stepfun-ai/Step-5-Preview": {"fetched_at":"2026-12-06T18:45:14.000Z","family":"step","release_date":"2026-09-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.9,"output":2.43,"cache_read":0.09}}
 },
+"tencent-token-plan": {
+"deepseek/deepseek-v4-pro": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"deepseek-pro","release_date":"2026-08-13","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000}},
+"hy4-preview": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.898298,"output":2.694894,"cache_read":0.044915}}
+},
+"tencent-tokenhub": {
+"hy4-preview": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"hy","release_date":"2026-08-28","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0.834,"output":2.501,"cache_read":0.042}}
+},
 "togetherai": {
 "deepseek-ai/DeepSeek-V4-Pro-0813": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"deepseek-pro","release_date":"2026-08-13","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":1.32,"output":3.96,"cache_read":0.13}},
 "openai/gpt-oss-120b": {"fetched_at":"2026-12-09T03:54:22.000Z","family":"gpt-oss","release_date":"2025-08-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":131072},"cost":{"input":0.15,"output":0.6}},
@@ -265,6 +313,13 @@
 "recursive/flint-v1.0": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"flint","release_date":"2026-11-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":262144},"cost":{"input":0,"output":0}},
 "reflection/beam-free": {"fetched_at":"2026-12-01T19:50:35.000Z","family":"beam-free","release_date":"2026-10-05","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}},
 "stealth/tinsel-alpha": {"fetched_at":"2026-12-06T18:45:14.000Z","release_date":"2026-12-04","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1048576},"cost":{"input":0,"output":0}}
+},
+"zai-coding-plan": {
+"glm-4.7": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"glm","release_date":"2025-12-22","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":202752},"cost":{"input":0,"output":0,"cache_read":0,"cache_write":0}},
+"glm-5-turbo": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"glm-turbo","release_date":"2026-03-15","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":202752},"cost":{"input":0,"output":0,"cache_read":0,"cache_write":0}},
+"glm-5.2": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"glm","release_date":"2026-06-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":0,"output":0,"cache_read":0,"cache_write":0}},
+"glm-5.2-highspeed": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"glm","release_date":"2026-06-16","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":0,"output":0,"cache_read":0,"cache_write":0}},
+"glm-5.3-highspeed": {"fetched_at":"2026-12-11T20:15:09.000Z","family":"glm","release_date":"2026-08-14","tool_call":true,"status":"deprecated","modalities":{"output":["text"]},"limit":{"context":1000000},"cost":{"input":0,"output":0,"cache_read":0,"cache_write":0}}
 }
 }
 }

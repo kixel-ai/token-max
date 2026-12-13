@@ -545,9 +545,10 @@ pub fn export(
                     if !row.unpriced_reasons.iter().any(|r| r == reason) {
                         row.unpriced_reasons.push(reason.to_string());
                     }
-                    // Pricing a recorded request leaves only priced gaps, each with a code.
-                    let code = unknown.code().expect("a recorded request's gap has a code");
-                    if !row.unpriced_codes.contains(&code) {
+                    // Every gap pricing finds has a code; only a replay's counterfactual lacks one.
+                    if let Some(code) = unknown.code()
+                        && !row.unpriced_codes.contains(&code)
+                    {
                         row.unpriced_codes.push(code);
                     }
                 }

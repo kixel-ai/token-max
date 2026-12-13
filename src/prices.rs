@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Pricing, Request, Text,
-    TierScenario, Unknown, UnpricedCode as Code, Usd,
+    Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Pricing, Request,
+    RequestMeta, Text, TierScenario, Unknown, UnpricedCode as Code, Usd,
 };
 use crate::safe::{ScanError, iso, label, object, truthy};
 
@@ -366,11 +366,12 @@ impl Catalog {
     /// bundled one, and the pricing rules this build applies them with, but not with where it
     /// was read from or when; an SSH destination priced from it reports the same.
     pub fn revision(&self) -> String {
-        self.revision_under(crate::build_info::PRICING_RULES)
+        self.revision_under(crate::build_info::PRICING_RULES, bundled_providers())
     }
 
-    /// [`Catalog::revision`] under the pricing rules whose digest is `rules`.
-    fn revision_under(&self, rules: &str) -> String {
+    /// [`Catalog::revision`] under the pricing rules whose digest is `rules`, with `known` as
+    /// the bundled snapshot's providers, which decide [`Catalog::custom`] for a file catalog.
+    fn revision_under(&self, rules: &str, known: &HashSet<String>) -> String {
         use sha2::{Digest, Sha256};
         use std::collections::BTreeMap;
         let models: BTreeMap<&str, BTreeMap<&str, &ModelPrice>> = self
@@ -381,11 +382,15 @@ impl Catalog {
                 (provider.as_str(), models.collect())
             })
             .collect();
+        // A bundled catalog is its own provider list.
+        let known: Option<std::collections::BTreeSet<&str>> =
+            (!self.bundled).then(|| known.iter().map(String::as_str).collect());
         let mut hash = Sha256::new();
-        // Every field but the last has a fixed length, so none can shift into another.
+        // The rules digest and flag have fixed lengths and the JSON delimits itself, so no
+        // field can shift into another.
         hash.update(rules);
         hash.update([u8::from(self.bundled)]);
-        hash.update(serde_json::to_vec(&models).expect("prices serialize"));
+        hash.update(serde_json::to_vec(&(known, models)).expect("prices serialize"));
         crate::safe::hex(&hash.finalize()[..8])
     }
 
@@ -1667,30 +1672,77 @@ const ORDINARY: &str = "ordinary input unrecorded";
 pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Components {
     let u = &p.usage;
     let empty_cache = !p.kind.is_unknown() && u.read == Some(0) && u.write == Some(0);
-    let selected =
-        if u.input.is_none() && u.output.is_none() && u.read.is_none() && u.write.is_none() {
-            Err(Gap(Code::MissingUsage, "request usage is not recorded"))
-        } else {
-            selected_rates(catalog, r, p)
-        };
-    let selected = match selected {
-        Ok(selected) => selected,
-        Err(Gap(code, reason)) => {
-            let mut cost = unpriced_cost(code, reason);
-            if conditional_tier(r, p) {
-                cost.assumptions.push(TIER_SENSITIVITY.into());
-            }
-            return Components {
-                cache: if empty_cache {
-                    zero_cost()
-                } else {
-                    cost.clone()
-                },
-                ordinary: cost.clone(),
-                output: cost,
-            };
-        }
+    let recorded = u.input.is_some() || u.output.is_some() || u.read.is_some() || u.write.is_some();
+    let selected = if recorded {
+        selected_rates(catalog, r, p)
+    } else {
+        Err(Gap(Code::MissingUsage, "request usage is not recorded"))
     };
+    let gap = match selected {
+        Ok(selected) => return charge_components(r, p, selected),
+        Err(gap) => gap,
+    };
+    // Gaps in the transcript's own counts hold under any rates, so they join the rate's gap
+    // rather than hide behind it.
+    let counted = recorded.then(|| {
+        let unrated = Selected {
+            rates: Rates::default(),
+            assumptions: vec![],
+        };
+        charge_components(r, p, unrated)
+    });
+    let unpriced = |counted: Option<Cost>| {
+        let mut cost = unpriced_cost(gap.0, gap.1);
+        let transcript = counted.into_iter().flat_map(|c| c.unknown);
+        let transcript = transcript.filter(|u| u.code().is_some_and(transcript_gap));
+        for unknown in transcript {
+            if !cost.unknown.contains(&unknown) {
+                cost.unknown.push(unknown);
+            }
+        }
+        if conditional_tier(r, p) {
+            cost.assumptions.push(TIER_SENSITIVITY.into());
+        }
+        cost
+    };
+    let (cache, ordinary, output) = match counted {
+        Some(c) => (Some(c.cache), Some(c.ordinary), Some(c.output)),
+        None => (None, None, None),
+    };
+    Components {
+        cache: if empty_cache {
+            zero_cost()
+        } else {
+            unpriced(cache)
+        },
+        ordinary: unpriced(ordinary),
+        output: unpriced(output),
+    }
+}
+
+/// Whether `code` is a gap in the transcript's own record, which no catalog or rule prices.
+fn transcript_gap(code: Code) -> bool {
+    match code {
+        Code::MissingCatalogRate
+        | Code::UnsupportedCatalogTiers
+        | Code::UnsupportedServiceTier
+        | Code::UnsupportedSpeed
+        | Code::UnsupportedRegion
+        | Code::UnknownWriteBillingRules
+        | Code::UnsupportedServerTool
+        | Code::UnknownIterationKind => false,
+        Code::UnknownModelProvider
+        | Code::MissingUsage
+        | Code::MissingInputForTier
+        | Code::UnknownCacheLifetime
+        | Code::UnverifiedCumulativeDelta
+        | Code::MissingServerToolCoverage => true,
+    }
+}
+
+/// Charge one part's cache, ordinary input and output at `selected` rates.
+fn charge_components(r: &Request, p: &BillingPart, selected: Selected) -> Components {
+    let u = &p.usage;
     let start = || Cost {
         assumptions: selected.assumptions.clone(),
         ..zero_cost()
@@ -1726,11 +1778,13 @@ pub fn price_components(catalog: &Catalog, r: &Request, p: &BillingPart) -> Comp
         read_rate,
         "cache read rate unknown",
     );
-    // A lifetime split is unknown when the total is recorded, as when Claude Code zeroes
-    // both lifetimes under a nonzero total, and the writes unrecorded when it is not.
-    let split = |count: Option<i64>, reason| match u.write {
-        None => Err(Gap(Code::MissingUsage, "cache writes unrecorded")),
-        Some(_) => unrecorded(count, Code::UnknownCacheLifetime, reason),
+    // A missing lifetime count is an unknown split when the total is recorded, as when Claude
+    // Code zeroes both lifetimes under a nonzero total, and unrecorded writes when it is not.
+    // A recorded lifetime count is charged even when the total is not.
+    let split = |count: Option<i64>, reason| match (count, u.write) {
+        (Some(count), _) => Ok(count),
+        (None, None) => Err(Gap(Code::MissingUsage, "cache writes unrecorded")),
+        (None, Some(_)) => Err(Gap(Code::UnknownCacheLifetime, reason)),
     };
     if r.harness == Harness::Claude {
         let ordinary = match (u.input, u.read, u.write) {
@@ -1962,6 +2016,27 @@ pub fn price_request(catalog: &Catalog, r: &Request) -> Cost {
     request_evidence(r, add_costs(&parts))
 }
 
+/// A request issue: the reader found no assistant usage linked to an API request.
+pub(crate) const NO_LINKED_USAGE: &str =
+    "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown";
+/// A request issue: the reply recorded no usage.
+pub(crate) const USAGE_ABSENT: &str = "request usage is absent";
+/// A request issue: Codex's cumulative usage gave no verified delta for this request.
+pub(crate) const NO_REQUEST_DELTA: &str =
+    "cumulative usage has no verified request delta after start/reset";
+
+/// Each issue on `r` that leaves its own usage unknown, with its pricing code.
+pub(crate) fn usage_gaps(r: &RequestMeta) -> impl Iterator<Item = (&Text, Code)> {
+    r.issues.iter().filter_map(|issue| {
+        let code = match &**issue {
+            NO_LINKED_USAGE | USAGE_ABSENT => Code::MissingUsage,
+            NO_REQUEST_DELTA => Code::UnverifiedCumulativeDelta,
+            _ => return None,
+        };
+        Some((issue, code))
+    })
+}
+
 /// A request's priced parts and fees, unknown when its own record says usage is missing.
 pub(crate) fn request_evidence(r: &Request, mut result: Cost) -> Cost {
     let mut assumptions: IndexSet<String> = result.assumptions.drain(..).collect();
@@ -1972,7 +2047,7 @@ pub(crate) fn request_evidence(r: &Request, mut result: Cost) -> Cost {
     }
     result.assumptions = assumptions.into_iter().collect();
     // Other issues, such as a pricing assumption, stay in `assumptions` only.
-    for (issue, code) in r.usage_gaps() {
+    for (issue, code) in usage_gaps(r) {
         result.total_usd = None;
         result.unknown.push(Unknown::Price {
             code,

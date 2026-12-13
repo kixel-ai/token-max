@@ -1488,7 +1488,11 @@ could not be priced or a transcript had unreadable or unfinished lines.
 A model's entry whose requests could not all be priced lists why in
 `unpricedReasons`, each reason once, in the order first met; the field is
 omitted when every request it reaches is priced, and an exporter older than it
-omits it too. Adding the field is additive.
+omits it too. Adding the field is additive. The reasons are prose for people
+and may be reworded between versions; for example, a missing count and a
+missing rate are separate reasons (`cache reads unrecorded`,
+`cache read rate unknown`) where older versions wrote one
+(`cache reads/rate unknown`). Branch on `unpricedCodes` instead.
 
 `unpricedCodes` gives the same entry's reasons as stable codes, each once, in
 the order first met, for tools that branch on them instead of matching prose.
@@ -1508,6 +1512,13 @@ catalog or token-max may price, is one of:
 | `unsupported_server_tool` | A server tool ran whose fee token-max cannot price |
 | `unknown_iteration_kind` | A usage iteration's kind is unknown, so its billing is |
 
+`unsupported_service_tier` also covers a request whose transcript recorded no
+tier where the rate depends on one: token-max cannot tell which rate applies,
+and a later rule may settle it, so it counts as a pricing-rule gap rather than
+missing usage. A request can name several codes when its gaps overlap, such
+as a model missing from the catalog whose writes also lack their lifetime
+split: repricing with a newer catalog clears only the first.
+
 A transcript or usage gap, which repricing alone cannot recover, is one of:
 
 | Code | Meaning |
@@ -1526,7 +1537,9 @@ model listing a code.
 
 `catalogRevision` is sixteen hex digits naming the price catalog and pricing
 rules that priced the session: it changes when a `--prices-file` or the bundled
-snapshot has different rates, or when a token-max build changes how it applies
+snapshot has different rates, when a `--prices-file` is read by a build whose
+bundled snapshot lists other providers (which decide whether a Codex custom
+provider is priced as OpenAI), or when a token-max build changes how it applies
 them, even under the same version, and not when the same rates are read from
 another path or at another time. Every `--ssh` destination prices with this
 host's catalog and rules, so its sessions name the same revision. A consumer

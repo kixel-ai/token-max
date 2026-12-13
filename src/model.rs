@@ -625,29 +625,6 @@ pub struct RequestMeta {
     pub issues: Vec<Text>,
 }
 
-/// A request issue: the reader found no assistant usage linked to an API request.
-pub const NO_LINKED_USAGE: &str =
-    "api request has no linked assistant usage; failed/in-flight/hidden request billing is unknown";
-/// A request issue: the reply recorded no usage.
-pub const USAGE_ABSENT: &str = "request usage is absent";
-/// A request issue: Codex's cumulative usage gave no verified delta for this request.
-pub const NO_REQUEST_DELTA: &str =
-    "cumulative usage has no verified request delta after start/reset";
-
-impl RequestMeta {
-    /// Each issue that leaves this request's own usage unknown, with its pricing code.
-    pub fn usage_gaps(&self) -> impl Iterator<Item = (&Text, UnpricedCode)> {
-        self.issues.iter().filter_map(|issue| {
-            let code = match &**issue {
-                NO_LINKED_USAGE | USAGE_ABSENT => UnpricedCode::MissingUsage,
-                NO_REQUEST_DELTA => UnpricedCode::UnverifiedCumulativeDelta,
-                _ => return None,
-            };
-            Some((issue, code))
-        })
-    }
-}
-
 impl std::ops::Deref for Request {
     type Target = RequestMeta;
     fn deref(&self) -> &RequestMeta {

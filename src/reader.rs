@@ -23,12 +23,11 @@ use crate::evidence::Encoder;
 use crate::exposure::{ExposureCollector, ExposureReader, is_subagent, js_entries, js_space};
 use crate::model::{
     Agent, Api, Attempt, BillingPart, CacheContext, EventKind, EventMeta, Few, Harness, Id,
-    IdleAttribution, Interner, Location, Millis, NO_LINKED_USAGE, NO_REQUEST_DELTA, Origin,
-    Origins, PartKind, Pricing, Profile, Profiles, Request, RequestEvidence, RequestMeta,
-    RequestedSpeed, Scan, ScanCoverage, Settings, ShellCall, Snapshot, StructuralEvent, Subagent,
-    Text, USAGE_ABSENT, Usage,
+    IdleAttribution, Interner, Location, Millis, Origin, Origins, PartKind, Pricing, Profile,
+    Profiles, Request, RequestEvidence, RequestMeta, RequestedSpeed, Scan, ScanCoverage, Settings,
+    ShellCall, Snapshot, StructuralEvent, Subagent, Text, Usage,
 };
-use crate::prices::Catalog;
+use crate::prices::{Catalog, NO_LINKED_USAGE, NO_REQUEST_DELTA, USAGE_ABSENT};
 use crate::safe::{
     MAX_SAFE_INTEGER, ScanError, count, digest, id, identity, iso, label, object, timestamp, truthy,
 };

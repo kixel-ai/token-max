@@ -351,7 +351,7 @@ fn tier_scenarios_preserve_recorded_parts_and_unknown_alternatives() {
     assert_eq!(rows[3].cost.total_usd, None);
     assert_eq!(rows[4].cost.total_usd, None);
     assert_eq!(r, original);
-    r.issues.push(crate::model::USAGE_ABSENT.into());
+    r.issues.push(super::USAGE_ABSENT.into());
     assert!(
         tier_sensitivity(&c, &[&r])
             .iter()
@@ -1402,9 +1402,7 @@ fn unpriced_requests_name_a_code_for_each_gap() {
     unwritten.parts[0].usage.write = None;
     assert_eq!(codes(&unwritten), [Code::MissingUsage]);
     let mut cumulative = base.clone();
-    cumulative
-        .issues
-        .push(crate::model::NO_REQUEST_DELTA.into());
+    cumulative.issues.push(super::NO_REQUEST_DELTA.into());
     assert_eq!(codes(&cumulative), [Code::UnverifiedCumulativeDelta]);
     let mut uncovered = base.clone();
     uncovered.server_tools = None;
@@ -1478,10 +1476,107 @@ fn catalog_revision_follows_rates_and_rules() {
         panic!("the catalog parses");
     };
     assert_ne!(repriced.revision(), revision);
-    assert_ne!(catalog.revision_under("0000000000000000"), revision);
+    assert_ne!(
+        catalog.revision_under("0000000000000000", bundled_providers()),
+        revision
+    );
     let bundled = Catalog {
         bundled: true,
         ..catalog.clone()
     };
     assert_ne!(bundled.revision(), revision);
+}
+
+/// A model the catalog lacks still reports the transcript's own gaps, such as a gateway's
+/// zeroed write lifetimes, since a catalog that prices the model leaves them unknown.
+#[test]
+fn a_missing_rate_still_reports_an_unknown_write_split() {
+    let catalog = prices();
+    let mut r = make_request();
+    r.parts[0].model = Some("claude-unlisted".into());
+    (r.parts[0].usage.write5m, r.parts[0].usage.write1h) = (None, None);
+    let components = price_components(&catalog, &r, &r.parts[0]);
+    let codes =
+        |cost: &Cost| -> Vec<Code> { cost.unknown.iter().filter_map(Unknown::code).collect() };
+    assert_eq!(
+        components.cache.unknown,
+        [
+            Unknown::Price {
+                code: Code::MissingCatalogRate,
+                reason: "exact model/provider has no public catalog price".into(),
+            },
+            Unknown::Price {
+                code: Code::UnknownCacheLifetime,
+                reason: "5m write split unknown".into(),
+            },
+            Unknown::Price {
+                code: Code::UnknownCacheLifetime,
+                reason: "1h write split unknown".into(),
+            },
+        ]
+    );
+    // The output count is recorded, so only the rate is missing there.
+    assert_eq!(codes(&components.output), [Code::MissingCatalogRate]);
+    assert_eq!(components.cache.known_usd, Usd::ZERO);
+    // A request with no usage at all reports only that.
+    r.parts[0].usage = Usage::default();
+    let unrecorded = price_components(&catalog, &r, &r.parts[0]);
+    assert_eq!(codes(&unrecorded.cache), [Code::MissingUsage]);
+}
+
+/// Recorded write lifetimes keep their charge when the write total is missing; only the
+/// ordinary input, which needs the total, is unrecorded.
+#[test]
+fn known_write_lifetimes_are_charged_without_a_total() {
+    let catalog = prices();
+    let base = make_request();
+    let priced = price_components(&catalog, &base, &base.parts[0]);
+    assert!(priced.cache.known_usd > Usd::ZERO);
+    let mut r = base.clone();
+    r.parts[0].usage.write = None;
+    let components = price_components(&catalog, &r, &r.parts[0]);
+    assert_eq!(components.cache.total_usd, Some(priced.cache.known_usd));
+    assert_eq!(
+        components.ordinary.unknown,
+        [Unknown::Price {
+            code: Code::MissingUsage,
+            reason: ORDINARY.into(),
+        }]
+    );
+    // A lifetime missing beside a missing total stays unrecorded, not charged as zero.
+    r.parts[0].usage.write1h = None;
+    let components = price_components(&catalog, &r, &r.parts[0]);
+    assert_eq!(components.cache.known_usd, priced.cache.known_usd);
+    assert_eq!(
+        components.cache.unknown,
+        [Unknown::Price {
+            code: Code::MissingUsage,
+            reason: "cache writes unrecorded".into(),
+        }]
+    );
+}
+
+/// A `--prices-file` catalog's revision follows the bundled provider list, which decides
+/// whether a Codex provider it lacks is priced as OpenAI; the bundled catalog's does not.
+#[test]
+fn file_catalog_revision_follows_the_bundled_providers() {
+    let rules = crate::build_info::PRICING_RULES;
+    let known: HashSet<String> = ["anthropic".to_string()].into_iter().collect();
+    let more: HashSet<String> = ["anthropic".to_string(), "proxy".to_string()]
+        .into_iter()
+        .collect();
+    let file = prices();
+    assert!(!file.bundled);
+    assert_ne!(
+        file.revision_under(rules, &known),
+        file.revision_under(rules, &more)
+    );
+    let bundled = Catalog {
+        bundled: true,
+        ..file
+    };
+    assert_eq!(
+        bundled.revision_under(rules, &known),
+        bundled.revision_under(rules, &more)
+    );
 }

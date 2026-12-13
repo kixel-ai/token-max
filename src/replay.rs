@@ -1378,7 +1378,7 @@ mod tests {
     const NOW: Millis = 1_800_000_000_000;
     const M5: Ttl = Ttl::FiveMinutes;
     const H1: Ttl = Ttl::OneHour;
-    const UNLINKED: &str = crate::model::NO_LINKED_USAGE;
+    const UNLINKED: &str = crate::prices::NO_LINKED_USAGE;
 
     fn data(requests: Vec<Request>, events: Vec<StructuralEvent>) -> Scan {
         let mut profile = make_profile("profile", "synthetic");

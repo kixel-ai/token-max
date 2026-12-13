@@ -55,7 +55,7 @@ fn with_speed(p: &BillingPart, tier: Option<&str>, speed: Option<&str>) -> Billi
 
 /// The premium of `p` over the same part at standard speed.
 fn difference(catalog: &Catalog, r: &Request, p: &BillingPart) -> Cost {
-    if r.evidence == RequestEvidence::Unknown || r.usage_gaps().next().is_some() {
+    if r.evidence == RequestEvidence::Unknown || crate::prices::usage_gaps(r).next().is_some() {
         return unknown_cost("no verified billed usage for speed comparison");
     }
     let billed = price_components(catalog, r, p);

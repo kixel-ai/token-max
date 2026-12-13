@@ -313,27 +313,7 @@ impl DiscoveryOptions {
         let mut real = settings(file, harness)?;
         let mut pretended = Map::new();
         if harness == Harness::OpenCode {
-            // A declared MCP server is something installed, so it stays, switched on.
-            if let Some(Value::Object(mut mcp)) = real.remove("mcp") {
-                fn switch_on(server: &mut Value) {
-                    if let Value::Object(server) = server {
-                        server.remove("enabled");
-                        server.remove("disabled");
-                    }
-                }
-                // OpenCode 2 reads OpenCode 1's `mcp.<name>` entries beside `mcp.servers`.
-                for (name, server) in mcp.iter_mut() {
-                    match (name.as_str(), server) {
-                        ("servers", Value::Object(servers)) => {
-                            servers.values_mut().for_each(switch_on)
-                        }
-                        // OpenCode 2's `mcp.timeout` has neither switch, so it passes unchanged.
-                        (_, server) => switch_on(server),
-                    }
-                }
-                pretended.insert("mcp".into(), Value::Object(mcp));
-            }
-            return Ok(pretended);
+            return Ok(crate::opencode::pretended(real));
         }
         if harness == Harness::Claude {
             // Which cloud the requests went to, and so how they were billed.
@@ -3450,6 +3430,8 @@ pub(crate) fn profile(
         switched_off: switched_off(harness, &user),
         pretended_on: vec![],
         policy_off: vec![],
+        project_resets: vec![],
+        real_global: vec![],
         cache_stack: None,
     };
     // What the real file turns off, which --defaults shows on unless policy keeps it off.

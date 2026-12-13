@@ -7653,6 +7653,9 @@ pub(crate) fn context_tally(context: &[ContextCost], scan: &Scan, now: Millis) -
 
 /// The settings file a piece's switch lives in: its first profile's.
 fn piece_file(c: &ContextCost, out: &Out<'_>) -> String {
+    if let Some(file) = &c.setting_file {
+        return out.home(file);
+    }
     out.profiles
         .get(first_profile(c))
         .map_or_else(|| "settings.json".into(), |p| out.home(&p.settings_file))
@@ -9118,9 +9121,14 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     }
     // Under --defaults, a feature a settings file turns off that no request in the window
     // carried: on, at a cost no transcript shows. An allowlist names no tool it leaves out.
+    // An OpenCode project file's switch is carried only by a line naming that file, since
+    // the same switch in another project reaches other sessions; the profile's own switch
+    // by any line restoring it, which a project file's measured line already prices.
     let mut seen_on: Vec<(String, &crate::model::Control)> = vec![];
     for p in &report.scan.profiles {
-        for (file, control) in &p.pretended_on {
+        let global = p.pretended_on.iter().map(|(f, k)| (f, k, false));
+        let project = p.project_resets.iter().map(|r| (&r.file, &r.control, true));
+        for (file, control, project) in global.chain(project) {
             // A server recommended off hides its tools' lines, which still say what was sent.
             let carried = report
                 .context
@@ -9132,6 +9140,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         && c.control
                             .as_ref()
                             .is_some_and(|k| crate::defaults::covers(control, k))
+                        && (!project || c.setting_file.as_deref().map(real) == Some(real(file)))
                 });
             let real_file = real(file);
             if carried
@@ -9149,9 +9158,13 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .iter()
                 .filter(|q| {
                     q.harness == p.harness
-                        && q.pretended_on.iter().any(|(f, k)| {
-                            real(f) == real_file && crate::defaults::same_switch(k, control)
-                        })
+                        && q.pretended_on
+                            .iter()
+                            .map(|(f, k)| (f, k))
+                            .chain(q.project_resets.iter().map(|r| (&r.file, &r.control)))
+                            .any(|(f, k)| {
+                                real(f) == real_file && crate::defaults::same_switch(k, control)
+                            })
                 })
                 .map(|q| q.id.clone())
                 .collect();
@@ -9169,9 +9182,15 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 crate::defaults::switch_kind(control).and_then(kind_group),
                 format!("{shown}:{}", kind_path(&control.path)),
             );
-            row.evidence = format!(
-                "{shown} turns it off, so no request in the window carried it, and what it costs on is unknown."
-            );
+            row.evidence = if project {
+                format!(
+                    "{shown} turns it off for the sessions under it, and what it costs on there is unknown."
+                )
+            } else {
+                format!(
+                    "{shown} turns it off, so no request in the window carried it, and what it costs on is unknown."
+                )
+            };
             rows.push(row);
         }
     }
@@ -9957,13 +9976,16 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
                 }
             }
             Some(control) => {
-                let file = report
-                    .scan
-                    .profiles
-                    .iter()
-                    .rev()
-                    .find(|p| p.id == first)
-                    .map_or_else(|| "settings.json".into(), |p| out.home(&p.settings_file));
+                let file = match &c.setting_file {
+                    Some(file) => out.home(file),
+                    None => report
+                        .scan
+                        .profiles
+                        .iter()
+                        .rev()
+                        .find(|p| p.id == first)
+                        .map_or_else(|| "settings.json".into(), |p| out.home(&p.settings_file)),
+                };
                 format!(
                     "{}: {} in {file}",
                     match c.verdict {
@@ -10328,7 +10350,7 @@ pub(crate) mod tests {
     }
 
     /// A context row with its derived per-use cost and verdict at a $1 limit.
-    fn context_piece(
+    pub(crate) fn context_piece(
         kind: ContextKind,
         name: &str,
         control: Option<Control>,
@@ -10348,6 +10370,7 @@ pub(crate) mod tests {
             description: None,
             shares: vec![],
             pretended_requests: None,
+            setting_file: None,
             profiles: vec!["profile".into()],
             kind,
             name: name.into(),
@@ -16218,6 +16241,7 @@ pub(crate) mod tests {
             description: None,
             shares: vec![],
             pretended_requests: None,
+            setting_file: None,
             profiles: vec![report.scan.profiles[0].id.clone()],
             kind: ContextKind::Skill,
             name: name.into(),
@@ -16341,6 +16365,7 @@ pub(crate) mod tests {
             description: None,
             shares: vec![],
             pretended_requests: None,
+            setting_file: None,
             profiles: vec![profile.clone()],
             kind,
             name: name.into(),

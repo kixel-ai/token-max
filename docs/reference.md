@@ -1157,8 +1157,19 @@ project provider override under unresolved T3 settings leave the catalog
 unknown. The historical endpoint is unknown.
 Each MCP server a Codex file declares stays declared, without its `enabled`,
 `enabled_tools` or `disabled_tools`, since a server is something installed
-rather than a setting's value. A T3 thread's model selection is T3's default,
-so fast mode is off.
+rather than a setting's value. So does each server an OpenCode global or
+project file declares, without its `enabled` or `disabled`. A switch an OpenCode
+project file leaves off, as OpenCode resolves its files (a later declaration
+of a server replaces an earlier one whole, and a skill's permission is read over
+the profile's global files and then the project's, so a global rule can still
+allow it), belongs to the profiles that ran sessions under it. A server or
+skill line names that file when it is the only project file turning the
+feature off in every directory the line's requests ran in; otherwise each
+file's switch is a line of its own whose cost on is unknown. A global file's
+switch for a feature on such a line adds no line of its own. A project whose
+files can't be read names no switch, and the coverage notes name its
+directory. A T3 thread's model selection is T3's
+default, so fast mode is off.
 
 The header ends `as a default user (--defaults)`, and `--details` says under
 it what was pretended away. Every check then runs as it would for that user,

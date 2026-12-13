@@ -466,9 +466,16 @@ pub(crate) fn how(profiles: &[Profile], source: &Source<'_>, defaults: bool) -> 
             reason: "its profile is no longer selected".into(),
         },
         (Some(profile), Source::Check(result)) => check_how(result, profile),
-        (Some(_), Source::Piece(c)) => match &c.control {
-            Some(control) => switch(&members, control.into(), defaults),
-            None => How::Manual {
+        (Some(_), Source::Piece(c)) => match (&c.control, &c.setting_file) {
+            // Only under --defaults, which drops the inline config that could outrank an
+            // OpenCode project file: its switch is set in that file.
+            (Some(control), Some(file)) => How::Edit(Patch {
+                file: file.clone(),
+                harness: c.harness,
+                edits: vec![control.into()],
+            }),
+            (Some(control), None) => switch(&members, control.into(), defaults),
+            (None, _) => How::Manual {
                 step: "disable it in config.toml with [[skills.config]]".into(),
                 reason: "the recorded catalog does not give its SKILL.md path".into(),
             },

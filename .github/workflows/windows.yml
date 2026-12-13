@@ -1,0 +1,58 @@
+name: Windows
+
+# Reusable: Check calls this at `@main` for Kixel Quest's `main` candidates. The
+# `public-windows` runner group admits only this file at `refs/heads/main`, so an
+# edit takes effect on candidates after it lands, and the guards below stay
+# here because the group admits the file for any caller.
+on:
+  workflow_call:
+    outputs:
+      ran:
+        description: "true once the Windows tests ran, so a caller can tell a skipped job from a passing one"
+        value: ${{ jobs.test.outputs.ran }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  test:
+    name: Tests (windows)
+    # Only the Kixel Quest bot's pushes to the candidate branch of this
+    # repository get a runner: no pull request, fork, or other ref. 186640430 is
+    # moq-bot[bot].
+    if: >-
+      github.repository == 'kixel-ai/token-max'
+      && github.event_name == 'push'
+      && github.actor_id == '186640430'
+      && github.ref == 'refs/heads/quest-queue/main/candidate'
+    runs-on:
+      group: public-windows
+      labels: public-windows
+    timeout-minutes: 20
+    outputs:
+      ran: ${{ steps.done.outputs.ran }}
+    steps:
+      # `if:` compares strings case-insensitively but ruleset ref patterns do
+      # not, so recheck the ref exactly before any code runs. The runner's
+      # default shell is Windows PowerShell 5.1.
+      - name: Require the exact candidate ref
+        shell: powershell
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/quest-queue/main/candidate') { exit 1 }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # The persistent runner already provides the class's Rust and mbx.
+      - name: Run the tests
+        shell: powershell
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo +stable test --locked
+      - id: done
+        shell: powershell
+        run: Add-Content -Path $env:GITHUB_OUTPUT -Value "ran=true"

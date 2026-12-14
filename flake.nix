@@ -78,7 +78,12 @@
             pkgs.python3
             quest.packages.${system}.default
           ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ]
+          ++ pkgs.lib.optional (system == "x86_64-linux") pkgs.mold;
+          # GNU ld rejects --threads=1 from the shared x86_64 Cargo configuration.
+          env = pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-Clink-arg=-fuse-ld=mold";
+          };
           shellHook = quest.lib.mbxShellHook;
         };
       }

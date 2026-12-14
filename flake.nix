@@ -6,9 +6,6 @@
     # shares build scripts, proc-macros, and the crates built on them across repositories.
     nixpkgs.follows = "quest/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
-    # The quest CLI, which serves the quest guide and the skills the stubs in
-    # .claude/skills and .agents/skills call. Tracks main; flake.lock pins the
-    # revision, so `nix flake update quest` upgrades it.
     quest = {
       url = "github:kixel-ai/quest";
       inputs.flake-utils.follows = "flake-utils";
@@ -76,7 +73,6 @@
             # synthetic home with the demo's script and traces the binary on Linux.
             pkgs.curl
             pkgs.python3
-            quest.packages.${system}.default
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
           shellHook = quest.lib.mbxShellHook;

@@ -44,6 +44,23 @@ changing non-Windows managed-settings precedence.
   `docs/reference.md` to remove the documented Windows registry gap, and run
   `just check`.
 
+**Verification so far**
+
+Windows Claude Code 2.1.340 returned the temporary HKCU `availableModels`
+list in the SDK's `get_settings` response, but omitted `lockedEffortLevel`.
+With `CLAUDE_CODE_EFFORT_LEVEL=high`, Opus requests to a loopback stub kept
+`output_config.effort` at `high` for HKCU locks of both `low` and `medium`.
+Do not infer that HKCU can lock effort from its ability to limit models.
+
+## Waiting
+
+- Maintainer (PC): Provide a disposable Windows environment where machine
+  policy can be set for Claude Code 2.1.340. Verify HKLM against a conflicting
+  managed file in first-wins and merge modes, including an HKLM effort lock
+  with a file-only model list, and verify that either admin source excludes
+  HKCU. Check the SDK's effective settings and the effort sent to a local
+  stub API. The shared Windows host must keep its real policy unchanged.
+
 ## Hosts
 
 - windows - needs Windows `reg query` and Windows Claude Code to verify registry policy behavior

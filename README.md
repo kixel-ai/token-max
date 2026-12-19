@@ -158,5 +158,7 @@ for how to read each line, and its sections for each check.
   the accounting, assumptions, sources and limits.
 - [Plans](https://github.com/kixel-ai/token-max/tree/main/quest):
   the work still to come.
-- To work on it, run `nix develop`, then `just check`. See
+- To work on it, install
+  [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) on `PATH`,
+  then run `nix develop` and `just check`. See
   [CONTRIBUTING.md](https://github.com/kixel-ai/token-max/blob/main/CONTRIBUTING.md).

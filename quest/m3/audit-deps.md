@@ -6,6 +6,8 @@ Audit Cargo crates, pinned GitHub Actions, pipeline pins, Nix toolchains, and si
 
 ## Plan
 
+Decided 2026-12-20 (maintainer, /quest-run): ✅ move m2 link from Required to Related so m3 audits run while try-token-audit waits (rejected: keep try-token-audit gating m3 audits)
+
 Baseline: the m2 run covered releases through 2026-11-27.
 
 Scope: the crates in `Cargo.toml`, the GitHub Actions pinned in
@@ -26,9 +28,9 @@ run found crossterm's `derive-more` feature pulling in six unused crates).
 
 - advice
 
-## Required
+## Related
 
-- [m2](/quest/m2/README.md) - the audit runs once per milestone, after m2's work
+- [m2](/quest/m2/README.md) - runs once per milestone
 
 ## Scheduled
 

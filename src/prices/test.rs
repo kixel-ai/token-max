@@ -382,6 +382,9 @@ fn the_bundled_snapshot_prices_each_provider_and_names_its_fetch() {
     ] {
         assert!(catalog.cheapest(provider, None).is_some(), "{provider}");
     }
+    let mut parsed_providers: Vec<&str> = catalog.models.keys().map(String::as_str).collect();
+    parsed_providers.sort_unstable();
+    assert_eq!(bundled_providers(), parsed_providers.as_slice());
     let file = crate::test_support::fixture_path("prices.json");
     let local = load_prices(Some(&file)).unwrap();
     assert!(!local.bundled);
@@ -1561,10 +1564,8 @@ fn known_write_lifetimes_are_charged_without_a_total() {
 #[test]
 fn file_catalog_revision_follows_the_bundled_providers() {
     let rules = crate::build_info::PRICING_RULES;
-    let known: HashSet<String> = ["anthropic".to_string()].into_iter().collect();
-    let more: HashSet<String> = ["anthropic".to_string(), "proxy".to_string()]
-        .into_iter()
-        .collect();
+    let known = ["anthropic"];
+    let more = ["anthropic", "proxy"];
     let file = prices();
     assert!(!file.bundled);
     assert_ne!(
@@ -1579,4 +1580,22 @@ fn file_catalog_revision_follows_the_bundled_providers() {
         bundled.revision_under(rules, &known),
         bundled.revision_under(rules, &more)
     );
+}
+
+#[test]
+fn bundled_provider_extractor_matches_catalog_rules() {
+    let json = r#"{
+        "zeta": {"extra": [1, true, null, {"nested": "a\"b\\c"}], "models": {"m-1": {"cost": {"input": 1.5e-2}}}},
+        "empty": {"models": {}},
+        "blank_model": {"models": {"": {"cost": {"input": 1}}, "bad space": {}}},
+        "bad space": {"models": {"ok": {}}},
+        "alpha\u002d1": {"models": {"ok": {}}}
+    }"#;
+    assert_eq!(
+        super::providers::extract(json).unwrap(),
+        vec!["alpha-1", "zeta"]
+    );
+    assert!(super::providers::extract(r#"{"empty":{"models":{}}}"#).is_err());
+    assert!(super::providers::extract(r#"{"a":{"models":{"m":{}}}} trailing"#).is_err());
+    assert!(super::providers::extract("not json").is_err());
 }

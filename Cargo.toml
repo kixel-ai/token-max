@@ -13,29 +13,29 @@ include = ["/build.rs", "/src", "/skills/token-audit/SKILL.md", "/tests", "/test
 
 [dependencies]
 crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
-ctrlc = { version = "3.5.3", features = ["termination"] }
+ctrlc = { version = "3.5.4", features = ["termination"] }
 foldhash = "0.2.0"
-indexmap = { version = "2.14.2", features = ["serde"] }
-rusqlite = { version = "0.43.0", features = ["bundled", "limits"] }
-jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
-jsonc-parser = { version = "0.34.0", default-features = false, features = ["cst", "serde"] }
-memchr = "2.8.3"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-similar = "3.2.1"
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "raw_value"] }
-sha2 = "0.11.2"
-unicode-segmentation = "1.13.3"
+indexmap = { version = "2.15.0", features = ["serde"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "limits"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
+jsonc-parser = { version = "0.34.2", default-features = false, features = ["cst", "serde"] }
+memchr = "2.8.4"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+similar = "3.3.0"
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order", "raw_value"] }
+sha2 = { version = "0.11.3", default-features = false }
+unicode-segmentation = "1.14.0"
 unicode-width = "0.2.3"
 mimalloc = "0.1.52"
-toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse", "display"] }
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 zstd = { version = "0.14.5", default-features = false }
 
 [build-dependencies]
-sha2 = "0.11.2"
+sha2 = { version = "0.11.3", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [target."cfg(windows)".dependencies]
 winapi-util = "0.1.11"

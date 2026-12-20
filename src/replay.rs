@@ -503,7 +503,7 @@ impl Replayer<'_, '_> {
         ReplayOptions {
             estimates: self.input.estimates,
             catalog: self.input.catalog,
-            ttls: ReplayTtls::all(Some(ttl)),
+            ttls: ReplayTtls::all(ttl),
             since: self.since,
             cold_prefixes,
             estimated_parts: None,

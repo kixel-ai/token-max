@@ -130,7 +130,7 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
     };
     let file = File::open(&snapshot.file).map_err(|_| unreadable())?;
     // The file opened must be the one discovery found, not one swapped in since.
-    if crate::discovery::opened(&file, &snapshot.file) != Some((snapshot.device, snapshot.inode)) {
+    if crate::reader::file_identity(&file).ok() != Some((snapshot.device, snapshot.inode)) {
         return Err(ScanError::new(format!(
             "{shown} changed while it was read; run audit slice again"
         ))

@@ -97,7 +97,7 @@ struct Access<'b, A> {
 macro_rules! forward {
     ($($method:ident),* $(,)?) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
-            let visitor = Visit { inner: visitor, budget: self.budget, heap: true };
+            let visitor = self.visit(visitor, true);
             self.inner.$method(visitor)
         }
     )*};

@@ -2121,12 +2121,12 @@ mod tests {
             )
             .unwrap();
         }
-        rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute_batch(
+        crate::test_support::sqlite_writer(agy.join("conversation_summaries.db")).execute_batch(
             "INSERT INTO conversation_summaries VALUES ('leaf','','[]','','sub-id');
              UPDATE conversation_summaries SET parent_conversation_id='leaf' WHERE conversation_id='main-id';"
         ).unwrap();
         let db = crate::test_support::opencode_database(&w.home);
-        rusqlite::Connection::open(db).unwrap().execute_batch(
+        crate::test_support::sqlite_writer(db).execute_batch(
             "INSERT INTO session_v2 SELECT 'ses_leaf','ses_sub',directory,version,time_created FROM session_v2 WHERE id='ses_sub';
              INSERT INTO session_message SELECT 'msg_leaf','ses_leaf',type,seq,time_created,data FROM session_message WHERE id='msg_4';"
         ).unwrap();
@@ -2141,7 +2141,7 @@ mod tests {
         // A retained summary still joins the leaf after the middle transcript disappears.
         std::fs::remove_file(logs("sub-id").join("transcript.jsonl")).unwrap();
         // The requested root also survives only in the database.
-        rusqlite::Connection::open(agy.join("conversation_summaries.db")).unwrap().execute_batch(
+        crate::test_support::sqlite_writer(agy.join("conversation_summaries.db")).execute_batch(
             "INSERT INTO conversation_summaries VALUES ('root','','[]','','');
              UPDATE conversation_summaries SET parent_conversation_id='root' WHERE conversation_id='main-id';"
         ).unwrap();

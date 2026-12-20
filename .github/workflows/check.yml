@@ -3,10 +3,12 @@ name: Check
 permissions:
   contents: read
 
-# No push trigger: main moves only to commits the merge queue already tested.
+# Test Kixel Quest candidates alongside the GitHub merge queue until cutover.
 # No `edited`: a body or base edit changes no code, and the queue tests every
 # entry against the current base anyway.
 on:
+  push:
+    branches: [quest-queue/main/candidate]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue tests each entry against the current base before it lands.
@@ -14,7 +16,8 @@ on:
   workflow_call:
 
 concurrency:
-  group: check-${{ github.workflow }}-${{ github.ref }}
+  # Rerunning an older candidate must never displace a newer SHA.
+  group: check-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 # A fresh runner reuses no incremental state, and no one attaches a debugger to
@@ -45,17 +48,23 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.sha }}
         run: |
           draft=false
           if [ "$EVENT" = pull_request ]; then
             draft=$(gh api "repos/$REPO/pulls/$PR" --jq .draft)
           fi
+          minimum=0
+          if [ "$EVENT" = push ]; then
+            # Compare from the merge base with main. An empty canary still builds.
+            BASE=main
+            minimum=1
+          fi
           build=true
           if [ -n "$BASE" ]; then
             # A rename counts its old path too, so moving code into quest/ still builds.
             build=$(gh api "repos/$REPO/compare/$BASE...$HEAD" --jq '.files
-              | if length < 300 and ([.[] | .filename, (.previous_filename // empty)]
+              | if length >= '"$minimum"' and length < 300 and ([.[] | .filename, (.previous_filename // empty)]
                   | all(test("^(quest/|(AGENTS|CLAUDE|CONTRIBUTING)\\.md$)")))
                 then "false" else "true" end')
           fi
@@ -72,7 +81,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Install locked Quest
         run: |
           rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
@@ -87,21 +96,13 @@ jobs:
         if: needs.state.outputs.build == 'false'
         run: quest check
 
-  # macOS runs here only for a release; on main it runs after each merge
-  # (macos.yml), since it never failed where Linux passed and its shared
-  # runners held the gate up to an hour.
-  platform:
-    name: Tests (${{ matrix.os }})
+  platform-windows:
+    name: Tests (windows-2025)
     needs: state
-    if: needs.state.outputs.draft == 'false' && needs.state.outputs.build == 'true'
-    runs-on: ${{ matrix.os }}
+    if: needs.state.outputs.draft == 'false' && needs.state.outputs.build == 'true' && github.event_name != 'push'
+    runs-on: windows-2025
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # A called workflow sees its caller's event, so a release reads as neither.
-        os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["windows-2025"]' || '["windows-2025", "macos-15"]') }}
-    steps:
+    steps: &platform-tests
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -113,23 +114,53 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo +stable test --locked
 
+  # A called workflow inherits the release caller's workflow_dispatch event.
+  # On main, macos.yml runs after each merge. Shared macOS runners held the
+  # gate up to an hour without catching failures that Linux missed.
+  platform-macos:
+    name: Tests (macos-15)
+    needs: state
+    if: needs.state.outputs.draft == 'false' && needs.state.outputs.build == 'true' && github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps: *platform-tests
+
+  windows:
+    needs: state
+    if: >-
+      needs.state.outputs.draft == 'false' && needs.state.outputs.build == 'true'
+      && github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'
+    # The public-windows runner group admits only this workflow at refs/heads/main.
+    uses: kixel-ai/token-max/.github/workflows/windows.yml@main # zizmor: ignore[unpinned-uses]
+
   check:
     name: Check
-    needs: [state, source, platform]
+    needs: [state, source, platform-windows, platform-macos, windows]
     # Draft jobs are skipped, so fail this gate until real validation passes.
     # A prior skipped Check must not satisfy protection while a ready run is pending.
     if: always()
     runs-on: ubuntu-24.04
     steps:
-      - name: Require source, and every platform unless only quests changed
+      - name: Require source and the platforms for this run
         env:
+          EVENT: ${{ github.event_name }}
           BUILD: ${{ needs.state.outputs.build }}
           SOURCE: ${{ needs.source.result }}
-          PLATFORM: ${{ needs.platform.result }}
+          HOSTED_WINDOWS: ${{ needs.platform-windows.result }}
+          MACOS: ${{ needs.platform-macos.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          RAN: ${{ needs.windows.outputs.ran }}
         run: |
           test "$SOURCE" = success
-          case "$BUILD" in
-            true) test "$PLATFORM" = success ;;
-            false) test "$PLATFORM" = skipped ;;
+          hosted="$HOSTED_WINDOWS:$MACOS"
+          case "$EVENT:$BUILD" in
+            push:true)
+              test "$hosted" = skipped:skipped
+              test "$WINDOWS" = success
+              test "$RAN" = true
+              ;;
+            pull_request:true|merge_group:true) test "$hosted:$WINDOWS" = success:skipped:skipped ;;
+            pull_request:false|merge_group:false|push:false) test "$hosted:$WINDOWS" = skipped:skipped:skipped ;;
+            workflow_dispatch:true) test "$hosted:$WINDOWS" = success:success:skipped ;;
             *) exit 1 ;;
           esac

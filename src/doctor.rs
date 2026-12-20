@@ -1,7 +1,8 @@
 //! `token-max doctor`'s changes: the settings edit behind each recommendation, offered one
 //! at a time on a terminal and written to a user settings file only after a yes.
 //!
-//! Only a profile's own `settings.json` or `config.toml` is edited. A change some other
+//! Only a profile's own `settings.json`, Codex `config.toml` or global OpenCode config is
+//! edited (plus `.claude.json` when removing a user- or local-scope Claude MCP server). A change some other
 //! owner would still override, such as a shell variable, a project or managed settings file
 //! or T3, is a step to take by hand that names that owner.
 
@@ -4733,7 +4734,8 @@ struct Step<'a> {
 /// locked and read again first, so its removals are made to what it holds then, and stays
 /// locked until it is written. Every backup is staged beside its file before any file is
 /// written, so a failure to back one up writes nothing; each replaces its earlier backup
-/// just before its own file is written. A failure names the files written before it, which
+/// after its own file is written (or stays staged as that write's backup if replacing `.bak`
+/// fails). A failure names the files written before it, which
 /// stay written.
 pub fn write(plan: &Plan) -> Result<Vec<Written>, Failed> {
     let mut written: Vec<Written> = vec![];

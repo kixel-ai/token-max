@@ -1603,7 +1603,6 @@ pub struct T3State {
     pub metadata: String,
     pub snapshot_started_at: Option<String>,
     pub snapshot_finished_at: Option<String>,
-    pub ambiguous_requests: u64,
     /// Requests whose T3 or native control owner stays unresolved, counted by cause.
     pub unresolved: IndexMap<String, u64>,
     /// Requests every T3 owner of which was removed from settings, counted by instance; billed but in no current profile's checks.
@@ -2992,13 +2991,6 @@ pub struct Size {
     pub fingerprint: Id,
 }
 
-/// Which check reports a component: skills or context.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Owner {
-    Skills,
-    Context,
-}
-
 /// Whether a component is one item or an aggregate of several.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Scope {
@@ -3016,12 +3008,10 @@ pub struct Component {
     /// Readable name: a tool, skill, server or file path, never content.
     pub name: String,
     pub category: Category,
-    pub owner: Owner,
     pub group: Option<String>,
     /// One of a few fixed descriptions, shared across components.
     pub provenance: Text,
     pub first_seen: Millis,
-    pub current: Current,
     pub scope: Scope,
     pub members: Vec<String>,
     pub targets: Vec<String>,
@@ -3039,12 +3029,6 @@ pub struct Component {
 pub struct InstructionSize {
     pub bytes: usize,
     pub lines: usize,
-}
-
-/// Whether a historical component is still sent; scans never resolve it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Current {
-    Unresolved,
 }
 
 /// What kind of use an invocation records.

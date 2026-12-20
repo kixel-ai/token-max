@@ -2613,9 +2613,6 @@ pub(crate) fn enrich(
             }
         }
         for (request, matched) in data.turns {
-            if matched.count > 1 {
-                state.ambiguous_requests += 1;
-            }
             if let Some(row) = matched.joined {
                 let harness = harnesses[request.as_str()];
                 joins
@@ -3206,10 +3203,7 @@ mod tests {
         root
     }
     fn db(root: &Path) -> Connection {
-        let db = Connection::open(root.join("statev2.sqlite")).unwrap();
-        // Each fixture insert commits on its own, and a synced commit is slow on
-        // Windows; a test's database never needs to survive a crash.
-        db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
+        let db = crate::test_support::sqlite_writer(root.join("statev2.sqlite"));
         db.execute_batch(include_str!("../test/fixtures/t3-schema.sql"))
             .unwrap();
         db
@@ -3890,7 +3884,6 @@ mod tests {
         db.execute("INSERT INTO orchestration_v2_projection_provider_turns SELECT 'duplicate',thread_id,provider_thread_id,run_attempt_id,status,started_at,completed_at,payload_json,ordinal+1 FROM orchestration_v2_projection_provider_turns",[]).unwrap();
         let scan = read();
         assert!(scan.requests[0].t3.is_none());
-        assert!(scan.t3[0].ambiguous_requests > 0);
         assert_eq!(
             scan.requests[0].requested_speed.as_ref().unwrap().tier,
             None
@@ -5238,7 +5231,7 @@ mod tests {
             assert_eq!(data.turns[id].count, 0, "{id}");
         }
         tx.rollback().unwrap();
-        let writer = Connection::open(root.join("statev2.sqlite")).unwrap();
+        let writer = crate::test_support::sqlite_writer(root.join("statev2.sqlite"));
         writer
             .execute(
                 "UPDATE orchestration_v2_projection_provider_turns SET payload_json=json_set(payload_json,'$.large',?1)",
@@ -5442,7 +5435,7 @@ mod tests {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
         // A session OpenCode's own CLI ran, in the same database.
-        let native_db = Connection::open(&file).unwrap();
+        let native_db = crate::test_support::sqlite_writer(&file);
         native_db
             .execute(
                 "INSERT INTO session_v2 VALUES ('ses_cli', NULL, '/work/repo', '2.2.0', ?1)",
@@ -5729,7 +5722,7 @@ mod tests {
         let moved = w.home.join("moved.db");
         std::fs::copy(&native, &moved).unwrap();
         std::fs::remove_file(&native).unwrap();
-        let db = rusqlite::Connection::open(&moved).unwrap();
+        let db = crate::test_support::sqlite_writer(&moved);
         db.execute(
             "INSERT INTO session_v2 VALUES ('ses_anthropic', NULL, '/work/repo', '2.4.1', ?1)",
             params![OPENCODE_START],

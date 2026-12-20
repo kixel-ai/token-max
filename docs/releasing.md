@@ -13,10 +13,17 @@ workflow, which opens or updates a "macOS tests fail on main" issue when they
 fail) and in the Check run a release makes. A newer push replaces a pending
 macOS run, so an intermediate merge may go untested. A change only to `quest/`
 and the agent docs (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`) runs `quest check` alone. The
-required `Check` job aggregates them. A failed, cancelled, or skipped job
-fails it, apart from the platform tests a quest-only change skips, so a
+required `Check` job aggregates the results. It requires macOS only for a release
+and Windows for every full build. Source must always succeed, so a
 skipped draft run cannot satisfy the gate. PR jobs have no publication
 credentials or OIDC permission.
+
+Until queue cutover, PRs, GitHub merge groups and releases keep hosted
+runners. Check also runs on pushes to `quest-queue/main/candidate`. It
+compares the candidate against its merge base with `main` and runs a full
+build even for an empty canary diff. Candidate builds call `windows.yml`
+from `main` on the self-hosted `public-windows` runner. Only pushes by
+`moq-bot[bot]` can run those tests. Check requires proof they ran and passed.
 
 ## Binaries
 
@@ -24,14 +31,15 @@ credentials or OIDC permission.
 and attests the binaries, so `crabx token-max` and crabx's installers run and
 install them. `.github/workflows/binaries.yml` is its caller, as `crabx init`
 writes it, pinned to a `pipeline-v` release's commit. On every push to `main`,
-daily and when dispatched, it builds each crates.io version published since
+on `v*` and `*-v*` tags, daily and when dispatched, it builds each crates.io version published since
 the file was added that lacks an archive, from Cargo's recorded commit. The
 pipeline's own README covers how it builds, what it trusts and what it skips.
 
 It builds every target on GitHub's runners: `x86_64` and `aarch64` Linux,
 glibc (2.28) and static musl, both macOS, and `x86_64` and `aarch64`
 Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
-holding only the binary in a `token-max-<target>-v<version>/` directory, which
+holding the binary (with its dependency list embedded by `cargo-auditable`) and
+`THIRD-PARTY-NOTICES.txt` in a `token-max-<target>-v<version>/` directory, which
 is also `cargo binstall`'s default layout. `doctor --ssh` fetches releases with
 `crabx`, which needs glibc 2.28 or later. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max
@@ -175,8 +183,8 @@ host. Redeploy the site once the release is public if that PR changed
 `site/`.
 
 Dispatch **Release** on protected `main` with that exact version. Preflight
-refuses 0.0.0, a prerelease (the release is marked latest, which the run
-scripts fetch), a mismatched version, a version
+refuses 0.0.0, a prerelease (the release is marked latest, which unpinned crabx
+and `cargo binstall` pick up), a mismatched version, a version
 crates.io already has, a `v<version>` tag on another commit, and any
 `token-max-v<version>` tag, which the pipeline would put the archives on
 instead. Then, in order:
@@ -193,7 +201,8 @@ instead. Then, in order:
    unless a pipeline run already did. It dispatches `binaries.yml` rather than
    waiting for its daily run. Before watching the run, it checks that GitHub
    lists it, retrying HTTP 404 for up to 12 attempts, five seconds apart. It
-   marks the release latest once it has every archive token-max fetches.
+   marks the release latest once it has the six release archives (Linux musl,
+   macOS, and Windows on `x86_64` and `aarch64`).
 
 A failure before step 2 leaves nothing public, and one before step 3 only the
 tag: a retry from another commit needs it deleted. crates.io cannot be undone,

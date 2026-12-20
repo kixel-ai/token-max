@@ -89,7 +89,7 @@ jobs:
   # version can't be replaced, so every target builds from this commit first.
   check:
     needs: preflight
-    uses: kixel-ai/crabx/.github/workflows/crabx-dry-run.yml@2f3208aa4695fd1517a12f7a8891980f67d039d3 # pipeline-v1.1.0
+    uses: kixel-ai/crabx/.github/workflows/crabx-dry-run.yml@eaa6420d4ab136af922ef5b8e9cd6f7a367ba756 # pipeline-v1.3.0
 
   # The tag goes up before the publish, so a pipeline run that finds the new
   # version at once, on a push, its schedule or a dispatch, already puts its

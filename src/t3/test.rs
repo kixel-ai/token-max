@@ -21,8 +21,9 @@ fn snapshot_errors_keep_the_category_without_sqlite_text() {
 /// in its own project, hold only their own project's switches; an ordinary run holds none.
 #[test]
 fn opencode_project_resets_reach_only_the_profiles_that_ran_there() {
+    use crate::test_support::sqlite_writer;
     use crate::test_support::{OPENCODE_START, Workspace, opencode_database};
-    use rusqlite::{Connection, params};
+    use rusqlite::params;
     use serde_json::json;
     let w = Workspace::new();
     let file = opencode_database(&w.home);
@@ -44,7 +45,7 @@ fn opencode_project_resets_reach_only_the_profiles_that_ran_there() {
         "t3",
         json!({"permission": {"skill": {"idle-skill": "deny"}}}),
     );
-    let db = Connection::open(&file).unwrap();
+    let db = sqlite_writer(&file);
     db.execute("UPDATE session_v2 SET directory = ?1", [&t3_dir])
         .unwrap();
     db.execute(
@@ -68,7 +69,7 @@ fn opencode_project_resets_reach_only_the_profiles_that_ran_there() {
             .to_string(),
     )
     .unwrap();
-    let t3 = Connection::open(root.join("statev2.sqlite")).unwrap();
+    let t3 = sqlite_writer(root.join("statev2.sqlite"));
     t3.execute_batch(include_str!("../../test/fixtures/t3-schema.sql"))
         .unwrap();
     t3.execute(

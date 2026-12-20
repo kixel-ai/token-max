@@ -44,11 +44,11 @@ pub struct ReplayTtls {
 
 impl ReplayTtls {
     /// The same TTL in every bucket.
-    pub fn all(ttl: Option<Ttl>) -> Self {
+    pub fn all(ttl: Ttl) -> Self {
         Self {
-            main: ttl,
-            subagent: ttl,
-            unknown: ttl,
+            main: Some(ttl),
+            subagent: Some(ttl),
+            unknown: Some(ttl),
         }
     }
 
@@ -304,7 +304,7 @@ mod tests {
         let options = ReplayOptions {
             estimates: &estimates,
             catalog: &catalog,
-            ttls: ReplayTtls::all(Some(Ttl::OneHour)),
+            ttls: ReplayTtls::all(Ttl::OneHour),
             since: 0,
             cold_prefixes: false,
             estimated_parts: None,

@@ -18,8 +18,8 @@ use crate::controls::js_string;
 use crate::model::{
     Calibration, Category, Component, Exposure, ExposureScan, ExposureView, Harness, Id, Ids,
     Interner, Invocation, InvocationKind, InvocationStatus, Linkage, Location, MemoryAccess,
-    MemoryUse, Millis, Owner, Profile, Profiles, References, Request, RequestEvidence,
-    ResultTotals, Scope, Size, Snapshot, Text, TextCoverage, ToolCalls, ToolResults, Via,
+    MemoryUse, Millis, Profile, Profiles, References, Request, RequestEvidence, ResultTotals,
+    Scope, Size, Snapshot, Text, TextCoverage, ToolCalls, ToolResults, Via,
 };
 use crate::safe::{self, ScanError, identity, label, object};
 
@@ -1296,7 +1296,6 @@ impl ExposureReader {
             None => {
                 let revision = Text::from(revision);
                 let category = new.category;
-                let skill = matches!(category, Category::SkillListing | Category::SkillBody);
                 let mcp = matches!(
                     category,
                     Category::McpDiscovery | Category::McpSchema | Category::McpResult
@@ -1309,14 +1308,12 @@ impl ExposureReader {
                     key: Id::from(&**key),
                     name: new.name.to_string(),
                     category,
-                    owner: if skill { Owner::Skills } else { Owner::Context },
                     group: match new.grouping {
                         Grouping::Name => group(new.name),
                         Grouping::Fixed(g) => g.map(str::to_string),
                     },
                     provenance: new.provenance.into(),
                     first_seen: at,
-                    current: crate::model::Current::Unresolved,
                     scope: if !member
                         && matches!(category, Category::SkillListing | Category::Other)
                     {
@@ -4286,7 +4283,6 @@ mod tests {
             .iter()
             .find(|c| c.scope == Scope::Aggregate && c.category == Category::SkillListing)
             .unwrap();
-        assert_eq!(listing.owner, Owner::Skills);
         assert_eq!(listing.members.len(), 1);
         assert!(!view.components.iter().any(|id| **id == listing.members[0]));
         let member = scan

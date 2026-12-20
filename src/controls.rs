@@ -2257,7 +2257,7 @@ pub fn tune_windows(scan: &mut Scan) {
         crate::rows::compaction_owner,
     );
     let mut results = HashMap::default();
-    let undated = |model: &str| strip_dated(model, 8).unwrap_or(model).to_string();
+    let undated = |model: &str| undated_model(model).to_string();
     for group in groups {
         let observation = observe(&group, scan, &undated);
         for profile in group.members {

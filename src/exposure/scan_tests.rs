@@ -238,12 +238,11 @@ fn world_state_deltas_keep_identities_removals_inheritance_and_compaction_uncert
         .find(|c| &*c.provenance == "opaque-schema-identity")
         .unwrap();
     assert_eq!(hash.size.characters, None);
-    let listing = e
-        .components
-        .iter()
-        .find(|c| c.category == Category::SkillListing)
-        .unwrap();
-    assert_eq!(listing.owner, Owner::Skills);
+    assert!(
+        e.components
+            .iter()
+            .any(|c| c.category == Category::SkillListing)
+    );
     assert!(!leaks(e, &["SYNTHETIC_PRIVATE", "0123456789"]));
 }
 
@@ -351,11 +350,6 @@ fn claude_attachment_deltas_track_deferred_definitions_and_listing_replacement_u
     assert_eq!(report.exposure.calibration.len(), 0);
     // Digest-only requests prove no exact shape, so nothing is priced per piece.
     assert_eq!(report.context.len(), 0);
-    assert!(
-        e.components
-            .iter()
-            .all(|c| c.current == crate::model::Current::Unresolved)
-    );
     assert!(!leaks(&report, &["SYNTHETIC_PRIVATE"]));
 }
 

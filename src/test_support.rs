@@ -616,6 +616,14 @@ pub fn report_line(text: &str, head: &str) -> ReportLine {
 /// When the synthetic OpenCode history starts: 2026-01-01T00:00:00Z.
 pub const OPENCODE_START: Millis = 1_767_225_600_000;
 
+/// Open a synthetic SQLite database for writing without syncing each commit: synced commits
+/// are slow on Windows, and a test fixture never needs to survive a crash.
+pub fn sqlite_writer(path: impl AsRef<Path>) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
+    db
+}
+
 /// A synthetic OpenCode 2 database at OpenCode's default data directory under `home`: a main
 /// session `ses_main` in `/work/repo` with two priced steps, a running step with no usage
 /// and a user message, the `explore` subagent `ses_sub` it started, and `ses_main`'s
@@ -626,7 +634,7 @@ pub fn opencode_database(home: &Path) -> PathBuf {
     let dir = home.join(".local/share/opencode");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("opencode.db");
-    let db = rusqlite::Connection::open(&file).unwrap();
+    let db = sqlite_writer(&file);
     db.execute_batch(
         "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
            version TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -765,7 +773,7 @@ pub fn opencode_database(home: &Path) -> PathBuf {
 pub fn antigravity_root(root: &Path) {
     use serde_json::json;
     std::fs::create_dir_all(root).unwrap();
-    let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+    let db = sqlite_writer(root.join("conversation_summaries.db"));
     db.execute_batch(
         "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY,
            title TEXT NOT NULL DEFAULT '', workspace_uris TEXT NOT NULL,

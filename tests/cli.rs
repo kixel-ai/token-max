@@ -1457,6 +1457,7 @@ fn sessions_exports_an_opencode_database_the_directory_flag_selects() {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("opencode.db");
     let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
     db.execute_batch(
         "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
            version TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -1510,6 +1511,7 @@ fn sessions_prices_only_the_output_of_a_step_recorded_at_its_context_size() {
     let dir = w.home.join("opencode-data");
     std::fs::create_dir_all(&dir).unwrap();
     let db = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
+    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
     db.execute_batch(
         "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
            version TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -1872,6 +1874,7 @@ fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_or_late
         let dir = w.home.join("opencode-data");
         std::fs::create_dir_all(&dir).unwrap();
         let db = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
+        db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
         db.execute_batch(
             "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
                version TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -4568,6 +4571,7 @@ fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
     let data = w.home.join("opencode-data");
     std::fs::create_dir_all(&data).unwrap();
     let db = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
+    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
     db.execute_batch(
         "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
            version TEXT NOT NULL, time_created INTEGER NOT NULL);

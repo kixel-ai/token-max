@@ -1817,8 +1817,8 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
 mod tests {
     use super::*;
     use crate::model::{ContextKind, Verdict};
+    use crate::test_support::sqlite_writer;
     use crate::test_support::{OPENCODE_START, Workspace, opencode_database, prices};
-    use rusqlite::Connection;
     use serde_json::json;
 
     fn text(path: &std::path::Path) -> String {
@@ -1894,7 +1894,7 @@ mod tests {
     fn invalid_counts_leave_other_database_steps_priced() {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
-        Connection::open(&file).unwrap().execute(
+        sqlite_writer(&file).execute(
             "UPDATE session_message SET data = json_set(data, '$.tokens.input', 9007199254740992) WHERE id = 'msg_1'", []).unwrap();
         let history = read(&text(&file), &["p".into()]).unwrap();
         assert_eq!(history.requests.len(), 3);
@@ -1998,7 +1998,7 @@ mod tests {
     fn opencode_1_sessions_are_read_once_beside_opencode_2s_imports() {
         let w = Workspace::new();
         let file = w.home.join("opencode.db");
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         db.execute_batch(
             "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
                version TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -2173,7 +2173,7 @@ mod tests {
     fn a_skill_picked_with_at_or_a_skill_message_is_a_use() {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         let picked = json!({"text": "SYNTHETIC_PROMPT", "skills": [{"id": "picked"}]});
         let typed = json!({"skill": "typed", "name": "typed", "text": "SYNTHETIC_SKILL"});
         for (id, kind, data) in [("msg_u2", "user", picked), ("msg_s", "skill", typed)] {
@@ -2207,7 +2207,7 @@ mod tests {
     fn a_summary_or_compaction_agent_step_is_a_compaction() {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         let tokens =
             json!({"input": 10, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}});
         let model = json!({"id": "zen-flash", "providerID": "opencode"});
@@ -2457,7 +2457,7 @@ mod tests {
     /// Add a main session of `steps` sent straight to Anthropic: each step's minutes after
     /// the start, and its cache reads and writes.
     fn anthropic_session(file: &std::path::Path, cwd: &str, steps: &[(i64, i64, i64)]) {
-        let db = Connection::open(file).unwrap();
+        let db = sqlite_writer(file);
         db.execute(
             "INSERT INTO session_v2 VALUES ('ses_anthropic', NULL, ?1, '2.4.1', ?2)",
             rusqlite::params![cwd, OPENCODE_START],
@@ -2561,7 +2561,7 @@ mod tests {
     /// steps from `(id, time, provider, model)`, each recording 100 input, 1,000 cache reads,
     /// 200 cache writes, 40 output and 10 reasoning.
     fn resumed_session(file: &std::path::Path, steps: &[(&str, Millis, &str, &str)]) {
-        let db = Connection::open(file).unwrap();
+        let db = sqlite_writer(file);
         db.execute(
             "INSERT INTO session_v2 VALUES ('ses_resumed', NULL, '/work/repo', '2.4.3', ?1)",
             [CONTEXT_SIZED_SINCE - 86_400_000],
@@ -2704,7 +2704,7 @@ mod tests {
     fn opencode_1_steps_stay_billed_whenever_they_ran() {
         let w = Workspace::new();
         let file = w.home.join("opencode.db");
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         db.execute_batch(
             "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
                version TEXT NOT NULL, time_created INTEGER NOT NULL);
@@ -2741,7 +2741,7 @@ mod tests {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
         anthropic_session(&file, "/work/repo", &[(0, 0, 10_000), (20, 0, 10_500)]);
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         db.execute(
             "UPDATE session_v2 SET version = '1.14.0' WHERE id = 'ses_anthropic'",
             [],
@@ -2930,7 +2930,7 @@ mod tests {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
         anthropic_session(&file, "/work/repo", &[(0, 0, 10_000), (20, 0, 10_500)]);
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         let time = OPENCODE_START + 10 * 60_000;
         let compaction = json!({"status": "completed", "reason": "auto",
             "model": {"id": "zen-flash", "providerID": "opencode"},
@@ -2956,7 +2956,7 @@ mod tests {
     fn a_compaction_message_is_its_summary_request() {
         let w = Workspace::new();
         let file = opencode_database(&w.home);
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         let compaction = json!({"status": "completed", "reason": "auto",
             "model": {"id": "zen-flash", "providerID": "opencode"},
             "summary": "SYNTHETIC_SUMMARY", "time": {"created": OPENCODE_START + 3_000},
@@ -3097,7 +3097,7 @@ mod tests {
             r#"{"permissions":[{"action":"bash","effect":"deny"}],"mcp": {"servers": {"docs": {"type": "remote", "url": "https://p"}, "local": {"type": "remote", "url": "https://l"}}}}"#,
         )
         .unwrap();
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         db.execute(
             "INSERT INTO session_v2 VALUES ('ses_repo', NULL, ?1, '2.2.0', 1)",
             [text(&repo)],
@@ -3176,7 +3176,7 @@ mod tests {
         let broken = w.home.join("broken");
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join("opencode.json"), "{ nope").unwrap();
-        let db = Connection::open(&file).unwrap();
+        let db = sqlite_writer(&file);
         db.execute(
             "INSERT INTO session_v2 VALUES ('ses_broken', NULL, ?1, '2.2.0', 1)",
             [text(&broken)],

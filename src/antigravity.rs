@@ -3110,7 +3110,7 @@ mod tests {
             true => format!("file:///{}", sub.replace('\\', "/")),
             false => format!("file://{sub}"),
         };
-        let db = rusqlite::Connection::open(join(&[&root, SUMMARIES])).unwrap();
+        let db = crate::test_support::sqlite_writer(join(&[&root, SUMMARIES]));
         db.execute(
             "INSERT INTO conversation_summaries VALUES ('tools-id', '', ?1, '', '')",
             [json!([uri]).to_string()],

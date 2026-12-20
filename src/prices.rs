@@ -1,11 +1,10 @@
 //! Public API prices from the models.dev catalog, and the rules that apply them to requests.
 
-use crate::collections::{HashMap, HashSet, IndexSet};
+use crate::collections::{HashMap, IndexSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -355,7 +354,7 @@ impl Catalog {
         harness == Harness::Codex
             && provider != "ollama"
             && !self.models.contains_key(provider)
-            && (self.bundled || !bundled_providers().contains(provider))
+            && (self.bundled || bundled_providers().binary_search(&provider).is_err())
     }
 
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
@@ -371,7 +370,7 @@ impl Catalog {
 
     /// [`Catalog::revision`] under the pricing rules whose digest is `rules`, with `known` as
     /// the bundled snapshot's providers, which decide [`Catalog::custom`] for a file catalog.
-    fn revision_under(&self, rules: &str, known: &HashSet<String>) -> String {
+    fn revision_under(&self, rules: &str, known: &[&str]) -> String {
         use sha2::{Digest, Sha256};
         use std::collections::BTreeMap;
         let models: BTreeMap<&str, BTreeMap<&str, &ModelPrice>> = self
@@ -384,7 +383,7 @@ impl Catalog {
             .collect();
         // A bundled catalog is its own provider list.
         let known: Option<std::collections::BTreeSet<&str>> =
-            (!self.bundled).then(|| known.iter().map(String::as_str).collect());
+            (!self.bundled).then(|| known.iter().copied().collect());
         let mut hash = Sha256::new();
         // The rules digest and flag have fixed lengths and the JSON delimits itself, so no
         // field can shift into another.
@@ -705,15 +704,12 @@ pub(crate) fn parse_catalog(reader: impl Read) -> Result<Catalog, Failure> {
 /// prices` refreshes it.
 const BUNDLED: &str = include_str!("prices/models.json");
 
-/// The providers [`BUNDLED`] lists, parsed once for a run priced from a `--prices-file`.
-fn bundled_providers() -> &'static HashSet<String> {
-    static PROVIDERS: OnceLock<HashSet<String>> = OnceLock::new();
-    PROVIDERS.get_or_init(|| {
-        let Ok(catalog) = parse_catalog(BUNDLED.as_bytes()) else {
-            unreachable!("the bundled catalog parses, as its tests check");
-        };
-        catalog.models.into_keys().collect()
-    })
+include!(concat!(env!("OUT_DIR"), "/bundled_providers.rs"));
+
+/// The sorted providers [`BUNDLED`] lists, extracted at build time for runs priced from a
+/// `--prices-file`.
+fn bundled_providers() -> &'static [&'static str] {
+    BUNDLED_PROVIDERS
 }
 
 /// When `just prices` fetched [`BUNDLED`].
@@ -2056,6 +2052,10 @@ pub(crate) fn request_evidence(r: &Request, mut result: Cost) -> Cost {
     }
     result
 }
+
+#[cfg(test)]
+#[path = "prices/providers.rs"]
+mod providers;
 
 #[cfg(test)]
 mod test;

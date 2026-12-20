@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn snapshot_rejects_a_summaries_view() {
     let w = crate::test_support::Workspace::new();
-    let db = rusqlite::Connection::open(w.home.join(SUMMARIES)).unwrap();
+    let db = crate::test_support::sqlite_writer(w.home.join(SUMMARIES));
     let root = w.home.to_str().unwrap();
     assert_eq!(
         summaries(root).err().unwrap().message,

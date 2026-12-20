@@ -6,6 +6,8 @@ use std::process::Command;
 
 #[path = "src/fingerprint.rs"]
 mod fingerprint;
+#[path = "src/prices/providers.rs"]
+mod providers;
 
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
@@ -20,6 +22,26 @@ fn main() {
     println!("cargo:rustc-env=TOKEN_MAX_PRICING_RULES={rules}");
     let revision = revision(&root).unwrap_or_default();
     println!("cargo:rustc-env=TOKEN_MAX_BUILD_REVISION={revision}");
+    write_bundled_providers(&root);
+}
+
+/// Emit the sorted provider names from `src/prices/models.json` as a static slice so
+/// `--prices-file` runs and `Catalog::revision` never parse the 2.3 MiB snapshot at runtime.
+fn write_bundled_providers(root: &Path) {
+    use std::fmt::Write;
+    let json = std::fs::read_to_string(root.join("src/prices/models.json"))
+        .unwrap_or_else(|error| panic!("reading src/prices/models.json: {error}"));
+    let providers = providers::extract(&json)
+        .unwrap_or_else(|error| panic!("parsing src/prices/models.json providers: {error}"));
+    let mut out = String::from("const BUNDLED_PROVIDERS: &[&str] = &[\n");
+    for provider in providers {
+        writeln!(out, "    {provider:?},").expect("writing to a String");
+    }
+    out.push_str("];\n");
+    let dest = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"))
+        .join("bundled_providers.rs");
+    std::fs::write(&dest, out)
+        .unwrap_or_else(|error| panic!("writing {}: {error}", dest.display()));
 }
 
 /// The commit whose files are exactly this build's inputs, or none: a modified or untracked

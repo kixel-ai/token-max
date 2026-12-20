@@ -7576,7 +7576,6 @@ fn headline(changes: usize, considered: usize) -> Vec<(String, &'static str)> {
     const BOLD_RED: &str = "1;31";
     const BOLD_YELLOW: &str = "1;33";
     const BOLD_GREEN: &str = "1;32";
-    let s = if changes == 1 { "" } else { "s" };
     let parts: Vec<(String, &'static str)> = match (changes, considered) {
         (0, 0) => vec![(
             "No changes recommended or worth considering".into(),
@@ -7586,9 +7585,15 @@ fn headline(changes: usize, considered: usize) -> Vec<(String, &'static str)> {
             ("No changes recommended; ".into(), BOLD),
             (format!("{c} worth considering"), BOLD_YELLOW),
         ],
-        (r, 0) => vec![(format!("{r} change{s} recommended"), BOLD_RED)],
+        (r, 0) => vec![(
+            format!("{} recommended", plural(r as u64, "change")),
+            BOLD_RED,
+        )],
         (r, c) => vec![
-            (format!("{r} change{s} recommended"), BOLD_RED),
+            (
+                format!("{} recommended", plural(r as u64, "change")),
+                BOLD_RED,
+            ),
             (" and ".into(), BOLD),
             (format!("{c} worth considering"), BOLD_YELLOW),
         ],
@@ -11540,7 +11545,6 @@ pub(crate) mod tests {
             metadata: String::new(),
             snapshot_started_at: None,
             snapshot_finished_at: None,
-            ambiguous_requests: 0,
             unresolved: IndexMap::default(),
             removed: IndexMap::from_iter([("gone".into(), 3)]),
             unsupported: 0,
@@ -11578,7 +11582,6 @@ pub(crate) mod tests {
             metadata: String::new(),
             snapshot_started_at: None,
             snapshot_finished_at: None,
-            ambiguous_requests: 0,
             unresolved: IndexMap::from_iter([("a".into(), 1), ("b".into(), 1)]),
             removed: IndexMap::from_iter([("gone".into(), 3)]),
             unsupported: 1,

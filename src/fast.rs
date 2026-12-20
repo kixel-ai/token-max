@@ -45,9 +45,9 @@ fn premium(catalog: &Catalog, r: &Request, p: &BillingPart) -> Option<bool> {
     }
 }
 
-fn with_speed(p: &BillingPart, tier: Option<&str>, speed: Option<&str>) -> BillingPart {
+fn with_speed(p: &BillingPart, tier: &str, speed: Option<&str>) -> BillingPart {
     BillingPart {
-        tier: tier.map(Text::from),
+        tier: Some(Text::from(tier)),
         speed: speed.map(Text::from),
         ..p.clone()
     }
@@ -59,11 +59,7 @@ fn difference(catalog: &Catalog, r: &Request, p: &BillingPart) -> Cost {
         return unknown_cost("no verified billed usage for speed comparison");
     }
     let billed = price_components(catalog, r, p);
-    let normal = price_components(
-        catalog,
-        r,
-        &with_speed(p, Some("default"), Some("standard")),
-    );
+    let normal = price_components(catalog, r, &with_speed(p, "default", Some("standard")));
     let pairs = [
         (&billed.cache, &normal.cache),
         (&billed.ordinary, &normal.ordinary),
@@ -246,9 +242,9 @@ fn check(
                 continue;
             }
             let current = if r.harness == Harness::Claude {
-                with_speed(p, Some("standard"), Some("fast"))
+                with_speed(p, "standard", Some("fast"))
             } else {
-                with_speed(p, Some(value), None)
+                with_speed(p, value, None)
             };
             // The current setting bills from now on, so an ultrafast rate that moves on a date
             // is priced at the report's date, not the request's.

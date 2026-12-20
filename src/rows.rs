@@ -151,30 +151,35 @@ fn window_owner(profile: &Profile) -> String {
         .join("\n")
 }
 
+fn ttl_key_with(
+    profile: &Profile,
+    bucket: Bucket,
+    ttl: &crate::model::TtlControl,
+    owner: impl std::fmt::Display,
+) -> String {
+    let pinnable = ttl.value.is_none() && ttl.reason == crate::discovery::TTL_BILLING_UNKNOWN;
+    let billing = (bucket == Bucket::Main)
+        .then_some(profile.billing)
+        .flatten();
+    format!(
+        "{owner}\n{:?}\n{pinnable}\n{}\n{billing:?}",
+        ttl.value, ttl.varies
+    )
+}
+
 /// The owner and value of a profile's cache TTL for one bucket, whether an unset value
 /// is the billing default a change can pin rather than caching turned off, whether its
 /// projects set it differently, and, for the main conversation, how the profile was answered
 /// to pay. A profile whose TTL another owner sets, that caching is off for, whose projects
 /// differ or whose default differs replays or compares differently.
 pub fn ttl_owner(profile: &Profile, bucket: Bucket) -> String {
-    let ttl = &profile.ttl.get(bucket).one();
-    let pinnable = ttl.value.is_none() && ttl.reason == crate::discovery::TTL_BILLING_UNKNOWN;
-    let billing = (bucket == Bucket::Main)
-        .then_some(profile.billing)
-        .flatten();
-    format!(
-        "{}\n{:?}\n{pinnable}\n{}\n{billing:?}",
-        ttl.owner, ttl.value, ttl.varies
-    )
+    let ttl = profile.ttl.get(bucket).one();
+    ttl_key_with(profile, bucket, &ttl, &ttl.owner)
 }
 
 /// The resolved grouping key for a TTL line, independent of its display string or file suffix.
 pub fn ttl_group_key(profile: &Profile, bucket: Bucket) -> String {
-    let ttl = &profile.ttl.get(bucket).one();
-    let pinnable = ttl.value.is_none() && ttl.reason == crate::discovery::TTL_BILLING_UNKNOWN;
-    let billing = (bucket == Bucket::Main)
-        .then_some(profile.billing)
-        .flatten();
+    let ttl = profile.ttl.get(bucket).one();
     let owner = match ttl.owner.setting() {
         Some((file, key))
             if profile
@@ -187,10 +192,7 @@ pub fn ttl_group_key(profile: &Profile, bucket: Bucket) -> String {
         }
         _ => format!("profile:{}", profile.id),
     };
-    format!(
-        "{owner}\n{:?}\n{pinnable}\n{}\n{billing:?}",
-        ttl.value, ttl.varies
-    )
+    ttl_key_with(profile, bucket, &ttl, owner)
 }
 
 /// Group TTL lines by their resolved settings file and key.

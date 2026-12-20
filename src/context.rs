@@ -2072,8 +2072,8 @@ mod tests {
     use super::*;
     use crate::exposure::calibrate;
     use crate::model::{
-        Exposure, ExposureView, Ids, Invocation, Margin, Owner, Scope, Size, TextCoverage,
-        ToolCalls, ToolResults, Via,
+        Exposure, ExposureView, Ids, Invocation, Margin, Scope, Size, TextCoverage, ToolCalls,
+        ToolResults, Via,
     };
     use crate::test_support::{make_request, make_snapshot, prices};
 
@@ -2098,11 +2098,9 @@ mod tests {
             key: format!("{}:{name}", category.as_str()).into(),
             name: name.into(),
             category,
-            owner: Owner::Context,
             group: None,
             provenance: "synthetic".into(),
             first_seen: 0,
-            current: crate::model::Current::Unresolved,
             scope: if members.is_empty() {
                 Scope::Component
             } else {

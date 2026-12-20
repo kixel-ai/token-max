@@ -2613,9 +2613,6 @@ pub(crate) fn enrich(
             }
         }
         for (request, matched) in data.turns {
-            if matched.count > 1 {
-                state.ambiguous_requests += 1;
-            }
             if let Some(row) = matched.joined {
                 let harness = harnesses[request.as_str()];
                 joins
@@ -3890,7 +3887,6 @@ mod tests {
         db.execute("INSERT INTO orchestration_v2_projection_provider_turns SELECT 'duplicate',thread_id,provider_thread_id,run_attempt_id,status,started_at,completed_at,payload_json,ordinal+1 FROM orchestration_v2_projection_provider_turns",[]).unwrap();
         let scan = read();
         assert!(scan.requests[0].t3.is_none());
-        assert!(scan.t3[0].ambiguous_requests > 0);
         assert_eq!(
             scan.requests[0].requested_speed.as_ref().unwrap().tier,
             None

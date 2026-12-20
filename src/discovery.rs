@@ -3100,25 +3100,6 @@ fn file_key(info: &fs::Metadata, canonical: &str) -> (FileKey, u64) {
     ((0, 0, canonical.to_string()), info.len())
 }
 
-/// An open file's identity as a [`Snapshot`] of `canonical` records it, read from the open
-/// file itself so a path swapped since cannot stand in; None when it can't be read.
-#[cfg(unix)]
-pub(crate) fn opened(file: &fs::File, canonical: &str) -> Option<(u64, u64)> {
-    let ((device, inode, _), _) = file_key(&file.metadata().ok()?, canonical);
-    Some((device, inode))
-}
-
-#[cfg(windows)]
-pub(crate) fn opened(file: &fs::File, _canonical: &str) -> Option<(u64, u64)> {
-    let info = winapi_util::file::information(file).ok()?;
-    Some((info.volume_serial_number(), info.file_index()))
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn opened(_file: &fs::File, _canonical: &str) -> Option<(u64, u64)> {
-    Some((0, 0))
-}
-
 /// Snapshots in discovery order, and the directories each profile has already walked.
 #[derive(Default)]
 struct Walk {

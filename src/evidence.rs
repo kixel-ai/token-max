@@ -422,7 +422,7 @@ impl Key {
         let named = postcard::to_stdvec(&(&self.file, self.harness, &self.profiles))
             .expect("a key serializes");
         let digest: [u8; 32] = sha2::Sha256::digest(&named).into();
-        digest.iter().map(|b| format!("{b:02x}")).collect()
+        crate::safe::hex(&digest)
     }
 }
 

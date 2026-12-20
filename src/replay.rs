@@ -809,7 +809,7 @@ fn ttl_check(
     let winner_reversed = mismatched_parts > 0
         && matches!((all_winner, fixed_winner), (Some(a), Some(b)) if a != 0 && b != 0 && a != b);
     let winner_disappeared = mismatched_parts > 0 && !winner_reversed && all_winner != fixed_winner;
-    let sensitivity_uncertain = mismatched_parts > 0 && winner_disappeared;
+    let sensitivity_uncertain = mismatched_parts > 0 && (winner_reversed || winner_disappeared);
     let action = if sensitivity_uncertain {
         Action::Advisory
     } else {

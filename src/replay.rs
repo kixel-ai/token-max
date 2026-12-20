@@ -1723,14 +1723,19 @@ mod tests {
     #[test]
     fn requested_ttl_mismatch_downgrades_the_settings_verdict() {
         let first = with(at("first", 0), u(100_000, 0, H1));
-        let mut second = with(at("second", 600_000), u(100_000, 100_000, M5));
-        second.requested_ttl = Some(M5);
-        let mut scan = data(vec![first, second], vec![]);
+        let read = with(at("read", 600_000), u(0, 100_000, H1));
+        // Only the requested lifetime disagrees with the setting.
+        let mut other = with(at("other", 700_000), u(100_000, 0, H1));
+        other.session = "other".into();
+        other.requested_ttl = Some(M5);
+        let mut scan = data(vec![first, read, other], vec![]);
         scan.defaults = false;
         scan.profiles[0].ttl.main.value = Some(H1);
         let check = check(&scan, Some(0), 1_200_000);
-        assert!(check.sensitivity.mismatched_parts > 0);
-        assert!(check.sensitivity.mismatch_fixed_comparison_cost.is_some());
+        assert_eq!(check.sensitivity.mismatched_parts, 1);
+        assert_eq!(check.base.action, Action::Advisory);
+        assert_eq!(check.base.recommended, None);
+        assert_eq!(check.base.savings_usd, None);
     }
 
     #[test]

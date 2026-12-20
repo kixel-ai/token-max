@@ -682,6 +682,97 @@ fn vibes_suggests_a_year_of_transcripts_unless_claude_already_keeps_one() {
 }
 
 #[test]
+fn claude_ttl_sensitivity() {
+    for sidechain in [false, true] {
+        let w = Workspace::new();
+        w.settings(r#"{"promptCacheTtl":"1h","subagentPromptCacheTtl":"1h"}"#);
+        let record = |minute: u8, session: &str, source: &str, ttl: &str, write: u64, read: u64| {
+            json!({
+                "type":"assistant", "version":"2.1.314", "isSidechain":sidechain, "sessionId":session,
+                "querySource":source, "promptCacheRequested":ttl, "entrypoint":"sdk-ts",
+                "timestamp":format!("2026-11-01T00:{minute:02}:00Z"),
+                "message":{"id":format!("message-{minute}"), "model":"claude-opus-5-5",
+                    "usage":{"input_tokens":0,"output_tokens":0,"service_tier":"standard",
+                        "speed":"standard","inference_geo":"global","cache_read_input_tokens":read,
+                        "cache_creation_input_tokens":write, "cache_creation":{
+                            "ephemeral_5m_input_tokens":if ttl == "5m" {write} else {0},
+                            "ephemeral_1h_input_tokens":if ttl == "1h" {write} else {0}
+                        }}}
+            })
+        };
+        let first = record(10, "controlled", "sdk", "1h", 100_000, 0);
+        let next = record(20, "controlled", "sdk", "1h", 0, 100_000);
+        let old = record(0, "other", "other", "5m", 100_000, 0);
+        std::fs::write(w.transcript(), format!("{old}\n{first}\n{next}\n")).unwrap();
+        let report = analysis(&w, |d| d.claude_dirs.push(native_path(&w.claude)), 1.0);
+        assert_eq!(
+            report.scan.requests[0].requested_ttl.map(|t| t.as_str()),
+            Some("5m")
+        );
+        let CheckResult::Ttl(t) = check(
+            &report,
+            |c| matches!(c, CheckResult::Ttl(t) if t.sensitivity.mismatched_parts > 0),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(t.base.action, Action::Advisory);
+        assert!(t.base.recommended.is_none());
+        assert!(t.base.savings_usd.is_none());
+        let fixed = t
+            .sensitivity
+            .mismatch_fixed_comparison_cost
+            .as_ref()
+            .unwrap();
+        for (cost, five, hour) in [(&t.comparison_cost, 1.50, 1.62), (fixed, 1.50, 1.32)] {
+            assert_eq!(cost.five_minutes.total_usd.map(Usd::to_f64), Some(five));
+            assert_eq!(cost.one_hour.total_usd.map(Usd::to_f64), Some(hour));
+        }
+        let doctor = |extra: &[&str], expected| {
+            let (status, out, err) = run(&mut command(&w, &args(&prices_args(&w), extra)));
+            assert_eq!(status, expected, "{err}\n{out}");
+            out
+        };
+        let heading = if sidechain {
+            "Subagent prompt cache TTL"
+        } else {
+            "Main-agent prompt cache TTL"
+        };
+        let out = doctor(&["--details", "--diff"], 0);
+        assert_eq!(report_line(&out, heading).0, "unknown");
+        assert!(out.contains("no settings edit is offered"), "{out}");
+        assert!(out.contains("Mismatch-fixed 1h cache comparison"));
+        assert!(out.contains("No changes recommended"), "{out}");
+        assert!(!out.contains("@@"));
+
+        // In a single cohort the default window starts at the switch to 1h.
+        let since = ["--details", "--since", "2026-10-31"];
+        for (write, reverses) in [(100_000, true), (1_000, false)] {
+            let old = record(0, "other", "sdk", "5m", write, 0);
+            std::fs::write(w.transcript(), format!("{old}\n{first}\n{next}\n")).unwrap();
+            let out = doctor(&["--details"], 0);
+            assert_eq!(report_line(&out, heading).0, "keep");
+            assert!(!out.contains("TTL-mismatch sensitivity"));
+            let out = doctor(&since, 0);
+            assert_eq!(
+                report_line(&out, heading).0,
+                if reverses { "unknown" } else { "keep" }
+            );
+            assert!(out.contains("TTL-mismatch sensitivity"), "{out}");
+            assert_eq!(
+                out.contains("no settings edit is offered"),
+                reverses,
+                "{out}"
+            );
+        }
+        std::fs::write(w.transcript(), format!("{first}\n{next}\n")).unwrap();
+        let out = doctor(&["--defaults", "--details"], 1);
+        assert!(!out.contains("TTL-mismatch sensitivity"));
+        assert_eq!(report_line(&out, heading).0, "change");
+        assert!(out.contains("1h cache comparison: $0.82"), "{out}");
+    }
+}
+
+#[test]
 fn a_tool_only_recommendation_sets_exit_one() {
     let w = Workspace::new();
     w.settings(r#"{"promptCacheTtl":"1h","subagentPromptCacheTtl":"1h"}"#);

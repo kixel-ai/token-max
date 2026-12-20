@@ -33,7 +33,7 @@ project.mkdir(parents=True, exist_ok=True)
             # with a credit.
             "subagentPromptCacheTtl": "1h",
             "fastMode": True,
-            # A year already, so the recording asks only about the Bash cap.
+            # A year already, so retention stays quiet in vibes.
             "cleanupPeriodDays": 365,
             "env": {"BASH_MAX_TIMEOUT_MS": "7200000"},
         },

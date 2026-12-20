@@ -87,7 +87,7 @@ Prints which settings to change, with the evidence for each. When stdin and stdo
 both a terminal, it then offers the changes it can make in sections, such as never-used
 skills or the cache TTLs, as a checklist (Space checks, s splits a section, Enter shows
 the checked edits as a diff of each file, y writes, q stops), and writes the profile's own
-settings.json or config.toml only after that y. With --plain or --details it asks about
+settings.json, config.toml or OpenCode config only after that y. With --plain or --details it asks about
 each section instead (y, n, s to split a section, or q to stop) and writes after a final
 yes. A change another owner would override, such as a shell variable, a project or managed
 settings file or T3, is listed to make by hand. Without a terminal, or with --no-interactive,
@@ -175,7 +175,7 @@ page, or Kixel's pick. None of it is a verdict.
 
 When stdin and stdout are both a terminal, the cards are a checklist, each unchecked: Space
 checks a card that names the settings to change, Enter shows the checked edits as a diff of
-each file, and y writes the profile's own settings.json, one edit per file. With --plain,
+each file, and y writes the profile's own settings.json or config.toml, one edit per file. With --plain,
 each such card asks instead (y, n, or q to stop), and a final yes writes. A change another
 owner would override is named to make by hand. Every other card is shown with no question.
 Without a terminal, or with --no-interactive, under TERM=dumb or when CI is set, it prints

@@ -67,8 +67,8 @@ count. Your sessions differ: run it to see yours.
 
 Then `token-max doctor` offers each change, shows the edit, and writes it only
 after a yes, first copying the file to a
-[`.token-max.bak` backup](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#backups)
-unless git already keeps it. [Replay semantics](https://github.com/kixel-ai/token-max/blob/main/docs/semantics.md)
+[`.token-max.bak` backup](https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#backups).
+[Replay semantics](https://github.com/kixel-ai/token-max/blob/main/docs/semantics.md)
 has the accounting.
 
 ## Install
@@ -125,7 +125,7 @@ token-max doctor --help
 | Turn-end compaction | Whether Codex compacting at the end of a large turn would have cost less |
 | Idle compaction | Whether compacting sessions you walked away from paid for itself |
 | Tools, skills and MCP servers | What each cost to send with every request, and how often it was used |
-| Instruction files | What each CLAUDE.md or AGENTS.md cost, and what shortening it would save |
+| Instruction files | What each CLAUDE.md, AGENTS.md or OpenCode instruction file cost, and what shortening it would save |
 | Fast mode | What the premium cost |
 | Main-session effort | What each model and effort cost |
 | Auto memory | What loading, reading and writing it cost, and how often it was read or written |

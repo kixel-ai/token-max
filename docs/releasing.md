@@ -24,7 +24,7 @@ credentials or OIDC permission.
 and attests the binaries, so `crabx token-max` and crabx's installers run and
 install them. `.github/workflows/binaries.yml` is its caller, as `crabx init`
 writes it, pinned to a `pipeline-v` release's commit. On every push to `main`,
-daily and when dispatched, it builds each crates.io version published since
+on `v*` and `*-v*` tags, daily and when dispatched, it builds each crates.io version published since
 the file was added that lacks an archive, from Cargo's recorded commit. The
 pipeline's own README covers how it builds, what it trusts and what it skips.
 
@@ -175,8 +175,8 @@ host. Redeploy the site once the release is public if that PR changed
 `site/`.
 
 Dispatch **Release** on protected `main` with that exact version. Preflight
-refuses 0.0.0, a prerelease (the release is marked latest, which the run
-scripts fetch), a mismatched version, a version
+refuses 0.0.0, a prerelease (the release is marked latest, which unpinned crabx
+and `cargo binstall` pick up), a mismatched version, a version
 crates.io already has, a `v<version>` tag on another commit, and any
 `token-max-v<version>` tag, which the pipeline would put the archives on
 instead. Then, in order:
@@ -193,7 +193,8 @@ instead. Then, in order:
    unless a pipeline run already did. It dispatches `binaries.yml` rather than
    waiting for its daily run. Before watching the run, it checks that GitHub
    lists it, retrying HTTP 404 for up to 12 attempts, five seconds apart. It
-   marks the release latest once it has every archive token-max fetches.
+   marks the release latest once it has the six release archives (Linux musl,
+   macOS, and Windows on `x86_64` and `aarch64`).
 
 A failure before step 2 leaves nothing public, and one before step 3 only the
 tag: a retry from another commit needs it deleted. crates.io cannot be undone,

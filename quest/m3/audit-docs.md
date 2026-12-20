@@ -6,6 +6,8 @@ Audit repository documentation, site figures, and demo scripts against the code,
 
 ## Plan
 
+Decided 2026-12-20 (maintainer, /quest-run): ✅ move m2 link from Required to Related so m3 audits run while try-token-audit waits (rejected: keep try-token-audit gating m3 audits)
+
 - Baseline: the m2 run read `104ec46`. Start from `git diff 104ec46 -- README.md docs site src/cli.rs src/tui.rs`, then read the pages no change touched.
 - Check first: `docs/reference.md`'s `Applying changes` and `The checklist` against `src/cli.rs` and `src/tui.rs`, and `docs/semantics.md` against `src/`. Those had the most stale claims in the m2 run, after a feature PR reshaped the walk.
 - The README and `docs/results.md` are one dated snapshot; max.kixel.me is a later run by `assets/demo/site.py` and need not match them. Check the README's figures against `docs/results.md`, and the site's only against themselves.
@@ -18,7 +20,7 @@ Audit repository documentation, site figures, and demo scripts against the code,
 
 - advice
 
-## Required
+## Related
 
 - [m2](/quest/m2/README.md) - runs once per milestone
 

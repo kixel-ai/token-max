@@ -6,6 +6,8 @@ Audit the codebase for dead code, test-only helpers, and unnecessary complexity,
 
 ## Plan
 
+Decided 2026-12-20 (maintainer, /quest-run): ✅ move m2 link from Required to Related so m3 audits run while try-token-audit waits (rejected: keep try-token-audit gating m3 audits)
+
 Baseline: the m2 run (2026-11-27) read `f882ccf`, about 121k lines of Rust
 in `src/` and `build.rs` (129k with `tests/`), up from 82k at the m1 run.
 Start from `git diff f882ccf -- src build.rs tests`, split by area across
@@ -68,7 +70,7 @@ Kept on purpose:
 
 - advice
 
-## Required
+## Related
 
 - [m2](/quest/m2/README.md) - runs once per milestone
 

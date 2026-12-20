@@ -6,6 +6,8 @@ Audit build, test, and CI cost across the repository, propose concrete reduction
 
 ## Plan
 
+Decided 2026-12-20 (maintainer, /quest-run): ✅ move m2 link from Required to Related so m3 audits run while try-token-audit waits (rejected: keep try-token-audit gating m3 audits)
+
 Scope: the `Check` workflow (the merge gate), the `macOS` workflow (after each
 push to `main`), `Release`, the release archives and installers, and the
 crate. The repository is public, so GitHub-hosted minutes cost no money; what
@@ -88,9 +90,9 @@ gate).
 
 - advice
 
-## Required
+## Related
 
-- [After m2](/quest/m2/README.md) - this audit runs once per milestone
+- [m2](/quest/m2/README.md) - runs once per milestone
 
 ## Scheduled
 

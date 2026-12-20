@@ -6,6 +6,8 @@ Audit repository agent instructions and skill stubs against recent session evide
 
 ## Plan
 
+Decided 2026-12-20 (maintainer, /quest-run): ✅ move m2 link from Required to Related so m3 audits run while try-token-audit waits (rejected: keep try-token-audit gating m3 audits)
+
 - Baseline: the m2 run read evidence from 2026-11-06 through 2026-12-06 and audited the tree at `1cffdb7c`. Start with changes since that commit and evidence since 2026-12-06.
 - Hosts read and unnamed-directory drops from `quest messages`, in parentheses: desktop (35), fedora (7), mini (1), nixos (4), windows (2). Kixtop was unreachable. Collect repo-scoped evidence on each host with `quest messages --since` and aggregate on the source host so transcript text stays out of output.
 - Proposed project instruction sizes in bytes: Codex reads `AGENTS.md` (3,102). Claude Code reads `CLAUDE.md` (11), which imports the same `AGENTS.md`. `CONTRIBUTING.md` is 1,218 bytes. Each harness has 11 Quest descriptions totaling 1,540 bytes (111–197 per entry). The shipped token-audit stub is 1,237 bytes and the CLI-injected prompt is 5,632. Recheck sizes after any maintainer reversions.
@@ -18,7 +20,7 @@ Audit repository agent instructions and skill stubs against recent session evide
 
 - advice
 
-## Required
+## Related
 
 - [m2](/quest/m2/README.md) - runs once per milestone
 

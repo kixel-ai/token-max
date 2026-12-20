@@ -13,8 +13,8 @@ workflow, which opens or updates a "macOS tests fail on main" issue when they
 fail) and in the Check run a release makes. A newer push replaces a pending
 macOS run, so an intermediate merge may go untested. A change only to `quest/`
 and the agent docs (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md`) runs `quest check` alone. The
-required `Check` job aggregates them. A failed, cancelled, or skipped job
-fails it, apart from the platform tests a quest-only change skips, so a
+required `Check` job aggregates the results. It requires macOS only for a release
+and Windows for every full build. Source must always succeed, so a
 skipped draft run cannot satisfy the gate. PR jobs have no publication
 credentials or OIDC permission.
 

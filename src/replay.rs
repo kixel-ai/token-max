@@ -1120,7 +1120,7 @@ fn analyze_scoped<'scope, 'env>(
         .profiles
         .iter()
         .filter(|p| p.harness == Harness::OpenCode);
-    for group in crate::rows::groups(opencode, |p| crate::rows::ttl_owner(p, Bucket::Main)) {
+    for group in crate::rows::ttl_groups(opencode, Bucket::Main) {
         let mut requests: Vec<&Request> = scan
             .cache_context
             .requests

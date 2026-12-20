@@ -51,10 +51,18 @@ pub fn groups<'a>(
     profiles: impl IntoIterator<Item = &'a Profile>,
     owner: impl Fn(&Profile) -> String,
 ) -> Vec<Group<'a>> {
+    groups_by_key(profiles, |p| key(p, &owner(p)))
+}
+
+/// Group profiles by keys already resolved by the caller.
+pub fn groups_by_key<'a>(
+    profiles: impl IntoIterator<Item = &'a Profile>,
+    group_key: impl Fn(&Profile) -> String,
+) -> Vec<Group<'a>> {
     let mut index: HashMap<String, usize> = HashMap::default();
     let mut result: Vec<Group<'a>> = vec![];
     for p in profiles {
-        let key = key(p, &owner(p));
+        let key = group_key(p);
         match index.get(&key) {
             Some(&i) => {
                 result[i].ids.push(p.id.clone());
@@ -158,6 +166,39 @@ pub fn ttl_owner(profile: &Profile, bucket: Bucket) -> String {
         "{}\n{:?}\n{pinnable}\n{}\n{billing:?}",
         ttl.owner, ttl.value, ttl.varies
     )
+}
+
+/// The resolved grouping key for a TTL line, independent of its display string or file suffix.
+pub fn ttl_group_key(profile: &Profile, bucket: Bucket) -> String {
+    let ttl = &profile.ttl.get(bucket).one();
+    let pinnable = ttl.value.is_none() && ttl.reason == crate::discovery::TTL_BILLING_UNKNOWN;
+    let billing = (bucket == Bucket::Main)
+        .then_some(profile.billing)
+        .flatten();
+    let owner = match ttl.owner.setting() {
+        Some((file, key))
+            if profile
+                .t3
+                .as_ref()
+                .is_none_or(|t| t.enabled && !t.settings_unresolved) =>
+        {
+            let file = crate::discovery::realpath(file).unwrap_or_else(|_| file.to_string());
+            format!("{:?}:{file}:{key}", profile.harness)
+        }
+        _ => format!("profile:{}", profile.id),
+    };
+    format!(
+        "{owner}\n{:?}\n{pinnable}\n{}\n{billing:?}",
+        ttl.value, ttl.varies
+    )
+}
+
+/// Group TTL lines by their resolved settings file and key.
+pub fn ttl_groups<'a>(
+    profiles: impl IntoIterator<Item = &'a Profile>,
+    bucket: Bucket,
+) -> Vec<Group<'a>> {
+    groups_by_key(profiles, |p| ttl_group_key(p, bucket))
 }
 
 /// The owners of the compaction windows, then of both cache TTLs the window replay
@@ -345,7 +386,7 @@ mod tests {
             "providers.anthropic.settings.cache.ttl",
         );
         assert_eq!(
-            ids(&groups([&native, &agent], |p| ttl_owner(p, Bucket::Main))),
+            ids(&ttl_groups([&native, &agent], Bucket::Main)),
             [["native".to_string(), "agent".to_string()]]
         );
     }

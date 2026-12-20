@@ -37,6 +37,7 @@ pub(crate) struct Record {
 pub(crate) enum Names {
     Claude {
         session: Option<String>,
+        forked_from: Option<String>,
         agent: Option<String>,
         branch: Option<String>,
     },
@@ -61,6 +62,7 @@ impl Names {
         match harness {
             Harness::Claude => Names::Claude {
                 session: native(raw.get("sessionId")),
+                forked_from: native(raw.get("forkedFrom").and_then(|f| f.get("sessionId"))),
                 agent: native(raw.get("agentId")),
                 branch: branch(raw.get("gitBranch")).map(str::to_string),
             },
@@ -121,7 +123,7 @@ struct Facts {
     /// fork's copied records keep their original times.
     created: Option<Millis>,
     id: Option<String>,
-    /// The Codex thread this one was forked from.
+    /// The immediate source of a Claude or Codex fork.
     forked_from: Option<String>,
     parent: Option<String>,
     cwd: Option<Text>,
@@ -140,6 +142,8 @@ struct Facts {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sessions {
     facts: IndexMap<Text, Facts>,
+    // Only Claude requests copied or shared across sessions need more than Request.session.
+    occurrences: HashMap<Text, IndexMap<Text, bool>>,
     // The reader's opaque key can be shared across harnesses. Native parent links cannot.
     lineage: HashMap<(Harness, String), Option<String>>,
     /// The last session observed, since consecutive records almost always share one.
@@ -233,6 +237,25 @@ impl Sessions {
         }
     }
 
+    /// Save each holder before deduplication, with true for an original occurrence.
+    pub(crate) fn occurrence(&mut self, r: &Request, copied: bool, prior: Option<&Request>) {
+        if !copied
+            && prior.is_none_or(|p| p.session == r.session)
+            && !self.occurrences.contains_key(&r.id)
+        {
+            return;
+        }
+        let holders = self.occurrences.entry(r.id.clone()).or_insert_with(|| {
+            let mut holders = IndexMap::default();
+            // An earlier copy would already have created this entry.
+            if let Some(p) = prior {
+                holders.insert(p.session.clone(), true);
+            }
+            holders
+        });
+        *holders.entry(r.session.clone()).or_default() |= !copied;
+    }
+
     /// Take in what one record of `file` says about its session.
     pub(crate) fn observe(&mut self, file: &Text, record: Record) {
         let index = match self.facts.get_index(self.last) {
@@ -261,10 +284,12 @@ impl Sessions {
             // A subagent's records carry its parent's session ID and its own agent ID.
             Names::Claude {
                 session,
+                forked_from,
                 agent,
                 branch,
             } => {
                 facts.created = earliest(facts.created);
+                facts.forked_from = facts.forked_from.take().or(forked_from);
                 let update = facts.id.is_none() || (record.subagent && facts.parent.is_none());
                 if update {
                     if record.subagent {
@@ -369,6 +394,13 @@ pub struct ModelUsage {
     pub unpriced_codes: Vec<UnpricedCode>,
 }
 
+/// An older SSH peer can omit this marker.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accounting {
+    Incremental,
+}
+
 /// One session's priced usage: one line of `token-max sessions`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -377,6 +409,12 @@ pub struct Session {
     pub host: Option<String>,
     pub harness: Harness,
     pub session: Option<String>,
+    /// The immediate source session for a Claude or Codex fork.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
+    /// Session totals contain only requests incremental to this transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<Accounting>,
     /// The session a subagent or Codex review thread was spawned from.
     pub parent: Option<String>,
     /// Private SSH routing only. The nearest selected ancestor when a filter omitted
@@ -410,6 +448,7 @@ pub struct Session {
 /// Which session owns each request.
 pub(crate) struct Owners<'s> {
     facts: &'s IndexMap<Text, Facts>,
+    occurrences: &'s HashMap<Text, IndexMap<Text, bool>>,
     /// The sessions whose files hold each file.
     held: HashMap<&'s str, Vec<&'s Text>>,
     ids: HashMap<&'s str, &'s Facts>,
@@ -428,12 +467,17 @@ impl<'s> Owners<'s> {
             .values()
             .filter_map(|f| Some((f.id.as_deref()?, f)))
             .collect();
-        Self { facts, held, ids }
+        Self {
+            facts,
+            held,
+            ids,
+            occurrences: &sessions.occurrences,
+        }
     }
 
-    /// Sources rank before their forks. A fork's `session_meta` is written when it is forked,
+    /// Codex ranks by time first and Claude by depth first. A Codex fork's `session_meta` is written when it is forked,
     /// after its source began, so time decides even when an intermediate fork's rollout is
-    /// missing. Lineage depth breaks only an exact tie: where the recorded chain connects two
+    /// missing. For Codex, depth breaks only an exact tie: where the recorded chain connects two
     /// forks, the descendant's depth is greater.
     fn rank(&self, key: &Text) -> (Millis, usize) {
         let mut f = self.facts.get(key);
@@ -454,11 +498,14 @@ impl<'s> Owners<'s> {
         keys.into_iter().min_by_key(|key| self.rank(key))
     }
 
-    /// Every session whose files hold a copy of `r`, its own first.
+    /// Every session holding a copy of `r`, including prefixes replayed by audit.
     pub(crate) fn holding<'r>(&self, r: &'r Request) -> Vec<&'r Text>
     where
         's: 'r,
     {
+        if let Some(holders) = self.occurrences.get(&r.id) {
+            return holders.keys().collect();
+        }
         let mut found = vec![&r.session];
         if r.harness == Harness::Codex {
             for key in r
@@ -475,25 +522,39 @@ impl<'s> Owners<'s> {
         found
     }
 
-    /// The session `r` belongs to. A Codex fork copies its source's records under its own
-    /// `session_meta`, so a request in several rollouts belongs to the source, whichever the
-    /// reader read first. Claude records name their own session, which the reader already keeps.
-    pub(crate) fn of<'r>(&self, r: &'r Request) -> &'r Text
+    /// A marked Claude copy never owns a request, even if its source is missing.
+    pub(crate) fn of<'r>(&self, r: &'r Request) -> Option<&'r Text>
     where
         's: 'r,
     {
+        if let Some(holders) = self.occurrences.get(&r.id) {
+            return holders
+                .iter()
+                .filter_map(|(key, &original)| original.then_some(key))
+                .min_by_key(|&key| {
+                    let (created, depth) = self.rank(key);
+                    (
+                        depth,
+                        created,
+                        self.facts.get(key).and_then(|f| f.id.as_deref()),
+                        key,
+                    )
+                });
+        }
         if r.harness != Harness::Codex || r.locations.len() < 2 {
-            return &r.session;
+            return Some(&r.session);
         }
         let own = self.rank(&r.session);
-        r.locations
-            .iter()
-            .filter_map(|l| self.held.get(&*l.file))
-            .flatten()
-            .map(|key| (self.rank(key), *key))
-            .min_by_key(|(rank, _)| *rank)
-            .filter(|(rank, _)| *rank < own)
-            .map_or(&r.session, |(_, key)| key)
+        Some(
+            r.locations
+                .iter()
+                .filter_map(|l| self.held.get(&*l.file))
+                .flatten()
+                .map(|key| (self.rank(key), *key))
+                .min_by_key(|(rank, _)| *rank)
+                .filter(|(rank, _)| *rank < own)
+                .map_or(&r.session, |(_, key)| key),
+        )
     }
 }
 
@@ -626,7 +687,7 @@ pub fn export(
         .iter()
         .filter(|r| options.harnesses.has(r.harness))
     {
-        let key = owners.of(r);
+        let Some(key) = owners.of(r) else { continue };
         // Exactly, so a session joined to a selected one, or a hash collision that read its
         // transcript, is never exported in its place.
         if let Some(ids) = options.sessions {
@@ -733,6 +794,8 @@ pub fn export(
             host: None,
             harness: totals.harness,
             session: facts.and_then(|f| f.id.clone()),
+            forked_from: facts.and_then(|f| f.forked_from.clone()),
+            accounting: Some(Accounting::Incremental),
             parent: facts.and_then(|f| f.parent.clone()),
             via: None,
             review: facts.is_some_and(|f| f.review),
@@ -940,6 +1003,119 @@ mod tests {
             "the copied reply stays with session-a"
         );
         assert!(fork.complete && close(fork.cost_usd.to_f64(), 0.0041));
+    }
+
+    #[test]
+    fn claude_forks_export_only_original_work_even_when_sources_disappear() {
+        let w = Workspace::new();
+        let project = w.claude.join("projects/project");
+        let work = |session: &str, minute: u8| {
+            reply(
+                session,
+                session,
+                &format!("2026-11-01T00:0{minute}:00Z"),
+                "main",
+                "high",
+            )
+        };
+        let copy = |mut record: Value, session: &str, source: &str| {
+            record["sessionId"] = json!(session);
+            record["forkedFrom"] = json!({"sessionId": source, "messageUuid": record["uuid"]});
+            record
+        };
+        let leaf = project.join("a-leaf.jsonl");
+        let fork = project.join("b-fork.jsonl");
+        let root = project.join("c-root.jsonl");
+        write(
+            &leaf,
+            &[
+                copy(work("root", 1), "leaf", "fork"),
+                copy(work("fork", 2), "leaf", "fork"),
+                work("leaf", 3),
+            ],
+            "",
+        );
+        write(
+            &fork,
+            &[copy(work("root", 1), "fork", "root"), work("fork", 2)],
+            "",
+        );
+        write(&root, &[work("root", 1)], "");
+        let mut options = w.scan_options();
+        let rows = export(&scan(&options).unwrap(), &prices(), &Options::default()).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (i, (id, source)) in [
+            ("root", None),
+            ("fork", Some("root")),
+            ("leaf", Some("fork")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = &rows[i];
+            assert_eq!(row.session.as_deref(), Some(id));
+            assert_eq!(row.start, format!("2026-11-01T00:0{}:00.000Z", i + 1));
+            assert_eq!(row.models[0].requests, 1);
+            assert!(close(row.cost_usd.to_f64(), 0.0041));
+            let wire = serde_json::to_value(row).unwrap();
+            assert_eq!(wire["accounting"], "incremental");
+            assert_eq!(wire.get("forkedFrom"), source.map(Value::from).as_ref());
+            assert_eq!(
+                targeted(&options, &[id], Harnesses::default(), None).0,
+                std::slice::from_ref(row)
+            );
+        }
+        options.since = Some(1_793_491_380_000);
+        assert_eq!(
+            window_agrees(options.clone()),
+            ["a-leaf", "b-fork", "c-root"]
+        );
+        options.since = None;
+        for (index, path) in [(1, root), (2, fork)] {
+            std::fs::remove_file(path).unwrap();
+            let history = scan(&options).unwrap();
+            assert_eq!(history.requests.len(), 3);
+            assert_eq!(
+                export(&history, &prices(), &Options::default()).unwrap(),
+                rows[index..]
+            );
+        }
+    }
+
+    #[test]
+    fn claude_same_start_is_not_evidence_of_a_copy() {
+        let w = Workspace::new();
+        let project = w.claude.join("projects/project");
+        for (file, id) in [
+            ("a", "second"),
+            ("b", "first"),
+            ("c", "third"),
+            ("d", "fourth"),
+        ] {
+            let mut records = vec![reply(id, id, "2026-11-01T00:01:00Z", "main", "high")];
+            // Only the first pair shares a legacy request. Native ID breaks the tie.
+            if matches!(id, "first" | "second") {
+                records.push(reply(id, "shared", "2026-11-01T00:02:00Z", "main", "high"));
+            }
+            write(&project.join(format!("{file}.jsonl")), &records, "");
+        }
+        let rows = export(
+            &scan(&w.scan_options()).unwrap(),
+            &prices(),
+            &Options::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.session.as_deref(), r.models[0].requests))
+                .collect::<Vec<_>>(),
+            [
+                (Some("first"), 2),
+                (Some("fourth"), 1),
+                (Some("second"), 1),
+                (Some("third"), 1)
+            ]
+        );
     }
 
     #[test]
@@ -1381,6 +1557,7 @@ mod tests {
                 &Options::default(),
             )
             .unwrap();
+            assert_eq!(sessions[1].forked_from.as_deref(), lineage);
             // A window after the copy still reads the source sharing it, and the root its
             // lineage names, which rank the copy's owner.
             let window = crate::reader::ScanOptions {

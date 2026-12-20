@@ -1745,6 +1745,20 @@ cancelled question, saying no further settings were changed: every write was
 reported before the offer, so what was written stands, and a destination
 stopped there is not asked to end its audit.
 
+## Session ownership
+
+Claude Code rewrites `sessionId` on copied records. Their
+`forkedFrom.sessionId` names the immediate source, which can itself have
+copied the request. For each request ID, only an occurrence without that
+marker can own the charge. If several sessions qualify, the shallowest
+recorded fork chain wins, then the earliest first record, then native ID.
+A shared start time alone never combines requests.
+
+With only marked copies left, `sessions` exports no charge or synthetic
+source row. The host report still counts the deduplicated request once.
+A fork's `start` is its first owned request in the window. Its branch spans
+can include earlier copied records.
+
 ## Transcript audit
 
 `token-max audit` replays each session's requests in time order and compares
@@ -2301,4 +2315,3 @@ instance reads its own sessions' directory and a request whose owner T3 can't
 settle decides for no profile; without an existing one, user and managed
 settings decide. A `--settings` flag outranks the user's file and is not recorded, and
 a T3 instance whose launch settings are unresolved gets the line unknown.
-

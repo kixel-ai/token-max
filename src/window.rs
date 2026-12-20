@@ -505,6 +505,7 @@ const CLAUDE: Node = Node::Object(&[
     ("timestamp", Node::Time),
     ("type", Node::Kind),
     ("sessionId", Node::Id),
+    ("forkedFrom", Node::Object(&[("sessionId", Node::Id)])),
     ("agentId", Node::Id),
     ("uuid", Node::Id),
     ("parentUuid", Node::Id),
@@ -741,6 +742,13 @@ mod tests {
     fn reading_a_line_without_building_it_finds_what_parsing_it_does() {
         let at = |time: &str| timestamp(&Value::from(time));
         for (line, harness, time, untimed_matters, ids) in [
+            (
+                r#"{"type":"assistant","forkedFrom":{"sessionId":"source","messageUuid":"ignored"}}"#,
+                Harness::Claude,
+                None,
+                true,
+                &["source"][..],
+            ),
             // A later duplicate replaces an earlier one, and a time that is not a string is
             // none; escaped names and identifiers read as the names they spell.
             (

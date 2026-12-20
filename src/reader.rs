@@ -236,6 +236,11 @@ fn coalesce<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> Option<&'a Value>
     a.filter(|v| !v.is_null()).or(b)
 }
 
+/// Claude rewrites the session ID on inherited records, even across multiple forks.
+fn copied_prefix(raw: &Map<String, Value>) -> bool {
+    string(nested(raw, "forkedFrom"), "sessionId").is_some_and(|id| !id.is_empty())
+}
+
 /// A Claude reply's identity, `message.id` then `requestId` then `requestRef`; snapshots
 /// sharing it merge into one request.
 fn reply_key<'a>(raw: &'a Map<String, Value>, m: &'a Map<String, Value>) -> Option<&'a Value> {
@@ -1355,10 +1360,10 @@ struct Normalizer {
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Effect {
     Issue(Text),
-    Request(Request),
+    Request(Request, bool),
     Event(StructuralEvent),
     /// An API request record by its reference.
-    Ref(Text, Request),
+    Ref(Text, Request, bool),
     Spawned(Subagent),
     /// A type a subagent's records name, which fills only one its metadata left unrecorded.
     SubagentKind(Text, String),
@@ -1394,11 +1399,24 @@ impl Reader {
             Effect::Issue(issue) => {
                 self.issues.insert(issue);
             }
-            Effect::Request(r) => {
+            Effect::Request(r, copied) => {
+                if r.harness == Harness::Claude {
+                    let prior = self
+                        .requests
+                        .ids
+                        .get(&r.id)
+                        .map(|&i| &self.requests.list[i]);
+                    self.sessions.occurrence(&r, copied, prior);
+                }
                 self.add(r);
             }
             Effect::Event(e) => self.add_event(e),
-            Effect::Ref(reference, mut pending) => {
+            Effect::Ref(reference, mut pending, copied) => {
+                let prior = match self.refs.records.get(&reference) {
+                    Some(Ref::Pending(r)) => Some(r.as_ref()),
+                    _ => None,
+                };
+                self.sessions.occurrence(&pending, copied, prior);
                 if let Some(prior) = self.refs.records.get(&reference) {
                     pending.profiles = self.strings.union(prior.profiles(), &pending.profiles);
                 }
@@ -1858,9 +1876,10 @@ impl Normalizer {
         dest: &'r mut Destination<'_, '_>,
         file: &Text,
         r: Request,
+        copied: bool,
     ) -> &'r Request {
         let id = r.id.clone();
-        self.stage(dest, r);
+        self.stage(dest, r, copied);
         match dest {
             Destination::Buffer(_, replies) => &replies.list[replies.ids[&id]],
             Destination::Stream(reader, kept, _) => {
@@ -1872,7 +1891,7 @@ impl Normalizer {
 
     /// Queue a request a later reply in this transcript can merge into, recording what the
     /// scan held under its id before this transcript's own copies reached it.
-    fn stage(&mut self, dest: &mut Destination<'_, '_>, mut r: Request) {
+    fn stage(&mut self, dest: &mut Destination<'_, '_>, mut r: Request, copied: bool) {
         if self.keep {
             self.strings.request(&mut r);
         }
@@ -1881,14 +1900,14 @@ impl Normalizer {
             Destination::Buffer(_, replies) => {
                 // Even an uncached result depends on this id being new to the scan.
                 prior.or_insert(None);
-                self.effects.push(Effect::Request(r.clone()));
+                self.effects.push(Effect::Request(r.clone(), copied));
                 add(replies, &mut self.strings, r);
             }
             Destination::Stream(reader, kept, _) => {
                 if kept.is_some() {
                     prior.or_insert_with(|| reader.request(&r.id).cloned());
                 }
-                self.effects.push(Effect::Request(r));
+                self.effects.push(Effect::Request(r, copied));
             }
         }
     }
@@ -1898,7 +1917,7 @@ impl Normalizer {
         if self.keep {
             self.strings.request(&mut r);
         }
-        self.effects.push(Effect::Request(r));
+        self.effects.push(Effect::Request(r, false));
     }
 
     fn add_event(&mut self, mut e: StructuralEvent) {
@@ -1999,7 +2018,7 @@ impl Normalizer {
             r.issues
                 .push("pre-window record is invalid; cache predecessor remains unknown".into());
             // A later reply naming this record's location shares its id.
-            self.stage(dest, r);
+            self.stage(dest, r, copied_prefix(raw));
         }
         self.effects.push(Effect::Session(Record {
             session: file.context.session.clone(),
@@ -2154,7 +2173,8 @@ impl Normalizer {
             if self.keep {
                 self.strings.request(&mut pending);
             }
-            self.effects.push(Effect::Ref(reference, pending));
+            self.effects
+                .push(Effect::Ref(reference, pending, copied_prefix(raw)));
             return Ok(());
         }
         let assistant = kind == Some("assistant") && !is_true(raw, "isApiErrorMessage");
@@ -2218,7 +2238,7 @@ impl Normalizer {
                 r.issues.push(USAGE_ABSENT.into());
             }
             let request_id = r.id.clone();
-            let merged = self.reply(dest, &location.file, r);
+            let merged = self.reply(dest, &location.file, r, copied_prefix(raw));
             // A later boundary uses the reply's merged billing metadata, even before --since.
             let mut pricing = crate::prices::claude_proxy_pricing(merged);
             context.model = pricing.model.clone();

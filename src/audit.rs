@@ -755,7 +755,7 @@ pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit,
     };
     let mut covered: HashSet<&str> = HashSet::default();
     for (&key, requests) in &sessions {
-        let owned = |r: &&&Request| r.time >= since && &**owners.of(r) == key;
+        let owned = |r: &&&Request| r.time >= since && owners.of(r).map(AsRef::as_ref) == Some(key);
         if requests.iter().any(|r| owned(&r)) && in_scope(key, requests)? {
             covered.insert(key);
         }
@@ -820,7 +820,7 @@ pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit,
                         input: part.usage.input?,
                         read: part.usage.read,
                         spans: prefix_spans(catalog, r, part).map(ends),
-                        owned: &**owners.of(r) == key,
+                        owned: owners.of(r).map(AsRef::as_ref) == Some(key),
                         blind,
                     })
                 });
@@ -846,7 +846,7 @@ pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit,
         let owned: Vec<&Request> = requests
             .iter()
             .copied()
-            .filter(|r| &**owners.of(r) == key)
+            .filter(|r| owners.of(r).map(AsRef::as_ref) == Some(key))
             .collect();
         let named = Named {
             files,

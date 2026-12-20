@@ -1494,7 +1494,7 @@ starts with `-` as `--session=ID`.
 `--descendants` requires `--session`. It follows `parent` links through all
 generations on the same host and harness, including Claude Code subagents,
 Codex spawned threads and reviews, and OpenCode and Antigravity children.
-A Codex fork stays separate. Its copied requests still count only once.
+Claude and Codex forks stay separate. Their copied requests still count only once.
 Overlapping trees print each session once. With `--limit N`, the newest N
 matching roots across hosts bring their whole trees, so more than N rows
 can print. Each requested ID can count as a root, even inside another tree.
@@ -1513,6 +1513,14 @@ several models, such as an advisor call, counts once in each model's entry. A re
 into another transcript, as a fork does, counts once, with its original
 session. A cost is a lower bound, marked `"complete": false`, when a request
 could not be priced or a transcript had unreadable or unfinished lines.
+
+Each new row carries `"accounting": "incremental"`. Consumers can sum those
+rows without collapsing sessions that start together. Older exports omit the
+marker. When recorded, `forkedFrom` names the immediate Claude or Codex fork
+source. Claude requests marked as copies count only where an original
+occurrence exists. If the original disappears, the fork still reports only
+its own work. See [session ownership](semantics.md#session-ownership).
+
 A model's entry whose requests could not all be priced lists why in
 `unpricedReasons`, each reason once, in the order first met; the field is
 omitted when every request it reaches is priced, and an exporter older than it

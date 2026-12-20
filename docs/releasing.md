@@ -31,7 +31,8 @@ pipeline's own README covers how it builds, what it trusts and what it skips.
 It builds every target on GitHub's runners: `x86_64` and `aarch64` Linux,
 glibc (2.28) and static musl, both macOS, and `x86_64` and `aarch64`
 Windows. Each release carries, per target, `token-max-<target>-v<version>.tgz`,
-holding only the binary in a `token-max-<target>-v<version>/` directory, which
+holding the binary (with its dependency list embedded by `cargo-auditable`) and
+`THIRD-PARTY-NOTICES.txt` in a `token-max-<target>-v<version>/` directory, which
 is also `cargo binstall`'s default layout. `doctor --ssh` fetches releases with
 `crabx`, which needs glibc 2.28 or later. The archives' attestation names crabx's pipeline workflow as
 signer, which `gh attestation verify <archive> --repo kixel-ai/token-max

@@ -27,7 +27,10 @@ const OUTDATED: &[&str] = &[
 /// Stubs earlier releases installed that still work, so discovery counts them as installed.
 /// A change to `skills/token-audit/SKILL.md` adds the latest release's copy here, or to
 /// `OUTDATED` if it no longer works, when it isn't yet.
-const COMPATIBLE: &[&str] = &[include_str!("skill/released/0.1.1.md")];
+const COMPATIBLE: &[&str] = &[
+    include_str!("skill/released/0.1.1.md"),
+    include_str!("skill/released/0.1.2.md"),
+];
 
 /// Every earlier release's stub, which holds no edits of the person's, so an install
 /// replaces it without --force.
@@ -687,8 +690,10 @@ mod tests {
         fs::write(w.codex.join("skills/token-audit/SKILL.md"), OUTDATED[0]).unwrap();
         assert!(!installed(Harness::Codex, &codex));
         // A release's copy that still works counts.
-        fs::write(w.codex.join("skills/token-audit/SKILL.md"), COMPATIBLE[0]).unwrap();
-        assert!(installed(Harness::Codex, &codex));
+        for stub in COMPATIBLE {
+            fs::write(w.codex.join("skills/token-audit/SKILL.md"), stub).unwrap();
+            assert!(installed(Harness::Codex, &codex));
+        }
         put(&w.codex);
         // A link to a SKILL.md counts; a dangling one doesn't.
         #[cfg(unix)]

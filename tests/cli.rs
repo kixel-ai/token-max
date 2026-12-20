@@ -4003,7 +4003,7 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     assert_eq!(std::fs::read_to_string(skill(&w.claude)).unwrap(), stub);
 
     // Released stubs hold no edits, so they are replaced without --force.
-    for version in ["0.1.0", "0.1.1"] {
+    for version in ["0.1.0", "0.1.1", "0.1.2"] {
         let released = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/skill/released/{version}.md")),
         )

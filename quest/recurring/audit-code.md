@@ -6,7 +6,9 @@ Audit the codebase for dead code, test-only helpers, and unnecessary complexity,
 
 ## Plan
 
-Decided 2026-12-20 (afk, /quest-afk): ✅ roll over `quest/m3/audit-code.md` to `quest/recurring/audit-code.md` (rejected: keep at `quest/m3/audit-code.md` or create `quest/m4/audit-code.md`) so `m3` can complete and recurring maintenance stays under `quest/recurring/`.
+Decided 2026-12-20 (advisor, /quest-afk): ✅ roll over `quest/m3/audit-code.md` to `quest/recurring/audit-code.md` on a 4-week cadence with in-place rescheduling (rejected: keep at `quest/m3/audit-code.md`, create `quest/m4/audit-code.md`, or keep the 1-week milestone floor) so `m3` can complete without turning an `[L]` codebase audit into a weekly job.
+
+Recurrence: each run updates this file in place in its own PR — the baseline below, check-first notes, kept-on-purpose list, and `Scheduled` moved 28 days on. The next run stays at this path. The recurrence ends when the maintainer drops this quest.
 
 Baseline: the m3 run (2026-12-20) read `1328243`, about 141k lines of Rust
 in `src/` and `build.rs` (149k with `tests/`), up from 121k at the m2 run
@@ -80,4 +82,4 @@ Kept on purpose:
 
 ## Scheduled
 
-- 2026-12-27 - a week after the m3 run, so a fast cycle does not rerun it at once
+- 2027-01-17 - four weeks after the 2026-12-20 run

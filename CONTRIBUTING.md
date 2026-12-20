@@ -1,7 +1,8 @@
 # Landing
 
 PRs into `main` land by squash through GitHub's merge queue. The required
-`Check` job tests each entry against the current `main`. See [release
+`Check` job runs on PRs and tests each queue entry against the current
+`main`. See [release
 preparation](docs/releasing.md#release-preparation) for the checks and when
 they run. Merge `main` only when the PR conflicts or the queue refuses its head.
 

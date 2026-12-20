@@ -87,21 +87,13 @@ jobs:
         if: needs.state.outputs.build == 'false'
         run: quest check
 
-  # macOS runs here only for a release; on main it runs after each merge
-  # (macos.yml), since it never failed where Linux passed and its shared
-  # runners held the gate up to an hour.
-  platform:
-    name: Tests (${{ matrix.os }})
+  platform-windows:
+    name: Tests (windows-2025)
     needs: state
     if: needs.state.outputs.draft == 'false' && needs.state.outputs.build == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        # A called workflow sees its caller's event, so a release reads as neither.
-        os: ${{ fromJSON((github.event_name == 'pull_request' || github.event_name == 'merge_group') && '["windows-2025"]' || '["windows-2025", "macos-15"]') }}
-    steps:
+    steps: &platform-tests
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -113,23 +105,37 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo +stable test --locked
 
+  # A called workflow inherits the release caller's workflow_dispatch event.
+  # On main, macos.yml runs after each merge. Shared macOS runners held the
+  # gate up to an hour without catching failures that Linux missed.
+  platform-macos:
+    name: Tests (macos-15)
+    needs: state
+    if: needs.state.outputs.draft == 'false' && needs.state.outputs.build == 'true' && github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps: *platform-tests
+
   check:
     name: Check
-    needs: [state, source, platform]
+    needs: [state, source, platform-windows, platform-macos]
     # Draft jobs are skipped, so fail this gate until real validation passes.
     # A prior skipped Check must not satisfy protection while a ready run is pending.
     if: always()
     runs-on: ubuntu-24.04
     steps:
-      - name: Require source, and every platform unless only quests changed
+      - name: Require source and the platforms for this run
         env:
+          EVENT: ${{ github.event_name }}
           BUILD: ${{ needs.state.outputs.build }}
           SOURCE: ${{ needs.source.result }}
-          PLATFORM: ${{ needs.platform.result }}
+          WINDOWS: ${{ needs.platform-windows.result }}
+          MACOS: ${{ needs.platform-macos.result }}
         run: |
           test "$SOURCE" = success
-          case "$BUILD" in
-            true) test "$PLATFORM" = success ;;
-            false) test "$PLATFORM" = skipped ;;
+          case "$EVENT:$BUILD" in
+            pull_request:true|merge_group:true) test "$WINDOWS:$MACOS" = success:skipped ;;
+            pull_request:false|merge_group:false) test "$WINDOWS:$MACOS" = skipped:skipped ;;
+            workflow_dispatch:true) test "$WINDOWS:$MACOS" = success:success ;;
             *) exit 1 ;;
           esac

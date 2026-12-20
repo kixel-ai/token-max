@@ -642,14 +642,6 @@ fn ttl_check(
     let mut mismatched_requests = 0;
     let mut mismatched_parts = 0;
     if !scan.defaults && profile.harness == Harness::Claude {
-        let has_current_observation = current_ttl.is_some_and(|current| {
-            selected.iter().any(|r| {
-                r.parts
-                    .iter()
-                    .filter(|p| in_bucket(r, p, bucket))
-                    .any(|p| observed_ttl(p) == Some(current))
-            })
-        });
         for r in &selected {
             let mut request_mismatched = false;
             for (part, p) in r
@@ -669,7 +661,7 @@ fn ttl_check(
                 .flatten();
                 let mismatched = current_ttl.is_some_and(|current| {
                     requested.is_some_and(|ttl| ttl != current)
-                        || (has_current_observation && observed.is_some_and(|ttl| ttl != current))
+                        || observed.is_some_and(|ttl| ttl != current)
                 });
                 if !mismatched {
                     continue;
@@ -801,12 +793,22 @@ fn ttl_check(
     let fixed_gap = mismatch_fixed
         .as_ref()
         .and_then(|(_, _, paired)| paired.usd());
-    let winner = |value: Option<f64>| value.map(|value| value.signum() as i8);
+    let winner = |value: Option<f64>| {
+        value.map(|value| {
+            if value > 0.0 {
+                1
+            } else if value < 0.0 {
+                -1
+            } else {
+                0
+            }
+        })
+    };
     let all_winner = winner(gap);
     let fixed_winner = winner(fixed_gap);
     let winner_reversed = mismatched_parts > 0
         && matches!((all_winner, fixed_winner), (Some(a), Some(b)) if a != 0 && b != 0 && a != b);
-    let winner_disappeared = mismatched_parts > 0 && all_winner != fixed_winner;
+    let winner_disappeared = mismatched_parts > 0 && !winner_reversed && all_winner != fixed_winner;
     let sensitivity_uncertain = mismatched_parts > 0 && winner_disappeared;
     let action = if sensitivity_uncertain {
         Action::Advisory
@@ -1499,6 +1501,7 @@ mod tests {
             profiles: vec![profile],
             requests,
             events,
+            defaults: true,
             coverage: ScanCoverage {
                 requests: n,
                 source_known: n,
@@ -1719,10 +1722,11 @@ mod tests {
 
     #[test]
     fn requested_ttl_mismatch_downgrades_the_settings_verdict() {
-        let first = with(at("first", 0), u(100_000, 0, M5));
+        let first = with(at("first", 0), u(100_000, 0, H1));
         let mut second = with(at("second", 600_000), u(100_000, 100_000, M5));
         second.requested_ttl = Some(M5);
         let mut scan = data(vec![first, second], vec![]);
+        scan.defaults = false;
         scan.profiles[0].ttl.main.value = Some(H1);
         let check = check(&scan, Some(0), 1_200_000);
         assert!(check.sensitivity.mismatched_parts > 0);
@@ -2885,7 +2889,8 @@ mod tests {
             let w = profile_with(&records);
             let since = 18 * MIN;
             let full = check(&scan(&options(&w, None)).unwrap(), Some(since), 21 * MIN);
-            let selected = scan(&options(&w, Some(since))).unwrap();
+            let mut selected = scan(&options(&w, Some(since))).unwrap();
+            selected.defaults = true;
             let report = report_at(&selected, Some(since), 21 * MIN);
             let c = ttls(&report)[0];
             assert_eq!(c.comparison_cost, full.comparison_cost, "{mode}");

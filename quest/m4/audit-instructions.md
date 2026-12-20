@@ -18,10 +18,6 @@ Audit repository agent instructions and skill stubs against recent session evide
 
 - advice
 
-## Required
-
-- [m3](/quest/m3/README.md) - runs once per milestone
-
 ## Scheduled
 
 - 2026-12-27 - minimum date floor one week after the m3 audit

@@ -187,10 +187,10 @@ its accepted members as one row and the rest as another, and each step by
 hand keeps its own line. Then the confirm shows how each settings file would change, as
 a diff with a line of context around each change, removed lines in red and
 added ones in green. Values that may be secrets show as `••••` (`****`
-without Unicode), keeping their keys: each variable or header of an MCP server
-(`env`, `headers` and `args` in Claude Code, `env`, `http_headers`, `bearer_token`
-and `args` in Codex, a profile's servers included; see [OpenCode](#opencode) for
-OpenCode's masking), each variable in a Claude settings
+without Unicode), keeping their keys: each variable, header or launch argument
+of an MCP server (`env`, `headers` and `args` in Claude Code, `env`,
+`http_headers`, `bearer_token` and `args` in Codex, a profile's servers
+included; see [OpenCode](#opencode) for OpenCode's masking), each variable in a Claude settings
 file's `env` block that no accepted change sets, Claude Code's credential
 helpers (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
 `gcpAuthRefresh`, `otelHeadersHelper`) and signed-in `oauthAccount`, each Codex
@@ -218,7 +218,8 @@ written its settings files and to run `doctor` again.
 
 Only a profile's own `settings.json`, Codex `config.toml` or global OpenCode
 config (`opencode.json`, `opencode.jsonc` or `config.json`) is edited,
-including Claude's `env` block. An edit sets the setting that decides the
+including Claude's `env` block (plus `~/.claude.json`, or `.claude.json` under
+`CLAUDE_CONFIG_DIR`, when removing a user- or local-scope Claude MCP server). An edit sets the setting that decides the
 current value, as its line's `Set in` names it, so a change is applied only
 when that owner is the profile's file, or the default no file sets. A line
 that covers several profiles, such as native Claude Code and a T3 instance
@@ -268,8 +269,10 @@ largest. A recommended section saving at least $1/mo starts checked; one worth
 considering, such as a tool over `--max-cost-per-use`, starts unchecked, and
 each such feature over its budget is a row of its own. Sections saving under
 $1/mo fold into one line that `m` opens (on the `vibes` tab, `m` also reveals
-quiet cards). `a` toggles all safe recommended sections saving at least $1/mo,
-and `?` toggles the scan's caveats (scrolling them with PgUp and PgDn). `→`
+quiet cards). On the `Measured` tab, `a` selects all safe recommended sections
+saving at least $1/mo (clearing other checked rows) or clears all selections
+when they are already checked, and `?` toggles the scan's caveats (scrolling
+them with PgUp and PgDn). `→`
 (`l` or `i`) opens a row's proof and `←` (`h` or `Esc`) closes it: the words
 from the report line on what the setting does and what was measured, then what was replayed, such as both cache TTLs' cost over the
 window, cost per use against the budget, or every member's saving. A proof
@@ -294,8 +297,10 @@ starts: it is offered as weighed beside the rebuilt cards while the change
 they wait on is checked, and as read when it is unchecked or declined.
 
 `Enter` shows the checked edits as the diff the confirm above describes, its
-long lines wrapped, scrolled with `↑`/`↓` (`k`/`j`). `y` writes them once the
-whole diff fits the terminal; `Esc`, `←` or `n` goes back and `q` leaves with
+long lines wrapped, scrolled with `↑`/`↓` (`k`/`j`). `y` writes all checked
+edits (including lines scrolled off screen), refused only if the terminal
+shrinks below the checklist's minimum size so the review screen cannot fit;
+`Esc`, `←` or `n` goes back and `q` leaves with
 nothing written. A held or repeated Enter never writes, since `y` is its own
 key. After a write the checklist prints what each host wrote; when a write
 fails, the files written before it print before the error. `q`,

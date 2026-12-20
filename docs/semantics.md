@@ -2137,7 +2137,8 @@ as YAML scalars without trailing comments.
 An OpenCode subagent is named by its session's agent name. A run credits a
 definition (`agents.<name>.model`, or OpenCode 1's `agent.<name>.model`) only
 when the file that defines it has not changed since the run started and both
-the recorded model and its provider match; otherwise, with no definition, it
+the recorded model and its provider match; a changed or mismatched definition
+leaves the run's model source unknown, and only an agent with no definition
 inherits the spawning session's model. Requests compare against the cheapest
 current model on that provider, leaving requests from another provider unpriced
 in the comparison.

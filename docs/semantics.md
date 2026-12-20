@@ -3,7 +3,7 @@
 - [Shared component measurements](#shared-component-measurements) · [MCP exposure and instruction budgets](#mcp-exposure-and-instruction-budgets)
 - [Compaction windows](#compaction-windows) · [Native idle compaction](#native-idle-compaction) · [Keepalive pings](#keepalive-pings)
 - [Auto memory](#auto-memory) · [Background generation](#background-generation) · [Speed controls and premiums](#speed-controls-and-premiums)
-- [OpenCode](#opencode) · [Antigravity](#antigravity) · [SSH hosts](#ssh-hosts) · [Transcript audit](#transcript-audit)
+- [OpenCode](#opencode) · [Antigravity](#antigravity) · [SSH hosts](#ssh-hosts) · [Session ownership](#session-ownership) · [Transcript audit](#transcript-audit)
 - [Transcript retention](#transcript-retention) · [Bash timeout cap](#bash-timeout-cap) · [Main-session effort](#main-session-effort) · [Subagent models](#subagent-models)
 - [Fable weekly use](#fable-weekly-use) · [Advisor model](#advisor-model) · [Messages from other sessions](#messages-from-other-sessions)
 
@@ -254,7 +254,7 @@ counts, and the TTL result adds the 1h saving, extrapolated the same way, so a
 kept setting can state its margin. Scenario totals that include unknown charges
 keep their reasons beside the extrapolated comparison.
 
-The maintainer's [B1 cache-state decision](https://github.com/kixelated/token-max/pull/3#issuecomment-6710296074)
+The maintainer's [B1 cache-state decision](https://github.com/kixel-ai/token-max/pull/3#issuecomment-6710296074)
 uses explicit known, estimated and unknown predecessor states. A recorded cache
 touch establishes a known prefix in its fully resolved cohort; supported attempt
 estimates establish estimated prefixes. Unsupported attempts preserve the previous
@@ -293,7 +293,7 @@ model/context tier needed for nonzero cache charges keeps the comparison unprice
 Mixed agent/source TTLs preserve the available history; a transition is inferred
 only within a source/agent/model cohort, with no conflicting latest cohort TTLs.
 
-The maintainer's [unlinked-attempt policy](https://github.com/kixelated/token-max/pull/3#issuecomment-6709040500)
+The maintainer's [unlinked-attempt policy](https://github.com/kixel-ai/token-max/pull/3#issuecomment-6709040500)
 allows evidence-backed estimates with sensitivity and preserves unsupported cases.
 An API attempt can receive a comparison-only input estimate from its immediately
 adjacent measured requests in the same conversation/file. Identical input/cache
@@ -1743,9 +1743,8 @@ keep each host's meaning. A history copied between hosts is billed in each
 host's report, and the one total that heads a run of several hosts adds their
 figures as they are, so it counts that history on each. Each host sends beside
 its report only its own sums, never its scan. The first failure, of a host or of loading
-prices, stops the run at once: every `ssh` process is killed and reaped, a
-destination stops when its stdin closes, and a partial price download is
-deleted. SIGINT and SIGTERM, or Ctrl-C and Ctrl-Break on Windows, do the same
+prices, stops the run at once: every `ssh` process is killed and reaped, and a
+destination stops when its stdin closes. SIGINT and SIGTERM, or Ctrl-C and Ctrl-Break on Windows, do the same
 before exiting 2. Each `ssh` client runs in its own process group, on Windows as
 well, so the terminal's Ctrl-C reaches only the coordinator,
 which stops the clients itself. After a walk's confirm, a signal closes every
@@ -2060,7 +2059,8 @@ executor's requests.
 
 ## Subagent models
 
-`Report.subagents` gives each Claude subagent type and Codex agent role one
+`Report.subagents` gives each Claude subagent type, Codex agent role, OpenCode
+subagent and Antigravity agent one
 line per set of profiles: its runs (subagent transcripts), requests, cost, the
 recorded models and efforts, where each run's model came from, and the same
 recorded tokens on the provider's cheapest current model. The lines are
@@ -2133,6 +2133,15 @@ recorded, or the recorded model is not what the rule gives, for example after
 a setting changed or a Codex `spawn_agent` call asked for another model.
 Agent files are read for their frontmatter `name`, `model` and `effort` only,
 as YAML scalars without trailing comments.
+
+An OpenCode subagent is named by its session's agent name. A run credits a
+definition (`agents.<name>.model`, or OpenCode 1's `agent.<name>.model`) only
+when the file that defines it has not changed since the run started and both
+the recorded model and its provider match; a changed or mismatched definition
+leaves the run's model source unknown, and only an agent with no definition
+inherits the spawning session's model. Requests compare against the cheapest
+current model on that provider, leaving requests from another provider unpriced
+in the comparison.
 
 An Antigravity subagent is named by its conversation's `agent_name` in
 `conversation_summaries.db`. A custom agent's file, wherever the scan finds

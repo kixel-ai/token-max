@@ -1120,7 +1120,7 @@ fn analyze_scoped<'scope, 'env>(
         .profiles
         .iter()
         .filter(|p| p.harness == Harness::OpenCode);
-    for group in crate::rows::groups(opencode, |p| crate::rows::ttl_owner(p, Bucket::Main)) {
+    for group in crate::rows::ttl_groups(opencode, Bucket::Main) {
         let mut requests: Vec<&Request> = scan
             .cache_context
             .requests
@@ -1587,6 +1587,58 @@ mod tests {
             lines,
             [&["profile".to_string()][..], &["agent".to_string()][..]]
         );
+    }
+
+    #[test]
+    fn opencode_json_and_jsonc_ttl_owners_share_native_and_t3_evidence() {
+        for extension in ["json", "jsonc"] {
+            let file = format!("/synthetic/opencode.{extension}");
+            let mut scan = data(vec![], vec![]);
+            let native = &mut scan.profiles[0];
+            native.id = "native".into();
+            native.harness = Harness::OpenCode;
+            native.settings_file = file.clone();
+            native.ttl.main.owner = SettingOwner::key(&file, crate::opencode::TTL_KEY);
+            let mut agent = crate::test_support::make_t3_profile("agent", "synthetic");
+            agent.harness = Harness::OpenCode;
+            agent.settings_file = file.clone();
+            agent.ttl.main.owner = SettingOwner::key(&file, crate::opencode::TTL_KEY);
+            scan.profiles.push(agent);
+
+            let request = |id: &str, time: Millis, profile: &str| {
+                let mut request = with(at(id, time), u(1000, 0, M5));
+                request.harness = Harness::OpenCode;
+                request.profiles = vec![profile.into()].into();
+                request
+            };
+            scan.requests = vec![
+                request("native-first", 0, "native"),
+                request("agent-first", 600_000, "agent"),
+            ];
+            scan.coverage.requests = 2;
+            scan.coverage.source_known = 2;
+            scan.coverage.tier_known = 2;
+
+            let shared_report = report_at(&scan, None, 1_200_000);
+            let shared = ttls(&shared_report);
+            assert_eq!(shared.len(), 1, "{extension} should share one TTL line");
+            assert_eq!(shared[0].base.profiles, ["native", "agent"]);
+            assert_eq!(shared[0].base.requests, 2);
+
+            scan.profiles[1].ttl.main.owner =
+                SettingOwner::thread("agent", "OPENCODE_CONFIG_CONTENT");
+            let split_report = report_at(&scan, None, 1_200_000);
+            let split = ttls(&split_report);
+            assert_eq!(
+                split.len(),
+                2,
+                "inline TTL should split {extension} evidence"
+            );
+            assert_eq!(
+                split.iter().map(|check| check.base.requests).sum::<u64>(),
+                2
+            );
+        }
     }
 
     #[test]

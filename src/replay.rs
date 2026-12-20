@@ -129,6 +129,7 @@ fn proxy_request(event: &StructuralEvent, previous: Option<&Request>) -> Option<
             server_tools: Some(crate::model::ServerTools::default()),
             reply_tier: None,
             requested_speed: None,
+            requested_ttl: None,
             issues: vec![
                 "summary model/tier/provider assumed from preceding metadata in its own file; public API equivalent if endpoint is unrecorded".into(),
             ],
@@ -489,6 +490,7 @@ struct Replayer<'i, 'a> {
     requests: &'i [&'a Request],
     bucket: Bucket,
     since: Millis,
+    fixed_ttls: Option<&'i crate::collections::HashMap<(Text, usize), Ttl>>,
 }
 
 impl Replayer<'_, '_> {
@@ -506,6 +508,7 @@ impl Replayer<'_, '_> {
             cold_prefixes,
             estimated_parts: None,
             attempt_scenario,
+            fixed_ttls: self.fixed_ttls,
         }
     }
 
@@ -634,15 +637,58 @@ fn ttl_check(
         five_minutes: add_costs(charged.iter().map(|s| &s.ttl_cost.five_minutes)),
         one_hour: add_costs(charged.iter().map(|s| &s.ttl_cost.one_hour)),
     };
+    let current_ttl = profile.ttl.get(bucket).one().value;
+    let mut fixed_ttls = crate::collections::HashMap::default();
+    let mut mismatched_requests = 0;
+    let mut mismatched_parts = 0;
+    if !scan.defaults && profile.harness == Harness::Claude {
+        for r in &selected {
+            let mut request_mismatched = false;
+            for (part, p) in r
+                .parts
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| in_bucket(r, p, bucket))
+            {
+                let observed = observed_ttl(p);
+                let requested = r.requested_ttl;
+                let mismatched = current_ttl.is_some_and(|current| {
+                    requested.is_some_and(|ttl| ttl != current)
+                        || (requested.is_some() && observed.is_some_and(|ttl| ttl != current))
+                });
+                if !mismatched {
+                    continue;
+                }
+                mismatched_parts += 1;
+                request_mismatched = true;
+                if let Some(ttl) = observed.or(requested)
+                    && observed.zip(requested).is_none_or(|(a, b)| a == b)
+                {
+                    fixed_ttls.insert((r.id.clone(), part), ttl);
+                }
+            }
+            mismatched_requests += u64::from(request_mismatched);
+        }
+    }
     let replayer = Replayer {
         input,
         requests,
         bucket,
         since,
+        fixed_ttls: None,
     };
     let replay = |ttl, attempt| replayer.run(ttl, false, attempt);
     // Positive savings when 1h is cheaper than 5m on the parts both replays price.
     let (short, long, paired) = replayer.compare(skipped_lines(scan, &group.ids));
+    let mismatch_fixed = if fixed_ttls.is_empty() {
+        None
+    } else {
+        let fixed_replayer = Replayer {
+            fixed_ttls: Some(&fixed_ttls),
+            ..replayer
+        };
+        Some(fixed_replayer.compare(skipped_lines(scan, &group.ids)))
+    };
     let comparison_cost = PerTtl {
         five_minutes: short.comparison.clone(),
         one_hour: long.comparison.clone(),
@@ -739,21 +785,38 @@ fn ttl_check(
     // Advice names only the install an upgrade reaches, and none while an SDK app on the
     // same file is also too old.
     let upgrade = gate.advice.filter(|_| settable);
-    let action = match recommended {
-        Some(recommended) if applies => {
-            if Some(recommended) != current.value {
-                Action::Change
-            } else {
-                Action::Keep
+    let fixed_gap = mismatch_fixed
+        .as_ref()
+        .and_then(|(_, _, paired)| paired.usd());
+    let winner_reversed = gap
+        .zip(fixed_gap)
+        .is_some_and(|(a, b)| a != 0.0 && b != 0.0 && a.is_sign_positive() != b.is_sign_positive());
+    let winner_disappeared = mismatched_parts > 0 && fixed_gap.is_none_or(|value| value == 0.0);
+    let sensitivity_uncertain =
+        mismatched_parts > 0 && (winner_reversed || winner_disappeared || gap.is_none());
+    let action = if sensitivity_uncertain {
+        Action::Advisory
+    } else {
+        match recommended {
+            Some(recommended) if applies => {
+                if Some(recommended) != current.value {
+                    Action::Change
+                } else {
+                    Action::Keep
+                }
             }
+            _ => Action::Advisory,
         }
-        _ => Action::Advisory,
     };
-    let savings = match (current.value, recommended) {
-        (Some(current), Some(recommended)) if current == recommended => Some(0.0),
-        (Some(Ttl::FiveMinutes), Some(_)) => gap,
-        (Some(_), Some(_)) => gap.map(|usd| -usd),
-        _ => None,
+    let savings = if sensitivity_uncertain {
+        None
+    } else {
+        match (current.value, recommended) {
+            (Some(current), Some(recommended)) if current == recommended => Some(0.0),
+            (Some(Ttl::FiveMinutes), Some(_)) => gap,
+            (Some(_), Some(_)) => gap.map(|usd| -usd),
+            _ => None,
+        }
     };
     let profiles: IndexSet<&str> = relevant
         .iter()
@@ -777,6 +840,11 @@ fn ttl_check(
     if !supported {
         uncertainty.insert(
             "current supported client version is not established; recorded latest version is absent or predates TTL controls",
+        );
+    }
+    if sensitivity_uncertain {
+        uncertainty.insert(
+            "some selected Claude requests recorded a TTL different from the current setting; holding those requests at their recorded lifetime reverses or removes the all-traffic winner, so no settings edit is offered",
         );
     }
     if warmed {
@@ -831,7 +899,7 @@ fn ttl_check(
             },
             action,
             current: current.value,
-            recommended,
+            recommended: if sensitivity_uncertain { None } else { recommended },
             owner: current.owner.clone(),
             since: Some(since),
             until: Some(now),
@@ -890,7 +958,7 @@ fn ttl_check(
             .chain(PRICE_SOURCES)
                 .map(String::from)
                 .collect(),
-            upgrade,
+            upgrade: (!sensitivity_uncertain).then_some(upgrade).flatten(),
         },
         window_basis_kind: if input.since.is_some() {
             WindowBasisKind::Explicit
@@ -916,6 +984,19 @@ fn ttl_check(
             cold_prefix1h_usd: cold.total_usd.map(Usd::to_f64),
             cold_prefix1h_comparison_usd: cold_comparison.total_usd.map(Usd::to_f64),
             unlinked,
+            mismatched_requests,
+            mismatched_parts,
+            mismatch_fixed_comparison_cost: mismatch_fixed.as_ref().map(|(short, long, _)| PerTtl {
+                five_minutes: short.comparison.clone(),
+                one_hour: long.comparison.clone(),
+            }),
+            mismatch_fixed_comparison_estimate: mismatch_fixed.as_ref().map(|(_, _, paired)| PerTtl {
+                five_minutes: paired.baseline,
+                one_hour: paired.alternative,
+            }),
+            mismatch_fixed_one_hour_savings_usd: fixed_gap,
+            winner_reversed,
+            winner_disappeared,
         },
     })
 }

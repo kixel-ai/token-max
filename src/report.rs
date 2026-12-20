@@ -3628,6 +3628,23 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                     );
                 }
             }
+            if t.sensitivity.mismatched_parts > 0 {
+                out.field(
+                    "TTL-mismatch sensitivity",
+                    &format!(
+                        "{} requests, {} parts held at their recorded/requested TTL; all-traffic replay and mismatch-fixed replay are separate counterfactuals",
+                        t.sensitivity.mismatched_requests, t.sensitivity.mismatched_parts
+                    ),
+                );
+                if let Some(cost) = &t.sensitivity.mismatch_fixed_comparison_cost {
+                    out.cost("Mismatch-fixed 5m cache comparison", &cost.five_minutes);
+                    out.cost("Mismatch-fixed 1h cache comparison", &cost.one_hour);
+                }
+                out.field(
+                    "Mismatch-fixed 1h savings",
+                    &estimate(t.sensitivity.mismatch_fixed_one_hour_savings_usd),
+                );
+            }
         }
         CheckResult::T3Idle(i) => {
             for comparison in [&i.current_settings, &i.after_recommendations] {
@@ -8246,6 +8263,14 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         row.evidence = match result {
             CheckResult::Effort(e) => effort_evidence(e, mark, out),
             CheckResult::Ttl(t) => match mark {
+                Mark::Unknown
+                    if t.sensitivity.winner_reversed || t.sensitivity.winner_disappeared =>
+                {
+                    format!(
+                        "All-traffic replay and replay holding {} TTL-mismatched requests fixed disagree on the winner, so no settings edit is offered. {set_in}",
+                        t.sensitivity.mismatched_requests
+                    )
+                }
                 Mark::Unknown => unknown(),
                 Mark::Keep if t.one_hour_savings_usd == 0.0 => {
                     format!("5m and 1h cost the same on replay. {set_in}")
@@ -10206,6 +10231,13 @@ pub(crate) mod tests {
                         one_hour: cost(Some(-0.004), -0.004),
                     },
                 }),
+                mismatched_requests: 0,
+                mismatched_parts: 0,
+                mismatch_fixed_comparison_cost: None,
+                mismatch_fixed_comparison_estimate: None,
+                mismatch_fixed_one_hour_savings_usd: None,
+                winner_reversed: false,
+                winner_disappeared: false,
             },
         })
     }

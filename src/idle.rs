@@ -1389,6 +1389,7 @@ impl<'a> Profiled<'a> {
                 cold_prefixes: false,
                 estimated_parts: Some(&simulation.estimated_parts),
                 attempt_scenario: Default::default(),
+                fixed_ttls: None,
             };
             // Each request's replayed parts, which a replay yields together and in order;
             // None while they match its recorded parts.

@@ -1656,6 +1656,7 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
                 attempt: None,
                 reply_tier: None,
                 requested_speed: None,
+                requested_ttl: None,
                 issues: match step.prompt {
                     Prompt::Billed => vec![STANDARD_TIER.into(), WRITE_LIFETIME.into()],
                     Prompt::ContextSized => {

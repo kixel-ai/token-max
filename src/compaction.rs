@@ -1748,6 +1748,7 @@ impl<'a> Replayer<'a> {
             cold_prefixes: false,
             estimated_parts: None,
             attempt_scenario: Default::default(),
+            fixed_ttls: None,
         }
     }
 }

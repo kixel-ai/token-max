@@ -3595,9 +3595,28 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
         CheckResult::Ttl(t) => {
             for ttl in Ttl::ALL {
                 let name = ttl.as_str();
-                out.cost(&format!("{name} replay"), t.cost.get(ttl));
                 out.cost(
-                    &format!("{name} cache comparison"),
+                    &format!(
+                        "{}{} replay",
+                        if t.sensitivity.mismatched_parts > 0 {
+                            "All-traffic "
+                        } else {
+                            ""
+                        },
+                        name
+                    ),
+                    t.cost.get(ttl),
+                );
+                out.cost(
+                    &format!(
+                        "{}{} cache comparison",
+                        if t.sensitivity.mismatched_parts > 0 {
+                            "All-traffic "
+                        } else {
+                            ""
+                        },
+                        name
+                    ),
                     t.comparison_cost.get(ttl),
                 );
                 out.cost(&format!("{name} summary costs"), t.summary_cost.get(ttl));
@@ -3644,6 +3663,16 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                     "Mismatch-fixed 1h savings",
                     &estimate(t.sensitivity.mismatch_fixed_one_hour_savings_usd),
                 );
+                if let Some(estimate) = &t.sensitivity.mismatch_fixed_comparison_estimate {
+                    out.field(
+                        "Mismatch-fixed extrapolated cache comparison",
+                        &format!(
+                            "5m {}; 1h {}",
+                            approx_estimate(estimate.five_minutes),
+                            approx_estimate(estimate.one_hour)
+                        ),
+                    );
+                }
             }
         }
         CheckResult::T3Idle(i) => {

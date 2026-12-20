@@ -642,6 +642,14 @@ fn ttl_check(
     let mut mismatched_requests = 0;
     let mut mismatched_parts = 0;
     if !scan.defaults && profile.harness == Harness::Claude {
+        let has_current_observation = current_ttl.is_some_and(|current| {
+            selected.iter().any(|r| {
+                r.parts
+                    .iter()
+                    .filter(|p| in_bucket(r, p, bucket))
+                    .any(|p| observed_ttl(p) == Some(current))
+            })
+        });
         for r in &selected {
             let mut request_mismatched = false;
             for (part, p) in r
@@ -651,19 +659,24 @@ fn ttl_check(
                 .filter(|(_, p)| in_bucket(r, p, bucket))
             {
                 let observed = observed_ttl(p);
-                let requested = r.requested_ttl;
+                let requested = (crate::scenarios::cache_bucket(r, p)
+                    == Some(match r.agent {
+                        Agent::Main => Bucket::Main,
+                        Agent::Subagent => Bucket::Subagent,
+                        Agent::Unknown => bucket,
+                    }))
+                .then_some(r.requested_ttl)
+                .flatten();
                 let mismatched = current_ttl.is_some_and(|current| {
                     requested.is_some_and(|ttl| ttl != current)
-                        || (requested.is_some() && observed.is_some_and(|ttl| ttl != current))
+                        || (has_current_observation && observed.is_some_and(|ttl| ttl != current))
                 });
                 if !mismatched {
                     continue;
                 }
                 mismatched_parts += 1;
                 request_mismatched = true;
-                if let Some(ttl) = observed.or(requested)
-                    && observed.zip(requested).is_none_or(|(a, b)| a == b)
-                {
+                if let Some(ttl) = observed.or(requested) {
                     fixed_ttls.insert((r.id.clone(), part), ttl);
                 }
             }
@@ -788,12 +801,13 @@ fn ttl_check(
     let fixed_gap = mismatch_fixed
         .as_ref()
         .and_then(|(_, _, paired)| paired.usd());
-    let winner_reversed = gap
-        .zip(fixed_gap)
-        .is_some_and(|(a, b)| a != 0.0 && b != 0.0 && a.is_sign_positive() != b.is_sign_positive());
-    let winner_disappeared = mismatched_parts > 0 && fixed_gap.is_none_or(|value| value == 0.0);
-    let sensitivity_uncertain =
-        mismatched_parts > 0 && (winner_reversed || winner_disappeared || gap.is_none());
+    let winner = |value: Option<f64>| value.map(|value| value.signum() as i8);
+    let all_winner = winner(gap);
+    let fixed_winner = winner(fixed_gap);
+    let winner_reversed = mismatched_parts > 0
+        && matches!((all_winner, fixed_winner), (Some(a), Some(b)) if a != 0 && b != 0 && a != b);
+    let winner_disappeared = mismatched_parts > 0 && all_winner != fixed_winner;
+    let sensitivity_uncertain = mismatched_parts > 0 && winner_disappeared;
     let action = if sensitivity_uncertain {
         Action::Advisory
     } else {
@@ -1701,6 +1715,18 @@ mod tests {
         assert_eq!(other.base.action, Action::Change);
         let tie = data(vec![with(make_request(), u(0, 1000, M5))], vec![]);
         assert_eq!(check(&tie, None, 1).base.action, Action::Keep);
+    }
+
+    #[test]
+    fn requested_ttl_mismatch_downgrades_the_settings_verdict() {
+        let first = with(at("first", 0), u(100_000, 0, M5));
+        let mut second = with(at("second", 600_000), u(100_000, 100_000, M5));
+        second.requested_ttl = Some(M5);
+        let mut scan = data(vec![first, second], vec![]);
+        scan.profiles[0].ttl.main.value = Some(H1);
+        let check = check(&scan, Some(0), 1_200_000);
+        assert!(check.sensitivity.mismatched_parts > 0);
+        assert!(check.sensitivity.mismatch_fixed_comparison_cost.is_some());
     }
 
     #[test]

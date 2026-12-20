@@ -143,10 +143,6 @@ Tried and rejected in m3: dropping `push: branches: ['main']` from
 
 - advice
 
-## Related
-
-- [m3](/quest/m3/README.md) - runs once per milestone
-
 ## Scheduled
 
 - 2026-12-27 - a week after the m3 run, so a fast m3 does not rerun it at once

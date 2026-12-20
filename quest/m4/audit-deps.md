@@ -32,10 +32,6 @@ have moved off `windows-sys 0.61` so the Windows dev-dependency can bump to
 
 - advice
 
-## Required
-
-- [m3](/quest/m3/README.md) - the audit runs once per milestone, after m3's work
-
 ## Scheduled
 
 - 2026-12-27 - a week after the m3 run, so a fast m3 does not rerun it at once

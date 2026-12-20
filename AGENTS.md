@@ -19,13 +19,12 @@ A Rust CLI that reads this host's Claude Code, Codex, OpenCode and Antigravity t
 - Never edit a transcript, and never print or keep prompt or reply text.
 - The README is for someone deciding whether to run the tool; per-check behavior and caveats go in `docs/`.
 - Tests use small synthetic transcripts checked into the repository, never real sessions.
-- Make a deliberate lint exception with `#[expect(lint, reason = "...")]`.
 - `just check` runs the Linux CI checks; `just test --test cli` focuses a test run.
 - When doctor's questions change, rerun `assets/demo/social.tape` with the synthetic demo home and `assets/demo/site.py` on the maintainer's real hosts. The regular checks run neither.
 
 ## Upstreams & Downstreams
 
 - **Upstreams**: `kixel-ai/crabx` (release pipeline) and `kixel-ai/quest`.
-- **Downstreams**: `kixel-ai/quest` (`flake.nix`, used by `quest usage`, `quest implementer`, and `quest records sender`) and `kixel-ai/dotfiles` (private; host installs).
+- **Downstreams**: `kixel-ai/quest` (`flake.nix`, used by `quest implementer`, `quest records flush`, `quest review`, and `quest advise`) and `kixel-ai/dotfiles` (private; host installs).
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.

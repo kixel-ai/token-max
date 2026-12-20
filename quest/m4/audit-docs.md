@@ -18,10 +18,6 @@ Audit repository documentation, site figures, and demo scripts against the code,
 
 - advice
 
-## Required
-
-- [m3](/quest/m3/README.md) - runs once per milestone
-
 ## Scheduled
 
 - 2026-12-27 - so a fast milestone does not rerun the audit at once

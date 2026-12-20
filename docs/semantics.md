@@ -116,6 +116,18 @@ top-level counters equalled their nonempty message-iteration counters. That
 sample missed valid empty lists and does not establish a complete host audit.
 All committed fixtures are synthetic.
 
+Claude assistant records may include `promptCacheRequested`, which is retained as
+the request's requested 5m or 1h lifetime without retaining message text. For a
+known current Main or Subagent TTL, a selected request whose requested lifetime
+or unambiguous cache-write lifetime differs is treated as potentially bypassing
+that setting. The TTL check holds such parts at their recorded lifetime in both
+counterfactual replays. A reversal, tie, or loss of a priced winner downgrades
+the check to advisory and clears its recommendation, so `doctor` cannot apply a
+direction that depends on unowned traffic. With `--defaults`, this classification
+is disabled because the simulated setting is not the setting that produced the
+transcript. When both replays agree, the normal verdict remains available and
+the mismatch-fixed range is shown by `--details`.
+
 When a subagent compacts, Claude Code (seen in 2.1.322) copies its last assistant
 records into the continuing transcript with the same message ID and `requestRef`,
 zeroing the four top-level counters but keeping `output_tokens_details`,

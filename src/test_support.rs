@@ -107,6 +107,7 @@ pub fn make_request() -> Request {
             attempt: None,
             reply_tier: None,
             requested_speed: None,
+            requested_ttl: None,
             issues: vec![],
         }
         .into(),
@@ -337,6 +338,13 @@ pub fn make_ttl_check(profile: &str, bucket: Bucket, action: Action, recommended
             cold_prefix1h_usd: None,
             cold_prefix1h_comparison_usd: None,
             unlinked: None,
+            mismatched_requests: 0,
+            mismatched_parts: 0,
+            mismatch_fixed_comparison_cost: None,
+            mismatch_fixed_comparison_estimate: None,
+            mismatch_fixed_one_hour_savings_usd: None,
+            winner_reversed: false,
+            winner_disappeared: false,
         },
     }
 }

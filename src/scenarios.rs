@@ -1,6 +1,6 @@
 //! Shared cache replay of request parts under chosen TTLs, for every setting consumer.
 
-use crate::collections::{HashSet, IndexMap};
+use crate::collections::{HashMap, HashSet, IndexMap};
 
 use crate::cache::{CacheBoundaries, CacheChain, Replayed, Touch};
 use crate::model::{
@@ -85,6 +85,8 @@ pub struct ReplayOptions<'a> {
     /// Further (request id, part index) pairs whose geometry is estimated.
     pub estimated_parts: Option<&'a HashSet<(Text, usize)>>,
     pub attempt_scenario: AttemptScenario,
+    /// Parts whose recorded lifetime is held fixed across counterfactuals.
+    pub fixed_ttls: Option<&'a HashMap<(Text, usize), Ttl>>,
 }
 
 /// One cache replay result; pre-window parts inform evidence without becoming billed.
@@ -175,7 +177,10 @@ impl<'b, 'o> PartReplay<'b, 'o> {
         let parts = estimate.map_or(r.parts.as_slice(), std::slice::from_ref);
         for (part, p) in parts.iter().enumerate() {
             let bucket = cache_bucket(r, p);
-            let ttl = options.ttls.get(bucket);
+            let ttl = options
+                .fixed_ttls
+                .and_then(|fixed| fixed.get(&(r.id.clone(), part)).copied())
+                .or_else(|| options.ttls.get(bucket));
             let selected = r.time >= options.since;
             let replayed = if anthropic_cache(r) {
                 self.chain.replay(&Touch {
@@ -304,6 +309,7 @@ mod tests {
             cold_prefixes: false,
             estimated_parts: None,
             attempt_scenario: AttemptScenario::Point,
+            fixed_ttls: None,
         };
         let combined = CacheBoundaries::new(base.iter().chain(&extra));
         let (base, extra) = (CacheBoundaries::new(&base), CacheBoundaries::new(&extra));

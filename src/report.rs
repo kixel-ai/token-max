@@ -3595,9 +3595,28 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
         CheckResult::Ttl(t) => {
             for ttl in Ttl::ALL {
                 let name = ttl.as_str();
-                out.cost(&format!("{name} replay"), t.cost.get(ttl));
                 out.cost(
-                    &format!("{name} cache comparison"),
+                    &format!(
+                        "{}{} replay",
+                        if t.sensitivity.mismatched_parts > 0 {
+                            "All-traffic "
+                        } else {
+                            ""
+                        },
+                        name
+                    ),
+                    t.cost.get(ttl),
+                );
+                out.cost(
+                    &format!(
+                        "{}{} cache comparison",
+                        if t.sensitivity.mismatched_parts > 0 {
+                            "All-traffic "
+                        } else {
+                            ""
+                        },
+                        name
+                    ),
                     t.comparison_cost.get(ttl),
                 );
                 out.cost(&format!("{name} summary costs"), t.summary_cost.get(ttl));
@@ -3625,6 +3644,33 @@ fn card(result: &CheckResult, action: Option<Action>, out: &mut Out<'_>) {
                     out.cost(
                         &format!("{name}, cold estimated input"),
                         unlinked.cold_cache.get(ttl),
+                    );
+                }
+            }
+            if t.sensitivity.mismatched_parts > 0 {
+                out.field(
+                    "TTL-mismatch sensitivity",
+                    &format!(
+                        "{} requests, {} parts held at their recorded/requested TTL; all-traffic replay and mismatch-fixed replay are separate counterfactuals",
+                        t.sensitivity.mismatched_requests, t.sensitivity.mismatched_parts
+                    ),
+                );
+                if let Some(cost) = &t.sensitivity.mismatch_fixed_comparison_cost {
+                    out.cost("Mismatch-fixed 5m cache comparison", &cost.five_minutes);
+                    out.cost("Mismatch-fixed 1h cache comparison", &cost.one_hour);
+                }
+                out.field(
+                    "Mismatch-fixed 1h savings",
+                    &estimate(t.sensitivity.mismatch_fixed_one_hour_savings_usd),
+                );
+                if let Some(estimate) = &t.sensitivity.mismatch_fixed_comparison_estimate {
+                    out.field(
+                        "Mismatch-fixed extrapolated cache comparison",
+                        &format!(
+                            "5m {}; 1h {}",
+                            approx_estimate(estimate.five_minutes),
+                            approx_estimate(estimate.one_hour)
+                        ),
                     );
                 }
             }
@@ -8246,6 +8292,14 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         row.evidence = match result {
             CheckResult::Effort(e) => effort_evidence(e, mark, out),
             CheckResult::Ttl(t) => match mark {
+                Mark::Unknown
+                    if t.sensitivity.winner_reversed || t.sensitivity.winner_disappeared =>
+                {
+                    format!(
+                        "All-traffic replay and replay holding {} TTL-mismatched requests fixed disagree on the winner, so no settings edit is offered. {set_in}",
+                        t.sensitivity.mismatched_requests
+                    )
+                }
                 Mark::Unknown => unknown(),
                 Mark::Keep if t.one_hour_savings_usd == 0.0 => {
                     format!("5m and 1h cost the same on replay. {set_in}")
@@ -10206,6 +10260,13 @@ pub(crate) mod tests {
                         one_hour: cost(Some(-0.004), -0.004),
                     },
                 }),
+                mismatched_requests: 0,
+                mismatched_parts: 0,
+                mismatch_fixed_comparison_cost: None,
+                mismatch_fixed_comparison_estimate: None,
+                mismatch_fixed_one_hour_savings_usd: None,
+                winner_reversed: false,
+                winner_disappeared: false,
             },
         })
     }
@@ -15289,8 +15350,10 @@ pub(crate) mod tests {
             .root
             .clone();
         options.discovery.billing.insert(root, billing);
+        let mut synthetic = scan(&options).unwrap();
+        synthetic.defaults = true;
         analyze(AnalyzeOptions {
-            scan: scan(&options).unwrap(),
+            scan: synthetic,
             catalog: &prices(),
             since: None,
             now: instant("2026-11-02T00:00:00Z"),

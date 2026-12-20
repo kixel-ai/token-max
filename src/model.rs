@@ -334,7 +334,7 @@ impl From<Harnesses> for Vec<Harness> {
 }
 
 /// A documented Claude cache lifetime.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Ttl {
     FiveMinutes,
     OneHour,
@@ -635,6 +635,8 @@ pub struct RequestMeta {
     pub profiles: Profiles,
     pub attempt: Option<Attempt>,
     pub requested_speed: Option<RequestedSpeed>,
+    /// A Claude request's explicitly requested prompt-cache lifetime, when recorded.
+    pub requested_ttl: Option<Ttl>,
     /// A Claude reply's usage-level tier, even if no executor iteration inherits it.
     pub reply_tier: Option<Text>,
     pub issues: Vec<Text>,
@@ -2323,6 +2325,15 @@ pub struct TtlSensitivity {
     pub cold_prefix1h_usd: Option<f64>,
     pub cold_prefix1h_comparison_usd: Option<f64>,
     pub unlinked: Option<UnlinkedSensitivity>,
+    /// Selected Claude traffic whose requested or observed lifetime differs from the profile.
+    pub mismatched_requests: u64,
+    pub mismatched_parts: u64,
+    /// The paired replay after holding mismatched parts at their recorded lifetime.
+    pub mismatch_fixed_comparison_cost: Option<PerTtl<Cost>>,
+    pub mismatch_fixed_comparison_estimate: Option<PerTtl<Option<Estimate>>>,
+    pub mismatch_fixed_one_hour_savings_usd: Option<f64>,
+    pub winner_reversed: bool,
+    pub winner_disappeared: bool,
 }
 
 /// A TTL comparison preserves cache and fixed costs separately.
@@ -2888,10 +2899,6 @@ pub struct KeepaliveCheck {
 }
 
 /// Setting-specific evidence accompanies one common recommendation model.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a report holds a few dozen results at most, one per check and profile line, too few for boxing to save memory worth the indirection"
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CheckResult {
     /// The prompt cache's time to live.

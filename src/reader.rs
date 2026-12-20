@@ -1162,6 +1162,7 @@ fn request(
                 tier: context.tier.clone(),
                 speed: None,
             }),
+            requested_ttl: None,
             issues: vec![],
         }
         .into(),
@@ -2214,6 +2215,11 @@ impl Normalizer {
             } else {
                 Agent::Main
             };
+            r.requested_ttl = string(raw, "promptCacheRequested").and_then(|ttl| match ttl {
+                "5m" => Some(crate::model::Ttl::FiveMinutes),
+                "1h" => Some(crate::model::Ttl::OneHour),
+                _ => None,
+            });
             let usage = member(m, "usage");
             r.reply_tier = text(member(object(usage), "service_tier"));
             match claude_parts(usage, r.model.clone()) {
@@ -2856,6 +2862,11 @@ fn add(requests: &mut Requests, strings: &mut Interner, r: Request) -> (usize, O
     // The shared fields are copied once here and shared again below.
     let meta = Arc::make_mut(&mut previous.meta);
     meta.profiles = strings.union(&meta.profiles, &incoming.profiles);
+    if meta.requested_ttl.is_none() {
+        meta.requested_ttl = incoming.requested_ttl;
+    } else if incoming.requested_ttl.is_some() && meta.requested_ttl != incoming.requested_ttl {
+        meta.requested_ttl = None;
+    }
     previous.locations.append(&mut locations);
     previous.time = previous.time.min(time);
     previous.end_time = previous.end_time.max(end_time);

@@ -103,3 +103,20 @@ pub fn costly_prices(catalog: &Path, dir: &Path) -> PathBuf {
     std::fs::write(&costly, prices.to_string()).unwrap();
     costly
 }
+
+/// A standard Claude request with measured cache writes and reads.
+pub fn cache_request(minute: u8, ttl: &str, write: u64, read: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type":"assistant", "sessionId":"controlled", "version":"2.1.314",
+        "timestamp":format!("2026-11-01T00:{minute:02}:00Z"),
+        "entrypoint":"sdk-ts", "querySource":"sdk", "promptCacheRequested":ttl,
+        "message":{"id":format!("message-{minute}"), "model":"claude-opus-5-5",
+            "usage":{"input_tokens":0, "output_tokens":20, "service_tier":"standard",
+                "server_tool_use":{"web_search_requests":0,"web_fetch_requests":0},
+                "speed":"standard", "inference_geo":"global", "cache_read_input_tokens":read,
+                "cache_creation_input_tokens":write, "cache_creation":{
+                    "ephemeral_5m_input_tokens":if ttl == "5m" {write} else {0},
+                    "ephemeral_1h_input_tokens":if ttl == "1h" {write} else {0}
+                }}}
+    })
+}

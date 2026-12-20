@@ -220,6 +220,7 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
         cold_prefixes: false,
         estimated_parts: None,
         attempt_scenario: Default::default(),
+        fixed_ttls: None,
     };
     let lockstep = Lockstep {
         requests,

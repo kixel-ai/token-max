@@ -1953,6 +1953,16 @@ their states and reasons. A comparison
 stays unpriced when those histories imply different cache charges, while invariant
 charges can still be compared.
 
+Claude TTL checks also record each assistant reply's `promptCacheRequested` value
+when present and compare it with the observed cache-write lifetime. When the
+current setting is known and selected Main or Subagent traffic differs from it,
+the check replays that mismatched traffic at its recorded or requested lifetime
+in both scenarios. If that mismatch-fixed replay reverses the all-traffic winner,
+ties, or has no priced winner, the line is advisory and `doctor` does not offer a
+settings edit. `--defaults` skips this guard because its simulated values do not
+describe the settings that produced the transcript. `--details` labels both
+counterfactual ranges and reports the mismatched request and part counts.
+
 ## Compaction window
 
 Compaction-window comparisons run after the TTL changes `doctor` recommends, as

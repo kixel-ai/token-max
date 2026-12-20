@@ -1748,6 +1748,7 @@ impl<'a> Replayer<'a> {
             cold_prefixes: false,
             estimated_parts: None,
             attempt_scenario: Default::default(),
+            fixed_ttls: None,
         }
     }
 }
@@ -5893,6 +5894,7 @@ mod tests {
                 });
             }
             let before = s.requests.clone();
+            s.defaults = true;
             let check = check(&s);
             assert_eq!(check.ttls.main, Some(Ttl::OneHour));
             assert_eq!(check.ttls.subagent, Some(Ttl::OneHour));

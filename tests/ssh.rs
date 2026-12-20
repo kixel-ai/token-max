@@ -1875,6 +1875,20 @@ impl Hosts {
         terminal
     }
 
+    /// Credit requires a history that actually used the configured 1h lifetime.
+    fn hour_writes(&self, host: &str) {
+        // Ten minutes later the first 1,000 tokens are still cached.
+        let first = support::cache_request(0, "1h", 1000, 0);
+        let next = support::cache_request(10, "1h", 100, 1000);
+        std::fs::write(
+            self.settings(host)
+                .with_file_name("projects")
+                .join("my project/main.jsonl"),
+            format!("{first}\n{next}\n"),
+        )
+        .unwrap();
+    }
+
     fn settings(&self, host: &str) -> PathBuf {
         self.root
             .join("homes")
@@ -1933,6 +1947,9 @@ fn doctor_hands_every_host_to_vibes_from_the_same_scan() {
     let hosts = Hosts::new();
     hosts.host("devbox");
     hosts.host("laptop");
+    for host in ["local", "devbox", "laptop"] {
+        hosts.hour_writes(host);
+    }
     // Put this build on each destination first, so the walk reaches each of them once.
     let (_, _, stderr) = hosts.run(&["--ssh", "devbox", "--ssh", "laptop"]);
     assert_eq!(stderr, "");
@@ -1979,7 +1996,7 @@ fn doctor_hands_every_host_to_vibes_from_the_same_scan() {
     // credit adds them, its share of the three hosts' spend together, both where the walk
     // opens and in the one report after it.
     let flat = flat(&output);
-    let credit = "Compared with defaults, your settings save <$0.01/mo, 13% of these hosts' spend. 3 more settings differ by amounts not measured. Overlapping settings may save less.";
+    let credit = "Compared with defaults, your settings save <$0.01/mo, 15% of these hosts' spend. 3 more settings differ by amounts not measured. Overlapping settings may save less.";
     assert!(
         flat.contains(&format!(
             "$0.03 at API prices {credit} No changes recommended or worth considering. {credit}"
@@ -1989,13 +2006,14 @@ fn doctor_hands_every_host_to_vibes_from_the_same_scan() {
     assert_eq!(flat.matches(credit).count(), 2, "{output}");
     // One line sums a setting kept on every host, each host's history its own.
     let row =
-        "keep Main-agent prompt cache TTL 3 kept saves <$0.01/mo 13% [this host, devbox, laptop]";
+        "keep Main-agent prompt cache TTL 3 kept saves <$0.01/mo 15% [this host, devbox, laptop]";
     assert!(flat.contains(row), "{output}");
 }
 
 #[test]
 fn one_hosts_walk_opens_with_its_credit() {
     let hosts = Hosts::new();
+    hosts.hour_writes("local");
     std::fs::write(hosts.settings("local"), HOME_SETTINGS).unwrap();
     let mut command = hosts.command(&["--plain"]);
     command.env("NO_COLOR", "1");
@@ -2008,7 +2026,7 @@ fn one_hosts_walk_opens_with_its_credit() {
     let (code, output, stderr) = terminal.finish();
     assert_eq!((code, stderr.as_str()), (0, ""), "{output}");
     // The report after the walk keeps its own line.
-    let credit = "Compared with defaults, your settings save <$0.01/mo, 13% of this host's spend. 1 more setting differs by an amount not measured.";
+    let credit = "Compared with defaults, your settings save <$0.01/mo, 15% of this host's spend. 1 more setting differs by an amount not measured.";
     assert_eq!(flat(&output).matches(credit).count(), 2, "{output}");
 }
 

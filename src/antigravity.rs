@@ -855,6 +855,7 @@ pub(crate) fn read(
             attempt: None,
             reply_tier: None,
             requested_speed: None,
+            requested_ttl: None,
             issues: vec![STANDARD_TIER.into()],
         };
         let (created, snapshot) = read_transcript(file, &shared, &mut history)?;

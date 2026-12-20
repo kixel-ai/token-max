@@ -213,7 +213,9 @@ Prints one JSON object per line for each Claude Code, Codex, OpenCode or Antigra
 request in the window, ordered across hosts by its first request. A Claude subagent, a Codex
 review or spawned thread and an OpenCode or Antigravity subagent are sessions of their own. Fields: host, the --ssh destination as given, or
 null for this host; harness; session, its native ID; parent, the session it was spawned
-from; review, whether Codex marked it a review; cwd; repositories, remote URLs without
+from; forkedFrom, the immediate Claude or Codex fork source when recorded;
+accounting, incremental for usage attributed to this session;
+review, whether Codex marked it a review; cwd; repositories, remote URLs without
 userinfo, resolved on the session's host, or null; repositoriesSource, recorded when Codex
 recorded the repository, or checkout when read now from the Git checkout at cwd, which may
 have changed since the session; branches, each Git branch

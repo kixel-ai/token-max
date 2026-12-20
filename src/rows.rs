@@ -100,7 +100,7 @@ pub fn canonical(owner: &str) -> String {
 
 /// The rooted settings file an owner names in `{file}:{key}`.
 fn file_prefix(owner: &str) -> Option<&str> {
-    let end = [".json:", ".toml:"]
+    let end = [".json:", ".jsonc:", ".toml:"]
         .iter()
         .filter_map(|ext| owner.find(ext).map(|i| i + ext.len() - 1))
         .min()?;
@@ -328,6 +328,25 @@ mod tests {
                 "c",
                 &w.home.join(".claude-other").to_string_lossy()
             ))
+        );
+    }
+
+    #[test]
+    fn jsonc_file_owners_share_a_line() {
+        let native = make_profile("native", "/home/.config/opencode/opencode.jsonc");
+        let mut agent = t3("agent", "/home/.config/opencode/opencode.jsonc");
+        agent.ttl.main.owner = SettingOwner::key(
+            "/home/.config/opencode/opencode.jsonc",
+            "providers.anthropic.settings.cache.ttl",
+        );
+        let mut native = native;
+        native.ttl.main.owner = SettingOwner::key(
+            "/home/.config/opencode/opencode.jsonc",
+            "providers.anthropic.settings.cache.ttl",
+        );
+        assert_eq!(
+            ids(&groups([&native, &agent], |p| ttl_owner(p, Bucket::Main))),
+            [["native".to_string(), "agent".to_string()]]
         );
     }
 }

@@ -686,19 +686,12 @@ fn claude_ttl_sensitivity() {
     for sidechain in [false, true] {
         let w = Workspace::new();
         w.settings(r#"{"promptCacheTtl":"1h","subagentPromptCacheTtl":"1h"}"#);
-        let record = |minute: u8, session: &str, source: &str, ttl: &str, write: u64, read: u64| {
-            json!({
-                "type":"assistant", "version":"2.1.314", "isSidechain":sidechain, "sessionId":session,
-                "querySource":source, "promptCacheRequested":ttl, "entrypoint":"sdk-ts",
-                "timestamp":format!("2026-11-01T00:{minute:02}:00Z"),
-                "message":{"id":format!("message-{minute}"), "model":"claude-opus-5-5",
-                    "usage":{"input_tokens":0,"output_tokens":0,"service_tier":"standard",
-                        "speed":"standard","inference_geo":"global","cache_read_input_tokens":read,
-                        "cache_creation_input_tokens":write, "cache_creation":{
-                            "ephemeral_5m_input_tokens":if ttl == "5m" {write} else {0},
-                            "ephemeral_1h_input_tokens":if ttl == "1h" {write} else {0}
-                        }}}
-            })
+        let record = |minute, session: &str, source: &str, ttl: &str, write, read| {
+            let mut r = support::cache_request(minute, ttl, write, read);
+            r["isSidechain"] = json!(sidechain);
+            r["sessionId"] = json!(session);
+            r["querySource"] = json!(source);
+            r
         };
         let first = record(10, "controlled", "sdk", "1h", 100_000, 0);
         let next = record(20, "controlled", "sdk", "1h", 0, 100_000);

@@ -5894,6 +5894,7 @@ mod tests {
                 });
             }
             let before = s.requests.clone();
+            s.defaults = true;
             let check = check(&s);
             assert_eq!(check.ttls.main, Some(Ttl::OneHour));
             assert_eq!(check.ttls.subagent, Some(Ttl::OneHour));

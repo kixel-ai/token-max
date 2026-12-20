@@ -15350,8 +15350,10 @@ pub(crate) mod tests {
             .root
             .clone();
         options.discovery.billing.insert(root, billing);
+        let mut synthetic = scan(&options).unwrap();
+        synthetic.defaults = true;
         analyze(AnalyzeOptions {
-            scan: scan(&options).unwrap(),
+            scan: synthetic,
             catalog: &prices(),
             since: None,
             now: instant("2026-11-02T00:00:00Z"),

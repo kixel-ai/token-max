@@ -18,6 +18,13 @@ and Windows for every full build. Source must always succeed, so a
 skipped draft run cannot satisfy the gate. PR jobs have no publication
 credentials or OIDC permission.
 
+Until queue cutover, PRs, GitHub merge groups and releases keep hosted
+runners. Check also runs on pushes to `quest-queue/main/candidate`. It
+compares the candidate against its merge base with `main` and runs a full
+build even for an empty canary diff. Candidate builds call `windows.yml`
+from `main` on the self-hosted `public-windows` runner. Only pushes by
+`moq-bot[bot]` can run those tests. Check requires proof they ran and passed.
+
 ## Binaries
 
 [crabx](https://github.com/kixel-ai/crabx)'s reusable release pipeline builds

@@ -414,18 +414,26 @@ impl Catalog {
 
     /// The provider's cheapest current model that can run an agent, of those `among` names
     /// when given: of the newest non-deprecated, tool-calling text model in each family, the
-    /// one with the lowest output then input rate.
+    /// one with the lowest output then input rate. A `-healthcare` SKU, often released after the
+    /// base model it copies, is skipped when that base can be picked.
     pub fn cheapest(&self, provider: &str, among: Option<&[&str]>) -> Option<&str> {
+        let models = self.models.get(provider)?;
+        let eligible = |name: &str, price: &ModelPrice| {
+            among.is_none_or(|ids| ids.contains(&name))
+                && price.agentic
+                && !price.invalid
+                && price.base.input.is_some()
+                && price.base.output.is_some()
+                && price.base.read.is_some()
+        };
         let mut newest: HashMap<&str, (&String, &ModelPrice)> = HashMap::default();
-        for (name, price) in self.models.get(provider)? {
-            let rates = price.base;
-            if among.is_some_and(|ids| !ids.contains(&name.as_str()))
-                || !price.agentic
-                || price.invalid
-                || rates.input.is_none()
-                || rates.output.is_none()
-                || rates.read.is_none()
-            {
+        for (name, price) in models {
+            let variant = name.strip_suffix("-healthcare").is_some_and(|base| {
+                models
+                    .get(base)
+                    .is_some_and(|b| b.family == price.family && eligible(base, b))
+            });
+            if variant || !eligible(name, price) {
                 continue;
             }
             let family = price.family.as_deref().unwrap_or(name);

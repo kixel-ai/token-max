@@ -1368,6 +1368,50 @@ fn the_cheapest_model_is_the_newest_agentic_model_of_the_cheapest_family() {
     assert_eq!(fixture.cheapest("openai", None), Some("gpt-6.1-sol"));
 }
 
+/// A `-healthcare` SKU never stands in for the base model it copies, however new it is, and
+/// competes like any model when that base can't be picked.
+#[test]
+fn a_healthcare_variant_never_beats_its_base_model() {
+    let model = |family: &str, release: &str, output: f64| {
+        format!(
+            r#"{{"family":"{family}","release_date":"{release}","tool_call":true,"modalities":{{"output":["text"]}},"cost":{{"input":1,"output":{output},"cache_read":0.1}}}}"#
+        )
+    };
+    let catalog = parse_catalog(
+        format!(
+            r#"{{"p":{{"models":{{"small":{},"small-healthcare":{},"big":{}}}}},"alone":{{"models":{{"small-healthcare":{},"big":{}}}}},"unrelated":{{"models":{{"small":{},"small-healthcare":{}}}}}}}"#,
+            model("small", "2026-01-01", 1.0),
+            model("small", "2026-06-01", 1.0),
+            model("big", "2026-06-01", 5.0),
+            model("small", "2026-06-01", 1.0),
+            model("big", "2026-06-01", 5.0),
+            model("small", "2026-01-01", 2.0),
+            model("other", "2026-06-01", 1.0),
+        )
+        .as_bytes(),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(catalog.cheapest("p", None), Some("small"));
+    assert_eq!(
+        catalog.cheapest("p", Some(&["small-healthcare", "big"])),
+        Some("small-healthcare")
+    );
+    assert_eq!(catalog.cheapest("alone", None), Some("small-healthcare"));
+    assert_eq!(
+        catalog.cheapest("unrelated", None),
+        Some("small-healthcare")
+    );
+
+    let bundled = load_prices(None).unwrap();
+    assert_eq!(bundled.cheapest("openai", None), Some("gpt-6-luna"));
+    // A version number is no variant suffix: 5.5 still replaces 5.
+    assert_eq!(
+        bundled.cheapest("anthropic", Some(&["claude-opus-5", "claude-opus-5-5"])),
+        Some("claude-opus-5-5")
+    );
+}
+
 /// Each unpriced branch names a code beside its prose, keeping catalog and rule gaps apart
 /// from what the transcript left out.
 #[test]

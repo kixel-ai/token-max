@@ -392,7 +392,7 @@ fn the_bundled_snapshot_prices_each_provider_and_names_its_fetch() {
 }
 
 /// `just prices` keeps every row a refresh drops in retired.json, and the bundled catalog
-/// must price each at exactly those rates without ever recommending it.
+/// must price each it can label at exactly those rates without ever recommending it.
 #[test]
 fn the_bundled_snapshot_prices_every_retired_row_at_its_last_rates() {
     let catalog = load_prices(None).unwrap();
@@ -402,10 +402,11 @@ fn the_bundled_snapshot_prices_every_retired_row_at_its_last_rates() {
         for (model, row) in rows.as_object().unwrap() {
             assert_eq!(row["status"], "deprecated", "{provider}/{model}");
             assert!(row["fetched_at"].as_str().is_some(), "{provider}/{model}");
-            let expected = model_price(row).unwrap();
+            // The loader skips IDs that aren't labels, such as `~google/gemini-flash-latest`.
+            let expected = label(&Value::from(model.as_str())).map(|_| model_price(row).unwrap());
             assert_eq!(
                 catalog.model(provider, model),
-                Some(&expected),
+                expected.as_ref(),
                 "{provider}/{model}"
             );
             assert_eq!(catalog.cheapest(provider, Some(&[model])), None);

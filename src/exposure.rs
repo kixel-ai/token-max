@@ -1699,9 +1699,10 @@ impl ExposureReader {
     /// rest keep their path, so none is taken for a tool.
     fn top_level_tools(&mut self, map: &Map<String, Value>, at: Millis) -> Result<(), ScanError> {
         for (name, value) in js_entries(map) {
+            // A flat map can hold a tool of either name, whose hash is a string.
             let (nested, path) = match name {
-                "tools" => ("tools", ""),
-                "exec" => ("exec", "top_level_tools.exec."),
+                "tools" if !value.is_string() => ("tools", ""),
+                "exec" if !value.is_string() => ("exec", "top_level_tools.exec."),
                 "exec_helpers" => {
                     self.schema_hash("top_level_tools.exec_helpers", value, at)?;
                     continue;
@@ -1712,8 +1713,10 @@ impl ExposureReader {
                 }
             };
             if value.is_null() {
-                let keys = self.schema_maps.remove(nested).unwrap_or_default();
-                self.clear_where(|key, _| keys.contains(key));
+                match self.schema_maps.remove(nested) {
+                    Some(keys) => self.clear_where(|key, _| keys.contains(key)),
+                    None => self.remove(Category::McpSchema, name),
+                }
                 continue;
             }
             for (name, value) in js_entries(record(Some(value))?) {
@@ -4679,8 +4682,31 @@ mod tests {
             1
         );
 
+        // A flat map's own `exec` tool is a tool, and its removal removes it.
+        let mut c = Collector::new(None);
+        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
+        feed.all(
+            &mut c,
+            vec![
+                world(0, true, json!({ "exec": "a", "tools": "b", "wait": "c" })),
+                token(1),
+                world(2, false, json!({ "exec": null })),
+                token(3),
+            ],
+        );
+        let requests = [2, 4].map(|line| feed.request(&format!("r{line}"), line, None));
+        let scan = c.finish(&requests, &[], None);
+        assert_eq!(scan.requests[0].view.candidates.len(), 3);
+        let removed = &scan.requests[1].view.removed;
+        assert_eq!(removed.len(), 1);
+        let removed = scan
+            .components
+            .iter()
+            .find(|c| removed.iter().any(|id| *id == c.id));
+        assert_eq!(removed.unwrap().name, "exec");
+
         for invalid in [
-            json!({ "tools": "a" }),
+            json!({ "tools": [] }),
             json!({ "exec": { "x": {} } }),
             json!({ "exec_helpers": {} }),
         ] {

@@ -229,6 +229,8 @@ pub struct ExposureReader {
     file: Option<File>,
     // Active revision and category by component key, in insertion order.
     active: IndexMap<Text, (Text, Category)>,
+    // Component keys Codex recorded under each nested map of `top_level_tools`, which a null map clears.
+    schema_maps: HashMap<&'static str, HashSet<Text>>,
     pending_removed: IndexSet<Text>,
     session: Text,
     // The last raw Claude session id and the session derived from it.
@@ -569,6 +571,7 @@ impl ExposureReader {
             refs: HashMap::default(),
             file: None,
             active: IndexMap::default(),
+            schema_maps: HashMap::default(),
             pending_removed: IndexSet::default(),
             session: Text::from(""),
             session_cache: None,
@@ -1166,6 +1169,7 @@ impl ExposureReader {
         });
         self.memory_dirs.clear();
         self.active.clear();
+        self.schema_maps.clear();
         self.pending_removed.clear();
         self.session = identity(&snapshot.file).into();
         self.session_cache = None;
@@ -1460,12 +1464,15 @@ impl ExposureReader {
             self.codex_skill_paths.clear();
             self.synced_skills.clear();
         }
+        self.clear_where(|_, c| category.is_none_or(|category| category == c));
+    }
+
+    /// Remove active components matching `cleared`, except those independently provided.
+    fn clear_where(&mut self, cleared: impl Fn(&Text, Category) -> bool) {
         let pending = &mut self.pending_removed;
         let provided = &self.provided;
-        self.active.retain(|key, (revision, c)| {
-            if category.is_none_or(|category| category == *c)
-                && provided.get(key) != Some(&*revision)
-            {
+        self.active.retain(|key, (revision, category)| {
+            if cleared(key, *category) && provided.get(key) != Some(&*revision) {
                 pending.insert(revision.clone());
                 false
             } else {
@@ -1645,32 +1652,30 @@ impl ExposureReader {
                 );
             }
         }
-        for (field, category) in [
-            ("tools", Category::McpDiscovery),
-            ("top_level_tools", Category::McpSchema),
-        ] {
-            let Some(value) = state.get(field) else {
-                continue;
-            };
+        if let Some(value) = state.get("tools") {
             if value.is_null() {
-                self.clear(Some(category));
-                continue;
-            }
-            for (name, value) in js_entries(record(Some(value))?) {
-                if value.is_null() {
-                    self.remove(category, name);
-                    continue;
-                }
-                let body = text(Some(value))?;
-                let (content, provenance) = if field == "tools" {
-                    (Content::Text(body), NAMESPACE_DESCRIPTION)
-                } else {
-                    (Content::Opaque(value), "opaque-schema-identity")
-                };
-                let id = self.component(New::active(category, name, provenance), content, at);
-                if field == "tools" {
+                self.clear(Some(Category::McpDiscovery));
+            } else {
+                for (name, value) in js_entries(record(Some(value))?) {
+                    if value.is_null() {
+                        self.remove(Category::McpDiscovery, name);
+                        continue;
+                    }
+                    let body = text(Some(value))?;
+                    let id = self.component(
+                        New::active(Category::McpDiscovery, name, NAMESPACE_DESCRIPTION),
+                        Content::Text(body),
+                        at,
+                    );
                     self.set(id, Field::Description(crate::descriptions::sentence(body)));
                 }
+            }
+        }
+        if let Some(value) = state.get("top_level_tools") {
+            if value.is_null() {
+                self.clear(Some(Category::McpSchema));
+            } else {
+                self.top_level_tools(record(Some(value))?, at)?;
             }
         }
         // Boolean policy flags cannot establish the rendered plugin/app instruction body.
@@ -1686,6 +1691,54 @@ impl ExposureReader {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Schema hashes by tool name. Codex 0.180.0 nests them in `tools`, beside `exec`, the parts of its
+    /// code-execution tool, and an `exec_helpers` hash. A nested tool is the one a flat map names; the
+    /// rest keep their path, so none is taken for a tool.
+    fn top_level_tools(&mut self, map: &Map<String, Value>, at: Millis) -> Result<(), ScanError> {
+        for (name, value) in js_entries(map) {
+            let (nested, path) = match name {
+                "tools" => ("tools", ""),
+                "exec" => ("exec", "top_level_tools.exec."),
+                "exec_helpers" => {
+                    self.schema_hash("top_level_tools.exec_helpers", value, at)?;
+                    continue;
+                }
+                _ => {
+                    self.schema_hash(name, value, at)?;
+                    continue;
+                }
+            };
+            if value.is_null() {
+                let keys = self.schema_maps.remove(nested).unwrap_or_default();
+                self.clear_where(|key, _| keys.contains(key));
+                continue;
+            }
+            for (name, value) in js_entries(record(Some(value))?) {
+                let name = format!("{path}{name}");
+                self.schema_hash(&name, value, at)?;
+                self.schema_maps
+                    .entry(nested)
+                    .or_default()
+                    .insert(component_key(Category::McpSchema, &name).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn schema_hash(&mut self, name: &str, value: &Value, at: Millis) -> Result<(), ScanError> {
+        if value.is_null() {
+            self.remove(Category::McpSchema, name);
+            return Ok(());
+        }
+        text(Some(value))?;
+        self.component(
+            New::active(Category::McpSchema, name, "opaque-schema-identity"),
+            Content::Opaque(value),
+            at,
+        );
         Ok(())
     }
 
@@ -4545,6 +4598,96 @@ mod tests {
         let invalid = json!({ "type": "world_state", "payload": { "state": { "tools": [] } } });
         let error = feed.push(&mut c, invalid).unwrap_err();
         assert_eq!(error.message, "invalid context object");
+    }
+
+    #[test]
+    fn nested_top_level_tools_match_flat_ones_and_clear_by_map() {
+        let token = |second: u32| json!({ "type": "token_usage_record", "timestamp": at(second) });
+        let world = |second: u32, full: bool, tools: Value| {
+            json!({ "type": "world_state", "timestamp": at(second),
+            "payload": { "full": full, "state": { "top_level_tools": tools } } })
+        };
+        let mut c = Collector::new(None);
+        let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
+        feed.all(
+            &mut c,
+            vec![
+                json!({ "type": "session_meta", "timestamp": at(0),
+                        "payload": { "id": "s", "cli_version": "0.180.0", "originator": "cli" } }),
+                json!({ "type": "response_item", "timestamp": at(0), "payload": {
+                    "type": "additional_tools", "tools": [{ "name": "mcp__kept", "description": "provided" }] } }),
+                // A session resumed across the upgrade records both shapes.
+                world(0, true, json!({ "functions": "a", "shared": "b" })),
+                token(1),
+                world(2, true, json!({
+                    "tools": { "functions": "a", "shared": "b" },
+                    "exec": { "shared": "c", "Tool: x": "d" },
+                    "exec_helpers": "e",
+                })),
+                token(3),
+                world(4, false, json!({ "tools": { "functions": null } })),
+                token(5),
+                // A changed hash replaces only its own entry.
+                world(6, false, json!({ "exec": { "shared": "changed" } })),
+                token(7),
+                world(8, false, json!({ "exec": null })),
+                token(9),
+                world(10, false, json!({ "tools": null, "exec_helpers": null })),
+                token(11),
+            ],
+        );
+        let requests =
+            [4, 6, 8, 10, 12, 14].map(|line| feed.request(&format!("r{line}"), line, None));
+        let scan = c.finish(&requests, &[], None);
+        let names = |i: usize| {
+            let view = &scan.requests[i].view;
+            let mut names = view
+                .candidates
+                .iter()
+                .map(|id| {
+                    let component = scan.components.iter().find(|c| c.id == *id).unwrap();
+                    component.name.as_str()
+                })
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        };
+        let (helpers, shared, tool) = (
+            "top_level_tools.exec_helpers",
+            "top_level_tools.exec.shared",
+            "top_level_tools.exec.Tool: x",
+        );
+        assert_eq!(names(0), ["functions", "mcp__kept", "shared"]);
+        assert_eq!(
+            names(1),
+            ["functions", "mcp__kept", "shared", tool, shared, helpers]
+        );
+        assert_eq!(names(2), ["mcp__kept", "shared", tool, shared, helpers]);
+        assert_eq!(names(3), names(2));
+        assert_ne!(
+            scan.requests[3].view.candidates,
+            scan.requests[2].view.candidates
+        );
+        assert_eq!(names(4), ["mcp__kept", "shared", helpers]);
+        assert_eq!(names(5), ["mcp__kept"]);
+        // The nested tool is the flat one, not a second revision of it.
+        assert_eq!(
+            scan.components
+                .iter()
+                .filter(|c| c.name == "shared")
+                .count(),
+            1
+        );
+
+        for invalid in [
+            json!({ "tools": "a" }),
+            json!({ "exec": { "x": {} } }),
+            json!({ "exec_helpers": {} }),
+        ] {
+            let mut c = Collector::new(None);
+            let mut feed = Feed::new("/p/session.jsonl", Harness::Codex, &["codex"]);
+            assert!(feed.push(&mut c, world(0, true, invalid)).is_err());
+        }
     }
 
     #[test]

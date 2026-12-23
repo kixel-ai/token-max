@@ -739,6 +739,8 @@ Codex full/delta `world_state` records supply rendered host skill listings,
 namespace descriptions, instruction text, removals and opaque schema identities.
 In a delta, an omitted `tools` or `top_level_tools` map keeps its recorded entries.
 An explicit `null` clears that map, and a `null` entry removes only that entry.
+Codex 0.180.0 nests `top_level_tools`: its `tools` entries are the same tools the flat
+map names, while `exec` entries and the `exec_helpers` hash keep their path as their name.
 Structured skill entries and policy flags retain unknown sizes. In particular,
 `top_level_tools` hashes are never tokenized. `response_item` items of type
 `additional_tools` supply actual provided schemas. Claude attachments supply

@@ -1712,12 +1712,12 @@ const TURN_REF: &str = concat!(
     " FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id=?1"
 );
 // A Claude turn's items join it by turn item id, which `item_key` decodes. Item rows hold
-// tool outputs, so the join reads two of T3's indexes instead: a provider turn's item rows,
-// and each item's id by row within its thread.
-const TURN_ITEM_ROWS: &str =
-    "SELECT rowid FROM orchestration_v2_projection_turn_items WHERE provider_turn_id=?1";
+// tool outputs and T3 has no index on their provider turn, so the join reads a thread's item
+// ids from an index alone, then the turn of only the items a selected request names, by row.
 const THREAD_ITEM_IDS: &str =
     "SELECT rowid, turn_item_id FROM orchestration_v2_projection_turn_items WHERE thread_id=?1";
+const ITEM_TURN: &str =
+    "SELECT provider_turn_id FROM orchestration_v2_projection_turn_items WHERE rowid=?1";
 // The provider thread holding a Claude turn item, by primary-key range from `item_range`.
 // After `/clear` the native session gets a new id while T3's provider thread keeps the old
 // one, yet T3 still records the new transcript's items under that thread.
@@ -2227,8 +2227,8 @@ fn metadata(
         }
     }
     let mut turn_ref = tx.prepare(TURN_REF)?;
-    let mut turn_item_rows = tx.prepare(TURN_ITEM_ROWS)?;
     let mut thread_item_ids = tx.prepare(THREAD_ITEM_IDS)?;
+    let mut item_turn = tx.prepare(ITEM_TURN)?;
     // Only item keys a selected request names are kept.
     let claude: HashSet<&str> = wanted
         .iter()
@@ -2236,13 +2236,15 @@ fn metadata(
         .flat_map(|(_, natives)| natives.iter().copied())
         .collect();
     for (t3, turns) in t3_threads {
-        let mut keys: HashMap<i64, String> = HashMap::default();
+        let mut keys: HashMap<String, Vec<String>> = HashMap::default();
         let mut items = thread_item_ids.query([&t3])?;
         while let Some(item) = items.next()? {
             if let Some(native) = text_column(item, 1).and_then(|i| item_key(&i))
                 && claude.contains(native.as_str())
+                && let Some(turn) =
+                    item_turn.query_row([item.get::<_, i64>(0)?], |r| Ok(text_column(r, 0)))?
             {
-                keys.insert(item.get(0)?, native);
+                keys.entry(turn).or_default().push(native);
             }
         }
         for (turn, key) in turns {
@@ -2252,10 +2254,7 @@ fn metadata(
                 continue;
             }
             let mut natives: Vec<String> = native.into_iter().collect();
-            let mut items = turn_item_rows.query([&turn])?;
-            while let Some(item) = items.next()? {
-                natives.extend(keys.get(&item.get::<_, i64>(0)?).cloned());
-            }
+            natives.extend(keys.remove(&turn).unwrap_or_default());
             add_turn(
                 refs.entry(key).or_default(),
                 &wanted[&(key.0, key.1.as_str())],
@@ -5290,15 +5289,15 @@ mod tests {
         let w = Workspace::new();
         let root = state(&w, json!({}));
         let database = db(&root);
-        // The item queries read indexes alone, since an item row holds its tool output.
+        // Listing a thread's items reads an index alone, since an item row holds its tool output.
         for (query, scans, covering) in [
             (PROVIDER_THREADS.to_string(), 1, false),
             (OWNER_EVENT.to_string(), 0, false),
             (PROVIDER_TURNS.to_string(), 0, false),
             (TURN_THREADS.to_string(), 0, false),
             (TURN_REF.to_string(), 0, false),
-            (TURN_ITEM_ROWS.to_string(), 0, true),
             (THREAD_ITEM_IDS.to_string(), 0, true),
+            (ITEM_TURN.to_string(), 0, false),
             (ATTEMPT.to_string(), 0, false),
             (SELECTIONS.to_string(), 0, false),
             (TURN.to_string(), 0, false),

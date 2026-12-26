@@ -11,15 +11,15 @@ This completes [kixel-ai/token-max#516](https://github.com/kixel-ai/token-max/is
 Changes to `.github/workflows/check.yml`:
 
 - Gate every GitHub-hosted job on `github.event_name != 'push'` so candidate pushes allocate zero hosted runners:
-  - `state` (`Plan`, `.github/workflows/check.yml:36-70`): add `if: github.event_name != 'push'` and drop the `EVENT = push` branch (`check.yml:56-60`).
-  - `source` (`.github/workflows/check.yml:72-93`): keep `needs: state` and gate with `github.event_name != 'push' && needs.state.outputs.draft == 'false'`.
-  - `platform-windows` and `platform-macos` (`.github/workflows/check.yml:95-123`): already exclude `push`.
-  - `check` (`Check`, `.github/workflows/check.yml:136-166`): change `if: always()` to `if: always() && github.event_name != 'push'` (preserving draft-PR failure on `pull_request`), drop `windows` from `needs:`, and drop the `push:true` / `push:false` cases so `pull_request`, `merge_group`, and `workflow_dispatch` keep their existing hosted behavior and docs-only shortcut until cutover completes.
-- Replace the direct `windows` job (`.github/workflows/check.yml:125-133`, previously gated on `build == 'true'`) with a `candidate` job (`name: Queue`):
+  - `state` (`Plan`): add `if: github.event_name != 'push'`, drop the `EVENT = push` branch along with its `minimum` floor in the compare filter, and keep the `pull_request` and `merge_group` compare logic.
+  - `source`: keep `needs: state` and gate with `github.event_name != 'push' && needs.state.outputs.draft == 'false'`.
+  - `platform-windows` and `platform-macos`: already exclude `push`.
+  - `check` (`Check`): change `if: always()` to `if: always() && github.event_name != 'push'` (preserving draft-PR failure on `pull_request`), drop `windows` from `needs:`, and drop the `push:true` / `push:false` cases so `pull_request`, `merge_group`, and `workflow_dispatch` keep their existing hosted behavior and docs-only shortcut until cutover completes.
+- Replace the direct `windows` job (previously gated on `build == 'true'`) with a `candidate` job (`name: Queue`):
   - `if: github.event_name == 'push' && github.ref == 'refs/heads/quest-queue/main/candidate'`
   - `uses: kixel-ai/token-max/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses]`
   - Because `queue-build.yml@main` invokes `windows.yml@main` unconditionally alongside `source` and validates both `result == 'success'` and `ran == 'true'` inside its self-hosted `check` job, every candidate (including docs-only ones) runs Windows and Linux on self-hosted runners with no hosted jobs.
-- Update `CONTRIBUTING.md` and `docs/releasing.md` to describe the self-hosted `public` and `public-windows` candidate checks (including Windows on docs-only candidates) while noting GitHub's merge queue remains active until cutover.
+- Update `.github/workflows/windows.yml`'s header comment (it will be called by `queue-build.yml`, not directly by `Check`), `CONTRIBUTING.md`, and `docs/releasing.md` to describe the self-hosted `public` and `public-windows` candidate checks (including Windows on docs-only candidates) while noting GitHub's merge queue remains active until cutover.
 
 Validation:
 

@@ -14,20 +14,21 @@ Workflow structure (`.github/workflows/queue-build.yml`):
   - `on: workflow_call:` with no untrusted caller inputs.
   - Top-level `permissions: contents: read`.
   - Match `.github/workflows/check.yml`'s `env`: `CARGO_INCREMENTAL: "0"` and `CARGO_PROFILE_DEV_DEBUG: "0"`.
-- Security guards (mirroring `.github/workflows/windows.yml:22-45`):
+- Security guards (mirroring `.github/workflows/windows.yml`'s `test` job):
   - Every job in `queue-build.yml` enforces:
-    `github.repository == 'kixel-ai/token-max' && github.event_name == 'push' && !github.event.deleted && github.actor_id == '186640430' && github.ref == 'refs/heads/quest-queue/main/candidate'` (`186640430` is `moq-bot[bot]`), so pull requests, forks, and pushes to other refs never receive a self-hosted runner slot.
+    `github.repository == 'kixel-ai/token-max' && github.event_name == 'push' && !github.event.deleted && github.actor_id == '186640430' && github.ref == 'refs/heads/quest-queue/main/candidate'` (`186640430` is `moq-bot[bot]`), so pull requests, forks, and pushes to other refs never receive a self-hosted runner slot. Keeping the full guard (including `actor_id`) on the self-hosted `check` job matches `#516`'s runner-allocation requirement, while `Quest land`'s `quest land` check prevents non-bot merges to `main`.
   - Every Linux job's first step, before any checkout, rechecks the ref case-sensitively (`test "$GITHUB_REF" = refs/heads/quest-queue/main/candidate`), because GitHub Actions `if:` compares strings case-insensitively while ruleset ref patterns are case-sensitive.
 - Jobs:
   1. `source` (`name: Source`, `runs-on: [self-hosted, public]`, `timeout-minutes: 20`, `outputs: ran: ${{ steps.done.outputs.ran }}`):
      - Verify `runs-on: [self-hosted, public]` against `kixel-ai`'s `public` runner registration (sibling repos note that `group: public` alone can stall scheduling where `[self-hosted, public]` routes cleanly).
      - Exact-ref guard step, then `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1` with `ref: ${{ github.sha }}` and `persist-credentials: false`.
-     - Classify `main...$GITHUB_SHA` inline with `gh api "repos/$REPO/compare/main...$GITHUB_SHA"` using `.github/workflows/check.yml:62-66`'s rule (`length >= 1 && length < 300`, matching both `.filename` and `.previous_filename` against `^(quest/|(AGENTS|CLAUDE|CONTRIBUTING)\.md$)`), so an empty canary diff still runs a full build.
+     - Classify `main...$GITHUB_SHA` inline with `gh api "repos/$REPO/compare/main...$GITHUB_SHA"` using `.github/workflows/check.yml`'s `state` job rule (`length >= 1 && length < 300`, matching both `.filename` and `.previous_filename` against `^(quest/|(AGENTS|CLAUDE|CONTRIBUTING)\.md$)`), so an empty canary diff still runs a full build.
      - Run `quest check` when `build=false`, or `nix develop --command quest gate just check` (with `QUEST_GATE_PRIORITY=1`) when `build=true`, using the persistent `public` runner's Nix, `mbx`, and `quest` without `cachix/install-nix-action` (check whether `mbx setup --yes` is needed on the `public` slot).
+     - Preserve `just zero-network` on the merge gate: `justfile`'s `check` recipe currently skips `zero-network` whenever `sudo -n true` fails, which would silently drop the no-network check on a persistent `public` slot without passwordless `sudo` once PR/`merge_group` runs are removed. Confirm how `zero-network` runs on the `public` slot (for example, switching `just zero-network` to an unprivileged user+network namespace via `unshare -Urn` if the `public` guest permits user namespaces, or an equivalent non-`sudo` isolation path), and have the code-candidate path fail loudly if `zero-network` is skipped instead of passing.
      - Final step (`id: done`) writes `ran=true` to `$GITHUB_OUTPUT`.
   2. `windows` (`name: Windows`, guarded by the same candidate `if:`, with no `needs:` and not gated on `build == 'true'`):
      - Calls `kixel-ai/token-max/.github/workflows/windows.yml@main # zizmor: ignore[unpinned-uses]` on every candidate push, including docs-only ones, in parallel with `source`.
-     - Calling `windows.yml@main` from inside `queue-build.yml@main` avoids passing `windows` status or `ran` through `workflow_call` inputs from the candidate branch's `check.yml`, which a PR could otherwise forge to bypass Windows.
+     - Calling `windows.yml@main` from inside `queue-build.yml@main` removes forgeable `workflow_call` inputs and keeps aggregate edits pinned to `main` (review of `.github/workflows/check.yml` edits remains what protects the caller itself).
   3. `check` (`name: Check`, `needs: [source, windows]`, `if: always() && <same candidate guard>`, `runs-on: [self-hosted, public]`, `timeout-minutes: 5`):
      - Exact-ref guard step, then fail unless `needs.source.result == 'success'`, `needs.source.outputs.ran == 'true'`, `needs.windows.result == 'success'`, and `needs.windows.outputs.ran == 'true'`.
 

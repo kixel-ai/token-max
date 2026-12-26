@@ -10,16 +10,16 @@ Once `Quest land` is live on `main` and both docs-only and code candidates pass 
 
 Changes to `.github/workflows/check.yml`:
 
-- Under `on:` (`.github/workflows/check.yml:9-16`), remove `pull_request` and `merge_group`. Keep:
+- Under `on:`, remove `pull_request` and `merge_group`. Keep:
   - `push: branches: [quest-queue/main/candidate]` for `Quest land` candidates.
-  - `workflow_call:` because `.github/workflows/release.yml:83-86` (`validate`) calls `uses: ./.github/workflows/check.yml` under `workflow_dispatch` on `main` before tagging and publishing to crates.io.
-- Simplify `concurrency:` (`.github/workflows/check.yml:18-21`) to `group: check-${{ github.workflow }}-${{ github.sha }}` (dropping the `github.event_name == 'pull_request'` branch).
+  - `workflow_call:` because `.github/workflows/release.yml`'s `validate` job calls `uses: ./.github/workflows/check.yml` under `workflow_dispatch` on `main` before tagging and publishing to crates.io.
+- Simplify `concurrency:` to `group: check-${{ github.workflow }}-${{ github.sha }}` (dropping the `github.event_name == 'pull_request'` branch).
 - Remove PR/merge-group-only jobs and logic:
-  - Delete `state` (`Plan`, `.github/workflows/check.yml:36-70`): neither candidate pushes nor releases read PR draft state or skip builds by diff in `check.yml`.
-  - Delete the hosted `check` aggregate (`.github/workflows/check.yml:136-166`): candidate pushes use `Queue / Check` inside `queue-build.yml@main`, and `release.yml`'s `validate` job automatically fails if any called release job fails.
+  - Delete `state` (`Plan`): neither candidate pushes nor releases read PR draft state or skip builds by diff in `check.yml`.
+  - Delete the hosted `check` aggregate: candidate pushes use `Queue / Check` inside `queue-build.yml@main`, and `release.yml`'s `validate` job automatically fails if any called release job fails.
 - Preserve hosted release validation for `workflow_call` (`workflow_dispatch`):
   - Gate `source` (`ubuntu-24.04`, running full `nix develop --command quest gate just check`), `platform-windows` (`windows-2025`), and `platform-macos` (`macos-15`) strictly on `if: github.event_name == 'workflow_dispatch'` with no `needs: state`. Because `windows.yml` admits only `moq-bot[bot]` candidate pushes and public release builds stay on GitHub-hosted runners, `release.yml`'s `validate` still requires these three hosted jobs; with `pull_request` and `merge_group` removed and `token-max` in `OWN_QUEUE`, they stay outside merge-gate audits.
-- Update `.github/workflows/check.yml`'s header comments, `CONTRIBUTING.md`, and `docs/releasing.md` to reflect `Quest land`, no PR CI, and `workflow_call`-only hosted release validation.
+- Update `.github/workflows/check.yml`'s header comments, `.github/workflows/macos.yml`'s header comment (which currently references pull requests, the merge queue, and the merge queue's bot pushing to `main`), `CONTRIBUTING.md`, and `docs/releasing.md` to reflect `Quest land`, no PR CI, and `workflow_call`-only hosted release validation.
 
 Validation:
 
@@ -28,7 +28,7 @@ Validation:
 
 ## Waiting
 
-- kixel-ai/dotfiles: switch `kixel-ai/token-max` `main` ruleset (`26764302`) from GitHub's `merge_queue` to `Quest land` (add `candidateChecks = [ "Queue / Check (from app 15368)" ]` in `nixos/modules/quest-land.nix`, move `('kixel-ai/token-max', 'check.yml')` out of `GITHUB_QUEUE_WORKFLOWS` into `OWN_QUEUE` in `py/dotfiles/cli/repo_settings.py`, and apply); verify via `gh api repos/kixel-ai/token-max/rules/branches/main` showing no `merge_queue` rule and `required_status_checks` requiring `quest land` and `Queue / Check`, plus a live `Quest land` landing on `main`
+- kixel-ai/dotfiles: switch `kixel-ai/token-max` `main` ruleset (`26764302`) from GitHub's `merge_queue` to `Quest land` (add `candidateChecks = [ "Queue / Check (from app 15368)" ]` in `nixos/modules/quest-land.nix`, move `('kixel-ai/token-max', 'check.yml')` out of `GITHUB_QUEUE_WORKFLOWS` into `OWN_QUEUE` in `py/dotfiles/cli/repo_settings.py`, and apply); verify via `gh api repos/kixel-ai/token-max/rules/branches/main` showing no `merge_queue` rule, `required_status_checks` requiring `quest land` and `Queue / Check`, and the legacy `Check` context absent, plus a live `Quest land` landing on `main`
 
 ## Required
 

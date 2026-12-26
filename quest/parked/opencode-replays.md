@@ -55,8 +55,9 @@ What OpenCode v2.4.1's source and this host's database show:
   compact near 367,200. On the `openai` provider, GPT-6.1 and later Sol and
   Terra are capped at 500,000 input tokens and older ones at 272,000, and with a
   ChatGPT sign-in so is Astra at 272,000. Other metered GPT models stop at their
-  first catalog price increase. A `limit.context` the user sets wins, and `plugins` entries
-  `"-opencode.provider.claude-context-caps"` and
+  first catalog price increase. A `limit.context` the user sets overrides the
+  Claude cap; raising an OpenAI one also needs `limit.input`, which the cap sets
+  too. The `plugins` entries `"-opencode.provider.claude-context-caps"` and
   `"-opencode.provider.openai-context-caps"` opt out.
 - On the maintainer's host: 22,459 OpenCode requests, all through `opencode`
   and `opencode-go` with no recorded cache writes, no compaction in any

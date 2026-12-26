@@ -46,8 +46,7 @@ Each run:
   assumes none does. A renamed binary, a new typed language or a changed
   extension is a fix quest.
 - Plans through `/quest-plan` rules, so the maintainer picks which new
-  quests to keep when the PR lands. New quests go in a separate PR from a
-  `quest-plan/*` branch, since `quest check --base` refuses them on this one.
+  quests to keep when the PR lands.
 - Finishes by updating this file in its own PR: the baseline below, the
   rejected list, and `Scheduled` moved 14 days on. The next run stays at this
   path.
@@ -58,9 +57,10 @@ Baseline checked 2026-12-26: Claude Code 2.1.358, codex-cli 0.180.0,
 OpenCode 2.6.7 and agy 1.6.4. Read stable notes since 2.1.340, 0.175.0, 2.4.6
 and 1.5.27 respectively. `agy changelog` on 1.6.1 included 1.6.4.
 `code.claude.com` was unreachable from the host, so the Claude Code references
-came from web archive captures of 2026-12-15 to 2026-12-20, before 2.1.354.
-Read the live settings, environment variable, fast mode and advisor pages next
-time.
+came from web archive captures: settings and model configuration from
+2026-12-25, and environment variables, fast mode and MCP from 2026-12-24, all
+after 2.1.358. The advisor page's latest capture is from 2026-12-21, hours before
+2.1.354.
 
 Keep the earlier survey's rejections unless changed: Claude Code
 `includeGitInstructions: false` (right only
@@ -78,16 +78,21 @@ telemetry (not cost or capability); the Antigravity IDE and desktop app
 (`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
 card for agy, since Kixel has no agy pick yet.
 
-Survey, 2026-12-26. Four quests proposed in
+Survey, 2026-12-26. Five quests proposed in
 [token-max#546](https://github.com/kixel-ai/token-max/pull/546), where the
 maintainer picks which to keep: Opus 5.6 and Sonnet 5.6 effort with Kixel's
 pick, current Claude models in the fast mode and advisor checks, skills from
-Claude Code MCP servers, and OpenCode's managed config. OpenCode 2.6.0's context
-caps went into the
+Claude Code MCP servers, OpenCode's managed config, and the new form OpenCode
+2.6.0 stores its Code Mode catalog in, which hides MCP servers from `doctor`.
+OpenCode 2.6.0's context caps went into the
 [parked OpenCode replays](/quest/parked/opencode-replays.md).
 
 Watch:
 
+- Claude Code's built-in Claude Platform plugin (2.1.349), on by default for Pro,
+  Max and Ultra in terminal sessions. `/plugin` turns it off. Too few sessions
+  here mention it to show what its tools or skills cost, or whether their lines
+  name that switch.
 - Codex 0.180.0 sends approval requests in a workspace-write sandbox to an
   automatic reviewer (`approvals_reviewer`) unless a setting says otherwise.
   Reviews run on `codex-auto-review`, which has no public price, and no 0.180.0
@@ -116,6 +121,9 @@ Watch:
 
 Rejected, unless a later release changes them:
 
+- Codex: `features.omit_skill_descriptions`, on by default since 0.176.0, already
+  the cheaper value. Skill lines still parse without descriptions, and one that
+  turns it off pays for them on each skill's own line.
 - Codex: persistent effort on GPT-6.3 Astra (no guidance or price), per-run
   `codex exec` flags, and features that are off or under development.
 - OpenCode: a subagent depth of 2 by default (capability, no cost advice),

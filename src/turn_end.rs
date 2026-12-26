@@ -50,12 +50,11 @@ pub fn turn_end_checks(options: &TurnEndOptions) -> Vec<TurnEndCheck> {
     // Profiles share a line when the threshold and the window the replay applies match too.
     crate::rows::groups(codex, |p| {
         let control = p.turn_end.as_ref().expect("filtered above");
-        (
-            crate::rows::key(p, &control.owner),
+        crate::rows::key(p, &control.owner).with((
             control.percent,
             &control.unresolved,
             crate::rows::compaction(p),
-        )
+        ))
     })
     .iter()
     .filter_map(|group| check(options, group))

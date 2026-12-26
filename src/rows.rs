@@ -15,6 +15,16 @@ pub(crate) enum Key<T = SettingOwner> {
     Profile(String),
 }
 
+impl<T> Key<T> {
+    /// Split a shared line when its other replay inputs differ.
+    pub fn with<U>(self, inputs: U) -> Key<(T, U)> {
+        match self {
+            Key::Shared(harness, owner) => Key::Shared(harness, (owner, inputs)),
+            Key::Profile(id) => Key::Profile(id),
+        }
+    }
+}
+
 /// The profiles one line covers; every member's setting has the same owner.
 #[derive(Clone, Debug)]
 pub struct Group<'a> {
@@ -53,9 +63,9 @@ impl<'a> Group<'a> {
 /// Group profiles by the setting and any other inputs their line depends on.
 pub fn groups<'a, K: Eq + std::hash::Hash>(
     profiles: impl IntoIterator<Item = &'a Profile>,
-    group_key: impl Fn(&'a Profile) -> K,
+    group_key: impl Fn(&'a Profile) -> Key<K>,
 ) -> Vec<Group<'a>> {
-    let mut index: HashMap<K, usize> = HashMap::default();
+    let mut index: HashMap<Key<K>, usize> = HashMap::default();
     let mut result: Vec<Group<'a>> = vec![];
     for p in profiles {
         let key = group_key(p);
@@ -82,7 +92,7 @@ fn resolved(p: &Profile) -> bool {
         .is_none_or(|t| t.enabled && !t.settings_unresolved)
 }
 
-/// A site path that owns a setting. Inline and compound sites retain every component.
+/// A bare file needs a switch to own a row. An inline setting supplies one.
 fn setting_file(site: &Site) -> Option<&str> {
     match site {
         Site::Key { file, .. } => Some(&file.path),
@@ -185,7 +195,7 @@ pub fn lifetime(p: &Profile, bucket: Bucket) -> Lifetime {
     }
 }
 
-/// Group cache lifetimes for replay and reporting.
+/// OpenCode shares only direct settings and ignores notes. Claude compares the full owner.
 pub fn ttl_key(p: &Profile, bucket: Bucket) -> Key<Lifetime> {
     let mut ttl = lifetime(p, bucket);
     if p.harness == Harness::OpenCode {

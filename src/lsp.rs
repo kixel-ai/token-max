@@ -577,7 +577,7 @@ pub fn lsp_use(scan: &Scan, since: Option<Millis>, now: Millis) -> Vec<LspUse> {
             (p.id.as_str(), dir.map(real))
         })
         .collect();
-    let owner = |p: &Profile| (crate::rows::settings_key(p), &dirs[p.id.as_str()]);
+    let owner = |p: &Profile| crate::rows::settings_key(p).with(&dirs[p.id.as_str()]);
     let mut projects: HashMap<&Text, String> = HashMap::default();
     crate::rows::groups(claude.iter().copied(), owner)
         .iter()

@@ -192,7 +192,7 @@ fn checks(options: &KeepaliveOptions, workers: usize) -> Vec<KeepaliveCheck> {
         .filter(|p| p.harness.replayed() && p.t3.is_none());
     let owner = |p: &Profile| {
         // Both TTLs and the windows the replay applies, compaction writes at the subagent TTL.
-        (crate::rows::settings_key(p), crate::rows::compaction(p))
+        crate::rows::settings_key(p).with(crate::rows::compaction(p))
     };
     crate::rows::groups(native, owner)
         .iter()

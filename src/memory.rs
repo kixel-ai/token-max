@@ -54,10 +54,7 @@ pub fn memory_checks(input: &MemoryInput<'_>) -> Vec<MemoryCheck> {
     let controlled = scan.profiles.iter().filter(|p| p.memory.is_some());
     crate::rows::groups(controlled, |p| {
         let m = p.memory.as_ref().expect("filtered on a memory control");
-        (
-            crate::rows::key(p, &m.owner),
-            m.off_file.as_deref().unwrap_or_default(),
-        )
+        crate::rows::key(p, &m.owner).with(m.off_file.as_deref().unwrap_or_default())
     })
     .iter()
     .map(|line| {

@@ -752,8 +752,7 @@ pub fn effort_checks(input: &EffortInput<'_>) -> Vec<EffortCheck> {
             .as_ref()
             .map(|p| (&p.model, &p.owner, &p.level, &p.effective, &p.caps));
         // Caps and the provider each change the edit the line's card offers.
-        (
-            crate::rows::key(p, &e.owner),
+        crate::rows::key(p, &e.owner).with((
             crate::rows::canonical(&e.model_owner),
             &e.model,
             &e.level,
@@ -762,7 +761,7 @@ pub fn effort_checks(input: &EffortInput<'_>) -> Vec<EffortCheck> {
             &e.caps,
             &e.provider,
             picked,
-        )
+        ))
     })
     .iter()
     .map(|line| check(input, line, line.lead.effort.as_ref().expect("a control")))

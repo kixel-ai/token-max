@@ -105,20 +105,13 @@ pub fn control(scopes: &[SettingsScope], env: &Env, user_file: &str) -> AdvisorC
 /// What puts a profile on an advisor line: the `advisorModel` owner, and the main-session
 /// default, control and model allowlist the line's card reads. None without an advisor
 /// control.
-pub(crate) fn owner(p: &Profile) -> Option<impl Eq + std::hash::Hash + '_> {
+pub(crate) fn owner(p: &Profile) -> Option<crate::rows::Key<impl Eq + std::hash::Hash + '_>> {
     let a = p.advisor.as_ref()?;
     let main = p
         .effort
         .as_ref()
         .map(|e| (&e.model, &e.model_owner, &e.unresolved));
-    Some((
-        crate::rows::key(p, &a.owner),
-        main,
-        &a.model,
-        &a.blocked,
-        &a.gateway,
-        &p.allowlist,
-    ))
+    Some(crate::rows::key(p, &a.owner).with((main, &a.model, &a.blocked, &a.gateway, &p.allowlist)))
 }
 
 /// A canonical Claude model ID's major and minor version, such as `(5, 5)` for

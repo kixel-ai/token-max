@@ -1464,8 +1464,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
         .map(|p| (p.id.as_str(), crate::rows::settings_key(p)))
         .collect();
     // A Codex source such as `review` never shares a line with a role of the same name.
-    let mut groups: IndexMap<(Harness, Vec<Key<String>>, &str, bool), Vec<&Request>> =
-        IndexMap::default();
+    let mut groups: IndexMap<_, Vec<&Request>> = IndexMap::default();
     for r in scan.requests.iter().filter(|r| r.agent == Agent::Subagent) {
         let spawn = spawns.get(&*r.session);
         let kind = spawn.map_or(UNRECORDED, |s| s.kind.as_str());

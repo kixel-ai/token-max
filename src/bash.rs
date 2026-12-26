@@ -49,19 +49,17 @@ pub fn bash_caps(input: &BashInput<'_>) -> Vec<BashCap> {
 
 /// The owners that put a profile on a Bash cap line: both timeout variables' and the main
 /// TTL's the cap is compared with. None without a cap.
-pub(crate) type BashKey = (
-    crate::rows::Key,
+pub(crate) type BashKey = crate::rows::Key<(
     crate::owner::SettingOwner,
-    crate::rows::Lifetime,
-);
+    (crate::owner::SettingOwner, crate::rows::Lifetime),
+)>;
 
 pub(crate) fn owner(p: &Profile) -> Option<BashKey> {
     let bash = p.bash.as_ref()?;
-    Some((
-        crate::rows::key(p, &bash.owner),
+    Some(crate::rows::key(p, &bash.owner).with((
         crate::rows::canonical(&bash.default_owner),
         crate::rows::lifetime(p, crate::model::Bucket::Main),
-    ))
+    )))
 }
 
 /// The main-agent TTL in effect now, which the cap must stay under, and where it came from.

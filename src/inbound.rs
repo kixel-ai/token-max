@@ -19,7 +19,7 @@ pub fn inbound_use(
 ) -> Vec<InboundUse> {
     let owner = |p: &Profile| {
         let c = p.inbound.as_ref().expect("filtered on an inbound control");
-        (crate::rows::file_key(p, &c.file), c.value)
+        crate::rows::file_key(p, &c.file).with(c.value)
     };
     let controlled = scan
         .profiles

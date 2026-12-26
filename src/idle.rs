@@ -1980,7 +1980,7 @@ pub fn idle_checks(options: &IdleOptions) -> Vec<IdleCheck> {
             || crate::rows::Key::Profile(p.id.clone()),
             |i| crate::rows::key(p, &i.owner),
         );
-        (idle, crate::rows::compaction(p))
+        idle.with(crate::rows::compaction(p))
     };
     for group in crate::rows::groups(native, owner) {
         profile_checks(options, &group, &mut checks);
@@ -2332,7 +2332,7 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
     let owner = |p: &Profile| {
         let idle = &p.t3.as_ref().expect("a T3 instance").idle_owner;
         let policy = SettingOwner::new(idle.site.clone());
-        (crate::rows::key(p, &policy), crate::rows::compaction(p))
+        crate::rows::key(p, &policy).with(crate::rows::compaction(p))
     };
     for group in crate::rows::groups(instances, owner) {
         let profile = group.lead;

@@ -217,11 +217,101 @@ pub fn compaction_owner(profile: &Profile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::owner::SettingOwner;
+    use crate::owner::{Note, SettingOwner, Site};
     use crate::test_support::{make_profile, make_t3_profile as t3};
 
     fn ids(groups: &[Group<'_>]) -> Vec<Vec<String>> {
         groups.iter().map(|g| g.ids.clone()).collect()
+    }
+
+    fn inline(source: SettingOwner) -> SettingOwner {
+        SettingOwner::new(Site::Inline {
+            source: Box::new(source.site),
+            key: "cache.ttl".into(),
+        })
+    }
+
+    fn file_owners(file: &str) -> [SettingOwner; 5] {
+        [
+            SettingOwner::key(file, "model"),
+            SettingOwner::instance_env(file, "agent", "TTL"),
+            inline(SettingOwner::file(file)),
+            inline(SettingOwner::instance_env(file, "agent", "CONFIG")),
+            SettingOwner::new(Site::Composite(format!(
+                "{file}:use and /other.toml:generate"
+            ))),
+        ]
+    }
+
+    #[test]
+    fn only_rooted_settings_share_a_row_and_name_a_file() {
+        let a = make_profile("a", "/home");
+        let b = t3("b", "/home");
+        for file in ["/a/settings.json", "/b/opencode.jsonc", "/c/config.toml"] {
+            for owner in file_owners(file) {
+                let text = owner.to_string();
+                assert_eq!(owner_file(&a, &text), Some(file));
+                assert_eq!(key(&a, &text), key(&b, &text));
+                assert_ne!(
+                    key(&a, &text),
+                    key(&b, &owner.with(Note::Default).to_string())
+                );
+            }
+        }
+        for owner in [
+            SettingOwner::default(),
+            SettingOwner::file("/home/settings.json"),
+            SettingOwner::key("settings.json", "key"),
+            SettingOwner::env("TTL"),
+            SettingOwner::thread("agent", "model"),
+            inline(SettingOwner::env("CONFIG")),
+            SettingOwner::new(Site::Recorded),
+            SettingOwner::new(Site::NoSetting("unavailable")),
+            SettingOwner::new(Site::Composite("/a.json, /b.json".into())),
+        ] {
+            let text = owner.to_string();
+            assert_eq!(owner_file(&a, &text), None);
+            assert_ne!(key(&a, &text), key(&b, &text));
+        }
+        assert_eq!(settings_key(&a), settings_key(&b));
+    }
+
+    #[test]
+    fn only_opencode_ttl_rows_ignore_notes_and_require_a_direct_key() {
+        let mut a = make_profile("a", "/home");
+        let mut b = t3("b", "/home");
+        b.ttl.main.owner.notes.push(Note::Default);
+        assert_eq!(groups([&a, &b], |p| ttl_owner(p, Bucket::Main)).len(), 2);
+        assert_eq!(groups([&a, &b], compaction_owner).len(), 2);
+        a.harness = crate::model::Harness::OpenCode;
+        b.harness = a.harness;
+        assert_eq!(ttl_groups([&a, &b], Bucket::Main).len(), 1);
+        for owner in file_owners("/home/settings.json").into_iter().skip(1) {
+            a.ttl.main.owner = owner.clone();
+            b.ttl.main.owner = owner;
+            assert_eq!(ttl_groups([&a, &b], Bucket::Main).len(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_resolve_on_each_compound_row_component() {
+        let w = crate::test_support::Workspace::new();
+        let mut a = make_profile("a", "/home");
+        let mut b = t3("b", "/home");
+        for ext in ["json", "jsonc", "toml"] {
+            let path = w.home.join(format!("real.{ext}"));
+            let alias = w.home.join(format!("alias.{ext}"));
+            std::fs::write(&path, "").unwrap();
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            let owners = |p: &Path| file_owners(p.to_str().unwrap());
+            for (original, linked) in owners(&path).into_iter().zip(owners(&alias)) {
+                assert_eq!(key(&a, &original.to_string()), key(&b, &linked.to_string()));
+                a.ttl.subagent.owner = original;
+                b.ttl.subagent.owner = linked;
+                assert_eq!(groups([&a, &b], compaction_owner).len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -337,6 +427,10 @@ mod tests {
             let mut agent = t3("agent", "/home/.claude");
             unresolve(agent.t3.as_mut().unwrap());
             let profiles = [make_profile("native", "/home/.claude"), agent];
+            let agent = &profiles[1];
+            assert_eq!(owner_file(agent, &agent.ttl.main.owner.to_string()), None);
+            assert_ne!(settings_key(&profiles[0]), settings_key(agent));
+            assert_eq!(ttl_groups(&profiles, Bucket::Main).len(), 2);
             assert_eq!(
                 ids(&groups(&profiles, |p| p.ttl.main.owner.to_string())),
                 [["native"], ["agent"]]

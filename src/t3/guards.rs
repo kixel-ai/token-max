@@ -5,6 +5,10 @@
 //! event survives, so a state there is known once the entity has a retained event by then,
 //! or has none at all, when its projection row still holds. An entity created after the
 //! boundary did not exist before its first event.
+//!
+//! T3 records no version, so nothing says which revision of its idle predicate checked a gap.
+//! The guards mirror the pinned one (`super::SOURCE`) and are known only where a later one,
+//! pingdotgg/t3code@3dbb3cfe75b4db425b8bbc4723cf7199cf8c05d0, agrees.
 
 use std::sync::Arc;
 
@@ -27,8 +31,12 @@ const STALE_USAGE: &str =
 const REORDERED: &str =
     "T3 dated an event before an earlier one, so their order around this gap's guards is unknown";
 
-/// Event types whose payload is a whole thread.
-const THREAD: [&str; 23] = [
+const DRIFTED: &str = "T3 revisions disagree on whether this gap's state holds the idle timer, and T3 records no version";
+
+/// Event types whose payload is a whole thread. Two are newer than the pinned revision:
+/// `thread.issue-synced` (pingdotgg/t3code@0597b9edcdbcd08c63a6085a7cbdb8cb7fc43387) and
+/// `thread.tool-overrides-updated` (pingdotgg/t3code@5f6bbfe579ba52d90e189a71be03928c951f2633).
+const THREAD: [&str; 25] = [
     "thread.created",
     "thread.archived",
     "thread.unarchived",
@@ -47,6 +55,8 @@ const THREAD: [&str; 23] = [
     "thread.marked-unread",
     "thread.metadata-updated",
     "thread.pull-request-synced",
+    "thread.issue-synced",
+    "thread.tool-overrides-updated",
     "thread.runtime-mode-updated",
     "thread.interaction-mode-updated",
     "thread.model-selection-updated",
@@ -64,8 +74,14 @@ const ENTITIES: [(&str, Kind); 8] = [
     ("context-transfer.updated", Kind::Transfer),
     ("turn-item.updated", Kind::Item),
 ];
-/// The pinned revision's other event types, none of which changes a guard.
-const IGNORED: [&str; 15] = [
+/// The other supported event types, none of which changes a field the guards read from events.
+/// Two are newer than the pinned revision, and each updates part of an entity:
+/// `thread.visit-recorded` its read state (pingdotgg/t3code@d19467a59e028f700f360f5f7210dc9b893dff88)
+/// and `run.output-submitted` its output (pingdotgg/t3code@2770bf3c61c4d6b7bb1f5d3df74aacf54ac7a159).
+/// `run.background-work-cancelled` is read from the run's projection row (see `Log::lost`).
+const IGNORED: [&str; 17] = [
+    "thread.visit-recorded",
+    "run.output-submitted",
     "thread.pull-request-link-updated",
     "run.background-work-cancelled",
     "run-attempt.created",
@@ -90,19 +106,34 @@ const KEYS: &str = "('id','status','type','ordinal','createdAt','requestedAt','s
  'completedAt','providerThreadId','providerInstanceId','driver','runId','targetThreadId',
  'appThreadId','deletedAt','archivedAt','settledAt','settledOverride','snoozedUntil','lineage',
  'activeProviderThreadId','tokenUsage','input','firstRunOrdinal','nativeThreadRef',
- 'providerSessionId','pendingBackgroundTasks','runAttemptId')";
+ 'providerSessionId','pendingBackgroundTasks','runAttemptId','modelSelection',
+ 'restartCancelledBackgroundWork')";
 /// Each key's value as an identifier, status, time, count or flag; nested values are reduced
 /// in SQLite, so no text, tool input or task description leaves it.
+///
+/// `lineage` is 0 for an unlisted thread, 1 for a listed one, and 2 for a workflow step, which
+/// only newer revisions leave out. `pendingBackgroundTasks` is 2 when a task holds the timer in
+/// every revision, else 1 when one holds it in some. `restartCancelledBackgroundWork` is
+/// whether the agent awaited any of it.
 const VALUE: &str = "CASE j.key
  WHEN 'lineage' THEN CASE WHEN j.type='object' THEN
-   COALESCE(json_extract(j.value,'$.relationshipToParent'),'')!='subagent'
-   AND COALESCE(json_type(j.value,'$.sideChat'),'')!='true' ELSE 0 END
+   CASE WHEN COALESCE(json_extract(j.value,'$.relationshipToParent'),'')='subagent'
+     OR COALESCE(json_type(j.value,'$.sideChat'),'')='true' THEN 0
+   WHEN COALESCE(json_type(j.value,'$.workflowStep'),'')='true' THEN 2 ELSE 1 END ELSE 0 END
  WHEN 'tokenUsage' THEN CASE WHEN j.type='object' THEN json_extract(j.value,'$.updatedAt') END
  WHEN 'input' THEN CASE WHEN j.type='object' THEN
    COALESCE(json_type(j.value,'$.persistent'),'')='true' ELSE 0 END
  WHEN 'pendingBackgroundTasks' THEN CASE WHEN j.type='array' THEN
-   (SELECT count(*) FROM json_each(j.value) k
+   (SELECT max(CASE WHEN json_extract(k.value,'$.kind')='background_task'
+      OR json_extract(k.value,'$.kind')='command'
+        AND json_extract(k.value,'$.taskId') GLOB 'claude-session-cron:*' THEN 2 ELSE 1 END)
+    FROM json_each(j.value) k
     WHERE CASE WHEN k.type='object' THEN length(json_extract(k.value,'$.taskId'))>0 END) END
+ WHEN 'modelSelection' THEN CASE WHEN j.type='object' THEN json_extract(j.value,'$.model') END
+ WHEN 'restartCancelledBackgroundWork' THEN CASE WHEN j.type='array' THEN
+   EXISTS (SELECT 1 FROM json_each(j.value) k WHERE CASE WHEN k.type='object' THEN
+     COALESCE(json_type(k.value,'$.awaited'),'')='true'
+     OR COALESCE(json_extract(k.value,'$.kind'),'') NOT IN ('shell','monitor') ELSE 1 END) END
  WHEN 'nativeThreadRef' THEN j.type='null'
  ELSE j.atom END";
 
@@ -425,6 +456,17 @@ struct Event {
     snapshot: Option<Snapshot>,
 }
 
+/// Which T3 revisions a provider thread's pending background tasks hold the timer in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Tasks {
+    #[default]
+    None,
+    /// Only subagents, commands and monitors, which newer revisions compact over.
+    Some,
+    /// A `background_task` or a session cron.
+    Every,
+}
+
 /// The allowlisted fields of one entity snapshot.
 #[derive(Clone, Debug, Default)]
 struct Snapshot {
@@ -450,10 +492,16 @@ struct Snapshot {
     snoozed_until: Option<Millis>,
     /// Neither a subagent nor a side chat.
     listed: bool,
+    /// A listed workflow step, which newer T3 revisions no longer list.
+    workflow_step: bool,
+    /// The selected model of a thread or run.
+    model: Option<String>,
     active_provider_thread: Option<String>,
     usage_at: Option<Millis>,
     persistent: bool,
-    tasks: i64,
+    tasks: Tasks,
+    /// A run's background work that a restart cancelled while the agent awaited it.
+    lost: bool,
     first_run_null: bool,
     native_null: bool,
     session_null: bool,
@@ -491,14 +539,25 @@ impl Snapshot {
             "deletedAt" | "archivedAt" | "settledAt" => self.closed |= !null,
             "settledOverride" => self.closed |= text().as_deref() == Some("settled"),
             "snoozedUntil" => self.snoozed_until = time(),
-            "lineage" => self.listed = flag,
+            "lineage" => {
+                self.workflow_step = integer == Some(2);
+                self.listed = flag || self.workflow_step;
+            }
+            "modelSelection" => self.model = text(),
+            "restartCancelledBackgroundWork" => self.lost = flag,
             "activeProviderThreadId" => self.active_provider_thread = text(),
             "tokenUsage" => self.usage_at = time(),
             "input" => self.persistent = flag,
             "firstRunOrdinal" => self.first_run_null = null,
             "nativeThreadRef" => self.native_null = flag,
             "providerSessionId" => self.session_null = null,
-            "pendingBackgroundTasks" => self.tasks = integer.unwrap_or(0),
+            "pendingBackgroundTasks" => {
+                self.tasks = match integer {
+                    None | Some(0) => Tasks::None,
+                    Some(2) => Tasks::Every,
+                    Some(_) => Tasks::Some,
+                }
+            }
             _ => {}
         }
     }
@@ -571,6 +630,11 @@ fn and(a: Tri, b: Tri) -> Tri {
     }
 }
 
+/// A guard every T3 revision reads as clear, or one that some read as holding the timer.
+fn agreed(clear: bool) -> Tri {
+    if clear { Ok(false) } else { Err(DRIFTED) }
+}
+
 static ABSENT: State = State::Absent;
 
 /// One thread's guard entities as a sweep over its events reaches each time.
@@ -581,6 +645,10 @@ struct Log<'a> {
     entities: HashMap<Kind, HashMap<String, Entity>>,
     /// Background items that are pending or unknown, the only ones that can block.
     live: HashSet<String>,
+    /// Runs whose awaited background work a restart cancelled at some time, or why that is
+    /// unknown. T3 only ever adds to that record, and copies it to later snapshots of the run
+    /// itself, so its projection row holds it even once the events are pruned.
+    lost: HashMap<String, &'static str>,
     /// Kinds an unreadable event may have changed, so any of their entities may be wrong.
     poisoned: HashMap<Kind, &'static str>,
     /// An event this adapter cannot apply, which may have changed anything after it.
@@ -594,6 +662,7 @@ impl<'a> Log<'a> {
             boundary,
             entities: HashMap::default(),
             live: HashSet::default(),
+            lost: HashMap::default(),
             poisoned: HashMap::default(),
             unsupported: false,
         }
@@ -645,6 +714,13 @@ impl<'a> Log<'a> {
             if kind == Kind::Thread {
                 thread_created = snapshot.as_ref().and_then(|s| s.created);
                 rows.push(((Kind::Active, id.clone()), snapshot.clone()));
+            }
+            if kind == Kind::Run {
+                match &snapshot {
+                    Some(s) if s.lost => _ = self.lost.insert(id.clone(), DRIFTED),
+                    Some(_) => {}
+                    None => _ = self.lost.insert(id.clone(), OVERSIZED),
+                }
             }
             rows.push(((kind, id), snapshot));
         }
@@ -852,6 +928,7 @@ impl<'a> Log<'a> {
 
     /// Mirror T3's `idleCompactionWindow` at `at` for the gap after `c`'s run, short of the
     /// cache expiry and context size, which the idle check takes from the native requests.
+    /// Whatever holds the timer in only some T3 revisions leaves the guard unknown.
     fn guard(&self, c: &Candidate<'_>, at: Millis) -> T3Guard {
         self.blocked(c, at).map(|blocked| !blocked)
     }
@@ -862,6 +939,7 @@ impl<'a> Log<'a> {
             State::Known(s) => {
                 let snoozed = s.snoozed_until.is_some_and(|u| u > at);
                 out = or(out, Ok(s.closed || !s.listed || snoozed));
+                out = or(out, agreed(!s.workflow_step));
                 Some(s)
             }
             State::Absent => return Ok(true),
@@ -880,6 +958,15 @@ impl<'a> Log<'a> {
             State::Unknown(r) => return or(out, Err(r)),
         };
         out = or(out, self.poison(Kind::Run));
+        // Newer revisions leave a run that lost awaited work to its restart continuation, and
+        // never compact on a newly selected model.
+        out = or(out, self.lost.get(c.run).map_or(Ok(false), |r| Err(*r)));
+        if let Some(thread) = thread {
+            out = or(
+                out,
+                agreed(run.model.is_some() && run.model == thread.model),
+            );
+        }
         let mut running = self.poison(Kind::Run);
         for (id, e) in self.of(Kind::Run) {
             if id == c.run {
@@ -939,6 +1026,7 @@ impl<'a> Log<'a> {
         let Some(active) = active.filter(|a| Some(*a) == run.provider_thread.as_deref()) else {
             return Ok(true);
         };
+        let mut unsure: Option<&'static str> = None;
         let tasks = match self.state(Kind::ProviderThread, active) {
             State::Known(p) => {
                 if let Some(thread) = thread {
@@ -950,29 +1038,41 @@ impl<'a> Log<'a> {
                         return Ok(true);
                     }
                 }
-                Ok(p.tasks > 0)
+                p.tasks
             }
             State::Absent => return Ok(true),
-            State::Unknown(r) => Err(*r),
+            State::Unknown(r) => {
+                unsure = Some(*r);
+                Tasks::None
+            }
         };
-        let tasks = or(tasks, self.poison(Kind::ProviderThread));
-        // Background work reports into the next turn, unless another run is active.
-        let mut items = self.poison(Kind::Item);
+        // Background work reports into the next turn, unless another run is active. Newer
+        // revisions wait only for untyped tasks, session crons and tools, not for subagents
+        // or commands. They read a tool under the kind of any other work with its id, so a
+        // tool holds the timer in every revision only when nothing else is pending.
+        unsure = unsure
+            .or(self.poison(Kind::ProviderThread).err())
+            .or(self.poison(Kind::Item).err())
+            .or((tasks == Tasks::Some).then_some(DRIFTED));
+        let mut tool = false;
         for id in &self.live {
-            items = or(
-                items,
-                match self.state(Kind::Item, id) {
-                    State::Known(s) => match s.run.as_deref().map(|r| self.state(Kind::Run, r)) {
-                        Some(State::Known(r)) => Ok(r.status.as_deref() != Some("rolled_back")),
-                        Some(State::Unknown(r)) => Err(*r),
-                        Some(State::Absent) | None => Ok(true),
-                    },
-                    State::Unknown(r) => Err(*r),
-                    State::Absent => Ok(false),
+            match self.state(Kind::Item, id) {
+                State::Known(s) => match s.run.as_deref().map(|r| self.state(Kind::Run, r)) {
+                    Some(State::Known(r)) if r.status.as_deref() == Some("rolled_back") => {}
+                    Some(State::Unknown(r)) => unsure = unsure.or(Some(*r)),
+                    _ if s.kind.as_deref() == Some("dynamic_tool") => tool = true,
+                    _ => unsure = unsure.or(Some(DRIFTED)),
                 },
-            );
+                State::Unknown(r) => unsure = unsure.or(Some(*r)),
+                State::Absent => {}
+            }
         }
-        out = or(out, and(running.map(|r| !r), or(tasks, items)));
+        let work = match unsure {
+            _ if tasks == Tasks::Every => Ok(true),
+            Some(r) => Err(r),
+            None => Ok(tool),
+        };
+        out = or(out, and(running.map(|r| !r), work));
         // T3 times the window from its provider thread's latest usage, which must be this
         // run's last: a newer one belongs to another turn, and without any there is no
         // window. An older one times a window this check does not price.
@@ -1251,6 +1351,7 @@ mod tests {
         with(
             json!({"id":"th","createdAt":iso(0),"providerInstanceId":"claude",
                 "activeProviderThreadId":"pt","lineage":{"relationshipToParent":null},
+                "modelSelection":{"instanceId":"claude","model":"claude-opus-5-6"},
                 "settledAt":null,"archivedAt":null,"deletedAt":null,"snoozedUntil":null,
                 "title":"PRIVATE_TITLE"}),
             extra,
@@ -1271,7 +1372,8 @@ mod tests {
         with(
             json!({"id":id,"ordinal":ordinal,"status":"queued","requestedAt":iso(2),
                 "startedAt":null,"completedAt":null,"providerThreadId":"pt",
-                "providerInstanceId":"claude","userMessageId":"PRIVATE_MESSAGE"}),
+                "providerInstanceId":"claude","userMessageId":"PRIVATE_MESSAGE",
+                "modelSelection":{"instanceId":"claude","model":"claude-opus-5-6"}}),
             extra,
         )
     }
@@ -1324,6 +1426,36 @@ mod tests {
                 run("run1", 1, json!({"status":"running","startedAt":iso(3)})),
             )
             .event(4, "provider-turn.updated", turn("turn1", json!({})));
+            f
+        }
+
+        /// The run's completion with everything before it pruned; the projection fills it in,
+        /// with `current` as the thread's later changes.
+        fn pruned(current: Value) -> Self {
+            let mut f = Self::new();
+            f.db.execute(
+                "INSERT INTO orchestration_v2_projection_metadata VALUES('event-log-pruned-through',1,?1,?2)",
+                rusqlite::params![f.sequence, crate::safe::iso(at(5) + RETAINED)],
+            )
+            .unwrap();
+            let rows = [
+                (
+                    "INSERT INTO orchestration_v2_projection_threads VALUES('th','claude','pt',NULL,NULL,NULL,?1)",
+                    thread(current),
+                ),
+                (
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt','th','claudeAgent','claude',NULL,?1)",
+                    provider_thread(json!({})),
+                ),
+                (
+                    "INSERT INTO orchestration_v2_projection_provider_turns VALUES('turn1','th','pt',NULL,'completed',NULL,NULL,?1,1)",
+                    turn("turn1", json!({})),
+                ),
+            ];
+            for (sql, payload) in rows {
+                f.db.execute(sql, [payload.to_string()]).unwrap();
+            }
+            f.complete();
             f
         }
 
@@ -1540,17 +1672,17 @@ mod tests {
             .event(
                 30,
                 "turn-item.updated",
-                item("i3", "subagent", "running", json!({})),
+                item("i3", "dynamic_tool", "running", json!({})),
             )
             .event(
                 40,
                 "turn-item.updated",
-                item("i3", "subagent", "completed", json!({})),
+                item("i3", "dynamic_tool", "completed", json!({})),
             )
             .event(
                 50,
                 "provider-thread.updated",
-                tasks(json!([{"taskId":"task"}])),
+                tasks(json!([{"taskId":"task","kind":"background_task"}])),
             )
             .event(60, "provider-thread.updated", tasks(json!([])));
         assert_eq!(
@@ -1566,6 +1698,249 @@ mod tests {
                 ]
             )
         );
+    }
+
+    /// T3 types added since the pinned revision, with what each stores.
+    fn newer_events() -> [(&'static str, Value); 4] {
+        [
+            (
+                "thread.issue-synced",
+                thread(json!({"issues":[{"url":"PRIVATE_URL"}]})),
+            ),
+            (
+                "thread.tool-overrides-updated",
+                thread(json!({"toolOverrides":{"mcpServers":{"PRIVATE":false}}})),
+            ),
+            (
+                "thread.visit-recorded",
+                json!({"lastVisitedAt":iso(20),"opens":["PRIVATE"]}),
+            ),
+            (
+                "run.output-submitted",
+                json!({"runId":"run1","output":{"value":"PRIVATE","submittedAt":iso(20)}}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn event_types_newer_than_the_pin_keep_the_guards_known() {
+        for (event_type, payload) in newer_events() {
+            let mut f = Fixture::new();
+            f.event(5, event_type, payload.clone())
+                .complete()
+                .event(20, event_type, payload)
+                .event(30, "thread.settled", thread(json!({"settledAt":iso(30)})));
+            assert_eq!(
+                f.run1(),
+                expect(&[(10, Ok(true))], &[(10, Ok(true)), (30, Ok(false))]),
+                "{event_type}"
+            );
+        }
+        // A whole-thread snapshot replaces the thread's flags; the partial ones leave them.
+        for (event_type, payload) in newer_events() {
+            let mut f = Fixture::new();
+            f.complete()
+                .event(15, "thread.settled", thread(json!({"settledAt":iso(15)})))
+                .event(20, event_type, payload)
+                .event(25, "thread.unsettled", thread(json!({})));
+            let cleared = if THREAD.contains(&event_type) { 20 } else { 25 };
+            assert_eq!(
+                f.run1(),
+                expect(
+                    &[(10, Ok(true))],
+                    &[(10, Ok(true)), (15, Ok(false)), (cleared, Ok(true))]
+                ),
+                "{event_type}"
+            );
+        }
+        // An event on another thread changes nothing, whatever its type.
+        let mut f = Fixture::new();
+        f.complete();
+        for (i, event_type) in ["thread.issue-synced", "thread.reticulated"]
+            .into_iter()
+            .enumerate()
+        {
+            f.db.execute(
+                "INSERT INTO orchestration_events VALUES(?1,'other',2,'other',?2,?3,?4)",
+                rusqlite::params![
+                    100 + i as i64,
+                    event_type,
+                    iso(20),
+                    thread(json!({"id":"other","settledAt":iso(20)})).to_string()
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(f.run1(), expect(&[(10, Ok(true))], &[(10, Ok(true))]));
+    }
+
+    #[test]
+    fn only_a_whole_newer_snapshot_restores_a_pruned_thread() {
+        for (event_type, payload) in newer_events() {
+            // The thread's state before the boundary is pruned, and a later event moved it.
+            let mut f = Fixture::pruned(json!({"settledAt":iso(60)}));
+            f.event(20, event_type, payload).event(
+                60,
+                "thread.settled",
+                thread(json!({"settledAt":iso(60)})),
+            );
+            let mut spans = vec![(10, Err(PRUNED)), (60, Ok(false))];
+            if THREAD.contains(&event_type) {
+                spans.insert(1, (20, Ok(true)));
+            }
+            assert_eq!(
+                f.run1(),
+                expect(&[(10, Err(PRUNED))], &spans),
+                "{event_type}"
+            );
+        }
+        // With no retained thread event but the partial one, the projection row still holds.
+        let mut f = Fixture::pruned(json!({}));
+        f.event(
+            20,
+            "thread.visit-recorded",
+            json!({"lastVisitedAt":iso(20)}),
+        );
+        assert_eq!(f.run1(), expect(&[(10, Ok(true))], &[(10, Ok(true))]));
+    }
+
+    #[test]
+    fn background_work_newer_revisions_compact_over_leaves_the_guard_unknown() {
+        let drifted = Err(DRIFTED);
+        let app_owned = json!({"origin":"app_owned","subagentId":"task"});
+        let native = json!({"origin":"provider_native"});
+        let task = |kind, id| {
+            provider_thread(json!({"pendingBackgroundTasks":[{"taskId":id,"kind":kind}]}))
+        };
+        let tool = |status| item("tool", "dynamic_tool", status, json!({}));
+        let cases = [
+            (vec![item("i", "subagent", "running", app_owned)], drifted),
+            (vec![item("i", "subagent", "running", native)], drifted),
+            (
+                vec![item("i", "command_execution", "waiting", json!({}))],
+                drifted,
+            ),
+            (vec![tool("running")], Ok(false)),
+            // Another task may share the tool's id and give it a kind that holds nothing.
+            (
+                vec![tool("running"), item("i", "subagent", "running", json!({}))],
+                drifted,
+            ),
+            (vec![tool("running"), task("monitor", "tool")], drifted),
+            (vec![task("subagent", "t")], drifted),
+            (vec![task("command", "t")], drifted),
+            (vec![task("invented", "t")], drifted),
+            (vec![task("background_task", "t")], Ok(false)),
+            (
+                vec![task("command", "claude-session-cron:PRIVATE")],
+                Ok(false),
+            ),
+            (
+                vec![
+                    task("background_task", "t"),
+                    item("i", "subagent", "running", json!({})),
+                ],
+                Ok(false),
+            ),
+        ];
+        for (work, guard) in cases {
+            // With and without an event that only a newer T3 records: its absence proves no
+            // version, so the guard is unknown either way.
+            for newer in [true, false] {
+                let mut f = Fixture::new();
+                f.complete();
+                if newer {
+                    f.event(15, "thread.issue-synced", thread(json!({})));
+                }
+                for payload in &work {
+                    let event_type = if payload["driver"].is_null() {
+                        "turn-item.updated"
+                    } else {
+                        "provider-thread.updated"
+                    };
+                    f.event(20, event_type, payload.clone());
+                }
+                assert_eq!(
+                    f.run1(),
+                    expect(&[(10, Ok(true))], &[(10, Ok(true)), (20, guard)]),
+                    "{work:?}"
+                );
+            }
+        }
+        // A hold every revision shares still decides a gap with drifted work.
+        let mut f = Fixture::new();
+        f.complete()
+            .event(
+                20,
+                "turn-item.updated",
+                item("i", "subagent", "running", json!({})),
+            )
+            .event(30, "thread.settled", thread(json!({"settledAt":iso(30)})));
+        assert_eq!(
+            f.run1(),
+            expect(
+                &[(10, Ok(true))],
+                &[(10, Ok(true)), (20, drifted), (30, Ok(false))]
+            )
+        );
+    }
+
+    #[test]
+    fn state_only_newer_revisions_hold_the_timer_for_leaves_the_guard_unknown() {
+        let drifted = Err(DRIFTED);
+        // A newly selected model, until it is selected back, and a workflow step.
+        let model = json!({"modelSelection":{"instanceId":"claude","model":"claude-sonnet-5-6"}});
+        let step = json!({"lineage":{"relationshipToParent":null,"workflowStep":true}});
+        for (event_type, change) in [
+            ("thread.model-selection-updated", model),
+            ("thread.metadata-updated", step),
+        ] {
+            let mut f = Fixture::new();
+            f.complete().event(20, event_type, thread(change)).event(
+                30,
+                event_type,
+                thread(json!({})),
+            );
+            assert_eq!(
+                f.run1(),
+                expect(
+                    &[(10, Ok(true))],
+                    &[(10, Ok(true)), (20, drifted), (30, Ok(true))]
+                ),
+                "{event_type}"
+            );
+        }
+        // Work a restart cancelled, which only the run's projection row is sure to hold.
+        for (work, guard) in [
+            (json!([]), Ok(true)),
+            (json!([{"kind":"shell","label":"PRIVATE"}]), Ok(true)),
+            (
+                json!([{"kind":"monitor","label":"PRIVATE","awaited":true}]),
+                drifted,
+            ),
+            (json!([{"kind":"subagent","label":"PRIVATE"}]), drifted),
+        ] {
+            let mut f = Fixture::new();
+            let row = run(
+                "run1",
+                1,
+                json!({"status":"completed","startedAt":iso(3),"completedAt":iso(10),
+                    "restartCancelledBackgroundWork":work}),
+            );
+            f.complete()
+                .event(
+                    20,
+                    "run.background-work-cancelled",
+                    json!({"runId":"run1","restartCancelledBackgroundWork":work}),
+                )
+                .db
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_runs VALUES('run1','th',1,'completed',?1)",
+                    [row.to_string()],
+                )
+                .unwrap();
+            assert_eq!(f.run1(), expect(&[(10, guard)], &[(10, guard)]), "{work}");
+        }
     }
 
     #[test]
@@ -1973,39 +2348,11 @@ mod tests {
 
     #[test]
     fn an_unreadable_retained_event_leaves_its_kind_unknown_from_the_boundary() {
-        // Everything before the run's completion is pruned, and the projection fills it in.
-        let pruned = || {
-            let mut f = Fixture::new();
-            f.db.execute(
-            "INSERT INTO orchestration_v2_projection_metadata VALUES('event-log-pruned-through',1,?1,?2)",
-            rusqlite::params![f.sequence, crate::safe::iso(at(5) + RETAINED)],
-        )
-        .unwrap();
-            let rows = [
-                (
-                    "INSERT INTO orchestration_v2_projection_threads VALUES('th','claude','pt',NULL,NULL,NULL,?1)",
-                    thread(json!({})),
-                ),
-                (
-                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt','th','claudeAgent','claude',NULL,?1)",
-                    provider_thread(json!({})),
-                ),
-                (
-                    "INSERT INTO orchestration_v2_projection_provider_turns VALUES('turn1','th','pt',NULL,'completed',NULL,NULL,?1,1)",
-                    turn("turn1", json!({})),
-                ),
-            ];
-            for (sql, payload) in rows {
-                f.db.execute(sql, [payload.to_string()]).unwrap();
-            }
-            f.complete();
-            f
-        };
         assert_eq!(
-            pruned().run1(),
+            Fixture::pruned(json!({})).run1(),
             expect(&[(10, Ok(true))], &[(10, Ok(true))])
         );
-        let mut f = pruned();
+        let mut f = Fixture::pruned(json!({}));
         // A background item that started before the boundary may be running until this
         // unreadable completion, which the projection no longer lists.
         let mut huge = item("bg", "subagent", "completed", json!({}));

@@ -22,6 +22,8 @@ so appending it to `layers` would rank it too low. OpenCode 2.6.7's `config.ts` 
    `/Library/Managed Preferences/<user>/`, else directly under it.
 3. Since 2.6.0, the `Config` value of `HKLM\SOFTWARE\Policies\opencode`.
 
+Decided 2026-12-26 (afk, /quest-afk): ✅ notice OpenCode's macOS profile / Windows Group Policy managed config and leave affected settings unresolved (rejected: read both via plutil/registry; read only system directory files and document the gap).
+
 - Read the system directory's files above every other layer, for the cache TTL line,
   the MCP server and skill switches and the subagent model lines. A setting
   they decide gets no edit and names the file as its owner.

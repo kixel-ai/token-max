@@ -15,15 +15,18 @@ only the older `namespaces` list, so for a new record it finds none and
 form, and a database can hold both.
 
 - Read both forms. In the new one, `text` is exactly what the model was shown.
-  A `namespace` block and the `tool` blocks whose `path` starts with its name
-  belong to that server; nested namespaces fold into the top-level one.
+  A block of more than one path segment, and a `namespace` block, belong to the
+  server its whole first segment names; a text prefix would credit `github` with
+  `github-enterprise`'s tools. Pass that name through `server_name`, as the old
+  form does, so T3 Code's per-thread suffixes stay one server.
 - `header` and the `tool`, `unlisted`, `other` and `more` blocks of top-level
   tools belong to no server. Leave them out as text the report can't attribute,
   as the old form's surrounding text is today.
 - An unknown shape is an unreadable record, not an empty catalog. Say so in the
   coverage notes, so the next format change can't hide servers silently.
 - Add OpenCode's own `automation` and `machine` namespaces to `BUILT_IN`, after
-  checking in the current release which of them can appear in the catalog.
+  checking in the current release which of them can appear in the catalog, and to
+  the lists in `docs/reference.md` and `docs/semantics.md`.
 - Tests: add a new-form blob to the synthetic database beside the old one, and
   check both give a server the same cost shape, use count and switch.
 

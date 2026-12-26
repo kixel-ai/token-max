@@ -2,8 +2,8 @@
 
 ## Goal
 
-Fast Fable 5.2 requests, and fast requests on Google Cloud, are priced at the
-documented fast rate. A saved fast preference on Opus 4.8 no longer counts as
+Fast Fable 5.2 requests are priced at the documented fast rate, and Claude
+requests on Google Cloud's Agent Platform are priced at all, fast or not. A saved fast preference on Opus 4.8 no longer counts as
 working, and an advisor on Opus 5.6 or Sonnet 5.6 gets a pairing answer.
 
 ## Plan
@@ -21,11 +21,18 @@ on 2026-12-24:
   speed when picked by ID, and new sessions on the `opus` alias start on Opus
   5.5 instead. `claude_fast_support` in `src/controls.rs` already answers both
   correctly. Pin that with a test and a comment, so 5.6 isn't added by mistake.
-- Both Google Cloud providers run Opus 5.6 and Fable 5.2 fast, and the
-  Anthropic-managed one also runs Opus 5.5, at twice standard. `selected_rates`
-  ignores `speed` for those providers, so a fast request is priced as standard
-  and its premium shows as $0. Price it at the documented rate, or leave it
-  unpriced where the provider's own price page doesn't confirm one.
+- Both Google Cloud providers run Opus 5.6 and Fable 5.2 fast at twice standard,
+  and the Anthropic-managed one also runs Opus 5.5. They fail differently:
+  - Claude Models on Google Cloud is priced as `anthropic`, so fast Opus already
+    doubles, 5.6 included (`fast_opus` takes it through its `5` prefix). Only
+    Fable 5.2 is missing, and the fix above covers it.
+  - Google Cloud's Agent Platform is priced as `google-vertex-anthropic`, whose
+    catalog IDs end in `@default` or `@<date>`. `Catalog::model` looks up the
+    recorded `claude-opus-5-6` exactly, so those requests are unpriced at any
+    speed. Resolve the ID to its catalog row first, as `catalog_entry` in
+    `src/antigravity.rs` does, then apply the fast rate, which `selected_rates`
+    reads only for `anthropic`. Test against the bundled catalog, since a
+    synthetic one without the suffix would hide the gap.
 - Fast mode was removed from Opus 4.8 on 2026-11-30, after which fast requests
   fail. Stop treating a saved preference on it as active, and keep pricing the
   fast requests already recorded.

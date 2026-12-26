@@ -37,14 +37,18 @@ Then:
 - Count both the model's calls and typed uses, since a deny rule also blocks
   typed commands, unlike `skillOverrides`.
 - Treat a denied skill as off, whether by its own rule, its server's skill rule
-  or its server's rule, including from managed settings.
-- An `mcp__<server>` change already offered on the server's line also turns off
-  its skills, so the walk must not count the skills' savings twice.
+  or its server's rule, including from managed settings, and by
+  `disableDirectMcpSkills` for every server but a claude.ai connector.
+- Name `Skill(...)` deny rules as skills in `switch_name` and `switch_kind`
+  (`src/defaults.rs`), which today would list one as a tool.
+- Turning a server off on its own line also turns off its skills, so the walk
+  must not count the skills' savings twice. OpenCode's server switch has the same
+  overlap: fix both.
 - Correct the sentence in `docs/semantics.md` that says other namespaced skills
   come only from a plugin or an added directory, and update `docs/reference.md`.
 
-OpenCode 2.6.0 names MCP skills the same way and its deny rule already takes the
-whole ID, so it needs only a regression test.
+OpenCode 2.6.0 names MCP skills the same way, and its deny rule already takes the
+whole ID. Beyond the overlap above it needs only a regression test.
 
 ## Role
 

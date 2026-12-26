@@ -14,13 +14,13 @@ Opus and Sonnet models on most plans and providers, at the 5.5 models' prices.
 
 - `claude_model` (`src/effort.rs`) lists neither, so the effort line says the
   model is not in Claude Code's effort table and the card is missing.
-- Add both with levels up to `xhigh` and `max`, a `medium` default (the 2.1.354
-  notes say effort starts at medium) and no legacy user-level `effortLevel`
-  (the [model configuration docs](https://code.claude.com/docs/en/model-config#adjust-effort-level)
-  say a user file's top-level key is ignored for the 5.5 models "and newer
-  models"). Check the levels against the live docs first: the planning run
-  could only read a capture older than the release. Refresh the check dates in
-  `SOURCES`.
+- Add both with levels up to `xhigh` and `max`, a `medium` default and no legacy
+  user-level `effortLevel`, as the
+  [model configuration docs](https://code.claude.com/docs/en/model-config#adjust-effort-level)
+  say (archived 2026-12-25). Refresh the check dates in `SOURCES`.
+- The docs require Claude Code 2.1.354 for both models. A card that offers one to
+  a profile on an older version must recommend the upgrade first, through `Needs`
+  in `src/version.rs`.
 - A level saved for Opus 5.5 or Sonnet 5.5 doesn't carry over to 5.6. Test that
   a `modelSettings.claude-opus-5-5.effortLevel` leaves Opus 5.6 at its default.
 - Land the table and `PICKS` together. With the table alone, every Opus 5.6

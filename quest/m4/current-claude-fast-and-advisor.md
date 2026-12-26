@@ -2,46 +2,40 @@
 
 ## Goal
 
-The fast mode check and the advisor pairing check recognize every Claude model
-the current docs list: fast Fable 5.2 requests are priced, Opus 5.6 is no
-longer reported as unable to run fast where it can, Opus 4.8 no longer counts
-as fast, and an advisor on Opus 5.6 or Sonnet 5.6 gets a pairing answer.
+Fast Fable 5.2 requests, and fast requests on Google Cloud, are priced at the
+documented fast rate. A saved fast preference on Opus 4.8 no longer counts as
+working, and an advisor on Opus 5.6 or Sonnet 5.6 gets a pairing answer.
 
 ## Plan
 
-What the code does today:
+The [fast mode page](https://code.claude.com/docs/en/fast-mode), read as archived
+on 2026-12-24:
 
-- `claude_fast_support` (`src/controls.rs`) allows Opus 5.5, 5 and 4.8. It
-  calls `claude-opus-5-6` unsupported, so a saved `fastMode` reads as inactive
-  and `src/fast.rs` estimates zero premium. It returns None for Fable.
-- `fast_opus` (`src/prices.rs`) already prices fast Opus 5.6 at twice standard,
-  through its `5` prefix. A fast Fable 5.2 request goes unpriced ("fast speed
-  lacks verified model/context rates").
-- `accepts` (`src/advisor.rs`) has no row for a 5.6 main model and returns None.
+- Fable 5.2 runs fast at $16/$80, twice its standard price, from Claude Code
+  2.1.321. `fast_opus` in `src/prices.rs` rejects it, so those requests are
+  unpriced. A saved `fastMode` alone does nothing on Fable 5.2 until the user
+  runs `/fast` there. So price recorded fast requests, but keep Fable requests
+  out of the current-setting estimate in `src/fast.rs`: a profile on Opus 5.5
+  with `fastMode` on and some standard-speed Fable requests must gain no premium.
+- The Anthropic API doesn't generally run Opus 5.6 fast. It runs at standard
+  speed when picked by ID, and new sessions on the `opus` alias start on Opus
+  5.5 instead. `claude_fast_support` in `src/controls.rs` already answers both
+  correctly. Pin that with a test and a comment, so 5.6 isn't added by mistake.
+- Both Google Cloud providers run Opus 5.6 and Fable 5.2 fast, and the
+  Anthropic-managed one also runs Opus 5.5, at twice standard. `selected_rates`
+  ignores `speed` for those providers, so a fast request is priced as standard
+  and its premium shows as $0. Price it at the documented rate, or leave it
+  unpriced where the provider's own price page doesn't confirm one.
+- Fast mode was removed from Opus 4.8 on 2026-11-30, after which fast requests
+  fail. Stop treating a saved preference on it as active, and keep pricing the
+  fast requests already recorded.
 
-What the docs say:
+The [advisor page](https://code.claude.com/docs/en/advisor#choose-an-advisor-model)
+had no capture newer than the 5.6 release. Read it live, then add the rows for a
+5.6 main model to `accepts` in `src/advisor.rs`. A model it doesn't list stays
+None. Test each new row at its oldest accepted version and the one below.
 
-- [Fast mode](https://code.claude.com/docs/en/fast-mode) lists $16/$80 for
-  Fable 5.2, twice its standard $8/$40, from Claude Code 2.1.321. On Fable 5.2
-  a saved `fastMode` alone does nothing until the user runs `/fast` there, so
-  a saved setting can't prove fast is on: price recorded fast requests, and
-  leave the current Fable preference unresolved with that reason.
-- The same page says fast mode was removed from Opus 4.8 on 2026-11-30, after
-  which fast requests fail. Keep pricing the recorded ones.
-- Claude Code 2.1.354 added fast Opus 5.6 on both Google Cloud providers at
-  double the price, and keeps new fast sessions on Opus 5.5 "where Opus 5.6
-  can't run fast".
-
-Before coding, read the live fast mode and
-[advisor](https://code.claude.com/docs/en/advisor#choose-an-advisor-model)
-pages: the planning run could only read captures older than the 5.6 release.
-Settle from them whether the Anthropic API runs Opus 5.6 fast, which model the
-`opus` alias means for a saved `fastMode`, and the 5.6 advisor rows. A row the
-docs don't list stays None. `docs/reference.md` and `docs/semantics.md` follow.
-
-Tests: one case per model in `fast_support_follows_documented_models`, a fast
-Fable 5.2 request priced at twice standard, a fast Fable 5.1 request still
-unpriced, and each new advisor row at its oldest accepted version and one below.
+Update `docs/reference.md` and `docs/semantics.md` to match.
 
 ## Role
 

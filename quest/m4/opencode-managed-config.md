@@ -9,8 +9,10 @@ token-max can't read is named, and the lines it could change stay unresolved.
 
 ## Plan
 
-`layers` in `src/opencode.rs` reads the global files and `OPENCODE_CONFIG`, then
-project files and `OPENCODE_CONFIG_CONTENT`. OpenCode 2.6.7's `config.ts` and
+`layers` in `src/opencode.rs` reads the global files and `OPENCODE_CONFIG`.
+`project_files` adds a session's project files, and `CacheStack::with` puts those
+and `OPENCODE_CONFIG_CONTENT` on top. Managed config must go above all of them,
+so appending it to `layers` would rank it too low. OpenCode 2.6.7's `config.ts` and
 `config/discovery.ts` load managed settings after all of those, lowest first:
 
 1. The system directory's `opencode.json` and `opencode.jsonc`: `/etc/opencode`,
@@ -20,15 +22,19 @@ project files and `OPENCODE_CONFIG_CONTENT`. OpenCode 2.6.7's `config.ts` and
    `/Library/Managed Preferences/<user>/`, else directly under it.
 3. Since 2.6.0, the `Config` value of `HKLM\SOFTWARE\Policies\opencode`.
 
-- Read the system directory's files as the top layers, for the cache TTL line,
+- Read the system directory's files above every other layer, for the cache TTL line,
   the MCP server and skill switches and the subagent model lines. A setting
   they decide gets no edit and names the file as its owner.
-- For the plist and the registry, follow what `src/discovery.rs` does for Claude
-  Code's (`managed_preferences`): notice one exists and say token-max doesn't
-  read it, leaving affected settings unresolved. Reading them needs `plutil` or
-  the registry, which no other check does.
+- For the plist, follow what `src/discovery.rs` does for Claude Code's
+  (`managed_preferences`): notice the file exists, say token-max doesn't read it,
+  and leave the settings it could change unresolved.
+- That pattern sees only files, so the registry policy needs its own check on
+  Windows: ask whether the key's `Config` value exists, and treat it as the plist
+  when it does.
 - Keep managed config under `--defaults`, as for Claude Code and Codex, since a
-  user can't change it.
+  user can't change it. `default_state` in `src/context.rs` returns early for a
+  project file's switch "since OpenCode has none" (a policy), which stops being
+  true. Test a server that managed config and a project file both turn off.
 - Read `policies` too: an `mcp.use` or `skill.use` entry, or the older
   `integration.use` with an `mcp:` or `skill:` resource, can turn a server or
   skill off. Unlike settings, the earliest-loaded policy wins, and OpenCode

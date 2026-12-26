@@ -1333,6 +1333,31 @@ fn google_flash_rates_follow_the_utc_transition_for_both_google_providers() {
 
 #[test]
 fn dated_google_rates_never_override_an_old_or_custom_catalog() {
+    let loaded = load_prices(Some(&crate::test_support::fixture_path(
+        "google-dated-prices.json",
+    )))
+    .unwrap();
+    for (model, input, output, read) in [
+        ("gemini-3.8-flash", 0.75, 3.75, 0.075),
+        ("gemini-3.7-flash", 1.0, 5.0, 0.1),
+    ] {
+        let before = price_request(
+            &loaded,
+            &google_request("google", model, GEMINI_FLASH_LIST_FROM - 1),
+        );
+        assert!(
+            (before.total_usd.unwrap().to_f64()
+                - (800.0 * input + 200.0 * read + 100.0 * output) / 1e6)
+                .abs()
+                < 1e-12
+        );
+        let after = price_request(
+            &loaded,
+            &google_request("google", model, GEMINI_FLASH_LIST_FROM),
+        );
+        assert_eq!(before.total_usd, after.total_usd);
+    }
+
     for (input, output, read) in [(0.75, 3.75, 0.075), (1.0, 5.0, 0.1)] {
         let catalog = google_catalog("google", "gemini-3.8-flash", input, output, read);
         let before = price_request(

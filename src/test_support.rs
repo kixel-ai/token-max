@@ -285,6 +285,7 @@ pub fn make_snapshot(profile: &str, lines: &[&str], unmatched: u64) -> Snapshot 
         file: "synthetic".into(),
         harness: Harness::Claude,
         profiles: vec![profile.into()],
+        archives: vec![],
         bytes: 0,
         device: 0,
         inode: 0,

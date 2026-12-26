@@ -9,14 +9,14 @@
 //! to whoever runs its side by hand; this host redacts them again with [`again`], which leaves
 //! a redacted record as it is, so a destination's reply can show no more than a transcript.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, ErrorKind};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::discovery::{Discovery, realpath};
+use crate::discovery::{Discovery, basename, dirname, join, realpath};
+use crate::reader::OpenError;
 use crate::safe::{FailureKind, ScanError, display};
 
 /// The most lines one slice reads, enough for every window an audit points at.
@@ -113,7 +113,15 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         .with_kind(FailureKind::NotTranscript)
     };
     // Every link and `..` resolved before the check, so the path read is the one checked.
-    let canonical = realpath(&request.file).map_err(|_| refused())?;
+    let canonical = match realpath(&request.file) {
+        Ok(canonical) => canonical,
+        // One archived since discovery is still known by the path discovery found it at.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let parent = realpath(dirname(&request.file)).map_err(|_| refused())?;
+            join(&[&parent, basename(&request.file)])
+        }
+        Err(_) => return Err(refused()),
+    };
     let inside = discovery
         .profiles
         .iter()
@@ -128,14 +136,14 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
     let unreadable = || {
         ScanError::new(format!("cannot read {shown}")).with_kind(FailureKind::UnreadableTranscript)
     };
-    let file = File::open(&snapshot.file).map_err(|_| unreadable())?;
     // The file opened must be the one discovery found, not one swapped in since.
-    if crate::reader::file_identity(&file).ok() != Some((snapshot.device, snapshot.inode)) {
-        return Err(ScanError::new(format!(
+    let file = crate::reader::open_snapshot(snapshot).map_err(|e| match e {
+        OpenError::Missing | OpenError::Unopenable => unreadable(),
+        OpenError::Uninspectable | OpenError::Changed => ScanError::new(format!(
             "{shown} changed while it was read; run audit slice again"
         ))
-        .with_kind(FailureKind::ChangedTranscript));
-    }
+        .with_kind(FailureKind::ChangedTranscript),
+    })?;
     let end = request.lines.last().map_or(0, |r| r.last);
     let mut reader = BufReader::new(file);
     let mut lines = vec![];

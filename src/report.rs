@@ -10798,6 +10798,7 @@ pub(crate) mod tests {
                     file: format!("{ROOT}/projects/project/main.jsonl"),
                     harness: Harness::Claude,
                     profiles: vec!["profile".into()],
+                    archives: vec![],
                     bytes: 100,
                     device: 1,
                     inode: 2,

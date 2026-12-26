@@ -916,6 +916,7 @@ fn read_transcript(
         file: file.into(),
         harness: Harness::Antigravity,
         profiles: shared.profiles.iter().map(|p| p.to_string()).collect(),
+        archives: vec![],
         bytes,
         device,
         inode,

@@ -1831,6 +1831,9 @@ pub struct Snapshot {
     pub file: String,
     pub harness: Harness,
     pub profiles: Vec<String>,
+    /// Where each Codex home that reads it archives rollouts, whether or not the directory
+    /// exists yet: a rollout archived since discovery is read from there under `file`'s name.
+    pub archives: Vec<String>,
     pub bytes: u64,
     pub device: u64,
     pub inode: u64,

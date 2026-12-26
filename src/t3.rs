@@ -3038,7 +3038,9 @@ impl Control {
                 .speed
                 .as_ref()
                 .map(|s| ControlKey::Speed(crate::rows::key(p, &s.owner))),
-            Control::Ttl(bucket) => Some(ControlKey::Ttl(crate::rows::ttl_key(p, bucket))),
+            Control::Ttl(bucket) => {
+                Some(ControlKey::Ttl(crate::rows::ttl_attribution_key(p, bucket)))
+            }
             Control::Compaction => Some(ControlKey::Compaction(crate::rows::compaction_owner(p))),
             Control::Bash => crate::bash::owner(p).map(ControlKey::Bash),
         }

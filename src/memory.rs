@@ -13,6 +13,42 @@ use crate::model::{
 };
 use crate::prices::{Catalog, Sample, output_rate};
 
+/// The legacy memory line keeps a composite owner's secondary spelling. The old display parser
+/// canonicalized only the leading file, and Codex can resolve the secondary file per profile.
+fn memory_owner(owner: &crate::owner::SettingOwner) -> crate::owner::SettingOwner {
+    match &owner.site {
+        crate::owner::Site::Composite {
+            first,
+            other,
+            join,
+            suffix,
+        } => crate::owner::SettingOwner {
+            site: crate::owner::Site::Composite {
+                first: Box::new(crate::rows::canonical(first)),
+                other: other.clone(),
+                join: *join,
+                suffix: *suffix,
+            },
+            notes: owner.notes.clone(),
+        },
+        _ => crate::rows::canonical(owner),
+    }
+}
+
+fn memory_key<'a>(
+    p: &crate::model::Profile,
+    owner: &crate::owner::SettingOwner,
+    off_file: Option<&'a str>,
+) -> crate::rows::Key<(crate::owner::SettingOwner, &'a str)> {
+    match crate::rows::owner_file(p, owner) {
+        Some(_) => crate::rows::Key::Shared(
+            p.harness,
+            (memory_owner(owner), off_file.unwrap_or_default()),
+        ),
+        None => crate::rows::Key::Profile(p.id.clone()),
+    }
+}
+
 /// The providers' pages on auto memory and Codex memories.
 pub(crate) const SOURCES: [&str; 2] = [
     "https://code.claude.com/docs/en/memory#auto-memory (2026-11-11)",
@@ -54,7 +90,7 @@ pub fn memory_checks(input: &MemoryInput<'_>) -> Vec<MemoryCheck> {
     let controlled = scan.profiles.iter().filter(|p| p.memory.is_some());
     crate::rows::groups(controlled, |p| {
         let m = p.memory.as_ref().expect("filtered on a memory control");
-        crate::rows::key(p, &m.owner).with(m.off_file.as_deref().unwrap_or_default())
+        memory_key(p, &m.owner, m.off_file.as_deref())
     })
     .iter()
     .map(|line| {
@@ -609,7 +645,7 @@ fn extrapolate(rows: &[ProfileShare], recorded: u64, unrecorded: u64) -> (Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::owner::SettingOwner;
+    use crate::owner::{SettingOwner, Site};
 
     /// A share whose recorded requests loaded `costs` where priced, and `extra` more
     /// requests that recorded no context but read memory back for $10 each.
@@ -629,6 +665,46 @@ mod tests {
             s.unrecorded.add(Usd::from_f64(10.0));
         }
         s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_memory_keeps_secondary_composite_path_spelling() {
+        let workspace = crate::test_support::Workspace::new();
+        let first = workspace.home.join("first.toml");
+        let second = workspace.home.join("second.toml");
+        let alias = workspace.home.join("alias.toml");
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "").unwrap();
+        std::os::unix::fs::symlink(&second, &alias).unwrap();
+        let owner = |other: &std::path::Path| {
+            SettingOwner::new(Site::Composite {
+                first: Box::new(SettingOwner::key(
+                    first.to_str().unwrap(),
+                    "memories.use_memories",
+                )),
+                other: Box::new(SettingOwner::key(
+                    other.to_str().unwrap(),
+                    "memories.generate_memories",
+                )),
+                join: " and ",
+                suffix: "",
+            })
+        };
+        let a = crate::test_support::make_profile("a", workspace.home.to_str().unwrap());
+        let b = crate::test_support::make_profile("b", workspace.home.to_str().unwrap());
+        let a_owner = owner(&second);
+        let b_owner = owner(&alias);
+        let canonical_rows = crate::rows::groups([&a, &b], |p| {
+            let owner = if p.id == "a" { &a_owner } else { &b_owner };
+            crate::rows::key(p, owner).with(first.to_str().unwrap())
+        });
+        let memory_rows = crate::rows::groups([&a, &b], |p| {
+            let owner = if p.id == "a" { &a_owner } else { &b_owner };
+            memory_key(p, owner, Some(first.to_str().unwrap()))
+        });
+        assert_eq!(canonical_rows.len(), 1);
+        assert_eq!(memory_rows.len(), 2);
     }
 
     #[test]

@@ -41,8 +41,15 @@ pub(crate) enum Site {
     },
     Recorded,
     NoSetting(&'static str),
-    // Multiple sources or unresolved launch selection. No single edit reaches them.
-    Composite(String),
+    // Multiple sources, with the leading setting still identifiable for reporting.
+    Composite {
+        first: Box<SettingOwner>,
+        other: Box<SettingOwner>,
+        join: &'static str,
+        suffix: &'static str,
+    },
+    // A list of files with no known setting.
+    Unresolved(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -142,7 +149,13 @@ impl fmt::Display for Site {
             Self::Inline { source, key } => write!(f, "{source}:{key}"),
             Self::Recorded => f.write_str("the latest recorded main-session model"),
             Self::NoSetting(why) => write!(f, "no setting: {why}"),
-            Self::Composite(text) => f.write_str(text),
+            Self::Composite {
+                first,
+                other,
+                join,
+                suffix,
+            } => write!(f, "{first}{join}{other}{suffix}"),
+            Self::Unresolved(text) => f.write_str(text),
         }
     }
 }

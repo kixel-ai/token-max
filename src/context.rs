@@ -12,6 +12,7 @@ use crate::model::{
     ProjectReset, Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
 };
 use crate::prices::{Catalog, Sample, conditional_tier, prefix_spans, pricing_assumptions};
+use crate::rows::Key;
 use crate::safe::identity;
 
 /// The settings fragment for one control: settings.json's `"enableArtifact": false`,
@@ -215,7 +216,7 @@ fn covering<'a>(
     snapshots: &'a [Snapshot],
     profiles: &[Profile],
 ) -> impl Iterator<Item = &'a Snapshot> {
-    let files: HashSet<String> = profiles
+    let files: HashSet<_> = profiles
         .iter()
         .filter(|p| c.profiles.contains(&p.id))
         .map(crate::rows::settings_key)
@@ -1083,14 +1084,14 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     let mut interned = Pieces::default();
     // A line covers every request whose profiles' switches live in the same settings files,
     // so profiles sharing a file share its lines, and each request counts on one line.
-    let files: HashMap<&str, String> = input
+    let files: HashMap<&str, _> = input
         .profiles
         .iter()
         .map(|p| (p.id.as_str(), crate::rows::settings_key(p)))
         .collect();
     let mut sources: IndexSet<Vec<&str>> = IndexSet::default();
-    let mut owners: HashMap<(Vec<&str>, Vec<&str>), usize> = HashMap::default();
-    let mut owner_files: Vec<Vec<&str>> = vec![];
+    let mut owners: HashMap<(Vec<&Key<String>>, Vec<&str>), usize> = HashMap::default();
+    let mut owner_files = vec![];
     let mut owner_profiles: Vec<IndexSet<&str>> = vec![];
     let mut rows: IndexMap<(usize, usize), Row> = IndexMap::default();
     let mut latest_catalogs: HashMap<usize, Vec<&Text>> = HashMap::default();
@@ -1138,7 +1139,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             .filter(|p| files.contains_key(p))
             .collect();
         source.sort_unstable();
-        let mut keys: Vec<&str> = source.iter().map(|p| files[p].as_str()).collect();
+        let mut keys: Vec<_> = source.iter().map(|p| &files[p]).collect();
         keys.sort_unstable();
         keys.dedup();
         // OpenCode profiles sharing a settings file can still take different switches, through
@@ -1665,9 +1666,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // in each of its files, so no line offers to turn off what one of its files used. A line
     // none of whose files they reach could not have made it.
     let reaches = |owner: usize, profiles: &[String]| {
-        let theirs: HashSet<&str> = profiles
+        let theirs: HashSet<_> = profiles
             .iter()
-            .filter_map(|p| files.get(p.as_str()).map(String::as_str))
+            .filter_map(|p| files.get(p.as_str()))
             .collect();
         owner_files[owner].iter().any(|f| theirs.contains(f))
     };
@@ -1958,9 +1959,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             {
                 // Profiles that share a file read one declaration, so one proof serves them.
                 let raw = identity(&format!("mcp:mcp__{}__{tool}", control.path[1]));
-                let proven = |file: &&str| {
+                let proven = |file: &&Key<String>| {
                     c.profiles.iter().any(|p| {
-                        files.get(p.as_str()).map(String::as_str) == Some(*file)
+                        files.get(p.as_str()) == Some(*file)
                             && raw_tools.contains(&(raw.as_str(), p.as_str()))
                     })
                 };

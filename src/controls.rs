@@ -675,9 +675,12 @@ pub fn codex_memory(scopes: &[SettingsScope], user: &str) -> Result<MemoryContro
     let (value, owner) = match (used, generated) {
         (Some((false, used)), Some((false, generated))) if enabled => (
             false,
-            SettingOwner::new(Site::Composite(format!(
-                "{used}:memories.use_memories and {generated}:memories.generate_memories"
-            ))),
+            SettingOwner::new(Site::Composite {
+                first: Box::new(SettingOwner::key(used, "memories.use_memories")),
+                other: Box::new(SettingOwner::key(generated, "memories.generate_memories")),
+                join: " and ",
+                suffix: "",
+            }),
         ),
         _ => (enabled, owner),
     };

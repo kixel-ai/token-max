@@ -349,8 +349,8 @@ impl<'p> Scopes<'p> {
 /// names resolve to one file.
 fn respell(control: &IdleControl, member: &Profile, lead: &Profile) -> IdleControl {
     let mut control = control.clone();
-    let same = crate::rows::canonical(&format!("{}:", member.settings_file))
-        == crate::rows::canonical(&format!("{}:", lead.settings_file));
+    let same = crate::rows::canonical_file(&member.settings_file)
+        == crate::rows::canonical_file(&lead.settings_file);
     if !same {
         return control;
     }
@@ -1976,13 +1976,11 @@ pub fn idle_checks(options: &IdleOptions) -> Vec<IdleCheck> {
         .filter(|p| p.harness == Harness::Claude && p.t3.is_none());
     // Profiles share a line when the TTLs and windows the idle replay applies match too.
     let owner = |p: &Profile| {
-        format!(
-            "{}\n{}",
-            p.idle
-                .as_ref()
-                .map_or_else(String::new, |i| i.owner.to_string()),
-            crate::rows::compaction_owner(p)
-        )
+        let idle = p.idle.as_ref().map_or_else(
+            || crate::rows::Key::Profile(p.id.clone()),
+            |i| crate::rows::key(p, &i.owner),
+        );
+        (idle, crate::rows::compaction(p))
     };
     for group in crate::rows::groups(native, owner) {
         profile_checks(options, &group, &mut checks);
@@ -2029,11 +2027,10 @@ pub(crate) fn recommended_windows(
         .iter()
         .map(|w| {
             // Two names for one settings file, such as a symlinked home's, are one owner.
-            let owner = crate::rows::canonical(&w.owner.to_string());
+            let owner = crate::rows::canonical(&w.owner);
             let check = checks.iter().find(|c| {
                 c.base.profiles.contains(&profile.id)
-                    && (c.base.owner == w.owner
-                        || crate::rows::canonical(&c.base.owner.to_string()) == owner)
+                    && (c.base.owner == w.owner || crate::rows::canonical(&c.base.owner) == owner)
             });
             ScenarioWindow {
                 value: match check {
@@ -2334,8 +2331,8 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
     // TTLs and windows the replay applies are the same too.
     let owner = |p: &Profile| {
         let idle = &p.t3.as_ref().expect("a T3 instance").idle_owner;
-        let idle = &idle.site;
-        format!("{idle}\n{}", crate::rows::compaction_owner(p))
+        let policy = SettingOwner::new(idle.site.clone());
+        (crate::rows::key(p, &policy), crate::rows::compaction(p))
     };
     for group in crate::rows::groups(instances, owner) {
         let profile = group.lead;

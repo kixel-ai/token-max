@@ -22,6 +22,7 @@ use crate::model::{
 };
 use crate::prices::{Catalog, Sample, Sum, price_part, price_request, server_cost};
 use crate::reader::UNRECORDED;
+use crate::rows::Key;
 use crate::safe::{ScanError, label};
 use crate::version::{Needs, plain};
 
@@ -1457,22 +1458,27 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
     };
     // Profiles whose agent files and settings one home holds share its lines; a removed T3
     // instance, which no current file controls, keeps its own.
-    let files: HashMap<&str, String> = scan
+    let files: HashMap<&str, _> = scan
         .profiles
         .iter()
         .map(|p| (p.id.as_str(), crate::rows::settings_key(p)))
         .collect();
     // A Codex source such as `review` never shares a line with a role of the same name.
-    let mut groups: IndexMap<(Harness, Vec<String>, &str, bool), Vec<&Request>> =
+    let mut groups: IndexMap<(Harness, Vec<Key<String>>, &str, bool), Vec<&Request>> =
         IndexMap::default();
     for r in scan.requests.iter().filter(|r| r.agent == Agent::Subagent) {
         let spawn = spawns.get(&*r.session);
         let kind = spawn.map_or(UNRECORDED, |s| s.kind.as_str());
         let native = spawn.is_some_and(|s| s.native);
-        let mut keys: Vec<String> = r
+        let mut keys: Vec<_> = r
             .profiles
             .iter()
-            .map(|p| files.get(p.as_str()).cloned().unwrap_or_else(|| p.clone()))
+            .map(|p| {
+                files
+                    .get(p.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| Key::Profile(p.clone()))
+            })
             .collect();
         keys.sort();
         keys.dedup();

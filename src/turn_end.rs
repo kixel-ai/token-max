@@ -12,8 +12,8 @@ use crate::compaction::{
 use crate::controls::TURN_END_KEY;
 use crate::model::{
     Action, CheckBase, CompactionCharge, CompactionCheck, Cost, EventKind, Evidence, Harness,
-    Millis, PerBucket, Profile, Request, Scan, Text, TurnEndCheck, Unknown, UsableWindow,
-    UsageEstimate, WindowScenario,
+    Millis, PerBucket, Request, Scan, Text, TurnEndCheck, Unknown, UsableWindow, UsageEstimate,
+    WindowScenario,
 };
 use crate::prices::{Catalog, PRICE_SOURCES, Signs, TIER_SENSITIVITY, TIER_SIGNS, tier_sensitive};
 use crate::scenarios::{PartReplay, ReplayOptions, ReplayTtls};
@@ -48,20 +48,18 @@ pub fn turn_end_checks(options: &TurnEndOptions) -> Vec<TurnEndCheck> {
         .iter()
         .filter(|p| p.harness == Harness::Codex && p.turn_end.is_some());
     // Profiles share a line when the threshold and the window the replay applies match too.
-    let owner = |p: &Profile| {
+    crate::rows::groups(codex, |p| {
         let control = p.turn_end.as_ref().expect("filtered above");
-        format!(
-            "{}\n{}\n{:?}\n{}",
-            control.owner,
+        (
+            crate::rows::key(p, &control.owner),
             control.percent,
-            control.unresolved,
-            crate::rows::compaction_owner(p)
+            &control.unresolved,
+            crate::rows::compaction(p),
         )
-    };
-    crate::rows::groups(codex, owner)
-        .iter()
-        .filter_map(|group| check(options, group))
-        .collect()
+    })
+    .iter()
+    .filter_map(|group| check(options, group))
+    .collect()
 }
 
 /// The largest whole percentage of `usable` at or below `tokens`, which compacts a turn
@@ -511,7 +509,7 @@ mod tests {
     }
 
     /// A Codex profile whose config holds `user`.
-    fn profile(user: Value) -> Profile {
+    fn profile(user: Value) -> crate::model::Profile {
         let user = config(user);
         let mut p = make_profile("profile", "/home/.codex");
         p.harness = Harness::Codex;

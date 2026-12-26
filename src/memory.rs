@@ -8,8 +8,8 @@ use crate::context::CODEX_TOKENS_PER_CHARACTER;
 use crate::exposure::{MEMORY_SECTION, cohort};
 use crate::model::{
     Action, Agent, Calibration, Category, CheckBase, Component, ContextCost, ContextKind, Estimate,
-    Evidence, Harness, Linkage, Margin, MemoryAccess, MemoryCheck, Millis, PartKind, Profile,
-    ProfileShare, Request, Scan, SessionPlaces, Usd,
+    Evidence, Harness, Linkage, Margin, MemoryAccess, MemoryCheck, Millis, PartKind, ProfileShare,
+    Request, Scan, SessionPlaces, Usd,
 };
 use crate::prices::{Catalog, Sample, output_rate};
 
@@ -51,18 +51,20 @@ pub fn memory_checks(input: &MemoryInput<'_>) -> Vec<MemoryCheck> {
         .iter()
         .map(|c| (&*c.id, c))
         .collect();
-    let owner = |p: &Profile| {
-        let m = p.memory.as_ref().expect("filtered on a memory control");
-        format!("{}\n{}", m.owner, m.off_file.as_deref().unwrap_or_default())
-    };
     let controlled = scan.profiles.iter().filter(|p| p.memory.is_some());
-    crate::rows::groups(controlled, owner)
-        .iter()
-        .map(|line| {
-            let control = line.lead.memory.as_ref().expect("a memory control");
-            check(input, line, control, &requests, &components, &calibration)
-        })
-        .collect()
+    crate::rows::groups(controlled, |p| {
+        let m = p.memory.as_ref().expect("filtered on a memory control");
+        (
+            crate::rows::key(p, &m.owner),
+            m.off_file.as_deref().unwrap_or_default(),
+        )
+    })
+    .iter()
+    .map(|line| {
+        let control = line.lead.memory.as_ref().expect("a memory control");
+        check(input, line, control, &requests, &components, &calibration)
+    })
+    .collect()
 }
 
 /// The main-agent request whose working directory auto memory's setting is read at:

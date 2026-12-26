@@ -88,7 +88,7 @@ pub fn fable_use(
         scan.profiles
             .iter()
             .filter(|p| eligible.contains(&p.id.as_str())),
-        |p| format!("{}:", p.settings_file),
+        crate::rows::settings_key,
     );
     lines
         .iter()

@@ -13,7 +13,7 @@ use crate::controls::{
 };
 use crate::model::{
     Action, Agent, Allowlist, CheckBase, EffortCheck, EffortControl, EffortRun, Evidence, Harness,
-    Millis, Owned, Profile, Request, Scan,
+    Millis, Owned, Request, Scan,
 };
 use crate::prices::{Catalog, Sample, Sum, price_request};
 use crate::safe::ScanError;
@@ -742,7 +742,8 @@ pub struct EffortInput<'a> {
 
 /// One line per profile with a resolved control.
 pub fn effort_checks(input: &EffortInput<'_>) -> Vec<EffortCheck> {
-    let owner = |p: &Profile| {
+    let controlled = input.scan.profiles.iter().filter(|p| p.effort.is_some());
+    crate::rows::groups(controlled, |p| {
         let e = p.effort.as_ref().expect("filtered on an effort control");
         // One owner can resolve to different levels on different recorded models.
         // The pick's own level can come from a file one profile reads and another does not.
@@ -751,16 +752,21 @@ pub fn effort_checks(input: &EffortInput<'_>) -> Vec<EffortCheck> {
             .as_ref()
             .map(|p| (&p.model, &p.owner, &p.level, &p.effective, &p.caps));
         // Caps and the provider each change the edit the line's card offers.
-        format!(
-            "{}\n{}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{picked:?}",
-            e.owner, e.model_owner, e.model, e.level, e.effective, e.unresolved, e.caps, e.provider
+        (
+            crate::rows::key(p, &e.owner),
+            crate::rows::canonical(&e.model_owner),
+            &e.model,
+            &e.level,
+            &e.effective,
+            &e.unresolved,
+            &e.caps,
+            &e.provider,
+            picked,
         )
-    };
-    let controlled = input.scan.profiles.iter().filter(|p| p.effort.is_some());
-    crate::rows::groups(controlled, owner)
-        .iter()
-        .map(|line| check(input, line, line.lead.effort.as_ref().expect("a control")))
-        .collect()
+    })
+    .iter()
+    .map(|line| check(input, line, line.lead.effort.as_ref().expect("a control")))
+    .collect()
 }
 
 fn check(

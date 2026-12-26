@@ -46,7 +46,8 @@ Each run:
   assumes none does. A renamed binary, a new typed language or a changed
   extension is a fix quest.
 - Plans through `/quest-plan` rules, so the maintainer picks which new
-  quests to keep when the PR lands.
+  quests to keep when the PR lands. New quests go in a separate PR from a
+  `quest-plan/*` branch, since `quest check --base` refuses them on this one.
 - Finishes by updating this file in its own PR: the baseline below, the
   rejected list, and `Scheduled` moved 14 days on. The next run stays at this
   path.
@@ -77,12 +78,12 @@ telemetry (not cost or capability); the Antigravity IDE and desktop app
 (`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
 card for agy, since Kixel has no agy pick yet.
 
-Survey, 2026-12-26. Planned:
-[Opus 5.6 effort and pick](/quest/m4/opus-5-6-effort-and-pick.md),
-[fast mode and advisor rows](/quest/m4/current-claude-fast-and-advisor.md),
-[Claude Code's MCP server skills](/quest/m4/claude-mcp-server-skills.md),
-[OpenCode's managed config](/quest/m4/opencode-managed-config.md), and
-OpenCode 2.6.0's context caps in the
+Survey, 2026-12-26. Four quests proposed in
+[token-max#546](https://github.com/kixel-ai/token-max/pull/546), where the
+maintainer picks which to keep: Opus 5.6 and Sonnet 5.6 effort with Kixel's
+pick, current Claude models in the fast mode and advisor checks, skills from
+Claude Code MCP servers, and OpenCode's managed config. OpenCode 2.6.0's context
+caps went into the
 [parked OpenCode replays](/quest/parked/opencode-replays.md).
 
 Watch:

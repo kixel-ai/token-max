@@ -82,11 +82,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Install locked Quest
+      - name: Install Quest
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: |
-          rev=$(jq -er '.nodes[.nodes.root.inputs.quest].locked.rev' flake.lock)
-          echo "Quest revision $rev"
-          nix build --out-link "$RUNNER_TEMP/quest" "github:kixel-ai/quest/$rev"
+          nix build --accept-flake-config --out-link "$RUNNER_TEMP/quest" github:kixel-ai/quest
           "$RUNNER_TEMP/quest/bin/quest" --version
           echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
       - name: Check formatting, lints, tests and quests

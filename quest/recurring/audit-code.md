@@ -71,8 +71,7 @@ Kept on purpose:
   the streaming walk rejects.
 - `tests/support/mod.rs`'s `allow(dead_code, unused_imports)`: each test
   binary uses part of it.
-- The justfile's `run` recipe and the flake's `packages.quest` are for
-  people and quest, not the tree.
+- The justfile's `run` recipe is for people, not the tree.
 - `report.rs`'s `summary` and `card` are large, but neither holds a second
   mechanism. Split them only for a reason of their own.
 

@@ -55,8 +55,6 @@
           meta.mainProgram = "token-max";
         };
 
-        packages.quest = quest.packages.${system}.default;
-
         devShells.default = pkgs.mkShell {
           packages = [
             # mkShell's darwin stdenv sets DEVELOPER_DIR to its Apple SDK, which

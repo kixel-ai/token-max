@@ -380,7 +380,10 @@ fn the_bundled_snapshot_prices_each_provider_and_names_its_fetch() {
         "google-vertex",
         "google-vertex-anthropic",
     ] {
-        assert!(catalog.cheapest(provider, None).is_some(), "{provider}");
+        assert!(
+            catalog.cheapest(provider, None, Millis::MAX).is_some(),
+            "{provider}"
+        );
     }
     let mut parsed_providers: Vec<&str> = catalog.models.keys().map(String::as_str).collect();
     parsed_providers.sort_unstable();
@@ -409,7 +412,10 @@ fn the_bundled_snapshot_prices_every_retired_row_at_its_last_rates() {
                 expected.as_ref(),
                 "{provider}/{model}"
             );
-            assert_eq!(catalog.cheapest(provider, Some(&[model])), None);
+            assert_eq!(
+                catalog.cheapest(provider, Some(&[model]), Millis::MAX),
+                None
+            );
         }
     }
 }
@@ -1248,6 +1254,154 @@ fn gpt_6_2_ultrafast_multiplier_follows_the_request_date() {
     );
 }
 
+fn google_catalog(provider: &str, model: &str, input: f64, output: f64, read: f64) -> Catalog {
+    let mut models = serde_json::Map::new();
+    models.insert(
+        model.into(),
+        serde_json::json!({
+            "family": "gemini-flash",
+            "release_date": "2026-09-02",
+            "tool_call": true,
+            "modalities": {"output": ["text"]},
+            "cost": {"input": input, "output": output, "cache_read": read}
+        }),
+    );
+    let mut providers = serde_json::Map::new();
+    providers.insert(provider.into(), serde_json::json!({"models": models}));
+    parse_catalog(serde_json::Value::Object(providers).to_string().as_bytes())
+        .ok()
+        .unwrap()
+}
+
+fn google_request(provider: &str, model: &str, time: Millis) -> Request {
+    let mut r = make_request();
+    r.harness = Harness::Antigravity;
+    r.provider = Some(provider.into());
+    r.api = Api::Responses;
+    r.time = time;
+    r.parts[0] = BillingPart {
+        model: Some(model.into()),
+        tier: Some("standard".into()),
+        speed: None,
+        usage: Usage {
+            input: Some(1_000),
+            output: Some(100),
+            read: Some(200),
+            write: Some(0),
+            ..Usage::default()
+        },
+        ..r.parts[0].clone()
+    };
+    r
+}
+
+#[test]
+fn google_flash_rates_follow_the_utc_transition_for_both_google_providers() {
+    for provider in ["google", "google-vertex"] {
+        for model in GEMINI_FLASH_PROMO_MODELS {
+            let catalog = google_catalog(provider, model, 1.5, 7.5, 0.15);
+            let before = price_request(
+                &catalog,
+                &google_request(provider, model, GEMINI_FLASH_LIST_FROM - 1),
+            );
+            let at = price_request(
+                &catalog,
+                &google_request(provider, model, GEMINI_FLASH_LIST_FROM),
+            );
+            assert!(
+                before.total_usd.unwrap() < at.total_usd.unwrap(),
+                "{provider}/{model}"
+            );
+            assert!(
+                before
+                    .assumptions
+                    .iter()
+                    .any(|a| a == GEMINI_FLASH_PROMOTION)
+            );
+            assert!(!at.assumptions.iter().any(|a| a == GEMINI_FLASH_PROMOTION));
+
+            let early = google_request(provider, model, GEMINI_FLASH_LIST_FROM - 1);
+            let late = google_request(provider, model, GEMINI_FLASH_LIST_FROM);
+            let spanning = add_costs([
+                &price_request(&catalog, &early),
+                &price_request(&catalog, &late),
+            ]);
+            assert_eq!(spanning.total_usd, Some(before.known_usd + at.known_usd));
+        }
+    }
+}
+
+#[test]
+fn dated_google_rates_never_override_an_old_or_custom_catalog() {
+    for (input, output, read) in [(0.75, 3.75, 0.075), (1.0, 5.0, 0.1)] {
+        let catalog = google_catalog("google", "gemini-3.8-flash", input, output, read);
+        let before = price_request(
+            &catalog,
+            &google_request("google", "gemini-3.8-flash", GEMINI_FLASH_LIST_FROM - 1),
+        );
+        let after = price_request(
+            &catalog,
+            &google_request("google", "gemini-3.8-flash", GEMINI_FLASH_LIST_FROM),
+        );
+        assert_eq!(before.total_usd, after.total_usd);
+        assert!(
+            !before
+                .assumptions
+                .iter()
+                .any(|a| a == GEMINI_FLASH_PROMOTION)
+        );
+    }
+
+    // Google documents no dated transition for these rows, even though the catalog refresh
+    // changed their current rates alongside Flash.
+    for model in ["gemini-flash-latest", "gemini-2.5-pro"] {
+        let catalog = google_catalog("google", model, 1.5, 7.5, 0.15);
+        let before = price_request(
+            &catalog,
+            &google_request("google", model, GEMINI_FLASH_LIST_FROM - 1),
+        );
+        let after = price_request(
+            &catalog,
+            &google_request("google", model, GEMINI_FLASH_LIST_FROM),
+        );
+        assert_eq!(before.total_usd, after.total_usd, "{model}");
+    }
+
+    // The same model and rates through a non-Google provider are not covered by Google's table.
+    let catalog = google_catalog("kilo", "gemini-3.8-flash", 1.5, 7.5, 0.15);
+    let before = price_request(
+        &catalog,
+        &google_request("kilo", "gemini-3.8-flash", GEMINI_FLASH_LIST_FROM - 1),
+    );
+    let after = price_request(
+        &catalog,
+        &google_request("kilo", "gemini-3.8-flash", GEMINI_FLASH_LIST_FROM),
+    );
+    assert_eq!(before.total_usd, after.total_usd);
+}
+
+#[test]
+fn cheapest_uses_the_dated_google_flash_rate_at_the_report_date() {
+    let catalog = parse_catalog(
+        &br#"{
+            "google": {"models": {
+                "gemini-3.8-flash": {"family":"gemini-flash","release_date":"2026-09-02","tool_call":true,"modalities":{"output":["text"]},"cost":{"input":1.5,"output":7.5,"cache_read":0.15}},
+                "other": {"family":"other","release_date":"2026-09-02","tool_call":true,"modalities":{"output":["text"]},"cost":{"input":1,"output":5,"cache_read":0.1}}
+            }}
+        }"#[..],
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(
+        catalog.cheapest("google", None, GEMINI_FLASH_LIST_FROM - 1),
+        Some("gemini-3.8-flash")
+    );
+    assert_eq!(
+        catalog.cheapest("google", None, GEMINI_FLASH_LIST_FROM),
+        Some("other")
+    );
+}
+
 // GPT-6.3 Astra is in the bundled catalog, bills fast at 2x across context tiers, and does
 // not support ultrafast.
 #[test]
@@ -1353,20 +1507,23 @@ fn the_cheapest_model_is_the_newest_agentic_model_of_the_cheapest_family() {
     .ok()
     .unwrap();
     // The older, cheaper model of a family is no longer current.
-    assert_eq!(catalog.cheapest("p", None), Some("small-new"));
-    assert_eq!(catalog.cheapest("other", None), None);
+    assert_eq!(catalog.cheapest("p", None, Millis::MAX), Some("small-new"));
+    assert_eq!(catalog.cheapest("other", None, Millis::MAX), None);
     // Only the models named compete, each family's newest of them.
     assert_eq!(
-        catalog.cheapest("p", Some(&["small-old", "big"])),
+        catalog.cheapest("p", Some(&["small-old", "big"]), Millis::MAX),
         Some("small-old")
     );
-    assert_eq!(catalog.cheapest("p", Some(&["missing"])), None);
+    assert_eq!(catalog.cheapest("p", Some(&["missing"]), Millis::MAX), None);
     let fixture = crate::test_support::prices();
     assert_eq!(
-        fixture.cheapest("anthropic", None),
+        fixture.cheapest("anthropic", None, Millis::MAX),
         Some("claude-haiku-5-5")
     );
-    assert_eq!(fixture.cheapest("openai", None), Some("gpt-6.1-sol"));
+    assert_eq!(
+        fixture.cheapest("openai", None, Millis::MAX),
+        Some("gpt-6.1-sol")
+    );
 }
 
 /// A `-healthcare` SKU never stands in for the base model it copies, however new it is, and
@@ -1393,22 +1550,32 @@ fn a_healthcare_variant_never_beats_its_base_model() {
     )
     .ok()
     .unwrap();
-    assert_eq!(catalog.cheapest("p", None), Some("small"));
+    assert_eq!(catalog.cheapest("p", None, Millis::MAX), Some("small"));
     assert_eq!(
-        catalog.cheapest("p", Some(&["small-healthcare", "big"])),
+        catalog.cheapest("p", Some(&["small-healthcare", "big"]), Millis::MAX),
         Some("small-healthcare")
     );
-    assert_eq!(catalog.cheapest("alone", None), Some("small-healthcare"));
     assert_eq!(
-        catalog.cheapest("unrelated", None),
+        catalog.cheapest("alone", None, Millis::MAX),
+        Some("small-healthcare")
+    );
+    assert_eq!(
+        catalog.cheapest("unrelated", None, Millis::MAX),
         Some("small-healthcare")
     );
 
     let bundled = load_prices(None).unwrap();
-    assert_eq!(bundled.cheapest("openai", None), Some("gpt-6-luna"));
+    assert_eq!(
+        bundled.cheapest("openai", None, Millis::MAX),
+        Some("gpt-6-luna")
+    );
     // A version number is no variant suffix: 5.5 still replaces 5.
     assert_eq!(
-        bundled.cheapest("anthropic", Some(&["claude-opus-5", "claude-opus-5-5"])),
+        bundled.cheapest(
+            "anthropic",
+            Some(&["claude-opus-5", "claude-opus-5-5"]),
+            Millis::MAX
+        ),
         Some("claude-opus-5-5")
     );
 }

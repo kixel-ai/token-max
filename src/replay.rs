@@ -1420,7 +1420,7 @@ fn analyze_scoped<'scope, 'env>(
         exposure,
         context,
         max_cost_per_use_usd,
-        subagents: crate::subagents::subagent_costs(&scan, catalog),
+        subagents: crate::subagents::subagent_costs(&scan, catalog, now),
         fable: crate::fable::fable_use(&scan, catalog, since, now),
         inbound: crate::inbound::inbound_use(&scan, catalog, since, now),
         lsp: crate::lsp::lsp_use(&scan, since, now),

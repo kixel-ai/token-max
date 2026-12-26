@@ -197,6 +197,18 @@ the entry also has `tiers`, as most OpenCode and Gemini ones do, the tiers price
 the request. A tier that contradicts a documented threshold fails pricing. The full request is repriced when a
 counterfactual crosses a tier. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing).
 
+Google's [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) and
+[Vertex AI pricing](https://cloud.google.com/vertex-ai/generative-ai/pricing), checked
+2026-12-26, list introductory global rates for Gemini 3.6, 3.7 and 3.8 Flash through
+December 31, 2026, then list $1.50 input, $7.50 output and $0.15 cache-read per million
+tokens from January 1, 2027. Requests before the UTC date boundary use the introductory
+rates, and requests at or after it use the catalog row. This rule applies only to the
+`google` and `google-vertex` providers and only when their loaded row still exactly matches
+the known post-transition rates. An older or edited `--prices-file` keeps its own rates, so
+it is never halved twice or overwritten. Google Flash aliases and other Gemini models whose
+published tables do not give this dated schedule stay at the loaded catalog rate. The
+catalog does not publish a Google cache-write rate, so no cache-write charge is invented.
+
 Claude ordinary input, reads, and writes are disjoint in the wire format; the
 reader normalizes their sum as total input. Five-minute writes use the catalog;
 one-hour writes derive the documented 2x ordinary-input rate. US inference uses
@@ -2164,7 +2176,7 @@ document which wins, or when one changed after it started. Agent files take no e
 Antigravity has no default subagent effort setting, so no `Subagent default`
 card is shown.
 
-The cheapest current model is, among the provider's catalog models that are not
+The cheapest current model at the report date is, among the provider's catalog models that are not
 deprecated, call tools and reply in text, the newest of each family with the
 lowest output then input rate: the newest Haiku for Anthropic, the cheapest
 current GPT for OpenAI (`Catalog::cheapest` in `src/prices.rs`, which also needs

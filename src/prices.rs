@@ -20,7 +20,7 @@ use crate::safe::{ScanError, iso, label, object, truthy};
 const PRICE_URL: &str = "https://models.dev/api.json";
 
 /// Dated provider rules used to interpret catalog fields.
-pub const PRICE_SOURCES: [&str; 7] = [
+pub const PRICE_SOURCES: [&str; 9] = [
     "https://developers.openai.com/api/docs/guides/prompt-caching (2026-11-07)",
     "https://developers.openai.com/api/docs/pricing (2026-11-07)",
     "https://platform.claude.com/docs/en/about-claude/pricing (2026-11-07)",
@@ -28,6 +28,8 @@ pub const PRICE_SOURCES: [&str; 7] = [
     "https://developers.openai.com/api/docs/guides/fast-mode (2026-11-08)",
     "https://learn.chatgpt.com/docs/agent-configuration/speed (2026-11-08)",
     "https://learn.chatgpt.com/docs/config-file/config-reference (2026-11-08)",
+    "https://ai.google.dev/gemini-api/docs/pricing (2026-12-26)",
+    "https://cloud.google.com/vertex-ai/generative-ai/pricing (2026-12-26)",
 ];
 
 /// Why a conditional tier estimate cannot decide a cost comparison.
@@ -297,6 +299,49 @@ struct Rates {
     write: Option<f64>,
 }
 
+/// Midnight UTC on the date Google's introductory Gemini Flash rates end.
+pub(crate) const GEMINI_FLASH_LIST_FROM: Millis = 1_798_761_600_000;
+
+/// Flash models whose Google and Google Cloud tables publish the same dated rates.
+const GEMINI_FLASH_PROMO_MODELS: &[&str] =
+    &["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"];
+
+const GEMINI_FLASH_LIST_RATES: Rates = Rates {
+    input: Some(1.5),
+    output: Some(7.5),
+    read: Some(0.15),
+    write: None,
+};
+
+const GEMINI_FLASH_PROMO_RATES: Rates = Rates {
+    input: Some(0.75),
+    output: Some(3.75),
+    read: Some(0.075),
+    write: None,
+};
+
+/// The verified dated rate for a Google Flash model, when this catalog entry is the known
+/// post-transition row. A custom or older `--prices-file` keeps its own rates.
+fn gemini_flash_rates(
+    provider: &str,
+    model: &str,
+    price: &ModelPrice,
+    at: Millis,
+) -> Option<Rates> {
+    (matches!(provider, "google" | "google-vertex")
+        && GEMINI_FLASH_PROMO_MODELS.contains(&model)
+        && price.tiers.is_empty()
+        && price.legacy.is_none()
+        && price.base == GEMINI_FLASH_LIST_RATES
+        && at < GEMINI_FLASH_LIST_FROM)
+        .then_some(GEMINI_FLASH_PROMO_RATES)
+}
+
+/// Rates a catalog row supplies at `at`, including verified dated Google Flash rates.
+fn rates_at(provider: &str, model: &str, price: &ModelPrice, at: Millis) -> Rates {
+    gemini_flash_rates(provider, model, price, at).unwrap_or(price.base)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Tier {
     size: f64,
@@ -414,19 +459,20 @@ impl Catalog {
 
     /// The provider's cheapest current model that can run an agent, of those `among` names
     /// when given: of the newest non-deprecated, tool-calling text model in each family, the
-    /// one with the lowest output then input rate. A `-healthcare` SKU, often released after the
-    /// base model it copies, is skipped when that base can be picked.
-    pub fn cheapest(&self, provider: &str, among: Option<&[&str]>) -> Option<&str> {
+    /// one with the lowest output then input rate at `at`. A `-healthcare` SKU, often released
+    /// after the base model it copies, is skipped when that base can be picked.
+    pub fn cheapest(&self, provider: &str, among: Option<&[&str]>, at: Millis) -> Option<&str> {
         let models = self.models.get(provider)?;
         let eligible = |name: &str, price: &ModelPrice| {
+            let rates = rates_at(provider, name, price, at);
             among.is_none_or(|ids| ids.contains(&name))
                 && price.agentic
                 && !price.invalid
-                && price.base.input.is_some()
-                && price.base.output.is_some()
-                && price.base.read.is_some()
+                && rates.input.is_some()
+                && rates.output.is_some()
+                && rates.read.is_some()
         };
-        let mut newest: HashMap<&str, (&String, &ModelPrice)> = HashMap::default();
+        let mut newest: HashMap<&str, (&String, &ModelPrice, Rates)> = HashMap::default();
         for (name, price) in models {
             let variant = name.strip_suffix("-healthcare").is_some_and(|base| {
                 models
@@ -439,21 +485,21 @@ impl Catalog {
             let family = price.family.as_deref().unwrap_or(name);
             let newer = newest
                 .get(family)
-                .is_none_or(|(n, p)| (&price.release, name) > (&p.release, *n));
+                .is_none_or(|(n, p, _)| (&price.release, name) > (&p.release, *n));
             if newer {
-                newest.insert(family, (name, price));
+                newest.insert(family, (name, price, rates_at(provider, name, price, at)));
             }
         }
         newest
             .into_values()
-            .min_by(|(a, x), (b, y)| {
-                let key = |p: &ModelPrice| (p.base.output, p.base.input);
+            .min_by(|(a, _, x), (b, _, y)| {
+                let key = |rates: &Rates| (rates.output, rates.input);
                 key(x)
                     .partial_cmp(&key(y))
                     .expect("finite rates")
                     .then(a.cmp(b))
             })
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _, _)| name.as_str())
     }
 }
 
@@ -489,6 +535,9 @@ const MAX_RATE: f64 = 1e6;
 /// What an Antigravity GPT-OSS request's price assumes, since its catalog has no cache-read
 /// rate.
 const INPUT_READS: &str = "Google Cloud lists no cache-hit price for GPT-OSS 120B, so the cache reads Antigravity records are priced as input";
+
+/// Why a pre-2027 Google Gemini Flash charge uses a dated rate instead of the catalog row.
+const GEMINI_FLASH_PROMOTION: &str = "Google and Google Cloud publish Gemini 3.6, 3.7 and 3.8 Flash introductory global rates through 2026-12-31 at $0.75 input, $3.75 output and $0.075 cache read per million tokens; the request timestamp selects those rates over the catalog's post-2026 list rates, while cache writes remain cataloged (2026-12-26)";
 
 /// What an Antigravity Claude request's price assumes, since it records no writes.
 pub(crate) const UNRECORDED_WRITES: &str = "Antigravity records no cache writes or their lifetime; Claude on Google Cloud writes the prompt it did not read from its cache, so all uncached input is priced as 5-minute cache writes, an upper bound only if Antigravity asks for the 5-minute cache, since a 1-hour write costs 2x input instead of 1.25x";
@@ -1459,6 +1508,10 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
                 "legacy context_over_200k resolved at documented {documented} input tokens"
             ));
         }
+    }
+    if let Some(rates) = gemini_flash_rates(provider, model_name, model, r.time) {
+        selected = rates;
+        assumptions.push(GEMINI_FLASH_PROMOTION.into());
     }
     let mut factor = 1.0;
     let tier = service_tier(catalog, r, p)?;

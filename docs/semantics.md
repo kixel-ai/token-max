@@ -749,15 +749,22 @@ agent-listing deltas, surfaced schemas, and server instructions. Deferred schema
 records are distinguished from exposed definitions. Unclassified rendered
 attachments stay visible as context evidence with unknown category.
 
-Chronological attachment/world state is candidate exposure, not proof of exact
-request input. Claude request `base`/`keep`/`tail` digest chains reconstruct
-identity sequences where their base is available, without interpreting hashes as
-text or inventing a hash-to-message mapping. Only recorded full Messages API
-`system`/`messages`/`tools` parameters establish wire exposure. Compaction clears
-candidate state until new evidence arrives. Pre-window components are marked
-inherited; conflicting copied histories leave exposure unknown. Current effective
-enablement remains separately unresolved. No installed/current file size is used
-to establish historical exposure.
+The revision count in **Component coverage** includes each distinct component
+and listing member seen as confirmed or candidate context for a request in the
+selected window. A revision already active at the start counts if it reaches a
+request. A revision replaced before the first request and a tool definition
+seen only in a local deferred catalog no longer count. The scan keeps observed
+synced-skill short names and auto-memory directory names separately because
+an unreadable line can still name them.
+
+Chronological attachments and world state give candidate context. Compaction
+clears that state until new evidence arrives. Claude records wire exposure
+through a request shape or full Messages API parameters. Its `base`/`keep`/`tail`
+digest chains reconstruct message identities when the base is available.
+Copies with different message digests leave exposure unknown even when the
+shape and character count agree. A difference confined to local deferred
+definitions leaves the request unchanged. Current settings and installed file
+sizes do not establish historical exposure.
 
 `Report.exposure` calibrates one pooled tokens-per-character ratio per cohort, only from linked,
 measured, single-part, complete text-only inputs with a matching request/response

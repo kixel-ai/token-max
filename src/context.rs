@@ -161,32 +161,23 @@ pub fn hidden_use(
 ) -> Option<Hidden> {
     // The synced-skills row stands for many skills, which calls name by namespace or as
     // `/pdf`, never by the row's label.
-    let synced: Vec<&str> = if c.kind == ContextKind::Skill && c.name == SYNCED_SKILLS {
-        std::iter::once(SYNCED_NAMESPACE)
-            .chain(scan.components.iter().filter_map(|m| synced_short(&m.name)))
-            .collect()
-    } else {
-        vec![]
-    };
-    // A memory call names the directory it reads or writes, which `autoMemoryDirectory`
-    // can move anywhere: the directories of the memory files the scan saw loaded.
-    let directories: Vec<&str> = if c.kind == ContextKind::Memory {
-        scan.components
-            .iter()
-            .filter(|m| m.category == Category::Memory)
-            .filter_map(|m| m.name.rsplit(['/', '\\']).nth(1))
-            .filter(|d| !d.is_empty())
-            .collect()
-    } else {
-        vec![]
-    };
+    let synced = c.kind == ContextKind::Skill && c.name == SYNCED_SKILLS;
     covering(c, snapshots, profiles)
         .filter_map(|s| {
-            let named = if synced.is_empty() {
-                s.unreadable.mentions(c.kind, &c.name)
-                    || directories.iter().any(|d| s.unreadable.names_every(d))
+            let named = if synced {
+                s.unreadable.mentions(c.kind, SYNCED_NAMESPACE)
+                    || scan
+                        .synced_short_names
+                        .iter()
+                        .any(|n| s.unreadable.mentions(c.kind, n))
             } else {
-                synced.iter().any(|n| s.unreadable.mentions(c.kind, n))
+                // autoMemoryDirectory can move memory anywhere.
+                s.unreadable.mentions(c.kind, &c.name)
+                    || (c.kind == ContextKind::Memory
+                        && scan
+                            .memory_directories
+                            .iter()
+                            .any(|d| s.unreadable.names_every(d)))
             };
             if s.unreadable.unsearched_line() {
                 Some(Hidden::Unsearched)
@@ -2100,7 +2091,6 @@ mod tests {
             category,
             group: None,
             provenance: "synthetic".into(),
-            first_seen: 0,
             scope: if members.is_empty() {
                 Scope::Component
             } else {
@@ -2120,16 +2110,12 @@ mod tests {
             view: Arc::new(ExposureView {
                 components: ids(components),
                 candidates: ids(&[]),
-                removed: ids(&[]),
-                inherited: ids(&[]),
-                deferred: ids(&[]),
                 linkage: Linkage::Wire,
                 coverage: TextCoverage::CompleteText,
                 references: None,
                 complete_characters: Some(characters),
                 prefix,
                 wire_model: Some("claude-opus-5-5".into()),
-                reasons: [].into(),
             }),
             results: None,
         }
@@ -2664,11 +2650,8 @@ mod tests {
                 status,
                 via: Via::Tool,
                 session: "session".into(),
-                sessions: vec!["session".into()],
                 turn: None,
                 harness: Harness::Claude,
-                client: None,
-                version: None,
                 time,
                 profiles: vec!["b".into()],
             })
@@ -3441,11 +3424,8 @@ mod tests {
             },
             via: Via::Tool,
             session: "session".into(),
-            sessions: vec!["session".into()],
             turn: None,
             harness: Harness::Claude,
-            client: None,
-            version: None,
             time,
             profiles: vec!["profile".into()],
         }
@@ -3473,6 +3453,7 @@ mod tests {
         ));
         let scan = ExposureScan {
             components,
+            synced_short_names: HashSet::from_iter(["pdf".into(), "xlsx".into()]),
             requests: vec![exposure("r1", &["listing"], 0, 500)],
             invocations: vec![
                 // The scan resolved this short name to the local skill that owns it.

@@ -3011,7 +3011,6 @@ pub struct Component {
     pub group: Option<String>,
     /// One of a few fixed descriptions, shared across components.
     pub provenance: Text,
-    pub first_seen: Millis,
     pub scope: Scope,
     pub members: Vec<String>,
     pub targets: Vec<String>,
@@ -3075,12 +3074,9 @@ pub struct Invocation {
     pub status: InvocationStatus,
     pub via: Via,
     pub session: String,
-    pub sessions: Vec<String>,
     /// Opaque Codex user-turn boundary, recorded or inferred from native user-message aliases.
     pub turn: Option<String>,
     pub harness: Harness,
-    pub client: Option<String>,
-    pub version: Option<String>,
     pub time: Millis,
     pub profiles: Vec<String>,
 }
@@ -3101,7 +3097,8 @@ pub enum TextCoverage {
     Unknown,
 }
 
-/// A request's component identifiers, sharing a prefix with an earlier request's.
+/// Recorded message digests and their resolved sequence. Copies of a request can
+/// have equal character counts yet disagree on which messages were sent.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct References {
     pub base: Option<Id>,
@@ -3329,9 +3326,6 @@ pub struct ResultTotals {
 pub struct ExposureView {
     pub components: Ids,
     pub candidates: Ids,
-    pub removed: Ids,
-    pub inherited: Ids,
-    pub deferred: Ids,
     pub linkage: Linkage,
     pub coverage: TextCoverage,
     pub references: Option<References>,
@@ -3339,9 +3333,6 @@ pub struct ExposureView {
     /// How many leading components are the recorded tools and system prompt, in cache-prefix order.
     pub prefix: usize,
     pub wire_model: Option<Text>,
-    /// Views repeat a few fixed reasons, so they share one copy of each list.
-    #[serde(with = "crate::evidence::shared")]
-    pub reasons: std::sync::Arc<[String]>,
 }
 
 /// How often one tool was called within the window, per profile set.
@@ -3367,6 +3358,9 @@ pub struct ToolResults {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExposureScan {
     pub components: Vec<Component>,
+    /// Names an unreadable line may use, even after a listing or file was replaced.
+    pub synced_short_names: HashSet<String>,
+    pub memory_directories: HashSet<String>,
     pub requests: Vec<Exposure>,
     pub invocations: Vec<Invocation>,
     /// Selected-window calls to each tool, deduplicated by call id.

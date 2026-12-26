@@ -2,21 +2,27 @@
 
 ## Goal
 
-Delete write-only exposure tracking fields and dead `removed`-component
-retention in `src/exposure.rs` and `src/model.rs`, after auditing whether
-`ExposureView.deferred` and `ExposureView.references` in `exposure::equivalent()`
-still guard any real copied-history divergence.
+Delete write-only exposure tracking fields in `src/exposure.rs` and
+`src/model.rs` without weakening `context::hidden_use` nonuse-proof safety,
+after auditing whether `ExposureView.deferred` and `ExposureView.references`
+in `exposure::equivalent()` still guard any real copied-history divergence.
 
 Boundaries:
 
 - Do not touch `Request.{client, version}` or `Boundary.{client, version}`
   (`src/replay.rs`, `src/cache.rs`), which are actively used.
+- Preserve `context::hidden_use` coverage (`src/context.rs:166`,
+  `src/context.rs:174`, `src/memory.rs:341`) so deleting `ExposureView.removed`
+  (or `ExposureView.deferred`) cannot turn unproven nonuse into a red `Off`
+  verdict, and account explicitly for the `"Component coverage: N revisions"`
+  count (`src/report.rs:2663`).
 - Keep `deferred` or `references` if a concrete copied-history divergence case
   depends on it, even if only tests assert it today.
 
 ## Plan
 
-Write-only fields and dead retention to delete (verified against `main`):
+Write-only fields to delete and retention side effects to preserve (verified
+against `main`):
 
 - `Component.first_seen` (`src/model.rs:3013`) and `ExposureView.inherited`
   (`src/model.rs:3333`), computed in `src/exposure.rs:2791-2794` and
@@ -24,9 +30,28 @@ Write-only fields and dead retention to delete (verified against `main`):
   read is `ExposureAccumulator::finish`'s `used` retention loop, where every
   entry is already in `components` or `candidates`).
 - `ExposureView.removed` (`src/model.rs:3332`) and `ExposureReader.pending_removed`
-  (`src/exposure.rs:234`): never read outside tests, yet `finish()`'s `used`
-  loop (`src/exposure.rs:3050-3065`) marks removed IDs as used, retaining dead
-  `Component` records in `ExposureScan.components` and the scan cache.
+  (`src/exposure.rs:234`): no consumer reads `ExposureView.removed` directly,
+  but `finish()`'s `used` loop (`src/exposure.rs:3050-3065`) retains components
+  referenced only via `v.removed` (and their `members`) in
+  `ExposureScan.components`. Two production readers walk all of
+  `scan.components`:
+  - `context::hidden_use` (`src/context.rs:166` for synced-skill short names
+    and `src/context.rs:174` for auto-memory directories, also used by
+    `src/memory.rs:341`). A synced-skill listing or memory file replaced before
+    the window's first request currently survives only through `v.removed`;
+    dropping those names without preserving them for `hidden_use` could let
+    `hidden_use` return `None` and turn `Consider` into a red `Off` (exit 1)
+    verdict on unproven nonuse.
+  - `src/report.rs:2663`, which prints `exposure.components.len()` in
+    `"Component coverage: {} revisions; ..."`.
+  Recommendation: delete `ExposureView.removed`, `pending_removed`, and
+  `removed`-only `Component` retention in `ExposureScan.components`, while
+  carrying the observed synced-skill short names and auto-memory directories
+  needed by `hidden_use` directly on `ExposureScan` (independent of per-view
+  `removed` lists) so nonuse safety is strictly preserved. Explicitly document
+  and test the resulting `"Component coverage: N revisions"` count change
+  (including `src/exposure.rs:4511`, which is a behavioral change to
+  `scan.components.len()`, not a test-only trim).
 - `ExposureView.reasons` (`src/model.rs:3343`) and the `reasons` interning
   tables/constants in `ExposureReader` / `ExposureAccumulator`
   (`src/exposure.rs:1573`, `src/exposure.rs:2141`, `src/exposure.rs:2967-2974`),
@@ -42,20 +67,26 @@ Write-only fields and dead retention to delete (verified against `main`):
 
 Audit before deleting `deferred` and `references`:
 
-- `ExposureView.deferred` (`src/model.rs:3334`) and `ExposureView.references` /
-  `struct References` (`src/model.rs:3106-3111`, `src/model.rs:3337`) are never
-  read by any downstream consumer; they are only compared inside
-  `exposure::equivalent()` (`src/exposure.rs:3297-3306`) and asserted in unit
-  tests (`src/exposure.rs:4334-4395`, `src/exposure.rs:4501-4503`).
+- `ExposureView.deferred` (`src/model.rs:3334`) is read in both
+  `exposure::equivalent()` (`src/exposure.rs:3300`) and `finish()`'s `used`
+  retention loop (`src/exposure.rs:3059`), so removing it also affects
+  `scan.components` (which `context::hidden_use` and `src/report.rs:2663`
+  read, and `src/exposure.rs:4511` asserts). `ExposureView.references` /
+  `struct References` (`src/model.rs:3106-3111`, `src/model.rs:3337`) is read
+  in `exposure::equivalent()` (`src/exposure.rs:3303`) and tests
+  (`src/exposure.rs:4334-4395`).
 - Explicitly check all copied/inherited-history semantics and tests to see
   whether two copies of one request can agree on `components`, `candidates`,
   `linkage`, `coverage`, `complete_characters`, and `wire_model` while
   disagreeing on `deferred` or `references` in a way that must invalidate
-  equivalence.
+  equivalence, and verify whether any `deferred` component can feed
+  `hidden_use` (synced skills or memory) or needs to be preserved in the same
+  `hidden_use` name/directory set.
 - Keep either field only if a concrete copied-history divergence case requires
   it (and document + cover that case in a test); otherwise delete it along with
   `struct References` and any now-unused `ExposureReader.{deferred, digests}`
-  bookkeeping.
+  bookkeeping, and account for the `scan.components.len()` / revision count
+  change.
 
 Cache, wire, and test notes:
 

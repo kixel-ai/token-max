@@ -26,8 +26,8 @@ fn memory_owner(owner: &crate::owner::SettingOwner) -> crate::owner::SettingOwne
             site: crate::owner::Site::Composite {
                 first: Box::new(crate::rows::canonical(first)),
                 other: other.clone(),
-                join: *join,
-                suffix: *suffix,
+                join,
+                suffix,
             },
             notes: owner.notes.clone(),
         },

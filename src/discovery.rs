@@ -276,7 +276,8 @@ impl DiscoveryOptions {
     /// Read a settings file as this run sees it. Under `--defaults` a user, project or
     /// local file sets nothing, except that a Codex file keeps the MCP servers it
     /// declares, each on, since a server is something installed, not a setting's value,
-    /// and either CLI's file keeps the provider its requests went to.
+    /// Claude keeps plugin namespaces for attribution and either CLI's file keeps
+    /// the provider its requests went to.
     pub(crate) fn settings(
         &self,
         file: &str,
@@ -291,6 +292,11 @@ impl DiscoveryOptions {
             return Ok(crate::opencode::pretended(real));
         }
         if harness == Harness::Claude {
+            // Plugin names identify recorded skills even when replaying default switches.
+            // Keep them at the scope of the file that declared them.
+            if let Some(plugins) = real.remove("enabledPlugins") {
+                pretended.insert("enabledPlugins".into(), plugins);
+            }
             // Which cloud the requests went to, and so how they were billed.
             let env: Map<String, Value> = members(real.get("env"))
                 .iter()
@@ -1096,6 +1102,7 @@ fn directory_ttls(
                 continue;
             }
         };
+        record_project_plugins(profile, cwd, [&project, &legacy, &local]);
         // Even when T3 policy or launch settings prevent resolving controls,
         // a project provider override makes the profile price unsafe to assume.
         let Some(env) = env else {
@@ -1974,6 +1981,7 @@ pub fn discover_claude_controls(
                     continue;
                 }
             };
+            record_project_plugins(profile, cwd, [&project, &legacy, &local]);
             for file in [&project_file, &legacy_file, &local_file] {
                 options.pretend_project_on(profile, file)?;
             }
@@ -3336,6 +3344,23 @@ fn add_root(
     );
 }
 
+/// A plugin's namespace is the name before its marketplace suffix. Even a plugin now
+/// disabled could have provided a skill in the recorded history.
+fn plugin_names(config: &Map<String, Value>) -> impl Iterator<Item = String> + '_ {
+    members(config.get("enabledPlugins")).keys().map(|id| {
+        id.split_once('@')
+            .map_or(id.as_str(), |(name, _)| name)
+            .to_owned()
+    })
+}
+
+fn record_project_plugins(profile: &mut Profile, cwd: &str, configs: [&Map<String, Value>; 3]) {
+    let names: HashSet<_> = configs.into_iter().flat_map(plugin_names).collect();
+    if !names.is_empty() {
+        profile.claude_project_plugins.insert(cwd.into(), names);
+    }
+}
+
 /// Resolve one canonical root's current settings into a profile, without walking its histories.
 pub(crate) fn profile(
     options: &DiscoveryOptions,
@@ -3619,6 +3644,12 @@ pub(crate) fn profile(
         billing,
         settings,
         mcp_servers,
+        claude_plugins: if claude {
+            plugin_names(&user).chain(plugin_names(managed)).collect()
+        } else {
+            HashSet::default()
+        },
+        claude_project_plugins: IndexMap::default(),
         compaction,
         idle,
         speed: Some(speed),
@@ -3715,6 +3746,7 @@ pub(crate) fn profile(
             }
         }
         if let Ok(remote) = &policy.remote {
+            profile.claude_plugins.extend(plugin_names(remote));
             if let Some(why) = policy.sets(&["skillOverrides"], &[]) {
                 for skill in members(remote.get("skillOverrides")).keys() {
                     profile
@@ -4282,11 +4314,11 @@ mod tests {
             "enableArtifact": false,
             "enableWorkflows": true,
             "syncClaudeAiSkills": false,
-            "permissions": {"deny": ["Monitor", "Bash(rm:*)", "mcp__github", ""]},
+            "permissions": {"deny": ["Monitor", "Bash(rm:*)", "mcp__github", "Skill(docs:deploy)", ""]},
             "skillOverrides": {"pdf": "user-invocable-only", "docx": "on"},
         });
         assert_eq!(
-            names(Harness::Claude, claude),
+            names(Harness::Claude, claude.clone()),
             [
                 "Artifact tool",
                 "Skills synced from claude.ai",

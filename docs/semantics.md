@@ -848,8 +848,14 @@ discovery text. Each schema occupies its input position once, while its charge
 also credits the server total. Parent coverage remains unpriced for a request
 with any opaque member even when some detail rows can be priced. Tool calls
 credit both their server and their own schema row. Details and server totals
-must not be added together. A discovery listing and a subsequently surfaced
-schema remain distinct even when their names match.
+must not be added together. Each report row still shows its own full measured
+saving, while aggregate totals identify a detail by its parent row and exclude
+that detail's money, share and margin when the parent is also selected. The
+detail change count stays visible. A discovery listing and a subsequently surfaced
+schema remain distinct even when their names match. Claude MCP skills have no
+measured switch and remain standalone. When a request also records the matching
+server, the skill's observed calls and last use still credit that server's use
+count.
 One-off attachments and skill bodies are excluded because no setting removes
 them up front. Rows group by the settings files of the profiles that own each
 request, so a request native Claude Code and a T3 instance share, or that T3
@@ -895,10 +901,31 @@ for it only while the active catalog lists no other skill by that name and
 no [built-in command, bundled skill, or alias](https://code.claude.com/docs/en/commands)
 reserves it, including commands unavailable in that session.
 Every replacement rebuilds those aliases. Explicit typed-name evidence stays
-separate from catalog membership. Other namespaced skills come from a plugin
-or an added directory, which [`skillOverrides` does not
-reach](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings),
-so they get no settings switch. For Codex, `mcp_servers.<id>.enabled = false`
+separate from catalog membership. A namespaced skill can come from a plugin or
+added directory, or it can be an MCP server skill named `<server>:<skill>`.
+Claude attribution starts with the first request listing both the skill and its
+server's tools or instructions. Later listings of that skill in the session
+keep the attribution if the server disappears. Earlier listings, other skills
+sharing the prefix and claude.ai synced skills gain no such attribution.
+A matching name in user or managed `enabledPlugins` entries keeps the
+source unresolved across the profile. Project and local entries apply only
+to requests in the directory that reads them, including under `--defaults`.
+A plugin's MCP server has
+its own `plugin_<plugin>_<server>` namespace, so its skills can still be
+attributed when the same request records that server. A change in attribution
+does not move an unchanged listing out of the cached prefix.
+If a call's session never lists the skill, it counts only when its name
+identifies a single skill row.
+The signed-in Claude Code 2.1.358 probe loaded a synthetic stdio MCP server and
+confirmed its Skills-extension handshake in a stream init event. Claude Code's
+`--print` mode does not load MCP skills, so it emitted no Skills-extension
+listing to compare under `Skill(docs:deploy)`, `Skill(mcp__docs__*)` or
+`mcp__docs`. The isolated interactive profile then stopped at first-run setup,
+so no signed-in interactive listing evidence was established. Claude MCP skills
+therefore keep today's unswitchable line with no control, verdict or saving.
+Their measured context cost stays visible as a standalone row, while classified
+skill calls still count as uses of the matching server.
+For Codex, `mcp_servers.<id>.enabled = false`
 in `config.toml` removes a server the request's own profile declares (a request
 copied into several profiles gets one only when each declares it under the same id),
 and `features.apps = false` removes ChatGPT apps (`codex_apps`); other Codex tools
@@ -915,9 +942,9 @@ instruction file (see [Auto memory](#auto-memory)). Core tools, the system promp
 and the listing framing are always
 sent. Calls count `tool_use` IDs in the window once, even when copied into several
 transcript files. A copy cannot say which profile made a call, so it counts for
-every row of its tool that shares a profile with it; skill uses count only the
-model's Skill calls, since a hidden skill can still be typed, except where the
-switch removes the skill entirely, where typed requests count too. A piece still sent
+every row of its tool that shares a profile with it; a Claude MCP skill's model
+calls and typed requests both count toward its own use evidence and its server,
+while a skill controlled by `skillOverrides` still counts only model calls. A piece still sent
 today with a positive cost and no recorded use is recommended off (`Verdict::Off`,
 exit 1), whatever the amount, when the first shaped request in the
 window of one of its profiles already carried it and none of its profiles'

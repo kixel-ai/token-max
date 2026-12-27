@@ -81,6 +81,9 @@ pub struct Fix {
     pub how: How,
     /// The report lines it comes from: the first, and any other line making the same edit.
     pub origins: Vec<Origin>,
+    /// The parent setting row whose total already includes this detail's cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub covered_by: Option<Origin>,
     /// The section it is offered and listed in, with the changes of its kind and reason.
     pub section: Section,
     /// The settings file or profile its report line names, when several profiles were read;
@@ -606,6 +609,7 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
         profile: String::new(),
         removal,
         proof,
+        covered_by: line.covered_by,
     }
 }
 
@@ -2506,10 +2510,24 @@ fn changes(n: usize) -> String {
 
 impl Total {
     /// What every change in `fixes` saves together.
-    pub(crate) fn of(fixes: &[Fix]) -> Self {
+    pub(crate) fn of<'a>(fixes: impl IntoIterator<Item = &'a Fix>) -> Self {
+        let fixes: Vec<&Fix> = fixes.into_iter().collect();
         let mut total = Total::default();
-        for fix in fixes {
-            total.add(fix);
+        for fix in &fixes {
+            let covered = fix.covered_by.is_some_and(|parent| {
+                fixes
+                    .iter()
+                    .any(|candidate| candidate.origins.contains(&parent))
+            });
+            if covered {
+                total.count_only(&Saved {
+                    saving: fix.saving,
+                    margin: fix.margin,
+                    verb: fix.verb,
+                });
+            } else {
+                total.add(fix);
+            }
         }
         total
     }
@@ -2536,6 +2554,16 @@ impl Total {
     /// none when one was not measured.
     pub(crate) fn usd(&self) -> Option<f64> {
         (self.unmeasured == 0).then_some(self.measured.usd + self.up_to.usd)
+    }
+
+    /// The measured portion, ignoring changes whose saving was not priced.
+    pub(crate) fn measured_usd(&self) -> f64 {
+        self.measured.usd
+    }
+
+    /// The priced portion, including savings that depend on the billing default.
+    pub(crate) fn priced_usd(&self) -> f64 {
+        self.measured.usd + self.up_to.usd
     }
 
     /// Whether the walk asks about these changes as one question: they save at least
@@ -2569,6 +2597,15 @@ impl Total {
         }
         self.measured.add(usd, found.margin, share);
         self.partial += usize::from(found.verb == AT_LEAST);
+    }
+
+    /// Retain an overlapped detail's change count while excluding its money, margin and share.
+    pub(crate) fn count_only(&mut self, found: &Saved) {
+        match (found.saving, found.verb == UP_TO) {
+            (None, _) => self.unmeasured += 1,
+            (Some(_), true) => self.up_to.changes += 1,
+            (Some(_), false) => self.measured.changes += 1,
+        }
     }
 
     /// The changes' savings as a progress line tallies them: those measured, those that
@@ -3002,9 +3039,6 @@ impl Selection {
         match event {
             Event::Choose { offer: index, yes } => {
                 let offer = offers.offers.get(index).ok_or_else(missing)?;
-                if yes {
-                    self.yes.push(index);
-                }
                 let choice = if yes {
                     Choice::Accepted
                 } else {
@@ -3013,7 +3047,13 @@ impl Selection {
                 self.choices
                     .extend(offer.fix.origins.iter().map(|o| (*o, choice.clone())));
                 if yes {
-                    self.total.add(&offer.fix);
+                    self.yes.push(index);
+                    let accepted: Vec<&Fix> = self
+                        .yes
+                        .iter()
+                        .map(|index| &offers.offers[*index].fix)
+                        .collect();
+                    self.total = Total::of(accepted);
                     let How::Edit(patch) = &offer.fix.how else {
                         unreachable!("offers are edits")
                     };
@@ -3556,24 +3596,24 @@ impl Question<'_> {
     /// The members' savings summed as the running total sums them: each host's apart, then
     /// the hosts' together, whose margins combine as separate samples'.
     fn together(&self) -> Total {
-        let mut hosts: Vec<(usize, Total)> = vec![];
+        let mut hosts: Vec<(usize, Vec<&Fix>)> = vec![];
         for member in &self.members {
             match hosts.iter_mut().find(|(h, _)| *h == member.host) {
-                Some((_, total)) => total.add(&member.offer.fix),
+                Some((_, fixes)) => fixes.push(&member.offer.fix),
                 None => {
-                    let mut total = Total::default();
-                    total.add(&member.offer.fix);
-                    hosts.push((member.host, total));
+                    hosts.push((member.host, vec![&member.offer.fix]));
                 }
             }
         }
         // One host's keeps its own shares, which a merge leaves to `set_share`.
         let mut total = match hosts.len() {
-            1 => hosts.remove(0).1,
-            _ => hosts.iter().fold(Total::default(), |mut total, (_, host)| {
-                total.merge(host);
-                total
-            }),
+            1 => Total::of(hosts.remove(0).1),
+            _ => hosts
+                .iter()
+                .fold(Total::default(), |mut total, (_, fixes)| {
+                    total.merge(&Total::of(fixes.iter().copied()));
+                    total
+                }),
         };
         if let Some(monthly) = self.monthly {
             total.set_share(monthly);
@@ -5292,6 +5332,7 @@ mod tests {
             what: String::new(),
             evidence: String::new(),
             origins: vec![Origin::Check(usize::from(name.as_bytes()[0]))],
+            covered_by: None,
             section: crate::doctor::Section {
                 kind: crate::doctor::Kind::Setting,
                 label: name.into(),
@@ -6744,6 +6785,43 @@ mod tests {
             plan.total,
             "Accepted: about $10/mo, 10% of this host's spend."
         );
+    }
+
+    #[test]
+    fn total_removes_a_mcp_detail_only_with_its_server_change() {
+        let file = Path::new("/synthetic/settings.json");
+        let mut server = change("MCP server docs", file, Harness::Claude, vec![]);
+        server.saving = Some(10.0);
+        server.margin = Some(Margin::Usd(2.0));
+        server.share = Some(0.10.into());
+        server.section = Section {
+            kind: Kind::Feature(ContextKind::McpServer, Reason::Costly),
+            label: "MCP servers over $1 per use".into(),
+            member: "docs".into(),
+            location: None,
+        };
+        server.origins = vec![Origin::Context(7)];
+        let mut detail = change("MCP tool mcp__docs__read", file, Harness::Claude, vec![]);
+        detail.saving = Some(4.0);
+        detail.margin = Some(Margin::Usd(1.0));
+        detail.share = Some(0.04.into());
+        detail.section = Section {
+            kind: Kind::Feature(ContextKind::McpTool, Reason::Costly),
+            label: "MCP tools over $1 per use".into(),
+            member: "mcp__docs__read".into(),
+            location: None,
+        };
+        detail.covered_by = Some(Origin::Context(7));
+        assert_eq!(server.saving, Some(10.0));
+        assert_eq!(Total::of([&server]).usd(), Some(10.0));
+        assert_eq!(Total::of([&detail]).usd(), Some(4.0));
+        let combined = Total::of([&server, &detail]);
+        assert_eq!(combined.usd(), Some(10.0));
+        assert_eq!(combined.measured.margin, Some(Margin::Usd(2.0)));
+        assert_eq!(combined.measured.share, 0.10.into());
+        let mut same_name = server.clone();
+        same_name.origins = vec![Origin::Context(8)];
+        assert_eq!(Total::of([&same_name, &detail]).usd(), Some(14.0));
     }
 
     #[test]

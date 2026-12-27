@@ -1,6 +1,42 @@
 use super::*;
 
 #[test]
+fn native_project_plugins_can_collide_with_claude_mcp_skills() {
+    let w = Workspace::new();
+    let root = w.home.join("repo");
+    let cwd = root.join("nested");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(
+        cwd.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"docs@market":true}}"#,
+    );
+    write(
+        cwd.join(".claude/settings.local.json"),
+        r#"{"enabledPlugins":{"legacy@market":true}}"#,
+    );
+    write(
+        root.join(".claude/settings.local.json"),
+        r#"{"enabledPlugins":{"local@market":true}}"#,
+    );
+    for defaults in [false, true] {
+        let mut o = options(&w);
+        if defaults {
+            o.pretend_defaults();
+        }
+        let mut data = discover(&o).unwrap();
+        let requests = [request(claude(&data), Some(&cwd))];
+        discover_claude_controls(&o, &mut data.profiles, &requests).unwrap();
+        let p = claude(&data);
+        assert!(p.claude_plugins.is_empty());
+        let names = &p.claude_project_plugins[&native_path(&cwd)];
+        assert!(names.contains("docs"));
+        assert!(names.contains("legacy"));
+        #[cfg(unix)]
+        assert!(names.contains("local"));
+    }
+}
+
+#[test]
 fn remote_policy_selects_the_source_before_parsing_for_each_profile() {
     let w = Workspace::new();
     let opts = options(&w);

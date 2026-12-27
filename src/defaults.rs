@@ -947,6 +947,23 @@ mod tests {
         let server = |id: &str| codex(&["mcp_servers", id, "enabled"], ControlValue::Bool(false));
         assert!(covers(&server("docs"), &tool()));
         assert!(!covers(&server("web"), &tool()));
+        // Claude's MCP skill deny rules have no measured effect on the skill listing, so none
+        // of them covers an MCP skill row.
+        let mcp_skill = deny("Skill(docs:deploy)");
+        assert!(!covers(&deny("Skill(mcp__docs__*)"), &mcp_skill));
+        assert!(!covers(&deny("mcp__docs"), &mcp_skill));
+        assert!(!covers(
+            &Control {
+                path: vec![
+                    "projects".into(),
+                    "repo".into(),
+                    "disabledMcpServers".into()
+                ],
+                value: ControlValue::Text("docs".into()),
+                append: true,
+            },
+            &mcp_skill
+        ));
         assert_eq!(switch_value(&overrides("off")), "off");
         assert_eq!(switch_value(&deny("Monitor")), "off");
         assert_eq!(switch_name(&deny("Monitor")), "Monitor tool");

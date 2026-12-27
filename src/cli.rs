@@ -4757,7 +4757,12 @@ mod tests {
                 margin: None,
                 verb: "saves",
             };
-            crate::totals::Finding { saved, edit: None }
+            crate::totals::Finding {
+                saved,
+                origin: None,
+                covered_by: None,
+                edit: None,
+            }
         };
         let host = |requests, saving, credited| Totals {
             requests,
@@ -4881,6 +4886,8 @@ mod tests {
                 margin: None,
                 verb,
             },
+            origin: None,
+            covered_by: None,
             edit: None,
         })
         .collect();

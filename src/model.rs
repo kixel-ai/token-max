@@ -1301,6 +1301,10 @@ pub struct Profile {
     /// MCP server ids the settings file declares, which its own switches can turn off; for
     /// OpenCode, each switched-on server's key path as a JSON list.
     pub mcp_servers: Vec<String>,
+    /// Claude plugins whose names can collide with an MCP skill namespace.
+    pub(crate) claude_plugins: HashSet<String>,
+    /// Project and local Claude plugin namespaces, keyed by recorded working directory.
+    pub(crate) claude_project_plugins: IndexMap<String, HashSet<String>>,
     pub compaction: CompactionControls,
     pub idle: Option<IdleControl>,
     pub speed: Option<SpeedControl>,
@@ -1438,6 +1442,8 @@ impl Profile {
             billing: None,
             settings: Default::default(),
             mcp_servers: vec![],
+            claude_plugins: HashSet::default(),
+            claude_project_plugins: IndexMap::default(),
             compaction,
             idle: None,
             speed: None,
@@ -3528,6 +3534,10 @@ pub struct ContextCost {
     /// Characters of the largest single result, for tool output.
     pub largest_characters: Option<i64>,
     pub skill: Option<CatalogSkill>,
+    /// The Claude MCP server that supplied a namespaced skill, when the same session
+    /// recorded that server. The skill remains its own row because no measured Claude
+    /// setting hides it from the model's listing.
+    pub mcp_server: Option<String>,
     /// MCP tool and discovery costs already included in this server's total.
     pub details: Vec<ContextCost>,
     /// Size of the most recent recorded instruction revision.

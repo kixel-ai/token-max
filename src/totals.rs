@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::defaults::Credit;
 use crate::doctor::{Fix, How, Placed, Saved, Total, place};
 use crate::model::{CheckResult, Estimate, HistoricalCost, Margin, Report, Request, Scan};
-use crate::report::{Spend, about, approx};
+use crate::report::{Origin, Spend, about, approx};
 
 /// One host's figures, or the sum of several.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -101,6 +101,10 @@ impl Totals {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Finding {
     pub saved: Saved,
+    /// This report line's identity, when it is a context row.
+    pub origin: Option<Origin>,
+    /// A parent context row whose total already includes this line's cost.
+    pub covered_by: Option<Origin>,
     /// The walk lists an edit two lines make once, so it is counted once.
     pub edit: Option<How>,
 }
@@ -108,8 +112,23 @@ pub struct Finding {
 impl Finding {
     /// The change saving `saved`, carried out as `how`.
     pub fn new(saved: Saved, how: How) -> Self {
+        Self::with_origin(saved, how, None, None)
+    }
+
+    /// The change `saved`, with its report identity and any covering parent row.
+    pub fn with_origin(
+        saved: Saved,
+        how: How,
+        origin: Option<Origin>,
+        covered_by: Option<Origin>,
+    ) -> Self {
         let edit = matches!(how, How::Edit(_)).then_some(how);
-        Finding { saved, edit }
+        Finding {
+            saved,
+            origin,
+            covered_by,
+            edit,
+        }
     }
 }
 
@@ -174,6 +193,8 @@ impl Checked {
             reason: String::new(),
         };
         let mut listed: Vec<&How> = vec![];
+        let mut accepted = vec![];
+        let mut origins = crate::collections::IndexSet::default();
         let mut total = Total::default();
         for finding in found {
             let how = finding.edit.as_ref().unwrap_or(&manual);
@@ -182,7 +203,20 @@ impl Checked {
                 Placed::Conflicts(_) => listed.push(&manual),
                 Placed::New => listed.push(how),
             }
-            total.count(&finding.saved);
+            accepted.push(finding);
+            if let Some(origin) = finding.origin {
+                origins.insert(origin);
+            }
+        }
+        for finding in accepted {
+            if finding
+                .covered_by
+                .is_some_and(|parent| origins.contains(&parent))
+            {
+                total.count_only(&finding.saved);
+            } else {
+                total.count(&finding.saved);
+            }
         }
         total
     }
@@ -484,6 +518,40 @@ mod tests {
         checked.find(vec![finding(50.0, edit(400_000))]);
         let tallied = checked.savings().tally(true);
         assert_eq!(tallied.measured.as_deref(), Some("found $80/mo more"));
+    }
+
+    #[test]
+    fn progress_overlap_uses_parent_identity_even_when_detail_sorts_first() {
+        let manual = || How::Manual {
+            step: "by hand".into(),
+            reason: "synthetic".into(),
+        };
+        let parent = Saved {
+            saving: Some(4.0),
+            margin: Some(Margin::Usd(1.0)),
+            verb: "saves",
+        };
+        let detail = Saved {
+            saving: Some(10.0),
+            margin: Some(Margin::Usd(2.0)),
+            verb: "saves",
+        };
+        let mut checked = Checked::new(1, false);
+        checked.find([
+            Finding::with_origin(parent, manual(), Some(Origin::Context(3)), None),
+            Finding::with_origin(
+                detail,
+                manual(),
+                Some(Origin::Context(4)),
+                Some(Origin::Context(3)),
+            ),
+        ]);
+        let total = checked.savings();
+        assert_eq!(total.changes(), 2);
+        assert_eq!(
+            total.tally(true).measured.as_deref(),
+            Some("found ~$4/mo ± $1 more")
+        );
     }
 
     fn host(requests: u64, usd: f64, margin: Option<Margin>, monthly: f64) -> Totals {

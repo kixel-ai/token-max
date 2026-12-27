@@ -72,7 +72,3 @@ Implementation sequence:
 ## Closes
 
 - [#512](https://github.com/kixel-ai/token-max/issues/512) - group report rows on typed SettingOwner instead of string-parsing display text
-
-## Related
-
-- [Audit the code](/quest/recurring/audit-code.md) - m3 code audit that filed #512

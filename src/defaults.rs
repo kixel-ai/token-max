@@ -292,7 +292,12 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
             ControlValue::Text(name),
             ["permissions", "deny"],
             ControlValue::Text(rule),
-        ) => tool_of(rule, &crate::mcp::tool_name(name)),
+        ) => {
+            let server = crate::mcp::tool_name(name);
+            tool_of(rule, &server)
+                || skill_of(rule, &server)
+                || skill_server(rule).is_some_and(|skill| skill == server)
+        }
         // And a rule over the server turns off what `/mcp` would.
         (
             ["permissions", "deny"],
@@ -973,6 +978,18 @@ mod tests {
         assert!(covers(&deny("Skill(docs:deploy)"), &mcp_skill));
         assert!(covers(&deny("Skill(mcp__docs__*)"), &mcp_skill));
         assert!(covers(&deny("mcp__docs"), &mcp_skill));
+        assert!(covers(
+            &Control {
+                path: vec![
+                    "projects".into(),
+                    "repo".into(),
+                    "disabledMcpServers".into()
+                ],
+                value: ControlValue::Text("docs".into()),
+                append: true,
+            },
+            &mcp_skill
+        ));
         assert!(covers(
             &Control {
                 path: vec!["disableDirectMcpSkills".into()],

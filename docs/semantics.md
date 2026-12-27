@@ -844,7 +844,10 @@ also credits the server total. Parent coverage remains unpriced for a request
 with any opaque member even when some detail rows can be priced. Tool calls
 credit both their server and their own schema row. Details and server totals
 must not be added together. A discovery listing and a subsequently surfaced
-schema remain distinct even when their names match.
+schema remain distinct even when their names match. A Claude or OpenCode MCP skill
+detail is nested under its server when the source and server switch are resolved,
+and its cost and recorded calls credit that server. The skill detail and server
+total must likewise be counted once.
 One-off attachments and skill bodies are excluded because no setting removes
 them up front. Rows group by the settings files of the profiles that own each
 request, so a request native Claude Code and a T3 instance share, or that T3

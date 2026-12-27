@@ -1149,7 +1149,8 @@ A tool, skill or MCP server is off when the profile's own `settings.json`,
 `config.toml` or global OpenCode config turns it off: `"enableArtifact": false`, `"enableWorkflows":
 false` or `"syncClaudeAiSkills": false`, a bare tool or `mcp__server` name in
 `permissions.deny` entry naming a tool, server or `Skill(...)` MCP skill, a
-`skillOverrides` value other than `on`,
+`skillOverrides` value other than `on`, or the managed-only
+`disableDirectMcpSkills` switch,
 `features.apps = false`, an MCP server's `enabled = false` or a tool in its
 `disabled_tools`, a `[[skills.config]]` entry with `enabled = false`, or
 OpenCode's `permission.skill.<id> = "deny"`, a `permissions` deny rule,

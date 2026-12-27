@@ -351,7 +351,11 @@ fn restore_totals(c: &mut ContextCost) {
 /// Context setting rows whose controls are not covered by a server recommendation.
 pub fn setting_rows(costs: &[ContextCost]) -> impl Iterator<Item = &ContextCost> {
     costs.iter().flat_map(|c| {
-        std::iter::once(c).chain(c.details.iter().filter(|_| c.verdict != Some(Verdict::Off)))
+        std::iter::once(c).chain(
+            c.details
+                .iter()
+                .filter(|_| !matches!(c.verdict, Some(Verdict::Off | Verdict::Consider))),
+        )
     })
 }
 
@@ -895,32 +899,47 @@ fn opencode_pieces(
                     Rules::Ordered => ("rules", Some(crate::opencode::skill_off(&m.name, true))),
                     Rules::Legacy => ("legacy", Some(crate::opencode::skill_off(&m.name, false))),
                 };
-                let parent = m.name.split_once(':').and_then(|(server, _)| {
-                    let declared: Vec<Option<crate::opencode::Server>> = servers
-                        .iter()
-                        .map(|entries| {
-                            crate::opencode::declared(entries)
-                                .into_iter()
-                                .find(|s| s.name == server)
-                        })
-                        .collect();
-                    match declared.first() {
-                        Some(Some(first)) if declared.iter().all(|s| s.as_ref() == Some(first)) => {
-                            let server_control = crate::opencode::server_off(first);
-                            let shape = server_control.path.join(".");
-                            Some(interned.intern(
-                                format!("opencode:mcp:{server}:{shape}"),
-                                ContextKind::McpServer,
-                                server.into(),
-                                Some(server_control),
-                            ))
+                let parent = control
+                    .as_ref()
+                    .and_then(|_| m.name.split_once(':'))
+                    .and_then(|(server, _)| {
+                        let declared: Vec<Option<crate::opencode::Server>> = servers
+                            .iter()
+                            .map(|entries| {
+                                crate::opencode::declared(entries)
+                                    .into_iter()
+                                    .find(|s| s.name == server)
+                            })
+                            .collect();
+                        match declared.first() {
+                            Some(Some(first))
+                                if declared.iter().all(|s| s.as_ref() == Some(first)) =>
+                            {
+                                let server_control = crate::opencode::server_off(first);
+                                let shape = server_control.path.join(".");
+                                Some(interned.intern(
+                                    format!("opencode:mcp:{server}:{shape}"),
+                                    ContextKind::McpServer,
+                                    server.into(),
+                                    Some(server_control),
+                                ))
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
-                });
+                    });
                 let expected_control = control.clone();
+                let parent_shape = parent.map_or_else(String::new, |parent| {
+                    format!(
+                        ":parent:{}:{}",
+                        interned.kinds[parent].name,
+                        interned.kinds[parent]
+                            .control
+                            .as_ref()
+                            .map_or_else(String::new, |control| control.path.join("."))
+                    )
+                });
                 let key = interned.intern(
-                    format!("opencode:skill:{shape}:{}", m.name),
+                    format!("opencode:skill:{shape}{parent_shape}:{}", m.name),
                     ContextKind::Skill,
                     m.name.clone(),
                     control,
@@ -936,11 +955,8 @@ fn opencode_pieces(
                         interned.kinds[key].parent = None;
                         interned.kinds[key].control = None;
                     }
-                } else if interned.kinds[key].parent.is_some()
-                    || interned.kinds[key].control != expected_control
-                {
+                } else if interned.kinds[key].parent.is_some() {
                     interned.kinds[key].parent = None;
-                    interned.kinds[key].control = None;
                 }
                 let keys = interned
                     .skills
@@ -1195,8 +1211,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // A request no selected profile owns, such as a removed T3 instance's, has no setting to change.
     ordered.retain(|(_, r)| r.profiles.iter().any(|p| files.contains_key(p.as_str())));
     // Claude's MCP skills use the server prefix in their names, but plugin and added-directory
-    // skills can use the same shape. A server is evidence only when this session recorded its
-    // tools, and more than one matching server keeps the skill unswitchable.
+    // skills can use the same shape. A server is evidence only when the session recorded its
+    // tools or plugin instruction block. The owner-wide intersection below prevents a later
+    // session with no such evidence from inheriting an earlier classification.
     let mut session_servers: HashMap<Text, IndexSet<String>> = HashMap::default();
     for (exposure, r) in &ordered {
         if r.harness != Harness::Claude {
@@ -1211,20 +1228,92 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             let component = components
                 .get(&**id)
                 .expect("exposures reference recorded components");
-            if !matches!(
-                component.category,
+            let server = match component.category {
                 Category::ToolSchema | Category::McpSchema | Category::McpDiscovery
-            ) {
-                continue;
-            }
-            if component.name.starts_with("mcp__") {
-                let server = mcp_server(&component.name);
+                    if component.name.starts_with("mcp__") =>
+                {
+                    Some(mcp_server(&component.name).to_string())
+                }
+                Category::PluginInstructions if &*component.provenance != UNMAPPED_DELTA => {
+                    Some(crate::mcp::tool_name(&component.name))
+                }
+                _ => None,
+            };
+            if let Some(server) = server {
                 session_servers
                     .entry(r.session.clone())
                     .or_default()
-                    .insert(server.to_string());
+                    .insert(server);
             }
         }
+    }
+    // Resolve each request's settings owner before splitting any component. A component id can
+    // recur in several sessions, and its namespaced skill source must be stable for every
+    // request on one owner line rather than being chosen by whichever session appears first.
+    let mut request_owners: HashMap<&str, usize> = HashMap::default();
+    for (_, r) in &ordered {
+        let mut source: Vec<&str> = r
+            .profiles
+            .iter()
+            .map(String::as_str)
+            .filter(|p| files.contains_key(p))
+            .collect();
+        source.sort_unstable();
+        let mut keys: Vec<_> = source.iter().map(|p| &files[p]).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let mut switches: Vec<&str> = vec![];
+        if r.harness == Harness::OpenCode {
+            let own = input
+                .profiles
+                .iter()
+                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id));
+            for p in own {
+                switches.extend(p.settings.keys().map(String::as_str));
+                switches.extend(p.mcp_servers.iter().map(String::as_str));
+            }
+            switches.sort_unstable();
+            switches.dedup();
+        }
+        let owner = match owners.get(&(keys.clone(), switches.clone())) {
+            Some(&id) => id,
+            None => {
+                let id = owner_files.len();
+                owners.insert((keys.clone(), switches), id);
+                owner_files.push(keys);
+                owner_profiles.push(IndexSet::default());
+                shaped_requests.push(0);
+                id
+            }
+        };
+        request_owners.insert(&*r.id, owner);
+    }
+    // A Claude skill is switchable only when every session sharing its owner line recorded the
+    // same MCP server evidence. An absent record keeps the source unresolved instead of letting
+    // an earlier session's server classification leak into a later one.
+    let mut owner_mcp_servers: Vec<Option<IndexSet<String>>> = vec![None; owner_files.len()];
+    let mut owner_sessions: HashMap<usize, IndexSet<Text>> = HashMap::default();
+    for (_, r) in &ordered {
+        if r.harness == Harness::Claude {
+            owner_sessions
+                .entry(request_owners[&*r.id])
+                .or_default()
+                .insert(r.session.clone());
+        }
+    }
+    for (owner, sessions) in owner_sessions {
+        let mut common: Option<IndexSet<String>> = None;
+        for session in sessions {
+            let servers = session_servers.get(&session).cloned().unwrap_or_default();
+            common = Some(match common {
+                None => servers,
+                Some(previous) => previous
+                    .into_iter()
+                    .filter(|server| servers.contains(server))
+                    .collect(),
+            });
+        }
+        owner_mcp_servers[owner] = common;
     }
     // OpenCode's system prompt leads its context pieces at a length it does not record. Its
     // agent and model choose it, so the prompt and the pieces fit in the smallest window any
@@ -1253,36 +1342,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             .filter(|p| files.contains_key(p))
             .collect();
         source.sort_unstable();
-        let mut keys: Vec<_> = source.iter().map(|p| &files[p]).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        // OpenCode profiles sharing a settings file can still take different switches, through
-        // a file that outranks it or a project's own declarations; each such set of switches
-        // is a line of its own, so no line offers one profile another's switch.
-        let mut switches: Vec<&str> = vec![];
-        if r.harness == Harness::OpenCode {
-            let own = input
-                .profiles
-                .iter()
-                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id));
-            for p in own {
-                switches.extend(p.settings.keys().map(String::as_str));
-                switches.extend(p.mcp_servers.iter().map(String::as_str));
-            }
-            switches.sort_unstable();
-            switches.dedup();
-        }
-        let owner = match owners.get(&(keys.clone(), switches.clone())) {
-            Some(&id) => id,
-            None => {
-                let id = owner_files.len();
-                owners.insert((keys.clone(), switches), id);
-                owner_files.push(keys);
-                owner_profiles.push(IndexSet::default());
-                shaped_requests.push(0);
-                id
-            }
-        };
+        let owner = request_owners[&*r.id];
         owner_profiles[owner].extend(source.iter().copied());
         let share = sources.insert_full(source).0;
         let view = &exposure.view;
@@ -1350,8 +1410,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 .get(id)
                 .expect("exposures reference recorded components")
         };
-        let mcp_skill_servers: Vec<String> = session_servers
-            .get(&r.session)
+        let mcp_skill_servers: Vec<String> = owner_mcp_servers[owner]
+            .as_ref()
             .map(|servers| servers.iter().cloned().collect())
             .unwrap_or_default();
         // Codex names its top-level tools by an opaque identity; a provided
@@ -2148,7 +2208,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         c.details = details.remove(&(*owner, *key)).unwrap_or_default();
         c.details.sort_by(|a, b| a.name.cmp(&b.name));
         restore_totals(c);
-        if c.verdict == Some(Verdict::Off) {
+        if let Some(last) = c.details.iter().filter_map(|d| d.last_used).max() {
+            c.last_used = Some(c.last_used.unwrap_or(Millis::MIN).max(last));
+        }
+        if matches!(c.verdict, Some(Verdict::Off | Verdict::Consider)) {
             for detail in &mut c.details {
                 detail.verdict = None;
             }
@@ -2910,6 +2973,33 @@ mod tests {
             interned.kinds[parent].control.as_ref().unwrap(),
             interned.kinds[skill].control.as_ref().unwrap()
         ));
+
+        // A second owner with the same skill name but no matching declaration keeps its own
+        // permission control and cannot clear the first owner's server parent.
+        let mut second = Pieces::default();
+        let first = opencode_pieces(&listing, &servers, Rules::Legacy, &components, &mut second);
+        let no_server: Vec<&[String]> = vec![];
+        let unowned = opencode_pieces(
+            &listing,
+            &no_server,
+            Rules::Legacy,
+            &components,
+            &mut second,
+        );
+        let first_skill = first
+            .iter()
+            .find(|(key, _)| second.kinds[*key].kind == ContextKind::Skill)
+            .map(|(key, _)| *key)
+            .unwrap();
+        let unowned_skill = unowned
+            .iter()
+            .find(|(key, _)| second.kinds[*key].kind == ContextKind::Skill)
+            .map(|(key, _)| *key)
+            .unwrap();
+        assert_ne!(first_skill, unowned_skill);
+        assert!(second.kinds[first_skill].parent.is_some());
+        assert!(second.kinds[unowned_skill].parent.is_none());
+        assert!(second.kinds[unowned_skill].control.is_some());
     }
 
     #[test]
@@ -3706,6 +3796,7 @@ mod tests {
         assert_eq!(mcp.calls, Some(2));
         let server = row(&rows, "docs");
         assert_eq!(server.calls, Some(2));
+        assert_eq!(server.last_used, Some(9));
         assert_eq!(server.verdict, Some(Verdict::Keep));
         let unused = ExposureScan {
             invocations: vec![],

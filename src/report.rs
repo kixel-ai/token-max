@@ -16,8 +16,8 @@ use crate::keepalive::duration as keepalive_duration;
 use crate::model::{
     Action, AdvisorControl, AdvisorLine, AdvisorUse, BackgroundCheck, BackgroundFeature, BashCap,
     Billing, CacheReplayEvidence, CheckBase, CheckResult, CompactionCheck, ContextCost,
-    ContextKind, ControlValue, Cost, Coverage, EffortCheck, EffortControl, EffortRun, Estimate,
-    EstimateEvidence, Evidence, FableUse, FableWeek, Harness, InboundControl, InboundUse,
+    ContextKind, Control, ControlValue, Cost, Coverage, EffortCheck, EffortControl, EffortRun,
+    Estimate, EstimateEvidence, Evidence, FableUse, FableWeek, Harness, InboundControl, InboundUse,
     KeepaliveCheck, Margin, MemoryCheck, Millis, ModelSource, PeriodStatus, Profile, Report,
     RequestEvidence, RetentionControl, ReturnTiming, Scalar, Scan, Share, SubagentCost,
     T3IdleCheck, T3TextGeneration, Ttl, Unknown, UsageEstimate, Verdict,
@@ -4535,6 +4535,34 @@ fn t3_idle_unresolved(c: &T3IdleCheck, r: &Common<'_>) -> String {
 const PLUGIN_SKILL: &str =
     "Turn off its plugin with /plugin, or remove the skill from the added directory";
 
+/// The server that owns a namespaced MCP skill control. A namespaced skill without one of these
+/// controls remains a plugin or added-directory skill and stays on its own report line.
+fn mcp_skill_server(c: &ContextCost) -> Option<&str> {
+    if c.kind != ContextKind::Skill {
+        return None;
+    }
+    let target = match c.control.as_ref()? {
+        Control {
+            value: ControlValue::Text(rule),
+            ..
+        } if rule.starts_with("Skill(") => rule
+            .strip_prefix("Skill(")
+            .and_then(|rule| rule.strip_suffix(')')),
+        Control {
+            path,
+            value: ControlValue::Rule { resource, .. },
+            ..
+        } if path.len() == 1 && path[0] == "permissions" => Some(resource.as_str()),
+        Control { path, .. }
+            if path.len() == 3 && path[0] == "permission" && path[1] == "skill" =>
+        {
+            Some(path[2].as_str())
+        }
+        _ => None,
+    }?;
+    target.split_once(':').map(|(server, _)| server)
+}
+
 fn piece_label(c: &ContextCost, out: &Out<'_>) -> String {
     match c.kind {
         ContextKind::Tool => format!("{} tool", c.name),
@@ -4549,6 +4577,9 @@ fn piece_label(c: &ContextCost, out: &Out<'_>) -> String {
             Some(server) => format!("MCP server {server} output"),
             None => format!("{} output", c.name),
         },
+        ContextKind::Skill if let Some(server) = mcp_skill_server(c) => {
+            format!("Skill {} (included in MCP server {} total)", c.name, server)
+        }
         ContextKind::Skill if c.skill.as_ref().is_some_and(|s| s.path.is_some()) => format!(
             "Skill {} ({})",
             c.name,
@@ -8766,6 +8797,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         }
         if c.kind == ContextKind::McpTool {
             text += " Included in its server's cost.";
+        } else if let Some(server) = mcp_skill_server(c) {
+            text += &format!(" Included in MCP server {server}'s cost.");
         }
         let control = match (&c.control, c.skill.is_some()) {
             (_, true) => catalog_control(c),
@@ -9082,6 +9115,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         text += &pretended_note(c);
         if c.kind == ContextKind::McpTool {
             text += " Included in its server's cost.";
+        } else if let Some(server) = mcp_skill_server(c) {
+            text += &format!(" Included in MCP server {server}'s cost.");
         }
         if c.skill.is_some() {
             let _ = write!(
@@ -9912,12 +9947,12 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
         out.line(note, 2, PLAIN);
     }
     for (c, covered) in report.context.iter().flat_map(|parent| {
-        std::iter::once((parent, false)).chain(
-            parent
-                .details
-                .iter()
-                .map(|d| (d, parent.verdict == Some(Verdict::Off))),
-        )
+        std::iter::once((parent, false)).chain(parent.details.iter().map(|d| {
+            (
+                d,
+                matches!(parent.verdict, Some(Verdict::Off | Verdict::Consider)),
+            )
+        }))
     }) {
         let first = first_profile(c);
         // Unpriced requests are extrapolated from the priced ones, never counted as free.

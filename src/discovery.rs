@@ -3667,6 +3667,7 @@ pub(crate) fn profile(
             "enableArtifact",
             "enableWorkflows",
             "syncClaudeAiSkills",
+            "disableDirectMcpSkills",
             "bashOutputMaxChars",
         ] {
             if let Some(why) = policy.sets(&[key], &[]) {
@@ -3705,7 +3706,7 @@ pub(crate) fn profile(
     // What the real file turns off, which --defaults shows on unless policy keeps it off.
     if options.defaults {
         let (file, off) = if claude {
-            (managed_file, switched_off(harness, managed))
+            (managed_file, managed_switched_off(harness, managed))
         } else {
             let mut off = switched_off(harness, &system);
             off.extend(allowlists(&system));
@@ -3716,6 +3717,22 @@ pub(crate) fn profile(
     let file = profile.settings_file.clone();
     options.pretend_on(&mut profile, &file)?;
     Ok(profile)
+}
+
+/// The managed-only Claude switch. A user settings file may contain the key, but Claude Code
+/// only honors it from managed policy, so it must never appear in `Profile::switched_off`.
+fn managed_switched_off(harness: Harness, managed: &Map<String, Value>) -> Vec<Control> {
+    let mut result = switched_off(harness, managed);
+    if harness == Harness::Claude
+        && managed.get("disableDirectMcpSkills") == Some(&Value::Bool(true))
+    {
+        result.push(Control {
+            path: vec!["disableDirectMcpSkills".into()],
+            value: ControlValue::Bool(true),
+            append: false,
+        });
+    }
+    result
 }
 
 /// The command that upgrades Claude Code, as its state file's `installMethod` names it:
@@ -3739,7 +3756,8 @@ fn claude_config(home: &str, canonical: &str, explicit: bool) -> String {
 
 /// The tools, skills and MCP servers a profile's own settings file turns off, each as the
 /// control the report's lines name for it. A Claude `permissions.deny` rule turns a tool off
-/// only when it names the tool alone, without a pattern in parentheses.
+/// only when it names the tool alone, without a pattern in parentheses. `Skill(...)` is the
+/// one parenthesized rule that is itself a complete switch.
 fn switched_off(harness: Harness, user: &Map<String, Value>) -> Vec<Control> {
     let off = |path: &[&str]| Control {
         path: path.iter().map(|p| p.to_string()).collect(),
@@ -3748,13 +3766,6 @@ fn switched_off(harness: Harness, user: &Map<String, Value>) -> Vec<Control> {
     };
     let mut result = vec![];
     if harness == Harness::Claude {
-        if user.get("disableDirectMcpSkills") == Some(&Value::Bool(true)) {
-            result.push(Control {
-                path: vec!["disableDirectMcpSkills".into()],
-                value: ControlValue::Bool(true),
-                append: false,
-            });
-        }
         for key in ["enableArtifact", "enableWorkflows", "syncClaudeAiSkills"] {
             if user.get(key) == Some(&Value::Bool(false)) {
                 result.push(off(&[key]));
@@ -3762,7 +3773,10 @@ fn switched_off(harness: Harness, user: &Map<String, Value>) -> Vec<Control> {
         }
         let rules = user.get("permissions").and_then(|p| p.get("deny"));
         for rule in rules.and_then(Value::as_array).into_iter().flatten() {
-            if let Some(rule) = rule.as_str().filter(|r| !r.is_empty() && !r.contains('(')) {
+            if let Some(rule) = rule
+                .as_str()
+                .filter(|r| !r.is_empty() && (r.starts_with("Skill(") || !r.contains('(')))
+            {
                 result.push(Control {
                     path: vec!["permissions".into(), "deny".into()],
                     value: ControlValue::Text(rule.into()),
@@ -4248,18 +4262,27 @@ mod tests {
             "enableArtifact": false,
             "enableWorkflows": true,
             "syncClaudeAiSkills": false,
-            "permissions": {"deny": ["Monitor", "Bash(rm:*)", "mcp__github", ""]},
+            "disableDirectMcpSkills": true,
+            "permissions": {"deny": ["Monitor", "Bash(rm:*)", "mcp__github", "Skill(docs:deploy)", ""]},
             "skillOverrides": {"pdf": "user-invocable-only", "docx": "on"},
         });
         assert_eq!(
-            names(Harness::Claude, claude),
+            names(Harness::Claude, claude.clone()),
             [
                 "Artifact tool",
                 "Skills synced from claude.ai",
                 "Monitor tool",
                 "MCP server github",
+                "Skill docs:deploy",
                 "Skill pdf"
             ]
+        );
+        assert!(
+            !switched_off(Harness::Claude, &map(claude))
+                .iter()
+                .any(|control| {
+                    control.path.len() == 1 && control.path[0] == "disableDirectMcpSkills"
+                })
         );
         let codex = serde_json::json!({
             "features": {"apps": false},

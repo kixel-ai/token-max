@@ -102,7 +102,9 @@ fn setting_file(site: &Site) -> Option<&str> {
             Site::File(file) => Some(&file.path),
             site => setting_file(site),
         },
-        Site::Composite { first, .. } => setting_file(&first.site),
+        Site::Composite { first, other, .. } => {
+            setting_file(&first.site).or_else(|| setting_file(&other.site))
+        }
         Site::Unknown
         | Site::Environment(_)
         | Site::Thread { .. }
@@ -115,6 +117,29 @@ fn setting_file(site: &Site) -> Option<&str> {
 /// The settings file an owner names when the profile is resolved.
 pub fn owner_file<'a>(p: &Profile, owner: &'a SettingOwner) -> Option<&'a str> {
     shared_file(p, setting_file(&owner.site)?)
+}
+
+/// The first rooted file-backed owner in a compound key, if the profile can resolve it.
+pub fn shared_owner<'a>(
+    p: &Profile,
+    owners: impl IntoIterator<Item = &'a SettingOwner>,
+) -> Option<SettingOwner> {
+    owners
+        .into_iter()
+        .find(|owner| owner_file(p, owner).is_some())
+        .map(canonical)
+}
+
+/// Group a compound setting through any of its file-backed owners.
+pub fn key_with_owners<'a, T>(
+    p: &Profile,
+    owners: impl IntoIterator<Item = &'a SettingOwner>,
+    value: T,
+) -> Key<(SettingOwner, T)> {
+    match shared_owner(p, owners) {
+        Some(owner) => Key::Shared(p.harness, (owner, value)),
+        None => Key::Profile(p.id.clone()),
+    }
 }
 
 /// A rooted file can own a switch unless T3 might replace its settings.
@@ -260,7 +285,11 @@ pub fn compaction(p: &Profile) -> Compaction {
 
 /// A compaction line is shared through its default window setting.
 pub fn compaction_owner(p: &Profile) -> Key<Compaction> {
-    match owner_file(p, &p.compaction.default.owner) {
+    let owners = std::iter::once(&p.compaction.default.owner)
+        .chain(p.compaction.models.values().map(|w| &w.owner))
+        .chain(p.compaction.percent.iter().flat_map(|v| v.owners.iter()))
+        .chain(Bucket::ALL.iter().map(|bucket| &p.ttl.get(*bucket).owner));
+    match shared_owner(p, owners) {
         Some(_) => Key::Shared(p.harness, compaction(p)),
         None => Key::Profile(p.id.clone()),
     }
@@ -442,6 +471,25 @@ mod tests {
             }
         });
         assert_eq!(ids(&thread), [vec!["native", "other"], vec!["agent"]]);
+    }
+
+    #[test]
+    fn compound_rows_share_through_any_file_backed_owner() {
+        let mut native = make_profile("native", "/home/.claude");
+        let mut agent = t3("agent", "/home/.claude");
+        native.compaction.default.owner = SettingOwner::env("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
+        agent.compaction.default.owner = native.compaction.default.owner.clone();
+        assert_eq!(groups([&native, &agent], compaction_owner).len(), 1);
+
+        let file = SettingOwner::key("/home/.claude/settings.json", "model");
+        let env = SettingOwner::env("CLAUDE_CODE_EFFORT_LEVEL");
+        assert_eq!(
+            groups([&native, &agent], |p| {
+                key_with_owners(p, [&env, &file], (canonical(&env), canonical(&file)))
+            })
+            .len(),
+            1
+        );
     }
 
     #[test]

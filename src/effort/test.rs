@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{make_profile, make_t3_profile, prices};
 use serde_json::json;
 
 fn config(value: Value) -> Map<String, Value> {
@@ -15,6 +16,40 @@ fn env(pairs: &[(&str, &str)]) -> Env {
 const USER: &str = "/home/u/.claude/settings.json";
 const PROJECT: &str = "/work/.claude/settings.json";
 const MANAGED: &str = "/etc/claude-code/managed-settings.json";
+
+#[test]
+fn effort_shares_through_the_model_file_when_level_is_environment_owned() {
+    let mut native = make_profile("native", "/home/u/.claude");
+    let mut agent = make_t3_profile("agent", "/home/u/.claude");
+    let model_owner = SettingOwner::key("/home/u/.claude/settings.json", "model");
+    let environment_owner = SettingOwner::env("CLAUDE_CODE_EFFORT_LEVEL");
+    let control = || EffortControl {
+        model: Some("claude-opus-5-5".into()),
+        model_owner: model_owner.clone(),
+        level: Some("medium".into()),
+        owner: environment_owner.clone(),
+        effective: Some("medium".into()),
+        lowered: None,
+        caps: vec![],
+        default: None,
+        unresolved: None,
+        picked: None,
+        provider: None,
+    };
+    native.effort = Some(control());
+    agent.effort = Some(control());
+    let scan = Scan {
+        profiles: vec![native, agent],
+        ..Default::default()
+    };
+    let checks = effort_checks(&EffortInput {
+        scan: &scan,
+        catalog: &prices(),
+        since: None,
+        now: 0,
+    });
+    assert_eq!(checks.len(), 1);
+}
 
 fn resolve(
     user: Value,

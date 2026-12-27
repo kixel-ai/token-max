@@ -752,21 +752,16 @@ pub fn effort_checks(input: &EffortInput<'_>) -> Vec<EffortCheck> {
             .as_ref()
             .map(|p| (&p.model, &p.owner, &p.level, &p.effective, &p.caps));
         // Caps and the provider each change the edit the line's card offers.
-        crate::rows::key_with_owners(
-            p,
-            [&e.owner, &e.model_owner],
-            (
-                crate::rows::canonical(&e.owner),
-                crate::rows::canonical(&e.model_owner),
-                &e.model,
-                &e.level,
-                &e.effective,
-                &e.unresolved,
-                &e.caps,
-                &e.provider,
-                picked,
-            ),
-        )
+        crate::rows::key(p, &e.owner).with((
+            crate::rows::canonical(&e.model_owner),
+            &e.model,
+            &e.level,
+            &e.effective,
+            &e.unresolved,
+            &e.caps,
+            &e.provider,
+            picked,
+        ))
     })
     .iter()
     .map(|line| check(input, line, line.lead.effort.as_ref().expect("a control")))

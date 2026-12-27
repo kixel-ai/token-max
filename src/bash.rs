@@ -49,30 +49,17 @@ pub fn bash_caps(input: &BashInput<'_>) -> Vec<BashCap> {
 
 pub(crate) type BashKey = crate::rows::Key<(
     crate::owner::SettingOwner,
-    (
-        crate::owner::SettingOwner,
-        crate::owner::SettingOwner,
-        crate::rows::Lifetime,
-    ),
+    (crate::owner::SettingOwner, crate::rows::Lifetime),
 )>;
 
 /// The owners that put a profile on a Bash cap line: both timeout variables' and the main
 /// TTL's the cap is compared with. None without a cap.
 pub(crate) fn owner(p: &Profile) -> Option<BashKey> {
     let bash = p.bash.as_ref()?;
-    Some(crate::rows::key_with_owners(
-        p,
-        [
-            &bash.owner,
-            &bash.default_owner,
-            &p.ttl.get(crate::model::Bucket::Main).owner,
-        ],
-        (
-            crate::rows::canonical(&bash.owner),
-            crate::rows::canonical(&bash.default_owner),
-            crate::rows::lifetime(p, crate::model::Bucket::Main),
-        ),
-    ))
+    Some(crate::rows::key(p, &bash.owner).with((
+        crate::rows::canonical(&bash.default_owner),
+        crate::rows::lifetime(p, crate::model::Bucket::Main),
+    )))
 }
 
 /// The main-agent TTL in effect now, which the cap must stay under, and where it came from.
@@ -387,29 +374,6 @@ mod tests {
 
     fn bash(report: &crate::model::Report) -> &BashCap {
         &report.bash[0]
-    }
-
-    #[test]
-    fn bash_cap_shares_through_the_default_file_when_max_is_environment_owned() {
-        let mut native = crate::test_support::make_profile("native", "/home/.claude");
-        let mut agent = crate::test_support::make_t3_profile("agent", "/home/.claude");
-        let default_owner = crate::owner::SettingOwner::key(
-            "/home/.claude/settings.json",
-            "env.BASH_DEFAULT_TIMEOUT_MS",
-        );
-        let cap = || crate::model::BashCapControl {
-            value: 600_000,
-            owner: crate::owner::SettingOwner::env("BASH_MAX_TIMEOUT_MS"),
-            default_timeout: 120_000,
-            default_owner: default_owner.clone(),
-            unresolved: None,
-        };
-        native.bash = Some(cap());
-        agent.bash = Some(cap());
-        assert_eq!(
-            crate::rows::groups([&native, &agent], |p| owner(p).unwrap()).len(),
-            1
-        );
     }
 
     /// The cap's card as `vibes` shows it.

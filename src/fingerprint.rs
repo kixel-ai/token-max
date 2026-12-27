@@ -64,11 +64,17 @@ pub fn analyzer(root: &Path) -> io::Result<String> {
     Ok(hex(&hash.finalize()[..6]))
 }
 
-/// The digest of the rules that apply catalog prices to requests, `src/prices.rs` under
-/// `root`: sixteen hex digits.
+/// The digest of the rules that read and apply catalog prices, `src/prices.rs` and
+/// `src/prices/catalog.rs` under `root`: sixteen hex digits.
 pub fn pricing_rules(root: &Path) -> io::Result<String> {
-    let digest = Sha256::digest(text(&root.join("src/prices.rs"))?);
-    Ok(hex(&digest[..8]))
+    let mut hash = Sha256::new();
+    for name in ["src/prices.rs", "src/prices/catalog.rs"] {
+        let text = text(&root.join(name))?;
+        // Framed as in `analyzer`.
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text);
+    }
+    Ok(hex(&hash.finalize()[..8]))
 }
 
 /// The file at `path`, without a Windows checkout's carriage returns, which must not change

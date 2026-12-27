@@ -1,21 +1,22 @@
 //! Public API prices from the models.dev catalog, and the rules that apply them to requests.
 
 use crate::collections::{HashMap, IndexSet};
-use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::model::{
     Api, BillingPart, Cost, Estimate, Harness, Margin, Millis, PartKind, Pricing, Request,
     RequestMeta, Text, TierScenario, Unknown, UnpricedCode as Code, Usd,
 };
-use crate::safe::{ScanError, iso, label, object, truthy};
+use crate::safe::{ScanError, iso};
+
+mod catalog;
+
+use catalog::{Failure, ModelPrice, Rates};
 
 const PRICE_URL: &str = "https://models.dev/api.json";
 
@@ -290,15 +291,6 @@ fn service_tier<'a>(catalog: &Catalog, r: &'a Request, p: &'a BillingPart) -> Re
     })
 }
 
-/// Dollars per million tokens; absent rates stay unknown.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct Rates {
-    input: Option<f64>,
-    output: Option<f64>,
-    read: Option<f64>,
-    write: Option<f64>,
-}
-
 /// Midnight UTC on the date Google's introductory Gemini Flash rates end.
 pub(crate) const GEMINI_FLASH_LIST_FROM: Millis = 1_798_761_600_000;
 
@@ -342,30 +334,6 @@ fn rates_at(provider: &str, model: &str, price: &ModelPrice, at: Millis) -> Rate
     gemini_flash_rates(provider, model, price, at).unwrap_or(price.base)
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Tier {
-    size: f64,
-    rates: Rates,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct ModelPrice {
-    base: Rates,
-    tiers: Vec<Tier>,
-    legacy: Option<Rates>,
-    invalid: bool,
-    /// The catalog's model family, such as `claude-haiku`.
-    family: Option<String>,
-    /// The ISO release date, which orders a family's models.
-    release: Option<String>,
-    /// Not deprecated, replies in text and calls tools, so it could run an agent.
-    agentic: bool,
-    /// The context window in tokens, which an Antigravity percentage threshold resolves
-    /// against.
-    #[serde(default)]
-    context: Option<u64>,
-}
-
 /// Catalog stores only numeric pricing metadata, keyed by exact provider and model.
 ///
 /// SSH destinations receive it whole, so every host is priced from one catalog.
@@ -376,6 +344,10 @@ pub struct Catalog {
     pub fetched_at: Option<String>,
     /// From the snapshot this build bundles, rather than a `--prices-file`.
     pub bundled: bool,
+    /// Whether `models` are the bundled snapshot's, unedited, so [`BUNDLED_REVISION`] names
+    /// them. A destination that receives them can't tell, and hashes them instead.
+    #[serde(skip)]
+    snapshot: bool,
 }
 
 impl Catalog {
@@ -399,25 +371,63 @@ impl Catalog {
         harness == Harness::Codex
             && provider != "ollama"
             && !self.models.contains_key(provider)
-            && (self.bundled || bundled_providers().binary_search(&provider).is_err())
+            && (self.bundled || BUNDLED_PROVIDERS.binary_search(&provider).is_err())
     }
 
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
-        self.models.get(provider)?.get(model)
+        let models = self.models.get(provider)?;
+        models.get(model).or_else(|| {
+            // Claude Code records the public model ID without the deployment suffix, while
+            // Google Cloud's Agent Platform catalog names the same row with `@default` or a
+            // dated deployment suffix. Prefer the default row and otherwise use the newest
+            // dated row so raw transcript IDs remain priceable without changing their identity.
+            if provider != "google-vertex-anthropic" {
+                return None;
+            }
+            if let Some((base, date)) = dated_google_model(model) {
+                let dated = format!("{base}@{date}");
+                if let Some(price) = models.get(&dated) {
+                    return Some(price);
+                }
+                let default = format!("{base}@default");
+                return models.get(&default);
+            }
+            let default = format!("{model}@default");
+            models.get(&default).or_else(|| {
+                let prefix = format!("{model}@");
+                models
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .max_by(|(left, _), (right, _)| left.cmp(right))
+                    .map(|(_, price)| price)
+            })
+        })
+    }
+
+    /// The model family ID used by pricing rules for a Google Agent Platform row.
+    /// Deployment suffixes identify the catalog row, but do not change its speed or region rules.
+    fn pricing_model<'a>(&self, provider: &str, model: &'a str) -> &'a str {
+        if provider != "google-vertex-anthropic" {
+            return model;
+        }
+        let model = model.split('@').next().unwrap_or(model);
+        dated_google_model(model).map_or(model, |(base, _)| base)
     }
 
     /// Sixteen hex digits that change with this catalog's model entries, whether it is the
     /// bundled one, and the pricing rules this build applies them with, but not with where it
     /// was read from or when; an SSH destination priced from it reports the same.
     pub fn revision(&self) -> String {
-        self.revision_under(crate::build_info::PRICING_RULES, bundled_providers())
+        if self.bundled && self.snapshot {
+            return BUNDLED_REVISION.to_string();
+        }
+        self.revision_under(crate::build_info::PRICING_RULES, BUNDLED_PROVIDERS)
     }
 
     /// [`Catalog::revision`] under the pricing rules whose digest is `rules`, with `known` as
     /// the bundled snapshot's providers, which decide [`Catalog::custom`] for a file catalog.
     fn revision_under(&self, rules: &str, known: &[&str]) -> String {
-        use sha2::{Digest, Sha256};
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
         let models: BTreeMap<&str, BTreeMap<&str, &ModelPrice>> = self
             .models
             .iter()
@@ -427,15 +437,9 @@ impl Catalog {
             })
             .collect();
         // A bundled catalog is its own provider list.
-        let known: Option<std::collections::BTreeSet<&str>> =
+        let known: Option<BTreeSet<&str>> =
             (!self.bundled).then(|| known.iter().copied().collect());
-        let mut hash = Sha256::new();
-        // The rules digest and flag have fixed lengths and the JSON delimits itself, so no
-        // field can shift into another.
-        hash.update(rules);
-        hash.update([u8::from(self.bundled)]);
-        hash.update(serde_json::to_vec(&(known, models)).expect("prices serialize"));
-        crate::safe::hex(&hash.finalize()[..8])
+        catalog::revision(rules, known.as_ref(), &models)
     }
 
     /// An exact provider/model's context window in tokens, when the catalog gives one.
@@ -508,29 +512,16 @@ impl Catalog {
 impl Catalog {
     pub(crate) fn clear_models(&mut self) {
         self.models.clear();
+        self.snapshot = false;
     }
 
     pub(crate) fn remove_model(&mut self, provider: &str, model: &str) {
+        self.snapshot = false;
         if let Some(models) = self.models.get_mut(provider) {
             models.remove(model);
         }
     }
 }
-
-fn rate(value: Option<&Value>) -> Result<Option<f64>, ScanError> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => match n.as_f64() {
-            Some(f) if f.is_finite() && f >= 0.0 => Ok(Some(f)),
-            _ => Err(ScanError::new("invalid price catalog rate")),
-        },
-        Some(_) => Err(ScanError::new("invalid price catalog rate")),
-    }
-}
-
-/// Dollars per million tokens no real model charges, so a larger rate is a malformed catalog
-/// rather than a price; it keeps every charge far inside [`Usd`]'s range.
-const MAX_RATE: f64 = 1e6;
 
 /// What an Antigravity GPT-OSS request's price assumes, since its catalog has no cache-read
 /// rate.
@@ -542,235 +533,49 @@ const GEMINI_FLASH_PROMOTION: &str = "Google and Google Cloud publish Gemini 3.6
 /// What an Antigravity Claude request's price assumes, since it records no writes.
 pub(crate) const UNRECORDED_WRITES: &str = "Antigravity records no cache writes or their lifetime; Claude on Google Cloud writes the prompt it did not read from its cache, so all uncached input is priced as 5-minute cache writes, an upper bound only if Antigravity asks for the 5-minute cache, since a 1-hour write costs 2x input instead of 1.25x";
 
-fn rates(value: &Value) -> Result<Rates, ScanError> {
-    let c = object(value);
-    let price = |key| match rate(c.get(key))? {
-        Some(r) if r > MAX_RATE => Err(ScanError::new("price catalog rate out of range")),
-        r => Ok(r),
-    };
-    Ok(Rates {
-        input: price("input")?,
-        output: price("output")?,
-        read: price("cache_read")?,
-        write: price("cache_write")?,
-    })
-}
-
-fn model_price(value: &Value) -> Result<ModelPrice, ScanError> {
-    let cost = object(value).get("cost").unwrap_or(&Value::Null);
-    let fields = object(cost);
-    let mut tiers = Vec::new();
-    let mut invalid = false;
-    if let Some(list) = fields.get("tiers") {
-        let Value::Array(list) = list else {
-            return Err(ScanError::new("invalid price catalog tiers"));
-        };
-        for entry in list {
-            let tier = object(entry).get("tier").unwrap_or(&Value::Null);
-            let size = rate(object(tier).get("size"))?;
-            let context = object(tier).get("type").and_then(Value::as_str) == Some("context");
-            match size {
-                Some(size) if context => tiers.push(Tier {
-                    size,
-                    rates: rates(entry)?,
-                }),
-                _ => invalid = true,
-            }
-        }
-    }
-    tiers.sort_by(|a, b| a.size.partial_cmp(&b.size).expect("finite tier sizes"));
-    let legacy = match fields.get("context_over_200k") {
-        // A legacy tier field counts only when set: not null, false, zero or an empty string.
-        Some(value) if truthy(Some(value)) => Some(rates(value)?),
-        _ => None,
-    };
-    let model = object(value);
-    let text_output = object(model.get("modalities").unwrap_or(&Value::Null))
-        .get("output")
-        .and_then(Value::as_array)
-        .is_some_and(|output| output.iter().any(|m| m == "text"));
-    Ok(ModelPrice {
-        base: rates(cost)?,
-        tiers,
-        legacy,
-        invalid,
-        family: model.get("family").and_then(label),
-        release: model.get("release_date").and_then(label),
-        agentic: text_output
-            && model.get("tool_call") == Some(&Value::Bool(true))
-            && model.get("status").and_then(Value::as_str) != Some("deprecated"),
-        context: object(model.get("limit").unwrap_or(&Value::Null))
-            .get("context")
-            .and_then(Value::as_u64)
-            .filter(|&n| n > 0),
-    })
-}
-
-/// Why a catalog could not be read: a validation error or a stream failure owned by the caller.
-pub(crate) enum Failure {
-    Scan(ScanError),
-    Io,
-}
-
-impl From<io::Error> for Failure {
-    fn from(_: io::Error) -> Self {
-        Failure::Io
-    }
-}
-
-#[derive(Default)]
-struct Parsed {
-    models: HashMap<String, HashMap<String, ModelPrice>>,
-    error: Option<ScanError>,
-}
-
-/// Where a visitor is in the `$.*.models.*` path.
-enum Level {
-    Root,
-    Provider(String),
-    Models(String),
-}
-
-/// Visits the catalog one model at a time, skipping everything outside `$.*.models.*`.
-struct Walk<'s> {
-    parsed: &'s mut Parsed,
-    level: Level,
-}
-
-impl<'de> DeserializeSeed<'de> for Walk<'_> {
-    type Value = ();
-    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Walk<'_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while let Some(key) = map.next_key::<String>()? {
-            match &self.level {
-                Level::Root => match label(&Value::String(key)) {
-                    Some(provider) => map.next_value_seed(Walk {
-                        parsed: &mut *self.parsed,
-                        level: Level::Provider(provider),
-                    })?,
-                    None => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                },
-                Level::Provider(provider) if key == "models" => map.next_value_seed(Walk {
-                    parsed: &mut *self.parsed,
-                    level: Level::Models(provider.clone()),
-                })?,
-                Level::Provider(_) => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-                Level::Models(provider) => match label(&Value::String(key)) {
-                    Some(model) => {
-                        let value = map.next_value::<Value>()?;
-                        match model_price(&value) {
-                            Ok(price) => {
-                                self.parsed
-                                    .models
-                                    .entry(provider.clone())
-                                    .or_default()
-                                    .insert(model, price);
-                            }
-                            Err(error) => {
-                                self.parsed.error = Some(error);
-                                return Err(de::Error::custom("invalid model price"));
-                            }
-                        }
-                    }
-                    None => {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                },
-            }
-        }
-        Ok(())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(())
-    }
-
-    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
-        Ok(())
-    }
-    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
-}
-
-/// Parse the public catalog one model at a time instead of buffering the whole document.
+/// Read a models.dev catalog, one model at a time.
 pub(crate) fn parse_catalog(reader: impl Read) -> Result<Catalog, Failure> {
-    let mut parsed = Parsed::default();
-    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(reader));
-    let result = Walk {
-        parsed: &mut parsed,
-        level: Level::Root,
-    }
-    .deserialize(&mut deserializer)
-    .and_then(|()| deserializer.end());
-    if let Some(error) = parsed.error {
-        return Err(Failure::Scan(error));
-    }
-    match result {
-        // Stream failures belong to the file/fetch diagnostic, not JSON validation.
-        Err(error) if error.is_io() => return Err(Failure::Io),
-        Err(_) => {
-            return Err(Failure::Scan(ScanError::new(
-                "invalid public price catalog",
-            )));
-        }
-        Ok(()) => {}
-    }
-    if parsed.models.is_empty() {
-        return Err(Failure::Scan(ScanError::new(
-            "public price catalog contains no models",
-        )));
-    }
+    let json = serde_json::Deserializer::from_reader(BufReader::new(reader));
+    let mut models: HashMap<String, HashMap<String, ModelPrice>> = HashMap::default();
+    catalog::parse(json, |provider, model, price| {
+        let models = models.entry(provider.to_string()).or_default();
+        models.insert(model, price);
+    })?;
     Ok(Catalog {
-        models: parsed.models,
+        models,
         source: PRICE_URL.to_string(),
         fetched_at: None,
         bundled: false,
+        snapshot: false,
     })
 }
 
-/// The models.dev catalog this build bundles, holding only the fields pricing reads; `just
-/// prices` refreshes it.
-const BUNDLED: &str = include_str!("prices/models.json");
+/// The models of `src/prices/models.json`, the models.dev catalog this build bundles holding
+/// only the fields pricing reads, as `build.rs` encodes them; `just prices` refreshes it.
+const BUNDLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bundled_prices.zst"));
 
-include!(concat!(env!("OUT_DIR"), "/bundled_providers.rs"));
-
-/// The sorted providers [`BUNDLED`] lists, extracted at build time for runs priced from a
-/// `--prices-file`.
-fn bundled_providers() -> &'static [&'static str] {
-    BUNDLED_PROVIDERS
-}
+// `BUNDLED_PROVIDERS`, the sorted providers [`BUNDLED`] lists, for runs priced from a
+// `--prices-file`, and `BUNDLED_REVISION`, its [`Catalog::revision`].
+include!(concat!(env!("OUT_DIR"), "/bundled_prices.rs"));
 
 /// When `just prices` fetched [`BUNDLED`].
 const BUNDLED_AT: &str = include_str!("prices/fetched");
+
+/// The catalog `build.rs` encoded as `bytes`, which must decode whole.
+fn decode_bundled(bytes: &[u8]) -> Result<Catalog, ScanError> {
+    let corrupt = || ScanError::new("the bundled price catalog is corrupt");
+    let encoded = zstd::decode_all(bytes).map_err(|_| corrupt())?;
+    let Ok((models, [])) = postcard::take_from_bytes(&encoded) else {
+        return Err(corrupt());
+    };
+    Ok(Catalog {
+        models,
+        source: PRICE_URL.to_string(),
+        fetched_at: Some(BUNDLED_AT.trim().to_string()),
+        bundled: true,
+        snapshot: true,
+    })
+}
 
 fn millis(time: SystemTime) -> Option<i64> {
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
@@ -789,22 +594,14 @@ fn read_file(file: &Path) -> Result<Catalog, Failure> {
 /// Neither reaches a network.
 pub fn load_prices(file: Option<&Path>) -> Result<Catalog, ScanError> {
     let Some(file) = file else {
-        return match parse_catalog(BUNDLED.as_bytes()) {
-            Ok(catalog) => Ok(Catalog {
-                fetched_at: Some(BUNDLED_AT.trim().to_string()),
-                bundled: true,
-                ..catalog
-            }),
-            Err(Failure::Scan(error)) => Err(error),
-            Err(Failure::Io) => unreachable!("reading a string cannot fail"),
-        };
+        return decode_bundled(BUNDLED);
     };
     match read_file(file) {
         Ok(mut catalog) => {
             catalog.source = file.to_string_lossy().into_owned();
             Ok(catalog)
         }
-        Err(Failure::Scan(error)) => Err(error),
+        Err(Failure::Invalid(error)) => Err(ScanError::new(error)),
         Err(Failure::Io) => Err(ScanError::new("cannot read price file")),
     }
 }
@@ -1214,6 +1011,13 @@ pub(crate) fn dated(model: &str, names: &[&str]) -> bool {
     })
 }
 
+/// Split a Google Agent Platform model ID's trailing `-YYYYMMDD` deployment date.
+fn dated_google_model(model: &str) -> Option<(&str, &str)> {
+    let (base, date) = model.rsplit_once('-')?;
+    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) && !base.is_empty())
+        .then_some((base, date))
+}
+
 /// The major and minor numbers of a `gpt-<major>[.<minor>]` model name, or None.
 fn gpt_version(model: &str) -> Option<(u64, u64)> {
     let (major, rest) = digits(model.strip_prefix("gpt-")?)?;
@@ -1291,7 +1095,9 @@ fn fast_opus(model: &str) -> bool {
         ["5-5", "5", "4-8"]
             .iter()
             .any(|v| rest.strip_prefix(v).is_some_and(ends_or_hyphen))
-    })
+    }) || model
+        .strip_prefix("claude-fable-")
+        .is_some_and(|rest| rest.strip_prefix("5-2").is_some_and(ends_or_hyphen))
 }
 
 /// What a premium tier's multiplier depends on: the model, its input size and the request's time.
@@ -1433,7 +1239,7 @@ pub fn pricing_assumptions(catalog: &Catalog, r: &Request, p: &BillingPart) -> V
 }
 
 fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Selected, Gap> {
-    let (Some(provider), Some(model_name)) = (
+    let (Some(provider), Some(recorded_model)) = (
         catalog.billing_provider(r),
         p.model.as_deref().filter(|s| !s.is_empty()),
     ) else {
@@ -1442,7 +1248,8 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
             "model/provider attribution is unknown",
         ));
     };
-    let Some(model) = catalog.model(provider, model_name) else {
+    let model_name = catalog.pricing_model(provider, recorded_model);
+    let Some(model) = catalog.model(provider, recorded_model) else {
         return Err(Gap(
             Code::MissingCatalogRate,
             if r.provider.as_deref() == Some(provider) {
@@ -1558,7 +1365,7 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
     } else if !["standard", "default"].contains(&tier) {
         return Err(Gap(Code::UnsupportedServiceTier, UNSUPPORTED_TIER));
     }
-    if provider == "anthropic" {
+    if matches!(provider, "anthropic" | "google-vertex-anthropic") {
         match p.speed.as_deref() {
             Some("fast") => {
                 if !fast_opus(model_name) {
@@ -2113,10 +1920,6 @@ pub(crate) fn request_evidence(r: &Request, mut result: Cost) -> Cost {
     }
     result
 }
-
-#[cfg(test)]
-#[path = "prices/providers.rs"]
-mod providers;
 
 #[cfg(test)]
 mod test;

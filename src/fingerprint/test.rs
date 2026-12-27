@@ -12,6 +12,7 @@ fn tree(root: &Path, edit: &[(&str, &str)]) {
         "skills/token-audit/SKILL.md",
         "src/lib.rs",
         "src/prices.rs",
+        "src/prices/catalog.rs",
         "src/wire.rs",
         "src/skill/audit.md",
     ] {
@@ -95,6 +96,9 @@ fn pricing_rules_follow_only_the_pricing_source() {
     std::fs::write(dir.join("src/lib.rs"), "changed").unwrap();
     std::fs::write(dir.join("src/prices.rs"), "rules\r\n").unwrap();
     assert_eq!(pricing_rules(dir).unwrap(), base);
-    std::fs::write(dir.join("src/prices.rs"), "changed rules\n").unwrap();
-    assert_ne!(pricing_rules(dir).unwrap(), base);
+    for name in ["src/prices.rs", "src/prices/catalog.rs"] {
+        let before = pricing_rules(dir).unwrap();
+        std::fs::write(dir.join(name), "changed rules\n").unwrap();
+        assert_ne!(pricing_rules(dir).unwrap(), before, "{name}");
+    }
 }

@@ -2291,11 +2291,13 @@ pub fn tune_windows(scan: &mut Scan) {
     }
 }
 
-/// Whether a current documented Claude model supports fast speed, without resolving custom aliases.
+/// Whether a current documented Claude model supports the saved fast preference, without
+/// resolving custom aliases. Opus 4.8 lost fast mode on 2026-11-30, and Fable requires an
+/// explicit `/fast` command even when `fastMode` is saved.
 pub fn claude_fast_support(model: Option<&str>) -> Option<bool> {
     let model = model?;
     let base = model.strip_suffix("[1m]").unwrap_or(model);
-    let fast = |rest: &str| ["5-5", "5", "4-8"].contains(&rest);
+    let fast = |rest: &str| ["5-5", "5"].contains(&rest);
     if base == "opus"
         || base
             .strip_prefix("claude-opus-")
@@ -2307,13 +2309,15 @@ pub fn claude_fast_support(model: Option<&str>) -> Option<bool> {
         rest.split('-')
             .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     };
-    let standard = ["sonnet", "haiku"].contains(&base)
-        || ["opus", "sonnet", "haiku"].into_iter().any(|family| {
-            base.strip_prefix("claude-")
-                .and_then(|rest| rest.strip_prefix(family))
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(versioned)
-        });
+    let standard = ["fable", "sonnet", "haiku"].contains(&base)
+        || ["opus", "sonnet", "haiku", "fable"]
+            .into_iter()
+            .any(|family| {
+                base.strip_prefix("claude-")
+                    .and_then(|rest| rest.strip_prefix(family))
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(versioned)
+            });
     standard.then_some(false)
 }
 
@@ -2438,7 +2442,7 @@ pub fn speed_controls(
                 } else {
                     &model.owner
                 },
-                "current model does not support fast mode; saved preference is inactive",
+                "saved fast preference does not apply to the current model",
             ),
             None => result(
                 None,
@@ -3167,15 +3171,20 @@ mod tests {
 
     #[test]
     fn fast_support_follows_documented_models() {
-        for model in [
-            "opus",
-            "opus[1m]",
-            "claude-opus-5-5",
-            "claude-opus-4-8-20261101[1m]",
-        ] {
+        for model in ["opus", "opus[1m]", "claude-opus-5-5"] {
             assert_eq!(claude_fast_support(Some(model)), Some(true), "{model}");
         }
-        for model in ["sonnet", "haiku[1m]", "claude-opus-4-6", "claude-sonnet-5"] {
+        for model in [
+            "sonnet",
+            "haiku[1m]",
+            "fable",
+            "claude-fable-5-2",
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-opus-4-8-20261101[1m]",
+            "claude-opus-5-6",
+            "claude-sonnet-5",
+        ] {
             assert_eq!(claude_fast_support(Some(model)), Some(false), "{model}");
         }
         for model in ["custom", "claude-opus-", "claude-opus-4--6", "opus[1m][1m]"] {
@@ -3250,6 +3259,18 @@ mod tests {
         .unwrap();
         assert_eq!(haiku.value.as_deref(), Some("standard"));
         assert_eq!(haiku.owner.to_string(), "ANTHROPIC_MODEL");
+        let fable = speed(
+            claude,
+            json!({ "model": "claude-fable-5-2", "fastMode": true }),
+            json!({}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fable.value.as_deref(), Some("standard"));
+        assert_eq!(
+            fable.reason,
+            "saved fast preference does not apply to the current model"
+        );
         assert_eq!(
             speed(claude, json!({}), json!({}), &[])
                 .unwrap()

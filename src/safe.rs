@@ -1,11 +1,10 @@
 //! Helpers that keep transcript content out of identifiers, errors and terminal output.
 
-use std::sync::OnceLock;
-
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub use crate::json::{label, object, truthy};
 use crate::model::{Id, Location, Millis};
 
 /// The largest settings or config file read whole; one past it is refused rather than
@@ -218,25 +217,6 @@ impl ScanError {
     }
 }
 
-/// Accept objects without retaining surrounding content; anything else is empty.
-pub fn object(value: &Value) -> &Map<String, Value> {
-    static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
-    match value {
-        Value::Object(map) => map,
-        _ => EMPTY.get_or_init(Map::new),
-    }
-}
-
-/// Retain only metadata identifiers, never free-form strings.
-pub fn label(value: &Value) -> Option<String> {
-    let text = value.as_str()?;
-    let valid = (1..=160).contains(&text.len())
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.:/@<>+-".contains(&b));
-    valid.then(|| text.to_string())
-}
-
 /// A Codex originator label, admitting spaced client names such as `T3 Code` and
 /// `Codex Desktop`.
 pub fn originator(value: &Value) -> Option<String> {
@@ -291,17 +271,6 @@ pub fn count(value: Option<&Value>) -> Result<Option<i64>, ScanError> {
             }
         }
         Some(_) => Err(invalid()),
-    }
-}
-
-/// Whether an optional JSON member is set: not absent, null, false, zero or an empty string.
-pub fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_) | Value::Object(_)) => true,
     }
 }
 

@@ -3016,7 +3016,10 @@ fn member_total<'a>(members: impl Iterator<Item = &'a MemberItem>, billing: Bill
 
 fn group_usd(g: &Group, billing: BillingMode) -> Option<f64> {
     let total = member_total(g.members.iter(), billing);
-    (total.priced_usd() > 0.0).then_some(total.priced_usd())
+    g.members
+        .iter()
+        .any(|member| effective_saving(&member.fix, billing).is_some())
+        .then_some(total.priced_usd())
 }
 
 /// Window rendered item blocks so the focused block is always visible within `budget` rows,
@@ -3343,6 +3346,7 @@ mod tests {
         assert_eq!(app.billing, BillingMode::Plan);
         assert!((app.selected_usd() - 0.0).abs() < 0.01);
         assert_eq!(app.checked_count(), 0);
+        assert_eq!(group_usd(&app.groups[0], BillingMode::Plan), Some(0.0));
 
         // Render width & height bounds hold strictly, show red ✗ / green ✓, and never show raw file paths.
         app.cycle_billing();

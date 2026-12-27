@@ -9322,20 +9322,32 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .map(|q| q.id.clone())
                 .collect();
             let shown = out.home(file);
+            let managed = p
+                .unresolved_settings
+                .get(crate::opencode::MANAGED_UNRESOLVED);
             let mut row = Row::new(
                 Mark::Unknown,
                 crate::defaults::switch_name(control),
                 crate::defaults::switch_what(control),
             );
             row.profile = tag(&ids, &switch, out);
-            row.value = "on".into();
+            row.value = if managed.is_some() {
+                "unknown".into()
+            } else {
+                "on".into()
+            };
             row.costs(None, false, &spend);
             row.setting = format!("{shown}:{}", control.path.join("."));
             (row.group, row.key) = (
                 crate::defaults::switch_kind(control).and_then(kind_group),
                 format!("{shown}:{}", kind_path(&control.path)),
             );
-            row.evidence = if project {
+            row.evidence = if let Some(reason) = managed {
+                format!(
+                    "{}. The setting in {shown} may be overridden by the managed source, so its effective state is unresolved.",
+                    not_enough(reason)
+                )
+            } else if project {
                 format!(
                     "{shown} turns it off for the sessions under it, and what it costs on there is unknown."
                 )
@@ -9351,6 +9363,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     // turn it on, so its line says so and recommends nothing.
     let mut seen_policy: Vec<&crate::model::Control> = vec![];
     for p in &report.scan.profiles {
+        if !report.scan.defaults {
+            continue;
+        }
         for (file, control) in &p.policy_off {
             if seen_policy
                 .iter()
@@ -9372,14 +9387,23 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .map(|q| q.id.clone())
                 .collect();
             let shown = out.home(file);
+            let managed = p
+                .unresolved_settings
+                .get(crate::opencode::MANAGED_UNRESOLVED);
             let allowlist = control.path.last().is_some_and(|k| k == "enabled_tools");
             let mut row = Row::new(
-                Mark::Info,
+                if managed.is_some() {
+                    Mark::Unknown
+                } else {
+                    Mark::Info
+                },
                 crate::defaults::switch_name(control),
                 crate::defaults::switch_what(control),
             );
             row.profile = tag(&ids, &switch, out);
-            row.value = if allowlist {
+            row.value = if managed.is_some() {
+                "unknown".into()
+            } else if allowlist {
                 "listed tools only".into()
             } else {
                 crate::defaults::switch_value(control)
@@ -9389,7 +9413,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 crate::defaults::switch_kind(control).and_then(kind_group),
                 format!("{shown}:{}", kind_path(&control.path)),
             );
-            row.evidence = if allowlist {
+            row.evidence = if let Some(reason) = managed {
+                format!(
+                    "{}. The policy in {shown} may be overridden by the managed source, so its effective state is unresolved.",
+                    not_enough(reason)
+                )
+            } else if allowlist {
                 format!(
                     "Policy in {shown} keeps every tool it doesn't list off, which a user can't change."
                 )
@@ -10108,7 +10137,25 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
             .find(|p| p.id == first)
             .and_then(|p| p.memory.as_ref())
             .filter(|_| c.kind == ContextKind::Memory);
+        let managed = (c.harness == Harness::OpenCode
+            && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill))
+        .then(|| {
+            report
+                .scan
+                .profiles
+                .iter()
+                .filter(|p| c.profiles.contains(&p.id))
+                .find_map(|p| {
+                    p.unresolved_settings
+                        .get(crate::opencode::MANAGED_UNRESOLVED)
+                })
+        })
+        .flatten();
         let text = match &c.control {
+            _ if let Some(reason) = managed => format!(
+                "{}. No edit is offered because the managed source may override this feature.",
+                not_enough(reason)
+            ),
             _ if crate::defaults::applied(&report.scan.profiles, c).is_some() => {
                 "Already off in its settings file, since the latest request that carried it"
                     .into()

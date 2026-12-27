@@ -653,12 +653,13 @@ fn managed_policy_controls(
 ) -> Vec<(String, Control)> {
     let mut result = vec![];
     let mut names: IndexSet<(String, String)> = IndexSet::default();
+    let mut patterns: IndexSet<(String, String, String)> = IndexSet::default();
     for server in servers(config) {
         names.insert(("mcp.use".into(), server.name));
     }
     for (resource, file) in policy_denials(layers, "mcp.use") {
         if resource.contains(['*', '?']) {
-            result.push((file, policy_off("mcp.use", &resource)));
+            patterns.insert(("mcp.use".into(), resource, file));
         } else {
             names.insert(("mcp.use".into(), resource));
         }
@@ -671,7 +672,7 @@ fn managed_policy_controls(
     }
     for (resource, file) in policy_denials(layers, "skill.use") {
         if resource.contains(['*', '?']) {
-            result.push((file, policy_off("skill.use", &resource)));
+            patterns.insert(("skill.use".into(), resource, file));
         } else {
             skills.insert(resource);
         }
@@ -679,10 +680,18 @@ fn managed_policy_controls(
     for id in skills {
         names.insert(("skill.use".into(), id));
     }
-    for (action, resource) in names {
-        if let Some((effect, file)) = policy_decision(layers, &action, &resource)
+    for (action, resource) in &names {
+        if let Some((effect, file)) = policy_decision(layers, action, resource)
             && effect == "deny"
         {
+            result.push((file, policy_off(action, resource)));
+        }
+    }
+    // Once concrete names exist, emit their effective decisions instead of a wildcard control.
+    // This keeps an allow in an earlier managed layer from being mistaken for a denial from the
+    // wildcard's owner file.
+    for (action, resource, file) in patterns {
+        if !names.iter().any(|(kind, _)| kind == &action) {
             result.push((file, policy_off(&action, &resource)));
         }
     }
@@ -723,8 +732,8 @@ pub(crate) fn managed_server_states(
 }
 
 /// Whether a policy control owned by `file` denies this concrete feature name. The owner file is
-/// enough here because policy layers are selected before user layers, and the last matching rule
-/// inside that owner is OpenCode's effective rule for the feature.
+/// used to locate the managed directory. Policy precedence is evaluated across both managed files
+/// so an allow in an earlier file is not mistaken for a deny in the wildcard's owner.
 pub(crate) fn policy_file_covers(file: &str, control: &Control, name: &str) -> bool {
     let Some((kind, _)) = feature(control) else {
         return false;
@@ -734,19 +743,20 @@ pub(crate) fn policy_file_covers(file: &str, control: &Control, name: &str) -> b
         ContextKind::Skill => "skill.use",
         _ => return false,
     };
-    crate::discovery::settings(file, Harness::OpenCode)
-        .ok()
-        .and_then(|config| {
-            config
-                .get("policies")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(policy_statement)
-                .rfind(|(a, resource, _)| *a == action && glob(resource, name) == Some(true))
-                .map(|(_, _, effect)| effect == "deny")
+    let Some(directory) = std::path::Path::new(file).parent() else {
+        return false;
+    };
+    let layers: Vec<Layer> = ["opencode.json", "opencode.jsonc"]
+        .into_iter()
+        .map(|name| directory.join(name).to_string_lossy().into_owned())
+        .filter(|path| std::fs::metadata(path).is_ok())
+        .filter_map(|path| {
+            crate::discovery::settings(&path, Harness::OpenCode)
+                .ok()
+                .map(|config| Layer { file: path, config })
         })
-        .unwrap_or(false)
+        .collect();
+    policy_decision(&layers, action, name).is_some_and(|(effect, _)| effect == "deny")
 }
 
 /// A managed policy denial, kept as a switch-shaped control so reports can name its owner while
@@ -1446,8 +1456,11 @@ pub(crate) fn profile(
             .filter(|control| {
                 !policy_off.iter().any(|(file, policy)| {
                     if policy.path.first().is_some_and(|key| key == "policies") {
-                        feature(control)
-                            .is_some_and(|(_, name)| policy_file_covers(file, policy, name))
+                        feature(control).is_some_and(|(kind, name)| {
+                            feature(policy).is_some_and(|(policy_kind, _)| {
+                                policy_kind == kind && policy_file_covers(file, policy, name)
+                            }) && crate::defaults::covers(policy, control)
+                        })
                     } else {
                         crate::defaults::covers(policy, control)
                     }
@@ -2335,6 +2348,50 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_managed_allow_beats_a_later_wildcard_deny() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let config = w.home.join(".config/opencode");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("opencode.json"),
+            r#"{"mcp":{"servers":{"docs":{"type":"remote"}}}}"#,
+        )
+        .unwrap();
+        let managed = w.home.join("managed-opencode");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("opencode.json"),
+            r#"{"policies":[{"action":"mcp.use","resource":"docs","effect":"allow"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            managed.join("opencode.jsonc"),
+            r#"{"policies":[{"action":"mcp.use","resource":"*","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        let mut options = w.scan_options().discovery;
+        options.opencode_system_dir = text(&managed);
+        let profile = profile(
+            &options,
+            root.clone(),
+            root,
+            "policy-order",
+            &Inline::shell(),
+        )
+        .unwrap();
+        assert_eq!(declared(&profile.mcp_servers)[0].name, "docs");
+        assert!(
+            !profile
+                .policy_off
+                .iter()
+                .any(|(_, control)| { feature(control) == Some((ContextKind::McpServer, "docs")) })
+        );
+    }
+
+    #[test]
     fn legacy_managed_skill_policy_becomes_a_switch() {
         let w = Workspace::new();
         let data = w.home.join(".local/share/opencode");
@@ -2381,14 +2438,14 @@ mod tests {
         }];
         let controls = managed_policy_controls(
             &layers,
-            &json!({"mcp": {"servers": {"docs": {"type": "remote"}}}})
+            &json!({"mcp": {"servers": {"docs-search": {"type": "remote"}}}})
                 .as_object()
                 .unwrap()
                 .clone(),
         );
         let mcp = controls
             .iter()
-            .find(|(_, control)| feature(control) == Some((ContextKind::McpServer, "docs-*")))
+            .find(|(_, control)| feature(control) == Some((ContextKind::McpServer, "docs-search")))
             .unwrap();
         let skill = controls
             .iter()

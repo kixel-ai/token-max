@@ -765,15 +765,24 @@ agent-listing deltas, surfaced schemas, and server instructions. Deferred schema
 records are distinguished from exposed definitions. Unclassified rendered
 attachments stay visible as context evidence with unknown category.
 
-Chronological attachment/world state is candidate exposure, not proof of exact
-request input. Claude request `base`/`keep`/`tail` digest chains reconstruct
-identity sequences where their base is available, without interpreting hashes as
-text or inventing a hash-to-message mapping. Only recorded full Messages API
-`system`/`messages`/`tools` parameters establish wire exposure. Compaction clears
-candidate state until new evidence arrives. Pre-window components are marked
-inherited; conflicting copied histories leave exposure unknown. Current effective
-enablement remains separately unresolved. No installed/current file size is used
-to establish historical exposure.
+The revision count in **Component coverage** includes each distinct component
+and listing member seen as confirmed or candidate context for a request in the
+selected window. A revision already active at the start counts if it reaches a
+request. A revision replaced before the first request and a tool definition
+seen only in a local deferred catalog no longer count. An unreadable line can
+still name a synced skill or auto-memory directory. For that check the scan
+keeps names active at a selected request, including deferred aliases, and
+names replaced since the preceding request. Names retired before an intervening
+pre-window request no longer affect the recommendation.
+
+Chronological attachments and world state give candidate context. Compaction
+clears that state until new evidence arrives. Claude records wire exposure
+through a request shape or full Messages API parameters. Its `base`/`keep`/`tail`
+digest chains reconstruct message identities when the base is available.
+Copies with different message digests leave exposure unknown even when the
+shape and character count agree. A difference confined to local deferred
+definitions leaves the request unchanged. Current settings and installed file
+sizes do not establish historical exposure.
 
 `Report.exposure` calibrates one pooled tokens-per-character ratio per cohort, only from linked,
 measured, single-part, complete text-only inputs with a matching request/response
@@ -1450,7 +1459,7 @@ and those pieces fit in the smallest window the session's requests filled, so a 
 when every start that bound allows pays one rate, and is otherwise unpriced
 and extrapolated over. A session OpenCode 1 wrote, or one OpenCode 2 recorded no
 instruction state for, prices no pieces; its requests still count. A Code
-Mode namespace is OpenCode's own when it is `browser` or `opencode`, and gets a
+Mode namespace is OpenCode's own when it is `automation`, `browser`, `machine` or `opencode`, and gets a
 tool line with no switch; any other is an MCP server's, with T3 Code's
 `t3-code-` and an ID named `t3-code`. A direct tool named `<server>_<tool>`
 is credited to the one switched-on server, global or from the session's own

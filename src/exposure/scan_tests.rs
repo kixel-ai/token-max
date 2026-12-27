@@ -228,9 +228,19 @@ fn world_state_deltas_keep_identities_removals_inheritance_and_compaction_uncert
     .unwrap();
     let e = &data.exposure;
     assert_eq!(e.requests.len(), 3);
-    assert_eq!(e.requests[0].view.inherited.len(), 3);
-    assert_eq!(e.requests[1].view.removed.len(), 2);
-    assert_eq!(e.requests[1].view.candidates.len(), 2);
+    assert_eq!(e.requests[0].view.candidates.len(), 3);
+    let after = &e.requests[1].view.candidates;
+    assert_eq!(after.len(), 2);
+    // Only the opaque schema survives the listing replacement and tool removal.
+    assert_eq!(
+        e.requests[0]
+            .view
+            .candidates
+            .iter()
+            .filter(|id| has(after, id))
+            .count(),
+        1
+    );
     assert_eq!(e.requests[2].view.coverage, TextCoverage::Unknown);
     let hash = e
         .components
@@ -238,6 +248,7 @@ fn world_state_deltas_keep_identities_removals_inheritance_and_compaction_uncert
         .find(|c| &*c.provenance == "opaque-schema-identity")
         .unwrap();
     assert_eq!(hash.size.characters, None);
+    assert!(has(after, &hash.id));
     assert!(
         e.components
             .iter()
@@ -341,11 +352,37 @@ fn claude_attachment_deltas_track_deferred_definitions_and_listing_replacement_u
     )
     .unwrap();
     let e = &data.exposure;
-    assert_eq!(e.requests[0].view.deferred.len(), 1);
+    // The local definition is absent. Only the surfaced schema reaches a request.
+    assert_eq!(categories(e, Category::McpSchema), 1);
     assert_eq!(e.requests[0].view.components.len(), 0);
     let references = e.requests[1].view.references.as_ref().unwrap();
     assert_eq!(references.items.as_ref().unwrap().len(), 2);
-    assert_eq!(e.requests[1].view.removed.len(), 2);
+    // The original instructions persist alongside the new listing and surfaced schema.
+    let candidates = |n: usize| {
+        e.requests[n]
+            .view
+            .candidates
+            .iter()
+            .map(|id| e.components.iter().find(|c| c.id == *id).unwrap().category)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        candidates(0),
+        [
+            Category::SkillListing,
+            Category::Instructions,
+            Category::McpDiscovery
+        ]
+    );
+    assert_eq!(
+        candidates(1),
+        [
+            Category::Instructions,
+            Category::SkillListing,
+            Category::McpSchema
+        ]
+    );
+    assert_eq!(categories(e, Category::SkillListing), 2);
     let report = report(&data, 1.0);
     assert_eq!(report.exposure.calibration.len(), 0);
     // Digest-only requests prove no exact shape, so nothing is priced per piece.
@@ -673,11 +710,64 @@ fn copied_history_is_one_request_exposure_and_conflicting_copies_stay_unknown() 
     let data = scan(&w.scan_options()).unwrap();
     let view = &data.exposure.requests[0].view;
     assert_eq!(view.linkage, Linkage::Unknown);
-    assert!(view.reasons.join(",").contains("disagree"));
+    assert_eq!(view.coverage, TextCoverage::Unknown);
+    assert_eq!(view.candidates.len(), 2);
     assert_eq!(
         *data.requests[0].id,
         format!("codex:{}", identity("response-1"))
     );
+}
+
+#[test]
+fn copies_must_agree_on_messages_but_can_have_different_local_tools() {
+    let w = Workspace::new();
+    let project = w.claude.join("projects/project");
+    let records = |digest: &str| {
+        vec![
+            json!({"type": "api-request-shape", "shapeHash": "shape", "sessionId": "session",
+                "timestamp": at(0), "shape": {"system": "system", "tools": []}}),
+            json!({"type": "api-request-blob", "hash": digest, "sessionId": "session",
+                "message": {"role": "user", "content": digest}}),
+            json!({"type": "api-request", "id": "api-1", "shapeHash": "shape",
+                "timestamp": at(1), "sessionId": "session", "tail": [digest],
+                "params": {"model": "claude-opus-5-5"}}),
+            assistant(1, json!([])),
+        ]
+    };
+    std::fs::write(project.join("a.jsonl"), jsonl(&records("one"))).unwrap();
+    let copies = |digest| {
+        let mut fork = records(digest);
+        fork.insert(
+            0,
+            attachment(
+                0,
+                json!({
+                    "type": "deferred_tools_record",
+                    "entries": [{"name": "anthropic-skills:slides", "defer_loading": true}]
+                }),
+            ),
+        );
+        std::fs::write(project.join("b.jsonl"), jsonl(&fork)).unwrap();
+        let data = scan(&w.scan_options()).unwrap();
+        assert_eq!(data.requests.len(), 1);
+        assert_eq!(data.requests[0].locations.len(), 2);
+        // A local alias from either copy matters even if their wire views disagree.
+        assert!(data.exposure.synced_short_names.contains("slides"));
+        report(&data, 1.0)
+    };
+    let same = copies("one");
+    assert_eq!(same.scan.exposure.requests[0].view.linkage, Linkage::Wire);
+    assert_eq!(same.exposure.calibration.len(), 1);
+    // Identical shape, model and serialized character count, different message identity.
+    let conflict = copies("two");
+    let view = &conflict.scan.exposure.requests[0].view;
+    assert_eq!(view.linkage, Linkage::Unknown);
+    assert_eq!(view.coverage, TextCoverage::Unknown);
+    assert_eq!(
+        view.candidates,
+        same.scan.exposure.requests[0].view.components
+    );
+    assert!(conflict.exposure.calibration.is_empty());
 }
 
 #[test]
@@ -1282,7 +1372,8 @@ fn invalid_pre_window_exposure_records_invalidate_context_without_aborting_selec
             .join(",")
             .contains("invalid pre-window component")
     );
-    assert!(view.reasons.join(",").contains("invalid pre-window"));
+    assert_eq!(view.linkage, Linkage::Unknown);
+    assert_eq!(view.candidates.len(), 0);
 }
 
 #[test]
@@ -1378,7 +1469,7 @@ fn deferred_definitions_keep_active_revisions_and_repeated_results_stay_in_histo
         .find(|c| &*c.provenance == "prompt-snapshot-tool")
         .unwrap();
     assert!(has(&e.requests[1].view.candidates, &active.id));
-    assert!(!has(&e.requests[1].view.removed, &active.id));
+    assert_eq!(categories(e, Category::McpSchema), 1);
     let results: Vec<&Component> = e
         .components
         .iter()
@@ -1386,11 +1477,7 @@ fn deferred_definitions_keep_active_revisions_and_repeated_results_stay_in_histo
         .collect();
     assert_eq!(results.len(), 2);
     let last = &e.requests[2].view;
-    assert!(
-        results
-            .iter()
-            .all(|c| has(&last.candidates, &c.id) && !has(&last.removed, &c.id))
-    );
+    assert!(results.iter().all(|c| has(&last.candidates, &c.id)));
 }
 
 #[test]
@@ -1496,7 +1583,10 @@ fn copied_mcp_calls_deduplicate_across_inherited_session_aliases() {
     std::fs::write(sessions.join("b.jsonl"), jsonl(&fork)).unwrap();
     let data = scan(&w.scan_options()).unwrap();
     assert_eq!(data.exposure.invocations.len(), 1);
-    assert_eq!(data.exposure.invocations[0].sessions.len(), 2);
+    assert_eq!(
+        data.exposure.invocations[0].profiles,
+        data.requests[0].profiles.as_ref()
+    );
 }
 
 #[test]
@@ -2423,6 +2513,96 @@ fn claude_auto_memory_is_priced_apart_from_the_system_prompt_and_judged_by_its_c
 }
 
 #[test]
+fn replaced_revisions_leave_names_for_unreadable_calls_but_do_not_count_toward_coverage() {
+    let listing = |name: &str| {
+        attachment(
+            0,
+            json!({
+                "type": "skill_listing", "content": format!("- anthropic-skills:{name}: description")
+            }),
+        )
+    };
+    let memory = |dir: &str| {
+        attachment(
+            0,
+            json!({"type": "instructions", "files": [
+                {"path": format!("/repo/{dir}/MEMORY.md"), "type": "AutoMem", "content": "index"}
+            ]}),
+        )
+    };
+    let deferred = |name: &str| {
+        attachment(
+            0,
+            json!({"type": "deferred_tools_record", "entries": [
+                {"name": format!("anthropic-skills:{name}"), "defer_loading": true}
+            ]}),
+        )
+    };
+    let compact = json!({"type": "system", "subtype": "compact_boundary", "timestamp": at(0), "sessionId": "session"});
+    let records = [
+        listing("retired"),
+        memory("old-notes"),
+        compact.clone(),
+        assistant(0, json!([])),
+        // Only replacements since the preceding request can still hide a use.
+        memory("agent-notes"),
+        deferred("discarded"),
+        compact,
+        listing("pdf"),
+        listing("xlsx"),
+        deferred("slides"),
+        json!({"type": "api-request-shape", "shapeHash": "shape", "sessionId": "session",
+            "timestamp": at(0), "shape": {"system": [{"type": "text", "text": "Intro\n# Memory\n\nGuide\n\n# Environment\nEnv\n"}], "tools": []}}),
+        json!({"type": "api-request-blob", "hash": "blob", "sessionId": "session",
+            "message": {"role": "user", "content": "synthetic"}}),
+        json!({"type": "api-request", "id": "api-1", "shapeHash": "shape",
+            "timestamp": at(1), "sessionId": "session", "tail": ["blob"],
+            "params": {"model": "claude-opus-5-5"}}),
+        assistant(1, json!([])),
+    ];
+    let data = transcript(Harness::Claude, &records, Some(millis(1))).unwrap();
+    let clean = report(&data, 1.0);
+    // The system, its memory section, the current listing and its one member.
+    assert_eq!(data.exposure.components.len(), 4);
+    assert!(text(&clean).contains("Component coverage: 4 revisions;"));
+    let verdict = |r: &Report| row(r, crate::context::SYNCED_SKILLS).verdict;
+    assert_eq!(verdict(&clean), Some(Verdict::Off));
+    assert_eq!(
+        memory_check(&clean, Harness::Claude).base.action,
+        crate::model::Action::Change
+    );
+
+    let skipped = |line: &str| {
+        let mut scan = data.clone();
+        let snapshot = &mut scan.snapshots[0];
+        snapshot.skipped_lines = 1;
+        snapshot.unreadable.observe(line.as_bytes());
+        report(&scan, 1.0)
+    };
+    for name in ["/pdf", "/xlsx", "/slides"] {
+        assert_eq!(verdict(&skipped(name)), Some(Verdict::Consider), "{name}");
+    }
+    // Compaction discards the local catalog without exposing it to the next request.
+    assert_eq!(verdict(&skipped("/discarded")), Some(Verdict::Off));
+    let retired = skipped("/retired /repo/old-notes/note.md");
+    assert_eq!(verdict(&retired), Some(Verdict::Off));
+    assert_eq!(
+        memory_check(&retired, Harness::Claude).base.action,
+        crate::model::Action::Change
+    );
+    let memory = skipped("/repo/agent-notes/note.md");
+    assert_eq!(verdict(&memory), Some(Verdict::Off));
+    let check = memory_check(&memory, Harness::Claude);
+    assert!(check.use_unproven);
+    assert_eq!(check.base.action, crate::model::Action::Advisory);
+
+    // With the preceding request selected too, its replacements matter again.
+    let earlier = transcript(Harness::Claude, &records, None).unwrap();
+    assert!(earlier.exposure.synced_short_names.contains("retired"));
+    assert!(earlier.exposure.memory_directories.contains("old-notes"));
+}
+
+#[test]
 fn claude_auto_memory_unused_is_turned_off_only_when_its_transcripts_prove_it() {
     let w = Workspace::new();
     let root = std::fs::canonicalize(&w.claude).unwrap();
@@ -2499,13 +2679,11 @@ fn claude_auto_memory_unused_is_turned_off_only_when_its_transcripts_prove_it() 
     // autoMemoryDirectory can move memory anywhere; the directory of the MEMORY.md the
     // scan saw loaded is what a lost call there names. A line naming another path proves
     // nothing about memory.
+    let mut records = records;
+    records[0]["attachment"]["files"][1]["path"] = json!("/repo/agent-notes/MEMORY.md");
+    let moved = transcript(Harness::Claude, &records, None).unwrap();
     let custom = |line: &str| {
-        let mut moved = data.clone();
-        for c in &mut moved.exposure.components {
-            if c.name.ends_with("/MEMORY.md") {
-                c.name = "/repo/agent-notes/MEMORY.md".into();
-            }
-        }
+        let mut moved = moved.clone();
         for s in &mut moved.snapshots {
             s.skipped_lines = 1;
             s.unreadable.observe(line.as_bytes());

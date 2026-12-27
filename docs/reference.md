@@ -542,8 +542,8 @@ the shape its file declares it; a file may mix both, and `mcp.servers` wins a
 name both declare. That switch is the whole offer: the walk offers no removal or
 `deniedMcpServers` entry after it. A server a project the sessions ran in
 declares, which replaces the global declaration there, gets a line with no
-switch, and so do OpenCode's built-in Code Mode namespaces, `browser` and
-`opencode`. A project whose settings cannot be read leaves every OpenCode
+switch, and so do OpenCode's built-in Code Mode namespaces, `automation`,
+`browser`, `machine` and `opencode`. A project whose settings cannot be read leaves every OpenCode
 switch to the person, and the report's coverage notes name its directory.
 Profiles that share a settings file but take different switches get lines of
 their own. A subagent model line credits a definition only when the run's

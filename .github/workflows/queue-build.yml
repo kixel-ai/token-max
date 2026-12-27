@@ -1,0 +1,121 @@
+name: Queue build
+
+# Reusable: Kixel Quest's build of a `main` candidate, on self-hosted runners
+# alone. Check will call this at `@main` from a job named `Queue`, whose
+# aggregate GitHub reports as `Queue / Check`. The `public` runner group admits
+# only kixel-ai/token-max/.github/workflows/queue-build.yml@refs/heads/main, so
+# an edit takes effect on candidates after it lands, and each job repeats the
+# guard because the group admits this file for any caller.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  source:
+    name: Source
+    # Only the Kixel Quest bot's pushes to the candidate branch of this
+    # repository get a runner: no pull request, fork, or other ref. 186640430 is
+    # moq-bot[bot].
+    if: >-
+      github.repository == 'kixel-ai/token-max'
+      && github.event_name == 'push'
+      && !github.event.deleted
+      && github.actor_id == '186640430'
+      && github.ref == 'refs/heads/quest-queue/main/candidate'
+    # Labels alone: with `group: public`, sibling repositories' jobs never
+    # reached the group's idle runners.
+    runs-on: [self-hosted, public]
+    timeout-minutes: 20
+    outputs:
+      ran: ${{ steps.done.outputs.ran }}
+    steps:
+      # `if:` compares strings case-insensitively but ruleset ref patterns do
+      # not, so recheck the ref exactly before any code runs.
+      - name: Require the exact candidate ref
+        run: test "$GITHUB_REF" = refs/heads/quest-queue/main/candidate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # A change only to quests and agent docs cannot affect the Rust build or
+      # tests, so it runs `quest check` alone. The compare API lists at most 300
+      # files, so a longer list builds everything, as does an empty canary. A
+      # rename counts its old path too, so moving code into quest/ still builds.
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          build=$(gh api "repos/$REPO/compare/main...$GITHUB_SHA" --jq '.files
+            | if length >= 1 and length < 300 and ([.[] | .filename, (.previous_filename // empty)]
+                | all(test("^(quest/|(AGENTS|CLAUDE|CONTRIBUTING)\\.md$)")))
+              then "false" else "true" end')
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+      # The persistent runner already provides Nix, mbx and Quest. This puts
+      # mbx's Cargo shim where the dev shell finds it.
+      - name: Set up mbx
+        if: steps.plan.outputs.build == 'true'
+        run: mbx setup --yes
+      - name: Check formatting, lints, tests and quests
+        if: steps.plan.outputs.build == 'true'
+        env:
+          # The queue waits on this build, so it goes ahead of the host's other load.
+          QUEST_GATE_PRIORITY: 1
+        run: nix develop --command quest gate just check
+      - name: Check quests
+        if: steps.plan.outputs.build == 'false'
+        run: quest check
+      - id: done
+        # Neither check runs if the plan is anything else, so that must not pass.
+        env:
+          BUILD: ${{ steps.plan.outputs.build }}
+        run: |
+          case "$BUILD" in true | false) ;; *) exit 1 ;; esac
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows
+    # Every candidate, docs-only ones included, so it waits on no plan.
+    if: >-
+      github.repository == 'kixel-ai/token-max'
+      && github.event_name == 'push'
+      && !github.event.deleted
+      && github.actor_id == '186640430'
+      && github.ref == 'refs/heads/quest-queue/main/candidate'
+    # The public-windows runner group admits only this workflow at refs/heads/main.
+    uses: kixel-ai/token-max/.github/workflows/windows.yml@main # zizmor: ignore[unpinned-uses]
+
+  check:
+    name: Check
+    needs: [source, windows]
+    # Run after a failure too, since a skipped job would satisfy a required check.
+    if: >-
+      always()
+      && github.repository == 'kixel-ai/token-max'
+      && github.event_name == 'push'
+      && !github.event.deleted
+      && github.actor_id == '186640430'
+      && github.ref == 'refs/heads/quest-queue/main/candidate'
+    runs-on: [self-hosted, public]
+    timeout-minutes: 5
+    steps:
+      - name: Require the exact candidate ref
+        run: test "$GITHUB_REF" = refs/heads/quest-queue/main/candidate
+      - name: Require source and Windows to have run and passed
+        env:
+          SOURCE: ${{ needs.source.result }}
+          SOURCE_RAN: ${{ needs.source.outputs.ran }}
+          WINDOWS: ${{ needs.windows.result }}
+          WINDOWS_RAN: ${{ needs.windows.outputs.ran }}
+        run: |
+          test "$SOURCE" = success
+          test "$SOURCE_RAN" = true
+          test "$WINDOWS" = success
+          test "$WINDOWS_RAN" = true

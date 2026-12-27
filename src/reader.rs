@@ -1553,6 +1553,9 @@ impl Reader {
         }
         for (file, ids) in databases {
             let history = crate::opencode::read(&file, &ids)?;
+            for issue in &history.issues {
+                self.issues.insert(issue.clone().into());
+            }
             let file: Text = file.into();
             for session in &history.sessions {
                 self.sessions.recorded(Harness::OpenCode, session, &file);
@@ -5659,13 +5662,28 @@ pub(crate) mod cache_tests {
             &(cleared.join("\n") + "\n"),
             0,
         );
-        let removed = |scan: &Scan| {
-            scan.exposure
-                .requests
-                .iter()
-                .any(|r| !r.view.removed.is_empty())
-        };
-        assert!(removed(&scan(&w.scan_options()).unwrap()));
+        let data = scan(&w.scan_options()).unwrap();
+        let after = data
+            .exposure
+            .requests
+            .iter()
+            .find(|e| *e.request == format!("codex:{}", identity("response-n")))
+            .unwrap();
+        let candidates: Vec<_> = after
+            .view
+            .candidates
+            .iter()
+            .map(|id| {
+                data.exposure
+                    .components
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .unwrap()
+                    .name
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(candidates, ["mcp__kept"]);
         let total = 7;
         assert_eq!(same(&w, &cache), total, "unchanged transcripts are reused");
         let entries = || -> Vec<PathBuf> {

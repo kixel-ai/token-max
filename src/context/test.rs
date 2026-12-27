@@ -216,18 +216,50 @@ fn claude_plugin_and_server_sharing_a_namespace_leave_the_skill_unresolved() {
         )
         .unwrap();
         let mut scan = docs_listing();
+        scan.components.extend([
+            component(
+                "plugin-server",
+                Category::McpSchema,
+                "mcp__plugin_docs_local__read",
+                100,
+                &[],
+            ),
+            component(
+                "plugin-skill",
+                Category::SkillListing,
+                "plugin_docs_local:deploy",
+                50,
+                &[],
+            ),
+            component(
+                "both",
+                Category::SkillListing,
+                "skills",
+                150,
+                &["deploy", "plugin-skill"],
+            ),
+        ]);
         scan.requests
-            .push(exposure("r", &["server", "listing"], 1, 200));
-        let mut r = request("r", 1, 0, 0, 200);
+            .push(exposure("r", &["server", "plugin-server", "both"], 2, 350));
+        let mut r = request("r", 1, 0, 0, 350);
         r.profiles = vec![p.id.clone()].into();
-        scan.invocations.push(Invocation {
-            profiles: vec![p.id.clone()],
-            ..skill_use(InvocationKind::SkillCall, "docs:deploy", 2)
-        });
+        for (name, at) in [("docs:deploy", 2), ("plugin_docs_local:deploy", 3)] {
+            scan.invocations.push(Invocation {
+                profiles: vec![p.id.clone()],
+                ..skill_use(InvocationKind::SkillCall, name, at)
+            });
+        }
         let rows = costs_of(&scan, &[r], &[p], 1.0);
         let skill = row(&rows, "docs:deploy");
         assert_eq!((skill.mcp_server.as_deref(), skill.calls), (None, Some(1)));
         assert_eq!(row(&rows, "docs").verdict, Some(Verdict::Off));
+        // The plugin's own namespace collides, but its MCP server has a distinct name.
+        let skill = row(&rows, "plugin_docs_local:deploy");
+        assert_eq!(
+            (skill.mcp_server.as_deref(), skill.calls),
+            (Some("plugin_docs_local"), Some(1))
+        );
+        assert_eq!(row(&rows, "plugin_docs_local").calls, Some(1));
     }
 }
 
@@ -387,19 +419,4 @@ fn a_reallowed_skill_still_counts_toward_its_opencode_server() {
         (Some(1), Some(2), Some(Verdict::Keep))
     );
     assert_eq!(server.cost_usd, skill.cost_usd);
-    p.switched_off.push(server.control.clone().unwrap());
-    assert_eq!(
-        crate::defaults::applied(std::slice::from_ref(&p), skill),
-        server.control.as_ref()
-    );
-    // A local skill can have the same name without belonging to this server.
-    let mut local = context_piece(
-        ContextKind::Skill,
-        "docs:deploy",
-        Some(crate::opencode::skill_off("docs:deploy", false)),
-        Some(1.0),
-        Some(0),
-    );
-    local.harness = Harness::OpenCode;
-    assert!(crate::defaults::applied(&[p], &local).is_none());
 }

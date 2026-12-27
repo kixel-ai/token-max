@@ -856,8 +856,10 @@ schema remain distinct even when their names match. An OpenCode MCP skill detail
 is nested under its server when the source and server switch are resolved, and
 its cost and recorded calls credit that server even when a later permission
 prevents a separate skill edit. Only a resolved detail inherits a server's
-switch or managed `mcp.use` policy. A namespaced project skill without a
-matching declaration keeps its own permission. Claude MCP skills have no
+switch or managed `mcp.use` policy. After a server is turned off, its switch
+still covers a skill when the request's Code Mode catalog recorded that server
+namespace. Without a matching active declaration or this evidence, a namespaced
+project skill keeps its own permission. Claude MCP skills have no
 measured switch and remain standalone, so their costs stay out of the Claude MCP
 server total. When a request also records the matching server, the skill's
 observed calls and last use still credit that server's use count.
@@ -913,7 +915,9 @@ server's tools or instructions. Later listings of that skill in the session
 keep the attribution if the server disappears. Earlier listings, other skills
 sharing the prefix and claude.ai synced skills gain no such attribution.
 A matching plugin name in the profile's `enabledPlugins` entries keeps the
-source unresolved, including under `--defaults`. A change in attribution
+source unresolved, including under `--defaults`. A plugin's MCP server has
+its own `plugin_<plugin>_<server>` namespace, so its skills can still be
+attributed when the same request records that server. A change in attribution
 does not move an unchanged listing out of the cached prefix.
 If a call's session never lists the skill, it counts only when its name
 identifies a single skill row.

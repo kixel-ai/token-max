@@ -771,6 +771,27 @@ fn policy_off(action: &str, resource: &str) -> Control {
     }
 }
 
+/// Resolve a namespace still in a recorded Code Mode catalog after its server
+/// was turned off. A wildcard needs the concrete name for the precedence check.
+pub(crate) fn disabled_server(profile: &Profile, name: &str) -> Option<Control> {
+    let server = |c: &Control| feature(c) == Some((ContextKind::McpServer, name));
+    for (file, switch) in &profile.policy_off {
+        if switch.path.first().is_some_and(|key| key == "policies") {
+            let target = policy_off("mcp.use", name);
+            if crate::defaults::managed_covers(file, switch, &target) {
+                return Some(target);
+            }
+        } else if server(switch) {
+            return Some(switch.clone());
+        }
+    }
+    profile
+        .switched_off
+        .iter()
+        .find(|c| server(c) && !crate::doctor::outranked(profile, c))
+        .cloned()
+}
+
 /// The concrete resource a managed denial matches. A nested skill supplies two
 /// controls, so `mcp.use` checks the resolved server and `skill.use` the full name.
 pub(crate) fn policy_target<'a>(policy: &Control, control: &'a Control) -> Option<&'a str> {
@@ -2397,14 +2418,25 @@ mod tests {
         let w = Workspace::new();
         let skills = json!([
             {"id":"docs:deploy", "name":"deploy", "description":"Deploy docs"},
-            {"id":"other:deploy", "name":"deploy", "description":"Deploy other"}
+            {"id":"other:deploy", "name":"deploy", "description":"Deploy other"},
+            {"id":"browser:help", "name":"help", "description":"Open help"}
         ]);
-        sqlite_writer(opencode_database(&w.home))
-            .execute(
-                "UPDATE instruction_blob SET value = ?1 WHERE hash = 'h2'",
-                [skills.to_string()],
-            )
-            .unwrap();
+        let db = sqlite_writer(opencode_database(&w.home));
+        db.execute(
+            "UPDATE instruction_blob SET value = ?1 WHERE hash = 'h2'",
+            [skills.to_string()],
+        )
+        .unwrap();
+        let catalog = json!({"namespaces":[
+            {"name":"docs","entries":[{"line":"- read","path":"docs.read"}],"count":1},
+            {"name":"browser","entries":[{"line":"- open","path":"browser.open"}],"count":1}
+        ]});
+        db.execute(
+            "UPDATE instruction_blob SET value = ?1 WHERE hash = 'h3'",
+            [catalog.to_string()],
+        )
+        .unwrap();
+        drop(db);
         let config = w.home.join(".config/opencode");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -2427,8 +2459,20 @@ mod tests {
         let mut options = w.scan_options();
         options.discovery.defaults = true;
         options.discovery.opencode_system_dir = text(&managed);
-        let scan = crate::reader::scan(&options).unwrap();
-        let profile = scan
+        let replay = |options: &crate::reader::ScanOptions| {
+            crate::replay::analyze(crate::replay::AnalyzeOptions {
+                scan: crate::reader::scan(options).unwrap(),
+                catalog: &prices(),
+                since: None,
+                now: OPENCODE_START + 60_000,
+                max_cost_per_use_usd: 1.0,
+                reading: None,
+            })
+            .unwrap()
+        };
+        let report = replay(&options);
+        let profile = report
+            .scan
             .profiles
             .iter()
             .find(|p| p.harness == Harness::OpenCode)
@@ -2440,16 +2484,7 @@ mod tests {
                 .iter()
                 .any(|(_, control)| { feature(control) == Some((ContextKind::McpServer, "docs")) })
         );
-        let report = crate::replay::analyze(crate::replay::AnalyzeOptions {
-            scan,
-            catalog: &prices(),
-            since: None,
-            now: OPENCODE_START + 60_000,
-            max_cost_per_use_usd: 1.0,
-            reading: None,
-        })
-        .unwrap();
-        for name in ["docs:deploy", "other:deploy"] {
+        for name in ["docs:deploy", "other:deploy", "browser:help"] {
             let cost = report
                 .context
                 .iter()
@@ -2465,16 +2500,33 @@ mod tests {
                 "{name}"
             );
         }
-        // Recheck the same recorded parent after the earlier allow is removed.
+        // Scan the unchanged history after policy, then the user's switch, turns
+        // the server off. Only docs had an MCP namespace in the recorded catalog.
         std::fs::write(managed.join("opencode.json"), "{}").unwrap();
-        let docs = report.context.iter().find(|c| c.name == "docs").unwrap();
-        let deploy = docs
-            .details
-            .iter()
-            .find(|c| c.name == "docs:deploy")
-            .unwrap();
-        let denial = crate::defaults::applied(&report.scan.profiles, deploy).unwrap();
-        assert_eq!(feature(denial), Some((ContextKind::McpServer, "*")));
+        for managed_deny in [true, false] {
+            if !managed_deny {
+                std::fs::write(managed.join("opencode.jsonc"), "{}").unwrap();
+                std::fs::write(config.join("opencode.json"),
+                    r#"{"mcp":{"servers":{"docs":{"type":"remote","disabled":true},"other":{"type":"remote","disabled":true}}}}"#).unwrap();
+                options.discovery.defaults = false;
+            }
+            let report = replay(&options);
+            let docs = report.context.iter().find(|c| c.name == "docs").unwrap();
+            let deploy = docs
+                .details
+                .iter()
+                .find(|c| c.name == "docs:deploy")
+                .unwrap();
+            let denial = crate::defaults::applied(&report.scan.profiles, deploy).unwrap();
+            assert_eq!(feature(denial), Some((ContextKind::McpServer, "docs")));
+            assert_eq!(denial.path[0] == "policies", managed_deny);
+            assert_eq!(deploy.verdict, None);
+            for name in ["other:deploy", "browser:help"] {
+                let other = report.context.iter().find(|c| c.name == name).unwrap();
+                assert!(crate::defaults::applied(&report.scan.profiles, other).is_none());
+                assert_eq!(other.verdict, Some(Verdict::Off));
+            }
+        }
     }
 
     #[test]

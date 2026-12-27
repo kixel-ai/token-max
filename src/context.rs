@@ -433,7 +433,7 @@ struct Placed<'a> {
     output: bool,
 }
 
-/// Component, settings owner, and the server (if any) for each Claude listing member.
+/// Component, settings owner, and the server evidence for each listing member.
 /// The same listing can appear both before and after its source becomes known.
 type PieceSource<'a> = (&'a str, usize, Vec<Option<&'a str>>);
 
@@ -872,16 +872,26 @@ enum Rules {
 
 /// A server has a switch only when all owners declare the same path. A skill can
 /// belong to that server even when a later rule could override its own permission.
-fn opencode_server(name: &str, servers: &[&[String]]) -> Option<Control> {
-    let mut declarations = servers.iter().map(|entries| {
-        crate::opencode::declared(entries)
+fn opencode_server<'a>(
+    name: &str,
+    profiles: impl Iterator<Item = &'a Profile>,
+    recorded: bool,
+) -> Option<Control> {
+    let mut declarations = profiles.map(|p| {
+        crate::opencode::declared(&p.mcp_servers)
             .into_iter()
             .find(|s| s.name == name)
+            .map(|s| crate::opencode::server_off(&s))
+            .or_else(|| {
+                recorded
+                    .then(|| crate::opencode::disabled_server(p, name))
+                    .flatten()
+            })
     });
     let first = declarations.next()??;
     declarations
         .all(|other| other.as_ref() == Some(&first))
-        .then(|| crate::opencode::server_off(&first))
+        .then_some(first)
 }
 
 /// Split one OpenCode context record into switchable pieces: each instruction file, each
@@ -889,7 +899,7 @@ fn opencode_server(name: &str, servers: &[&[String]]) -> Option<Control> {
 /// is an MCP server's when a profile's config declares it or T3 gives it.
 fn opencode_pieces(
     component: &Component,
-    servers: &[&[String]],
+    server_control: impl Fn(&str) -> Option<Control>,
     rules: Rules,
     components: &HashMap<&str, &Component>,
     interned: &mut Pieces<'_>,
@@ -918,7 +928,7 @@ fn opencode_pieces(
                     Rules::Legacy => ("legacy", Some(crate::opencode::skill_off(&m.name, false))),
                 };
                 let parent = m.name.split_once(':').and_then(|(server, _)| {
-                    let switch = opencode_server(server, servers)?;
+                    let switch = server_control(server)?;
                     Some(interned.intern(
                         format!("opencode:mcp:{server}:{}", switch.path.join(".")),
                         ContextKind::McpServer,
@@ -952,7 +962,7 @@ fn opencode_pieces(
             return result;
         }
         Category::McpSchema => {
-            let control = opencode_server(name, servers);
+            let control = server_control(name);
             if crate::opencode::BUILT_IN.contains(&name) {
                 (
                     format!("opencode:tool:{name}"),
@@ -1321,14 +1331,23 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         } else {
             HashSet::default()
         };
-        // Codex names its top-level tools by an opaque identity; a provided
-        // schema of the same tool already measures it.
+        // A measured schema supersedes an opaque Codex identity. Only non-builtin
+        // Code Mode namespaces identify OpenCode servers that have since been turned off.
         let measured: HashSet<&str> = shown
             .iter()
             .map(|id| component(id))
             .filter(|c| {
                 c.size.characters.is_some()
-                    && matches!(c.category, Category::ToolSchema | Category::McpSchema)
+                    && match r.harness {
+                        Harness::OpenCode => {
+                            c.category == Category::McpSchema
+                                && !crate::opencode::BUILT_IN.contains(&c.name.as_str())
+                        }
+                        Harness::Codex => {
+                            matches!(c.category, Category::ToolSchema | Category::McpSchema)
+                        }
+                        _ => false,
+                    }
             })
             .map(|c| c.name.as_str())
             .collect();
@@ -1345,42 +1364,56 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             }
             let claude_listing =
                 r.harness == Harness::Claude && component.category == Category::SkillListing;
-            let skill_servers = if claude_listing {
-                component
-                    .members
-                    .iter()
-                    .map(|member| {
-                        let name = components[member.as_str()].name.as_str();
-                        if synced_short(name).is_some() {
-                            return None;
-                        }
-                        let (server, _) = name.split_once(':')?;
-                        if input.profiles.iter().any(|p| {
-                            r.profiles.contains(&p.id) && p.claude_plugins.contains(server)
-                        }) {
-                            return None;
-                        }
-                        let skill = (&*r.session, name);
-                        if claude_servers.contains(server) {
-                            classified.insert(skill);
-                            Some(server)
-                        } else {
-                            classified.contains(&skill).then_some(server)
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![]
-            };
+            let skill_servers =
+                if r.harness == Harness::OpenCode && component.category == Category::SkillListing {
+                    component
+                        .members
+                        .iter()
+                        .map(|member| {
+                            let (server, _) = components[member.as_str()].name.split_once(':')?;
+                            measured.contains(server).then_some(server)
+                        })
+                        .collect()
+                } else if claude_listing {
+                    component
+                        .members
+                        .iter()
+                        .map(|member| {
+                            let name = components[member.as_str()].name.as_str();
+                            if synced_short(name).is_some() {
+                                return None;
+                            }
+                            let (server, _) = name.split_once(':')?;
+                            if input.profiles.iter().any(|p| {
+                                r.profiles.contains(&p.id) && p.claude_plugins.contains(server)
+                            }) {
+                                return None;
+                            }
+                            let skill = (&*r.session, name);
+                            if claude_servers.contains(server) {
+                                classified.insert(skill);
+                                Some(server)
+                            } else {
+                                classified.contains(&skill).then_some(server)
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
             let source = (id, owner, skill_servers);
             let revision = if let Some(index) = interned.of.get_index_of(&source) {
                 index
             } else {
                 let mut split = match r.harness {
                     Harness::Codex => codex_pieces(component, &servers, &components, &mut interned),
-                    Harness::OpenCode => {
-                        opencode_pieces(component, &servers, rules, &components, &mut interned)
-                    }
+                    Harness::OpenCode => opencode_pieces(
+                        component,
+                        |name| opencode_server(name, own(), measured.contains(name)),
+                        rules,
+                        &components,
+                        &mut interned,
+                    ),
                     Harness::Antigravity => unreachable!("Antigravity records no context"),
                     Harness::Claude => pieces(component, &components, &source.2, &mut interned)
                         .into_iter()
@@ -2999,16 +3032,12 @@ mod tests {
         );
         let mut components = HashMap::default();
         components.insert(&*member.id, &member);
-        let entries = vec![r#"["mcp","docs"]"#.to_string()];
-        let servers = vec![entries.as_slice()];
+        let mut profile = crate::test_support::make_profile("profile", "/synthetic");
+        profile.harness = Harness::OpenCode;
+        profile.mcp_servers.push(r#"["mcp","docs"]"#.into());
+        let servers = |name: &str| opencode_server(name, std::iter::once(&profile), false);
         let mut interned = Pieces::default();
-        let parts = opencode_pieces(
-            &listing,
-            &servers,
-            Rules::Legacy,
-            &components,
-            &mut interned,
-        );
+        let parts = opencode_pieces(&listing, servers, Rules::Legacy, &components, &mut interned);
         let skill = parts
             .iter()
             .map(|(key, _)| *key)
@@ -3023,15 +3052,8 @@ mod tests {
         // A second owner with the same skill name but no matching declaration keeps its own
         // permission control and cannot clear the first owner's server parent.
         let mut second = Pieces::default();
-        let first = opencode_pieces(&listing, &servers, Rules::Legacy, &components, &mut second);
-        let no_server: Vec<&[String]> = vec![];
-        let unowned = opencode_pieces(
-            &listing,
-            &no_server,
-            Rules::Legacy,
-            &components,
-            &mut second,
-        );
+        let first = opencode_pieces(&listing, servers, Rules::Legacy, &components, &mut second);
+        let unowned = opencode_pieces(&listing, |_| None, Rules::Legacy, &components, &mut second);
         let first_skill = first
             .iter()
             .find(|(key, _)| second.kinds[*key].kind == ContextKind::Skill)

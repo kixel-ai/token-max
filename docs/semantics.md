@@ -905,6 +905,12 @@ reserves it, including commands unavailable in that session.
 Every replacement rebuilds those aliases. Explicit typed-name evidence stays
 separate from catalog membership. A namespaced skill can come from a plugin or
 added directory, or it can be an MCP server skill named `<server>:<skill>`.
+Claude attribution starts with the first request listing both the skill and its
+server's tools or instructions. Later listings of that skill in the session
+keep the attribution if the server disappears. Earlier listings, other skills
+sharing the prefix and claude.ai synced skills gain no such attribution.
+If a call's session never lists the skill, it counts only when its name
+identifies a single skill row.
 The signed-in Claude Code 2.1.358 probe loaded a synthetic stdio MCP server and
 confirmed its Skills-extension handshake in a stream init event. Claude Code's
 `--print` mode does not load MCP skills, so it emitted no Skills-extension

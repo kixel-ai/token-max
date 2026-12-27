@@ -1,3 +1,4 @@
+use super::tests::{component, costs, costs_of, exposure, request, row, skill_use};
 use super::*;
 use crate::report::tests::context_piece;
 use crate::test_support::make_profile;
@@ -103,4 +104,186 @@ fn managed_policy_keeps_a_project_reset_off_under_defaults() {
         path: "/repo/opencode.json".into(),
     });
     assert_eq!(default_state(&cost, &[profile]), Some(false));
+}
+
+#[test]
+fn synced_skills_never_credit_a_server_named_anthropic_skills() {
+    let scan = ExposureScan {
+        components: vec![
+            component(
+                "pdf",
+                Category::SkillListing,
+                "anthropic-skills:pdf",
+                50,
+                &[],
+            ),
+            component("listing", Category::SkillListing, "skills", 100, &["pdf"]),
+            component(
+                "server",
+                Category::McpSchema,
+                "mcp__anthropic-skills__read",
+                100,
+                &[],
+            ),
+        ],
+        requests: vec![exposure("r", &["server", "listing"], 1, 200)],
+        invocations: vec![skill_use(
+            InvocationKind::SkillCall,
+            "anthropic-skills:pdf",
+            2,
+        )],
+        ..ExposureScan::default()
+    };
+    let rows = costs(&scan, &[request("r", 1, 0, 0, 200)], 1.0);
+    let synced = row(&rows, SYNCED_SKILLS);
+    assert_eq!(
+        (synced.mcp_server.as_deref(), synced.calls),
+        (None, Some(1))
+    );
+    let server = row(&rows, "anthropic-skills");
+    assert_eq!(
+        (server.calls, server.last_used, server.verdict),
+        (Some(0), None, Some(Verdict::Off))
+    );
+}
+
+fn docs_listing() -> ExposureScan {
+    ExposureScan {
+        components: vec![
+            component("deploy", Category::SkillListing, "docs:deploy", 50, &[]),
+            component(
+                "listing",
+                Category::SkillListing,
+                "skills",
+                100,
+                &["deploy"],
+            ),
+            component("server", Category::McpSchema, "mcp__docs__read", 100, &[]),
+        ],
+        ..ExposureScan::default()
+    }
+}
+
+#[test]
+fn claude_mcp_evidence_applies_from_the_first_joint_listing_and_only_to_that_skill() {
+    let mut scan = docs_listing();
+    scan.components.extend([
+        component("test", Category::SkillListing, "docs:test", 50, &[]),
+        component(
+            "both",
+            Category::SkillListing,
+            "skills",
+            150,
+            &["deploy", "test"],
+        ),
+    ]);
+    // The same listing crosses the point where the server first appears. After
+    // disconnection, only deploy has ever appeared alongside that server.
+    scan.requests = vec![
+        exposure("after", &["both"], 0, 150),
+        exposure("joint", &["server", "listing"], 1, 200),
+        exposure("before", &["listing"], 0, 100),
+    ];
+    scan.invocations = vec![
+        skill_use(InvocationKind::SkillCall, "docs:deploy", 2),
+        skill_use(InvocationKind::SkillRequest, "docs:deploy", 4),
+        skill_use(InvocationKind::SkillCall, "docs:deploy", 6),
+        skill_use(InvocationKind::SkillCall, "docs:test", 7),
+    ];
+    let requests = [
+        request("before", 1, 0, 0, 100),
+        request("joint", 3, 0, 0, 200),
+        request("after", 5, 0, 0, 150),
+    ];
+    let rows = costs(&scan, &requests, 1.0);
+    let server = row(&rows, "docs");
+    assert_eq!((server.calls, server.last_used), (Some(2), Some(6)));
+    assert_eq!(row(&rows, "docs:test").mcp_server, None);
+    let deploy = |source| {
+        rows.iter()
+            .find(|c| c.name == "docs:deploy" && c.mcp_server.as_deref() == source)
+            .unwrap()
+    };
+    let early = deploy(None);
+    assert_eq!(
+        (early.requests, early.calls, early.last_used),
+        (1, Some(1), Some(2))
+    );
+    let classified = deploy(Some("docs"));
+    assert_eq!(
+        (classified.requests, classified.calls, classified.last_used),
+        (2, Some(2), Some(6))
+    );
+}
+
+#[test]
+fn claude_calls_without_a_listing_need_a_unique_skill_row() {
+    let mut scan = docs_listing();
+    // The caller has the server from the start but never lists the skill.
+    scan.requests.push(exposure("caller", &["server"], 1, 100));
+    let caller = request("caller", 0, 0, 0, 100);
+    scan.requests
+        .push(exposure("joint", &["server", "listing"], 1, 200));
+    let mut joint = request("joint", 2, 0, 0, 200);
+    joint.session = "with-server".into();
+    scan.invocations
+        .push(skill_use(InvocationKind::SkillCall, "docs:deploy", 3));
+    let rows = costs(&scan, &[caller.clone(), joint.clone()], 1.0);
+    assert_eq!(row(&rows, "docs:deploy").calls, Some(1));
+    assert_eq!(row(&rows, "docs").calls, Some(1));
+
+    scan.requests.push(exposure("other", &["listing"], 0, 100));
+    let mut other = request("other", 1, 0, 0, 100);
+    other.session = "without-server".into();
+    let rows = costs(&scan, &[caller, joint, other], 1.0);
+    let skills: Vec<_> = rows.iter().filter(|c| c.name == "docs:deploy").collect();
+    assert_eq!(skills.len(), 2);
+    assert!(
+        skills
+            .iter()
+            .all(|c| c.calls == Some(0) && c.last_used.is_none())
+    );
+    let server = row(&rows, "docs");
+    assert_eq!(
+        (server.calls, server.last_used, server.verdict),
+        (Some(0), None, Some(Verdict::Off))
+    );
+}
+
+#[test]
+fn opencode_calls_still_reach_skill_switches_across_owners() {
+    let mut scan = docs_listing();
+    let mut profiles = [holder("legacy", &[]), holder("rules", &[])];
+    profiles[1].settings_file = "/synthetic/rules/opencode.json".into();
+    profiles[1].settings.insert(
+        crate::opencode::RULES.into(),
+        crate::model::Scalar::Bool(true),
+    );
+    let requests = profiles.each_ref().map(|profile| {
+        let mut r = request(&profile.id, 1, 0, 0, 100);
+        r.harness = Harness::OpenCode;
+        r.profiles = vec![profile.id.clone()].into();
+        let mut shown = exposure(&profile.id, &[], 0, 100);
+        let view = std::sync::Arc::make_mut(&mut shown.view);
+        view.linkage = Linkage::Chronological;
+        view.candidates = vec![Text::from("listing")].into();
+        scan.requests.push(shown);
+        r
+    });
+    scan.invocations.push(Invocation {
+        harness: Harness::OpenCode,
+        target: identity("opencode-skill:docs:deploy"),
+        profiles: vec!["rules".into(), "legacy".into()],
+        group: None,
+        ..skill_use(InvocationKind::SkillCall, "docs:deploy", 2)
+    });
+    let rows = costs_of(&scan, &requests, &profiles, 1.0);
+    let skills: Vec<_> = rows.iter().filter(|c| c.name == "docs:deploy").collect();
+    assert_eq!(skills.len(), 2);
+    assert_ne!(skills[0].control, skills[1].control);
+    assert!(
+        skills
+            .iter()
+            .all(|c| c.calls == Some(1) && c.last_used == Some(2))
+    );
 }

@@ -256,7 +256,7 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
     if same_switch(switch, control) {
         return true;
     }
-    if crate::opencode::policy_covers(switch, control_kind(control), control_name(control)) {
+    if crate::opencode::policy_target(switch, control).is_some() {
         return true;
     }
     if let (
@@ -338,16 +338,15 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
     }
 }
 
-fn control_kind(control: &Control) -> crate::model::ContextKind {
-    crate::opencode::feature(control)
-        .map(|(kind, _)| kind)
-        .unwrap_or(crate::model::ContextKind::Other)
-}
-
-fn control_name(control: &Control) -> &str {
-    crate::opencode::feature(control)
-        .map(|(_, name)| name)
-        .unwrap_or("")
+/// A managed OpenCode policy must win precedence for the resource it matched.
+/// Other managed switches cover the same controls as their user settings.
+pub(crate) fn managed_covers(file: &str, switch: &Control, control: &Control) -> bool {
+    if switch.path.first().is_some_and(|key| key == "policies") {
+        crate::opencode::policy_target(switch, control)
+            .is_some_and(|name| crate::opencode::policy_file_covers(file, switch, name))
+    } else {
+        covers(switch, control)
+    }
 }
 
 /// The server a Claude deny rule turns every tool of off: `mcp__<server>` or
@@ -482,19 +481,11 @@ pub fn applied<'a>(profiles: &'a [Profile], c: &ContextCost) -> Option<&'a Contr
     let control = c.control.as_ref()?;
     let mut found = None;
     for p in profiles.iter().filter(|p| c.profiles.contains(&p.id)) {
-        if let Some((_, policy)) = p.policy_off.iter().find(|(file, k)| {
-            covers(k, control)
-                && (p.harness != crate::model::Harness::OpenCode
-                    || k.path.first().is_none_or(|key| key != "policies")
-                    || crate::opencode::policy_file_covers(
-                        file,
-                        k,
-                        crate::opencode::feature(control).map_or(
-                            control.path.last().map(String::as_str).unwrap_or_default(),
-                            |(_, name)| name,
-                        ),
-                    ))
-        }) {
+        if let Some((_, policy)) = p
+            .policy_off
+            .iter()
+            .find(|(file, k)| managed_covers(file, k, control))
+        {
             found = Some(policy);
             continue;
         }

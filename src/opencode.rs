@@ -771,25 +771,20 @@ fn policy_off(action: &str, resource: &str) -> Control {
     }
 }
 
-/// Whether a managed policy control covers a feature line by kind and name.
-pub(crate) fn policy_covers(control: &Control, kind: ContextKind, name: &str) -> bool {
-    if !control.path.first().is_some_and(|path| path == "policies") {
-        return false;
+/// The concrete resource a managed denial matches. For a nested skill,
+/// `mcp.use` addresses the server while `skill.use` addresses the full name.
+pub(crate) fn policy_target<'a>(policy: &Control, control: &'a Control) -> Option<&'a str> {
+    if policy.path.first()?.as_str() != "policies" {
+        return None;
     }
-    let Some((switch_kind, resource)) = feature(control) else {
-        return false;
+    let (policy_kind, pattern) = feature(policy)?;
+    let (kind, name) = feature(control)?;
+    let target = match (policy_kind, kind) {
+        (ContextKind::McpServer, ContextKind::Skill) => name.split_once(':')?.0,
+        _ if policy_kind == kind => name,
+        _ => return None,
     };
-    if switch_kind == kind {
-        return glob(resource, name) == Some(true);
-    }
-    // OpenCode's MCP policy also gates the skills that server advertises. The skill
-    // namespace is `<server>:<skill>`, so a denied server resource covers its nested
-    // skills while preserving the policy's wildcard semantics.
-    switch_kind == ContextKind::McpServer
-        && kind == ContextKind::Skill
-        && name
-            .split_once(':')
-            .is_some_and(|(server, _)| glob(resource, server) == Some(true))
+    (glob(pattern, target) == Some(true)).then_some(target)
 }
 
 /// A rule of a `permissions` list that can match the `skill` action.
@@ -1465,17 +1460,9 @@ pub(crate) fn profile(
         pretended_on = switched_off(&real)
             .into_iter()
             .filter(|control| {
-                !policy_off.iter().any(|(file, policy)| {
-                    if policy.path.first().is_some_and(|key| key == "policies") {
-                        feature(control).is_some_and(|(kind, name)| {
-                            feature(policy).is_some_and(|(policy_kind, _)| {
-                                policy_kind == kind && policy_file_covers(file, policy, name)
-                            }) && crate::defaults::covers(policy, control)
-                        })
-                    } else {
-                        crate::defaults::covers(policy, control)
-                    }
-                })
+                !policy_off
+                    .iter()
+                    .any(|(file, policy)| crate::defaults::managed_covers(file, policy, control))
             })
             .map(|control| (settings_file.clone(), control))
             .collect();
@@ -2413,9 +2400,16 @@ mod tests {
     #[test]
     fn an_earlier_managed_allow_beats_a_later_wildcard_deny() {
         let w = Workspace::new();
-        let data = w.home.join(".local/share/opencode");
-        std::fs::create_dir_all(&data).unwrap();
-        let root = realpath(&text(&data)).unwrap();
+        let skills = json!([
+            {"id":"docs:deploy", "name":"deploy", "description":"Deploy docs"},
+            {"id":"other:deploy", "name":"deploy", "description":"Deploy other"}
+        ]);
+        sqlite_writer(opencode_database(&w.home))
+            .execute(
+                "UPDATE instruction_blob SET value = ?1 WHERE hash = 'h2'",
+                [skills.to_string()],
+            )
+            .unwrap();
         let config = w.home.join(".config/opencode");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -2435,16 +2429,15 @@ mod tests {
             r#"{"policies":[{"action":"mcp.use","resource":"*","effect":"deny"}]}"#,
         )
         .unwrap();
-        let mut options = w.scan_options().discovery;
-        options.opencode_system_dir = text(&managed);
-        let profile = profile(
-            &options,
-            root.clone(),
-            root,
-            "policy-order",
-            &Inline::shell(),
-        )
-        .unwrap();
+        let mut options = w.scan_options();
+        options.discovery.defaults = true;
+        options.discovery.opencode_system_dir = text(&managed);
+        let scan = crate::reader::scan(&options).unwrap();
+        let profile = scan
+            .profiles
+            .iter()
+            .find(|p| p.harness == Harness::OpenCode)
+            .unwrap();
         assert_eq!(declared(&profile.mcp_servers)[0].name, "docs");
         assert!(
             !profile
@@ -2452,6 +2445,29 @@ mod tests {
                 .iter()
                 .any(|(_, control)| { feature(control) == Some((ContextKind::McpServer, "docs")) })
         );
+        let report = crate::replay::analyze(crate::replay::AnalyzeOptions {
+            scan,
+            catalog: &prices(),
+            since: None,
+            now: OPENCODE_START + 60_000,
+            max_cost_per_use_usd: 1.0,
+            reading: None,
+        })
+        .unwrap();
+        for (name, denied) in [("docs:deploy", false), ("other:deploy", true)] {
+            let cost = report
+                .context
+                .iter()
+                .flat_map(|c| std::iter::once(c).chain(&c.details))
+                .find(|c| c.name == name)
+                .unwrap();
+            assert_eq!(cost.current, !denied, "{name}");
+            assert_eq!(
+                crate::defaults::applied(&report.scan.profiles, cost).is_some(),
+                denied,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -2523,19 +2539,30 @@ mod tests {
             .iter()
             .find(|(_, control)| feature(control) == Some((ContextKind::Skill, "internal-*")))
             .unwrap();
-        assert!(policy_covers(&mcp.1, ContextKind::McpServer, "docs-search"));
-        assert!(policy_covers(
-            &mcp.1,
-            ContextKind::Skill,
-            "docs-search:deploy"
-        ));
-        assert!(policy_covers(
-            &skill.1,
-            ContextKind::Skill,
-            "internal-review"
-        ));
-        assert!(!policy_covers(&mcp.1, ContextKind::McpServer, "other"));
-        assert!(!policy_covers(&mcp.1, ContextKind::Skill, "other:deploy"));
+        let server = |name: &str| {
+            server_off(&Server {
+                name: name.into(),
+                enabled: true,
+                path: vec!["mcp".into(), name.into()],
+            })
+        };
+        assert_eq!(
+            policy_target(&mcp.1, &server("docs-search")),
+            Some("docs-search")
+        );
+        assert_eq!(
+            policy_target(&mcp.1, &skill_off("docs-search:deploy", false)),
+            Some("docs-search")
+        );
+        assert_eq!(
+            policy_target(&skill.1, &skill_off("internal-review", true)),
+            Some("internal-review")
+        );
+        assert_eq!(policy_target(&mcp.1, &server("other")), None);
+        assert_eq!(
+            policy_target(&mcp.1, &skill_off("other:deploy", true)),
+            None
+        );
     }
 
     #[test]

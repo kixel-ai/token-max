@@ -1841,8 +1841,9 @@ fn the_bundled_snapshot_is_the_checked_in_json() {
     assert_eq!(bundled.revision(), hashed);
     assert_eq!(json.revision(), hashed);
     // An `--ssh` destination, which prices from the catalog it receives, names it alike.
-    let sent = postcard::to_stdvec(&bundled).unwrap();
-    let received: Catalog = postcard::from_bytes(&sent).unwrap();
+    let sent = serde_json::to_vec(&bundled).unwrap();
+    let received: Catalog = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(received.models, bundled.models);
     assert!(!received.snapshot);
     assert_eq!(received.revision(), hashed);
 }

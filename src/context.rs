@@ -239,18 +239,28 @@ fn covering<'a>(
 /// when neither applies, so what the requests carried decides. Always None outside
 /// `--defaults`, whose profiles carry no such switches.
 fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
-    // A project file's switch, which no policy outranks, since OpenCode has none.
-    if c.setting_file.is_some() {
-        return Some(true);
+    let mine = || profiles.iter().filter(|p| c.profiles.contains(&p.id));
+    if c.harness == Harness::OpenCode
+        && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill)
+        && mine().any(|p| {
+            p.unresolved_settings
+                .contains_key(crate::opencode::MANAGED_UNRESOLVED)
+        })
+    {
+        return None;
     }
     let control = c.control.as_ref()?;
-    let mine = || profiles.iter().filter(|p| c.profiles.contains(&p.id));
     let covered = |switch: &Control| crate::defaults::covers(switch, control);
     if mine()
         .flat_map(|p| p.policy_off.iter().map(|(_, switch)| switch))
         .any(covered)
     {
         return Some(false);
+    }
+    // A project file's switch is lower than managed policy, so it is only a default when no
+    // managed source keeps the feature unresolved or off.
+    if c.setting_file.is_some() {
+        return Some(true);
     }
     // Restoring a server does not establish whether policy allows each of its tools.
     if mine().flat_map(|p| &p.cached_denials).any(covered) {
@@ -1991,6 +2001,21 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     _ if usd / calls as f64 > input.max_cost_per_use_usd => Verdict::Consider,
                     _ => Verdict::Keep,
                 });
+            }
+            if c.harness == Harness::OpenCode
+                && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill)
+                && c.profiles.iter().any(|id| {
+                    input
+                        .profiles
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .is_some_and(|p| {
+                            p.unresolved_settings
+                                .contains_key(crate::opencode::MANAGED_UNRESOLVED)
+                        })
+                })
+            {
+                c.verdict = None;
             }
             if let Some(parent) = interned.kinds[row.key].parent {
                 details.entry((row.owner, parent)).or_default().push(c);

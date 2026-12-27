@@ -15,7 +15,7 @@ use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use rusqlite::{Row, Transaction};
 use serde_json::{Map, Value};
 
-use crate::collections::{HashMap, HashSet, IndexMap};
+use crate::collections::{HashMap, HashSet, IndexMap, IndexSet};
 use crate::controls::{Env, members};
 use crate::discovery::{join, realpath, resolve};
 use crate::doctor::{Edit, Op};
@@ -54,6 +54,11 @@ pub(crate) const WARMING: &str = "warming.anthropic";
 
 /// The variable holding inline config, which OpenCode reads after every file.
 pub(crate) const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
+
+/// A managed preference or Group Policy source exists, but token-max deliberately does not
+/// parse it. The marker is kept in `Profile::unresolved_settings` so every OpenCode feature
+/// line can remain visible without offering an edit.
+pub(crate) const MANAGED_UNRESOLVED: &str = "__opencode_managed_unresolved";
 
 /// OpenCode's own Code Mode namespaces; any other is an MCP server's.
 pub(crate) const BUILT_IN: [&str; 2] = ["browser", "opencode"];
@@ -144,6 +149,9 @@ pub(crate) struct Layer {
     pub config: Map<String, Value>,
 }
 
+type ManagedSource = (String, String);
+type ManagedLayers = (Vec<Layer>, Option<ManagedSource>);
+
 /// The config files of one profile, lowest precedence first: the global files, then the
 /// file `OPENCODE_CONFIG` names when this shell runs this profile.
 pub(crate) fn layers(
@@ -163,6 +171,76 @@ pub(crate) fn layers(
         }
     }
     Ok(result)
+}
+
+/// Managed OpenCode settings load after inline and project configuration. The system directory
+/// is readable JSONC. macOS preferences and Windows Group Policy are intentionally noticed only
+/// because token-max cannot safely parse either source on every host.
+fn managed_layers(
+    options: &crate::discovery::DiscoveryOptions,
+) -> Result<ManagedLayers, ScanError> {
+    let mut layers = vec![];
+    for name in ["opencode.json", "opencode.jsonc"] {
+        let file = join(&[&options.opencode_system_dir, name]);
+        if std::fs::metadata(&file).is_ok() {
+            layers.push(Layer {
+                file: file.clone(),
+                config: crate::discovery::settings(&file, Harness::OpenCode)?,
+            });
+        }
+    }
+    let preference = options
+        .opencode_managed_preferences
+        .iter()
+        .find(|file| std::fs::metadata(file).is_ok())
+        .cloned();
+    let registry = managed_registry_config_present();
+    let unresolved = preference
+        .map(|file| {
+            let reason = format!(
+                "OpenCode's managed preferences {file} exist, but token-max doesn't read them, so its cache TTL, MCP and skill switches, and subagent model settings are unresolved"
+            );
+            (file, reason)
+        })
+        .or_else(|| {
+            registry.then(|| {
+                (
+                    "HKLM\\SOFTWARE\\Policies\\opencode\\Config".into(),
+                    "OpenCode's Group Policy HKLM\\SOFTWARE\\Policies\\opencode\\Config exists, but token-max doesn't read it, so its cache TTL, MCP and skill switches, and subagent model settings are unresolved".into(),
+                )
+            })
+        });
+    Ok((layers, unresolved))
+}
+
+#[cfg(windows)]
+fn managed_registry_config_present() -> bool {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| {
+            std::env::var_os("SystemDrive")
+                .filter(|drive| !drive.is_empty())
+                .map(|drive| format!(r"{}\Windows", drive.to_string_lossy()).into())
+        })
+        .unwrap_or_else(|| r"C:\Windows".into());
+    std::process::Command::new(
+        std::path::PathBuf::from(root)
+            .join("System32")
+            .join("reg.exe"),
+    )
+    .args([
+        "query",
+        r"HKLM\SOFTWARE\Policies\opencode",
+        "/v",
+        "Config",
+        "/reg:64",
+    ])
+    .status()
+    .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(windows))]
+fn managed_registry_config_present() -> bool {
+    false
 }
 
 /// The project config files OpenCode reads for a session in `cwd`, lowest precedence first:
@@ -356,6 +434,16 @@ pub(crate) fn project_resets(global: &[Layer], project: &[Layer]) -> Vec<(FileOw
 /// The server or skill an OpenCode switch turns off, by its kind and name.
 pub(crate) fn feature(control: &Control) -> Option<(ContextKind, &str)> {
     match (control.path.as_slice(), &control.value) {
+        ([policies, action, resource], ControlValue::Rule { effect, .. })
+            if policies == "policies" && effect == "deny" && action == "mcp.use" =>
+        {
+            Some((ContextKind::McpServer, resource))
+        }
+        ([policies, action, resource], ControlValue::Rule { effect, .. })
+            if policies == "policies" && effect == "deny" && action == "skill.use" =>
+        {
+            Some((ContextKind::Skill, resource))
+        }
         ([rules], ControlValue::Rule { resource, .. }) if rules == RULES => {
             Some((ContextKind::Skill, resource))
         }
@@ -466,6 +554,121 @@ pub(crate) fn switched_off(config: &Map<String, Value>) -> Vec<Control> {
         }
     }
     result
+}
+
+/// A policy statement in the form OpenCode accepts. Legacy `integration.use` statements
+/// carrying an `mcp:` or `skill:` resource were renamed by OpenCode and retain that meaning.
+fn policy_statement(value: &Value) -> Option<(&str, &str, &str)> {
+    let action = value.get("action")?.as_str()?;
+    let resource = value.get("resource")?.as_str()?;
+    let effect = value.get("effect")?.as_str()?;
+    let (action, resource) = match (action, resource.split_once(':')) {
+        ("integration.use", Some((kind, resource))) => match kind {
+            "mcp" => ("mcp.use", resource),
+            "skill" => ("skill.use", resource),
+            _ => (action, resource),
+        },
+        _ => (action, resource),
+    };
+    Some((action, resource, effect))
+}
+
+/// OpenCode's policy decision, with the file that owns it. Policies from the earliest loaded
+/// layer win, while the last matching statement inside that layer wins as in OpenCode.
+fn policy_decision(layers: &[Layer], action: &str, resource: &str) -> Option<(String, String)> {
+    for layer in layers {
+        let found = layer
+            .config
+            .get("policies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(policy_statement)
+            .rfind(|(a, pattern, _)| *a == action && glob(pattern, resource) == Some(true));
+        if let Some((_, _, effect)) = found {
+            return Some((effect.to_string(), layer.file.clone()));
+        }
+    }
+    None
+}
+
+/// The denied resource patterns in a policy source, retaining only entries whose effective
+/// decision is still a denial after earlier sources have been considered.
+fn policy_denials(layers: &[Layer], action: &str) -> Vec<(String, String)> {
+    let mut result = vec![];
+    for layer in layers {
+        let entries: Vec<(&str, &str, &str)> = layer
+            .config
+            .get("policies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(policy_statement)
+            .filter(|(a, _, _)| *a == action)
+            .collect();
+        for (_, resource, _) in entries.iter().copied().filter(|(_, _, e)| *e == "deny") {
+            if policy_decision(layers, action, resource).is_some_and(|(winner, _)| winner == "deny")
+            {
+                result.push((resource.to_string(), layer.file.clone()));
+            }
+        }
+    }
+    result
+}
+
+/// Managed policy controls for the features a profile's effective config declares. The control
+/// is the same one a user file would use, so defaults and report ownership can share it.
+fn managed_policy_controls(
+    layers: &[Layer],
+    config: &Map<String, Value>,
+) -> Vec<(String, Control)> {
+    let mut result = vec![];
+    for (resource, file) in policy_denials(layers, "mcp.use") {
+        result.push((file, policy_off("mcp.use", &resource)));
+    }
+    let mut skills: IndexSet<String> = IndexSet::default();
+    for control in switched_off(config) {
+        if let Some((ContextKind::Skill, id)) = feature(&control) {
+            skills.insert(id.to_string());
+        }
+    }
+    for (resource, file) in policy_denials(layers, "skill.use") {
+        if resource.contains(['*', '?']) {
+            result.push((file, policy_off("skill.use", &resource)));
+        } else {
+            skills.insert(resource);
+        }
+    }
+    for id in skills {
+        if let Some((effect, file)) = policy_decision(layers, "skill.use", &id)
+            && effect == "deny"
+        {
+            result.push((file, skill_off(&id, true)));
+        }
+    }
+    result
+}
+
+/// A managed policy denial, kept as a switch-shaped control so reports can name its owner while
+/// never offering an edit to the policy itself.
+fn policy_off(action: &str, resource: &str) -> Control {
+    Control {
+        path: vec!["policies".into(), action.into(), resource.into()],
+        value: ControlValue::Rule {
+            action: action.into(),
+            resource: resource.into(),
+            effect: "deny".into(),
+        },
+        append: false,
+    }
+}
+
+/// Whether a managed policy control covers a feature line by kind and name.
+pub(crate) fn policy_covers(control: &Control, kind: ContextKind, name: &str) -> bool {
+    control.path.first().is_some_and(|path| path == "policies")
+        && feature(control).is_some_and(|(switch_kind, resource)| {
+            switch_kind == kind && glob(resource, name) == Some(true)
+        })
 }
 
 /// A rule of a `permissions` list that can match the `skill` action.
@@ -925,6 +1128,7 @@ impl Inline<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CacheStack {
     files: Vec<Layer>,
+    managed: Vec<Layer>,
     /// `OPENCODE_CONFIG_CONTENT`'s layer, read after every file, or why what it sets is
     /// unknown.
     inline: Result<Option<Map<String, Value>>, String>,
@@ -936,7 +1140,13 @@ pub(crate) struct CacheStack {
 impl CacheStack {
     /// The stack `files` and `env`'s inline config, from `source`, make, with user settings in
     /// `settings_file`.
-    fn of(files: &[Layer], env: &Env, settings_file: &str, source: &Inline<'_>) -> Self {
+    fn of(
+        files: &[Layer],
+        managed: &[Layer],
+        env: &Env,
+        settings_file: &str,
+        source: &Inline<'_>,
+    ) -> Self {
         let content = env.get(CONFIG_CONTENT).filter(|c| !c.is_empty());
         let inline = match (source.secret, content.map(|c| parse_config(c))) {
             (Some(why), _) => Err(format!("{why}, so the cache.ttl it may set is unknown")),
@@ -949,6 +1159,13 @@ impl CacheStack {
         };
         Self {
             files: files
+                .iter()
+                .map(|l| Layer {
+                    file: l.file.clone(),
+                    config: cache_only(&l.config),
+                })
+                .collect(),
+            managed: managed
                 .iter()
                 .map(|l| Layer {
                     file: l.file.clone(),
@@ -975,6 +1192,7 @@ impl CacheStack {
                     .iter()
                     .map(|config| CacheLayer::Inline(&self.inline_owner.site, config)),
             )
+            .chain(self.managed.iter().map(CacheLayer::File))
             .collect())
     }
 
@@ -1062,7 +1280,26 @@ pub(crate) fn profile(
 ) -> Result<Profile, ScanError> {
     let env = &shell_env(options, &canonical);
     let layers = layers(options, env)?;
-    let config = merged(&layers);
+    let (managed, managed_unresolved) = managed_layers(options)?;
+    let mut all_layers = layers.clone();
+    all_layers.extend(managed.clone());
+    let config = merged(&all_layers);
+    // Managed policies are evaluated before all file-backed user and project policies even
+    // though their settings load last and override the merged config.
+    let mut policy_layers = managed.clone();
+    policy_layers.extend(layers.clone());
+    let managed_files: HashSet<&str> = managed.iter().map(|l| l.file.as_str()).collect();
+    let mut policy_off: Vec<(String, Control)> = managed_policy_controls(&policy_layers, &config)
+        .into_iter()
+        .filter(|(file, _)| managed_files.contains(file.as_str()))
+        .collect();
+    for layer in &managed {
+        policy_off.extend(
+            switched_off(&layer.config)
+                .into_iter()
+                .map(|control| (layer.file.clone(), control)),
+        );
+    }
     let settings_file = settings_file(&options.home, env);
     // `OPENCODE_DB` names another database, relative to the data directory; `:memory:` keeps
     // none.
@@ -1085,16 +1322,24 @@ pub(crate) fn profile(
         }
     };
     // `OPENCODE_CONFIG_CONTENT` is read after every file, so it outranks them.
-    let cache = CacheStack::of(&layers, env, &settings_file, inline);
+    let cache = CacheStack::of(&layers, &managed, env, &settings_file, inline);
     // One lifetime covers every agent, so both buckets hold it; the TTL line reads the main.
-    let ttl = cache.ttl(&[]);
+    let mut ttl = cache.ttl(&[]);
     let warms = cache.warms(&[]);
-    let user = layers
+    if let Some((source, reason)) = &managed_unresolved {
+        ttl = TtlControl {
+            value: None,
+            owner: SettingOwner::key(source, TTL_KEY),
+            reason: reason.clone(),
+            varies: false,
+        };
+    }
+    let user = all_layers
         .iter()
         .find(|l| l.file == settings_file)
         .map_or_else(Map::new, |l| l.config.clone());
     // `OPENCODE_CONFIG`'s file, which overrides the global one changes are written to.
-    let outranking_files = later_layers(&layers, &settings_file)
+    let outranking_files = later_layers(&all_layers, &settings_file)
         .iter()
         .filter(|l| !l.config.is_empty())
         .map(|l| l.file.clone())
@@ -1107,10 +1352,15 @@ pub(crate) fn profile(
             .map(|control| (settings_file.clone(), control))
             .collect();
     }
-    let reallowed = skills_reallowed(&layers, &settings_file);
+    let reallowed = skills_reallowed(&all_layers, &settings_file);
     // A project's skill switches resolve over these, as the files really are.
     let real_global = match options.defaults {
-        true => real_layers(&layers.iter().map(|l| l.file.clone()).collect::<Vec<_>>())?,
+        true => real_layers(
+            &all_layers
+                .iter()
+                .map(|l| l.file.clone())
+                .collect::<Vec<_>>(),
+        )?,
         false => vec![],
     };
     let source = ProfileSource {
@@ -1141,11 +1391,20 @@ pub(crate) fn profile(
         layers: None,
         antigravity: None,
     };
-    Ok(Profile {
+    let mut agents = agent_controls(&all_layers);
+    let mut unresolved_settings = IndexMap::default();
+    if let Some((_, reason)) = managed_unresolved {
+        unresolved_settings.insert(MANAGED_UNRESOLVED.into(), reason.clone());
+        agents.model = None;
+        agents.effort = None;
+        agents.unresolved = Some(reason.clone());
+        agents.effort_unresolved = Some(reason);
+    }
+    let profile = Profile {
         settings: [
             (
                 RULES,
-                layers
+                all_layers
                     .iter()
                     .any(|l| l.config.get(RULES).is_some_and(Value::is_array)),
             ),
@@ -1158,17 +1417,28 @@ pub(crate) fn profile(
         .collect(),
         mcp_servers: servers(&config)
             .iter()
-            .filter(|s| s.enabled)
+            .filter(|s| {
+                s.enabled
+                    && !policy_off.iter().any(|(_, control)| {
+                        policy_covers(control, ContextKind::McpServer, &s.name)
+                            || feature(control).is_some_and(|(kind, name)| {
+                                kind == ContextKind::McpServer && name == s.name
+                            })
+                    })
+            })
             .map(entry)
             .collect(),
-        agents: agent_controls(&layers),
+        agents,
         outranking_files,
         switched_off: switched_off(&user),
         pretended_on,
         real_global,
+        policy_off,
+        unresolved_settings,
         cache_stack: Some(cache),
         ..Profile::new(source, ttl, compaction)
-    })
+    };
+    Ok(profile)
 }
 
 /// What one tool call in a request was, by name only, never its input or output.
@@ -1888,6 +2158,167 @@ mod tests {
         let rules = skill_rules(Some(&rules));
         assert_eq!(rules.len(), 2);
         assert_eq!(effect(&rules, "s"), None);
+    }
+
+    #[test]
+    fn managed_config_outranks_inline_and_user_layers() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let config = w.home.join(".config/opencode");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("opencode.json"),
+            r#"{"model":"user/model","mcp":{"servers":{"docs":{"type":"remote"}}},"providers":{"anthropic":{"settings":{"cache":{"ttl":"5m"}}}},"agents":{"explore":{"model":"user/explore"}}}"#,
+        )
+        .unwrap();
+        let managed = w.home.join("managed-opencode");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("opencode.json"),
+            r#"{"model":"managed/model","mcp":{"servers":{"docs":{"type":"remote","disabled":true}}},"providers":{"anthropic":{"settings":{"cache":{"ttl":"1h"}}}},"agents":{"explore":{"model":"managed/explore"}}}"#,
+        )
+        .unwrap();
+        let mut options = w.scan_options().discovery;
+        options.opencode_system_dir = text(&managed);
+        options.env.insert(
+            CONFIG_CONTENT.into(),
+            r#"{"providers":{"anthropic":{"settings":{"cache":{"ttl":"5m"}}}}}"#.into(),
+        );
+        let profile = profile(&options, root.clone(), root, "managed", &Inline::shell()).unwrap();
+        assert_eq!(profile.ttl.main.value, Some(Ttl::OneHour));
+        assert!(
+            profile
+                .ttl
+                .main
+                .owner
+                .to_string()
+                .starts_with(&text(&managed))
+        );
+        assert!(profile.mcp_servers.is_empty());
+        assert_eq!(profile.agents.session.as_ref().unwrap().value, "model");
+        assert_eq!(
+            profile.agents.definitions[0].model.as_deref(),
+            Some("explore")
+        );
+    }
+
+    #[test]
+    fn managed_policy_is_earlier_than_a_user_allow_and_keeps_a_server_off() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let config = w.home.join(".config/opencode");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("opencode.json"),
+            r#"{"mcp":{"servers":{"docs":{"type":"remote"}}},"policies":[{"action":"mcp.use","resource":"docs","effect":"allow"}]}"#,
+        )
+        .unwrap();
+        let managed = w.home.join("managed-opencode");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("opencode.json"),
+            r#"{"policies":[{"action":"mcp.use","resource":"docs","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        let mut options = w.scan_options().discovery;
+        options.opencode_system_dir = text(&managed);
+        let profile = profile(&options, root.clone(), root, "policy", &Inline::shell()).unwrap();
+        assert!(profile.mcp_servers.is_empty());
+        assert!(profile.policy_off.iter().any(|(file, control)| {
+            file == &text(&managed.join("opencode.json"))
+                && feature(control) == Some((ContextKind::McpServer, "docs"))
+        }));
+    }
+
+    #[test]
+    fn legacy_managed_skill_policy_becomes_a_switch() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let managed = w.home.join("managed-opencode");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(
+            managed.join("opencode.json"),
+            r#"{"policies":[{"action":"integration.use","resource":"skill:review","effect":"deny"}]}"#,
+        )
+        .unwrap();
+        let mut options = w.scan_options().discovery;
+        options.opencode_system_dir = text(&managed);
+        let profile = profile(
+            &options,
+            root.clone(),
+            root,
+            "skill-policy",
+            &Inline::shell(),
+        )
+        .unwrap();
+        assert!(
+            profile
+                .policy_off
+                .iter()
+                .any(|(_, control)| { feature(control) == Some((ContextKind::Skill, "review")) })
+        );
+    }
+
+    #[test]
+    fn managed_policy_wildcards_cover_servers_and_skills() {
+        let layers = [Layer {
+            file: "/etc/opencode/opencode.json".into(),
+            config: json!({
+                "policies": [
+                    {"action": "mcp.use", "resource": "docs-*", "effect": "deny"},
+                    {"action": "skill.use", "resource": "internal-*", "effect": "deny"}
+                ]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        }];
+        let controls = managed_policy_controls(
+            &layers,
+            &json!({"mcp": {"servers": {"docs": {"type": "remote"}}}})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let mcp = controls
+            .iter()
+            .find(|(_, control)| feature(control) == Some((ContextKind::McpServer, "docs-*")))
+            .unwrap();
+        let skill = controls
+            .iter()
+            .find(|(_, control)| feature(control) == Some((ContextKind::Skill, "internal-*")))
+            .unwrap();
+        assert!(policy_covers(&mcp.1, ContextKind::McpServer, "docs-search"));
+        assert!(policy_covers(
+            &skill.1,
+            ContextKind::Skill,
+            "internal-review"
+        ));
+        assert!(!policy_covers(&mcp.1, ContextKind::McpServer, "other"));
+    }
+
+    #[test]
+    fn unreadable_managed_preferences_leave_opencode_controls_unresolved() {
+        let w = Workspace::new();
+        let data = w.home.join(".local/share/opencode");
+        std::fs::create_dir_all(&data).unwrap();
+        let root = realpath(&text(&data)).unwrap();
+        let plist = w.home.join("ai.opencode.managed.plist");
+        std::fs::write(&plist, "not parsed").unwrap();
+        let mut options = w.scan_options().discovery;
+        options.opencode_managed_preferences = vec![text(&plist)];
+        let profile =
+            profile(&options, root.clone(), root, "unresolved", &Inline::shell()).unwrap();
+        let reason = profile.unresolved_settings.get(MANAGED_UNRESOLVED).unwrap();
+        assert!(reason.contains(&text(&plist)));
+        assert!(profile.ttl.main.value.is_none());
+        assert!(profile.agents.unresolved.is_some());
     }
 
     #[test]

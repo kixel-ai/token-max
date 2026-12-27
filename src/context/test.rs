@@ -85,3 +85,22 @@ fn a_project_reset_names_a_line_only_when_every_request_ran_under_its_file() {
     claude.harness = Harness::Claude;
     assert_eq!(file(&claude, &[Some("/a")], &profiles), None);
 }
+
+#[test]
+fn managed_policy_keeps_a_project_reset_off_under_defaults() {
+    let mut profile = holder("native", &[("/repo", "/repo/opencode.json")]);
+    let control = crate::opencode::server_off(&crate::opencode::Server {
+        name: "docs".into(),
+        enabled: true,
+        path: vec!["mcp".into(), "servers".into(), "docs".into()],
+    });
+    profile
+        .policy_off
+        .push(("/etc/opencode/opencode.json".into(), control.clone()));
+    let mut cost = docs(&["native"]);
+    cost.control = Some(control);
+    cost.setting_file = Some(crate::owner::FileOwner {
+        path: "/repo/opencode.json".into(),
+    });
+    assert_eq!(default_state(&cost, &[profile]), Some(false));
+}

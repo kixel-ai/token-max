@@ -772,6 +772,16 @@ fn switch(members: &[&Profile], edit: Edit, defaults: bool) -> How {
         edits: vec![edit],
     };
     let key = patch.edits[0].path.join(".");
+    if profile.harness == Harness::OpenCode
+        && let Some(reason) = profile
+            .unresolved_settings
+            .get(crate::opencode::MANAGED_UNRESOLVED)
+    {
+        return How::Manual {
+            step: format!("check OpenCode managed policy before changing {key}"),
+            reason: reason.clone(),
+        };
+    }
     if let Some(reason) = members.iter().find_map(|m| m.unresolved_settings.get(&key)) {
         return How::Manual {
             step: format!("check admin-console policy before changing {key}"),
@@ -858,6 +868,13 @@ fn outranking(profile: &Profile, edit: &Edit, defaults: bool) -> Result<Vec<Stri
 /// Any such file counts, even one that a higher file overrides back: the maintainer chose
 /// to keep offering the switch in that case rather than resolve each chain here.
 pub(crate) fn outranked(profile: &Profile, control: &Control) -> bool {
+    if profile.harness == Harness::OpenCode
+        && profile
+            .unresolved_settings
+            .contains_key(crate::opencode::MANAGED_UNRESOLVED)
+    {
+        return true;
+    }
     if profile
         .unresolved_settings
         .contains_key(&control.path.join("."))

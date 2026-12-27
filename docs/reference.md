@@ -519,6 +519,18 @@ userinfo, query values and fragment of any URL in a value, show masked in the
 confirm's diff. The `sessions` export, T3's `opencode` instances and
 `--ssh` hosts read OpenCode the same way; `audit` does not.
 
+OpenCode's machine-managed `opencode.json` and `opencode.jsonc` files under
+`/etc/opencode`, `/Library/Application Support/opencode` or the Windows system
+drive's `ProgramData\opencode` outrank every user, project and inline file.
+token-max reads those files and never offers an edit that would override them.
+It notices macOS's `ai.opencode.managed.plist` and Windows Group Policy's
+`HKLM\SOFTWARE\Policies\opencode\Config`, but does not read either source, so
+the cache TTL, MCP and skill switches, and subagent model lines they could set
+remain unresolved. OpenCode Console workspace configuration is held in the
+running process below user configuration, so token-max cannot observe it. The
+experimental per-project overlay under `~/.config/opencode/project/` is disabled
+in released OpenCode versions.
+
 Every assistant step OpenCode recorded usage for is one request, priced from
 its recorded `providerID` and model ID (see [Prices](#prices)); OpenCode's own
 `cost` field is never read. A step OpenCode 2.4.4 or later may have recorded at
@@ -1165,8 +1177,8 @@ Antigravity's `config/config.json` and `settings.json`, T3 Code's
 `CLAUDE_CODE_PROMPT_CACHE_TTL`, `OPENCODE_CONFIG_CONTENT` and
 `AGY_CLI_AUTO_COMPACT_OVERRIDE`, read as unset, so each setting is at its
 documented default. Managed and system policy (`managed-settings.json`,
-`/etc/codex/config.toml`, `/etc/codex/requirements.toml`) still apply, since a
-user can't change them. For every Claude Code check, a nonempty
+`/etc/codex/config.toml`, `/etc/codex/requirements.toml` and OpenCode's machine
+managed config directory) still apply, since a user can't change them. For every Claude Code check, a nonempty
 `remote-settings.json` in the profile replaces `managed-settings.json`.
 The scan skips the replaced file, even if malformed. An unreadable or empty
 cache leaves the file in place. The cache may be stale, so settings it

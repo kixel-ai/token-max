@@ -1631,6 +1631,32 @@ impl Reader {
                 .flat_map(|p| crate::opencode::declared(&p.mcp_servers))
                 .map(|s| s.name)
                 .collect();
+            let denied: HashSet<String> = profiles
+                .iter()
+                .filter(|p| ids.contains(&p.id))
+                .flat_map(|p| p.policy_off.iter())
+                .filter_map(|(_, control)| {
+                    crate::opencode::feature(control).and_then(|(kind, name)| {
+                        (kind == crate::model::ContextKind::McpServer).then(|| name.to_string())
+                    })
+                })
+                .collect();
+            let policy_denied: Vec<crate::model::Control> = profiles
+                .iter()
+                .filter(|p| ids.contains(&p.id))
+                .flat_map(|p| p.policy_off.iter())
+                .filter(|(_, control)| control.path.first().is_some_and(|key| key == "policies"))
+                .map(|(_, control)| control.clone())
+                .collect();
+            let denied_by_policy = |name: &str| {
+                policy_denied.iter().any(|control| {
+                    crate::opencode::policy_covers(
+                        control,
+                        crate::model::ContextKind::McpServer,
+                        name,
+                    )
+                })
+            };
             for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
                 if !unresolved.is_empty() {
                     p.mcp_servers.clear();
@@ -1692,7 +1718,12 @@ impl Reader {
                         .iter()
                         .filter(|name| own.iter().all(|o| o.name != **name))
                         .cloned();
-                    let enabled = own.iter().filter(|o| o.enabled).map(|o| o.name.clone());
+                    let enabled = own
+                        .iter()
+                        .filter(|o| {
+                            o.enabled && !denied.contains(&o.name) && !denied_by_policy(&o.name)
+                        })
+                        .map(|o| o.name.clone());
                     (s.key.clone(), kept.chain(enabled).collect())
                 })
                 .collect();

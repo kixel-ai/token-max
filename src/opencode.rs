@@ -2446,9 +2446,11 @@ mod tests {
             .iter()
             .find(|(_, control)| feature(control) == Some((ContextKind::McpServer, "docs-search")))
             .unwrap();
-        assert!(controls.iter().any(|(_, control)| {
-            feature(control) == Some((ContextKind::McpServer, "docs-*"))
-        }));
+        assert!(
+            controls.iter().any(|(_, control)| {
+                feature(control) == Some((ContextKind::McpServer, "docs-*"))
+            })
+        );
         assert!(controls.iter().any(|(_, control)| {
             feature(control) == Some((ContextKind::McpServer, "docs-admin"))
         }));

@@ -1980,7 +1980,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             targets.get(&i.target)
         } else {
             // A namespace switch also removes uses of unmeasured members.
-            let mut keys: Vec<usize> = if i.group.as_ref() == Some(&synced_group) {
+            let keys: Vec<usize> = if i.group.as_ref() == Some(&synced_group) {
                 interned
                     .ids
                     .get(SYNCED_SKILLS_KEY)
@@ -1990,22 +1990,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             } else {
                 interned.skills.get(&i.target).cloned().unwrap_or_default()
             };
-            if i.harness == Harness::Claude {
-                let servers = session_servers.get(&*i.session);
-                keys.retain(|key| {
-                    let Some((server, _)) = interned.kinds[*key].name.split_once(':') else {
-                        return true;
-                    };
-                    let mcp = servers.is_some_and(|servers| servers.contains(server));
-                    let classified = interned.kinds[*key]
-                        .control
-                        .as_ref()
-                        .is_some_and(|control| {
-                            matches!(&control.value, ControlValue::Text(rule) if rule.starts_with("Skill("))
-                        });
-                    mcp == classified
-                });
-            }
             // Typed requests still work when only the model listing is hidden.
             let counts = |key: &usize| match i.kind {
                 InvocationKind::SkillCall => i.status != InvocationStatus::Reference,
@@ -3843,6 +3827,19 @@ mod tests {
                 exposure("r1", &["docs-tool", "listing"], 0, 200),
                 exposure("r2", &["listing"], 0, 100),
             ],
+            invocations: vec![Invocation {
+                id: "invoke-without-mcp".into(),
+                target: identity("skill:docs:deploy"),
+                group: Some(identity("plugin:docs")),
+                kind: InvocationKind::SkillCall,
+                status: InvocationStatus::Called,
+                via: Via::Tool,
+                session: "without-mcp".into(),
+                turn: None,
+                harness: Harness::Claude,
+                time: 3,
+                profiles: vec!["profile".into()],
+            }],
             ..ExposureScan::default()
         };
         let mut first = request("r1", 1, 0, 0, 200);
@@ -3861,12 +3858,14 @@ mod tests {
             mcp.control.as_ref().map(|control| &control.value),
             Some(ControlValue::Text(rule)) if rule == "Skill(docs:deploy)"
         ));
+        assert_eq!(mcp.calls, Some(1));
         let unresolved = rows
             .iter()
             .find(|cost| cost.name == "docs:deploy" && cost.control.is_none())
             .expect("unresolved skill row");
         assert_eq!(unresolved.kind, ContextKind::Skill);
         assert_eq!(unresolved.verdict, None);
+        assert_eq!(unresolved.calls, Some(1));
     }
 
     #[test]

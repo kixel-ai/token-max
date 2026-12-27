@@ -51,7 +51,7 @@ Each run:
 
 The recurrence ends when the maintainer drops this quest.
 
-The 2026-12-26 survey checked Claude Code 2.1.358, codex-cli 0.180.0 and
+Baseline, checked 2026-12-26: Claude Code 2.1.358, codex-cli 0.180.0 and
 agy 1.6.4. It covered stable releases since 2.1.340, 0.175.0 and 1.5.27
 respectively. `agy changelog` on 1.6.1 included 1.6.4.
 `code.claude.com` was unreachable from the host, so the Claude Code references

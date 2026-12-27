@@ -1065,8 +1065,8 @@ impl FileState {
                     (Harness::Claude, true) => Agent::Subagent,
                     (Harness::Claude, false) => Agent::Main,
                     (Harness::Codex, _) => Agent::Unknown,
-                    (Harness::OpenCode | Harness::Antigravity, _) => {
-                        unreachable!("OpenCode and Antigravity are read by their own modules")
+                    (Harness::Antigravity, _) => {
+                        unreachable!("Antigravity is read by its own module")
                     }
                 },
                 model: None,
@@ -1178,8 +1178,8 @@ fn request(
             api: match snapshot.harness {
                 Harness::Claude => Api::Messages,
                 Harness::Codex => Api::Responses,
-                Harness::OpenCode | Harness::Antigravity => {
-                    unreachable!("OpenCode and Antigravity are read by their own modules")
+                Harness::Antigravity => {
+                    unreachable!("Antigravity is read by its own module")
                 }
             },
             source: context.source.clone(),
@@ -1368,9 +1368,6 @@ struct Reader {
     sessions: Sessions,
     /// Each Antigravity MCP server, skill and rule file, with its window's uses.
     antigravity: Vec<crate::antigravity::Feature>,
-    /// Under `--defaults`, each OpenCode session directory's project files as they really
-    /// are, whose switches reach a profile only once T3 has settled who ran its requests.
-    opencode_projects: HashMap<String, Vec<crate::opencode::Layer>>,
 }
 
 /// Per-transcript reading: what a transcript's own records establish, which never depends on
@@ -1532,218 +1529,6 @@ impl Reader {
             .counts
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(counts);
-    }
-
-    /// Read every OpenCode database once, as the profiles that share it.
-    fn opencode(
-        &mut self,
-        profiles: &mut [Profile],
-        options: &crate::discovery::DiscoveryOptions,
-        native: &mut crate::t3::NativeIds,
-        exposure: &mut ExposureReader,
-    ) -> Result<(), ScanError> {
-        let mut databases: IndexMap<String, Vec<String>> = IndexMap::default();
-        for p in profiles.iter().filter(|p| p.harness == Harness::OpenCode) {
-            for history in &p.histories {
-                databases
-                    .entry(history.clone())
-                    .or_default()
-                    .push(p.id.clone());
-            }
-        }
-        for (file, ids) in databases {
-            let history = crate::opencode::read(&file, &ids)?;
-            for issue in &history.issues {
-                self.issues.insert(issue.clone().into());
-            }
-            let file: Text = file.into();
-            for session in &history.sessions {
-                self.sessions.recorded(Harness::OpenCode, session, &file);
-                native.opencode(&session.key, &session.id, session.parent.as_deref());
-            }
-            // The project files each session's directory reads. A server one declares replaces
-            // the global one there, and a skill rule one sets follows the global ones, so a
-            // switch in the global file would not reach either.
-            let mut projects: HashMap<&str, Vec<crate::opencode::Server>> = HashMap::default();
-            let mut unresolved: Vec<&str> = vec![];
-            let mut reallowed = false;
-            // Each project's files, which sit between the global ones and the shell's inline
-            // config for the Anthropic cache lifetime and warming.
-            let mut project_files: HashMap<&str, Vec<crate::opencode::Layer>> = HashMap::default();
-            for cwd in history.sessions.iter().filter_map(|s| s.cwd.as_deref()) {
-                if projects.contains_key(cwd) || unresolved.contains(&cwd) {
-                    continue;
-                }
-                // Each file is read once: `--defaults` pretends its switches away, and what it
-                // really leaves off is kept beside it.
-                let layers = crate::opencode::project_files(cwd)
-                    .and_then(|files| crate::opencode::real_layers(&files))
-                    .map(|real| match options.defaults {
-                        false => real,
-                        true => {
-                            let pretended = real
-                                .iter()
-                                .map(|l| crate::opencode::Layer {
-                                    config: crate::opencode::pretended(l.config.clone()),
-                                    file: l.file.clone(),
-                                })
-                                .collect();
-                            self.opencode_projects.insert(cwd.into(), real);
-                            pretended
-                        }
-                    });
-                match layers {
-                    Ok(layers) => {
-                        reallowed |= layers.iter().any(|l| crate::opencode::reallows(&l.config));
-                        // A project's declaration replaces the global one by name.
-                        let declared = crate::opencode::project_servers(&layers)
-                            .into_iter()
-                            .map(|(_, s)| s)
-                            .collect();
-                        projects.insert(cwd, declared);
-                        project_files.insert(cwd, layers);
-                    }
-                    Err(_) => unresolved.push(cwd),
-                }
-            }
-            // Where each session sent straight to Anthropic ran, which sets the cache lifetime
-            // and warming it ran with.
-            let anthropic: HashSet<&str> = history
-                .requests
-                .iter()
-                .filter(|r| crate::opencode::anthropic(r))
-                .map(|r| &*r.session)
-                .collect();
-            let anthropic_dirs: IndexSet<Option<&str>> = history
-                .sessions
-                .iter()
-                .filter(|s| anthropic.contains(&*s.key))
-                .map(|s| s.cwd.as_deref())
-                .collect();
-            for cwd in &unresolved {
-                self.issues.insert(
-                    format!(
-                        "OpenCode project settings under {cwd} could not be read, so OpenCode's MCP servers and skills there offer no switch"
-                    )
-                    .into(),
-                );
-            }
-            let global: Vec<String> = profiles
-                .iter()
-                .filter(|p| ids.contains(&p.id))
-                .flat_map(|p| crate::opencode::declared(&p.mcp_servers))
-                .map(|s| s.name)
-                .collect();
-            let managed_servers = crate::opencode::managed_server_states(options);
-            let denied: HashSet<String> = profiles
-                .iter()
-                .filter(|p| ids.contains(&p.id))
-                .flat_map(|p| p.policy_off.iter())
-                .filter_map(|(_, control)| {
-                    crate::opencode::feature(control).and_then(|(kind, name)| {
-                        (kind == crate::model::ContextKind::McpServer).then(|| name.to_string())
-                    })
-                })
-                .collect();
-            let policy_denied: Vec<(String, crate::model::Control)> = profiles
-                .iter()
-                .filter(|p| ids.contains(&p.id))
-                .flat_map(|p| p.policy_off.iter())
-                .filter(|(_, control)| control.path.first().is_some_and(|key| key == "policies"))
-                .map(|(file, control)| (file.clone(), control.clone()))
-                .collect();
-            let denied_by_policy = |name: &str| {
-                policy_denied.iter().any(|(file, control)| {
-                    crate::opencode::feature(control).is_some_and(|(kind, _)| {
-                        kind == crate::model::ContextKind::McpServer
-                            && crate::opencode::policy_file_covers(file, control, name)
-                    })
-                })
-            };
-            for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
-                if !unresolved.is_empty() {
-                    p.mcp_servers.clear();
-                } else {
-                    p.mcp_servers.retain(|entry| {
-                        crate::opencode::declared(std::slice::from_ref(entry))
-                            .iter()
-                            .all(|s| !projects.values().flatten().any(|n| n.name == s.name))
-                    });
-                }
-                // A project that changes the Anthropic cache lifetime, or the file that sets
-                // it, runs at its own, which no global edit reaches; warming left on where a
-                // session ran pings it at times no replay prices. An unreadable project may
-                // do either. The profile's own stack carries the environment it runs with,
-                // such as a T3 instance's.
-                let stacks = || {
-                    anthropic_dirs.iter().map(|cwd| match cwd {
-                        Some(cwd) => project_files.get(cwd).map(Vec::as_slice),
-                        None => Some(&[][..]),
-                    })
-                };
-                let (varies, warms) = p.cache_stack.as_ref().map_or((false, false), |cache| {
-                    (
-                        stacks().any(|l| l.is_none_or(|l| cache.ttl_varies(l))),
-                        stacks().any(|l| l.is_none_or(|l| cache.warms(l))),
-                    )
-                });
-                if varies {
-                    p.ttl.main.varies = true;
-                    p.ttl.subagent.varies = true;
-                }
-                if warms {
-                    p.settings.insert(
-                        crate::opencode::WARMING.into(),
-                        crate::model::Scalar::Bool(true),
-                    );
-                } else {
-                    p.settings.shift_remove(crate::opencode::WARMING);
-                }
-                if reallowed || !unresolved.is_empty() {
-                    p.settings.insert(
-                        crate::opencode::REALLOWED.into(),
-                        crate::model::Scalar::Bool(true),
-                    );
-                }
-            }
-            // The servers each session could call: the global ones its project leaves alone,
-            // and those its project declares switched on.
-            let servers: HashMap<Text, Vec<String>> = history
-                .sessions
-                .iter()
-                .map(|s| {
-                    let own: &[crate::opencode::Server] = s
-                        .cwd
-                        .as_deref()
-                        .and_then(|cwd| projects.get(cwd))
-                        .map_or(&[], Vec::as_slice);
-                    let kept = global
-                        .iter()
-                        .filter(|name| own.iter().all(|o| o.name != **name))
-                        .cloned();
-                    let enabled = own
-                        .iter()
-                        .filter(|o| {
-                            managed_servers.get(&o.name).copied().unwrap_or(o.enabled)
-                                && !denied.contains(&o.name)
-                                && !denied_by_policy(&o.name)
-                        })
-                        .map(|o| o.name.clone());
-                    (s.key.clone(), kept.chain(enabled).collect())
-                })
-                .collect();
-            exposure.opencode(&file, &ids, &servers, &history);
-            for effect in exposure.effects.drain(..) {
-                self.exposure.apply(&file, effect);
-            }
-            for subagent in history.subagents {
-                self.spawned(subagent);
-            }
-            for r in history.requests {
-                self.add(r);
-            }
-        }
-        Ok(())
     }
 
     /// Read every Antigravity root's transcripts once, as the profiles that read it, and for a
@@ -2066,8 +1851,8 @@ impl Normalizer {
                 self.claude(dest, file, at, retained)
             }
             Harness::Codex => self.codex(snapshot, file, raw, location, time, retained),
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity are read by their own modules")
+            Harness::Antigravity => {
+                unreachable!("Antigravity is read by its own module")
             }
         };
         if let Err(error) = read {
@@ -3236,7 +3021,6 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         earlier: vec![],
         sessions: Sessions::default(),
         antigravity: vec![],
-        opencode_projects: HashMap::default(),
     };
     let profile_roots: HashMap<String, Vec<String>> = profiles
         .iter()
@@ -3339,27 +3123,11 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         cache.collect();
     }
     // The transcript audit, the only replay-reach scan, covers Claude Code and Codex alone.
-    let unreplayed = options.reach != Reach::Replay;
-    let any = |profiles: &[Profile], harness| {
-        profiles
-            .iter()
-            .any(|p| p.harness == harness && !p.histories.is_empty())
-    };
-    let mut native_ids = std::mem::take(&mut reader.native_ids);
-    if unreplayed {
+    if options.reach != Reach::Replay {
         if let Some(reading) = &options.reading
-            && any(&profiles, Harness::OpenCode)
-        {
-            reading.step(Some("Reading OpenCode's database"));
-        }
-        reader.opencode(
-            &mut profiles,
-            &options.discovery,
-            &mut native_ids,
-            &mut normalizer.exposure,
-        )?;
-        if let Some(reading) = &options.reading
-            && any(&profiles, Harness::Antigravity)
+            && profiles
+                .iter()
+                .any(|p| p.harness == Harness::Antigravity && !p.histories.is_empty())
         {
             reading.step(Some("Reading Antigravity's transcripts"));
         }
@@ -3397,7 +3165,7 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         earlier,
         sessions,
         antigravity,
-        opencode_projects,
+        native_ids,
         ..
     } = reader;
     for (r, total_key) in legacy {
@@ -3520,55 +3288,6 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         &snapshot_finished_at,
         since,
     );
-    // A project's switches reach the profiles that ran its sessions in the window, as T3
-    // settled them, each resolved over that profile's own global files.
-    let mut ran: IndexSet<(usize, &str)> = IndexSet::default();
-    for r in requests
-        .iter()
-        .filter(|r| r.harness == Harness::OpenCode && window.is_none_or(|since| r.time >= since))
-    {
-        let Some((cwd, _)) = r
-            .cwd
-            .as_deref()
-            .and_then(|cwd| opencode_projects.get_key_value(cwd))
-        else {
-            continue;
-        };
-        for (i, _) in profiles
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| r.profiles.contains(&p.id))
-        {
-            ran.insert((i, cwd.as_str()));
-        }
-    }
-    for (i, cwd) in ran {
-        let p = &mut profiles[i];
-        for (file, control) in
-            crate::opencode::project_resets(&p.real_global, &opencode_projects[cwd])
-        {
-            if p.policy_off.iter().any(|(policy_file, policy)| {
-                if policy.path.first().is_some_and(|key| key == "policies") {
-                    crate::opencode::feature(&control).is_some_and(|(kind, name)| {
-                        crate::opencode::feature(policy).is_some_and(|(policy_kind, _)| {
-                            policy_kind == kind
-                                && crate::opencode::policy_file_covers(policy_file, policy, name)
-                        })
-                    })
-                } else {
-                    crate::defaults::covers(policy, &control)
-                }
-            }) {
-                continue;
-            }
-            p.project_resets.push(crate::model::ProjectReset {
-                directory: cwd.into(),
-                file,
-                control,
-            });
-        }
-    }
-    drop(opencode_projects);
     // Resolve the catalog only after T3 has narrowed the possible owners.
     for r in &mut requests {
         if r.provider.is_some() {

@@ -9,10 +9,9 @@ use crate::model::{
 };
 use crate::prices::{Catalog, Components, price_components, unknown_cost};
 
-/// Whether a request's cache follows Anthropic's 5m and 1h lifetimes, which the cache chain
-/// replays: Claude Code's, and OpenCode's sent straight to Anthropic.
+/// Whether the cache chain replays Anthropic's 5m and 1h lifetimes.
 pub(crate) fn anthropic_cache(r: &Request) -> bool {
-    r.harness == Harness::Claude || crate::opencode::anthropic(r)
+    r.harness == Harness::Claude
 }
 
 /// Cache policy bucket for a billed iteration; None when its attribution is unresolved.
@@ -246,12 +245,6 @@ impl<'b, 'o> PartReplay<'b, 'o> {
                 cache_unknown,
                 evidence: replayed.evidence,
             });
-        }
-        // OpenCode records no boundary event: a summary, whichever provider wrote it, starts
-        // the conversation over, so later requests read nothing cached before it.
-        if r.harness == Harness::OpenCode && r.parts.iter().any(|p| p.kind == PartKind::Compaction)
-        {
-            self.chain.boundary(&r.session, r.time);
         }
         result
     }

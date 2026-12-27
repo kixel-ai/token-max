@@ -2097,8 +2097,7 @@ fn profile_checks<'a>(
             summaries.requests.insert(r);
         }
     }
-    let mut installs =
-        crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
+    let mut installs = crate::version::installs(&group.members, requests.iter().copied());
     let profiled = Profiled {
         catalog: options.catalog,
         estimates: options.estimates,
@@ -2345,11 +2344,7 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
             ..*options
         };
         let History { requests, events } = History::new(options.scan, &group);
-        let installs = crate::version::installs(
-            &group.members,
-            requests.iter().copied(),
-            &options.scan.sessions,
-        );
+        let installs = crate::version::installs(&group.members, requests.iter().copied());
         let samples = compaction_samples(
             options.catalog,
             &requests,

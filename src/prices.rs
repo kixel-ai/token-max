@@ -1039,12 +1039,6 @@ pub fn write_billing(model: &str) -> Option<bool> {
     Some(major >= 6 || (major == 5 && minor >= 6))
 }
 
-/// Whether the documented GPT generation appends top-level Responses `instructions` after
-/// `input`, beyond eligible cache breakpoints (GPT-6.2 and later).
-pub(crate) fn uncached_instructions(model: &str) -> bool {
-    gpt_version(model).is_some_and(|(major, minor)| major > 6 || (major == 6 && minor >= 2))
-}
-
 fn threshold(provider: &str, model: &str) -> Option<i64> {
     // The legacy field is named over_200k, but these models bill above 272k.
     if provider == "openai"
@@ -1465,7 +1459,7 @@ pub fn prefix_spans(catalog: &Catalog, r: &Request, p: &BillingPart) -> Option<V
             spans.push((u.write1h? as f64, input * 2.0));
             spans.push((u.write5m? as f64, rates.write? / 1e6));
         }
-    } else if matches!(r.harness, Harness::OpenCode | Harness::Antigravity) {
+    } else if r.harness == Harness::Antigravity {
         let written = u.write?;
         if written > 0 {
             match (u.write5m, u.write1h) {
@@ -1688,12 +1682,10 @@ fn charge_components(r: &Request, p: &BillingPart, selected: Selected) -> Compon
                     .to_string(),
             );
         }
-    } else if matches!(r.harness, Harness::OpenCode | Harness::Antigravity) {
-        // OpenCode records one write count for any provider, which its catalog prices at
-        // the cache-write rate; a provider without that rate records none. Antigravity
-        // records none for Claude, whose writes hide in its uncached input.
+    } else if r.harness == Harness::Antigravity {
+        // Antigravity records no write count for Claude, whose writes hide in uncached input.
         let write = match u.write {
-            None if r.harness == Harness::Antigravity => {
+            None => {
                 result.assumptions.push(UNRECORDED_WRITES.into());
                 u.input.zip(u.read).map(|(input, read)| input - read)
             }

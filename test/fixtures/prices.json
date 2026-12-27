@@ -144,40 +144,6 @@
       }
     }
   },
-  "opencode": {
-    "models": {
-      "zen-flash": {
-        "family": "zen",
-        "release_date": "2026-09-01",
-        "tool_call": true,
-        "modalities": {
-          "output": [
-            "text"
-          ]
-        },
-        "cost": {
-          "input": 1,
-          "output": 4,
-          "cache_read": 0.1,
-          "cache_write": 1.25
-        }
-      },
-      "zen-plain": {
-        "family": "zen",
-        "release_date": "2026-09-01",
-        "tool_call": true,
-        "modalities": {
-          "output": [
-            "text"
-          ]
-        },
-        "cost": {
-          "input": 1,
-          "output": 4
-        }
-      }
-    }
-  },
   "google": {
     "models": {
       "gemini-4-neon": {
@@ -196,6 +162,12 @@
           "input": 3,
           "output": 15,
           "cache_read": 0.15
+        }
+      },
+      "gemini-no-cache-rate": {
+        "cost": {
+          "input": 1,
+          "output": 4
         }
       }
     }

@@ -38,25 +38,10 @@ use crate::version::Needs;
 /// The v2.1 patch release that added TTL controls.
 const TTL_CONTROLS: Needs = Needs::claude(1, 242);
 
-/// The OpenCode release that added `cache.ttl`.
-const OPENCODE_TTL_CONTROLS: Needs = Needs::opencode(2, 0);
-
 const TTL_SOURCE: &str = "https://code.claude.com/docs/en/prompt-caching (2026-11-07)";
 
-/// Where Anthropic documents its two cache lifetimes and their write prices.
-const ANTHROPIC_TTL_SOURCE: &str =
-    "https://platform.claude.com/docs/en/build-with-claude/prompt-caching (2026-11-27)";
-
-/// Where OpenCode documents `cache.ttl`, which it sends on Anthropic's `cache_control`.
-const OPENCODE_TTL_SOURCE: &str = "https://opencode.ai/docs/models#cache-lifetime (2026-11-27)";
-
-/// Whether a part counts toward a TTL line for `selected`. OpenCode's one lifetime covers
-/// every agent, so its line takes every part sent to Anthropic; its other compactions only
-/// mark where a session's cache restarts.
+/// Whether a part counts toward a TTL line for `selected`.
 fn in_bucket(r: &Request, p: &BillingPart, selected: Bucket) -> bool {
-    if r.harness == Harness::OpenCode {
-        return crate::opencode::anthropic(r);
-    }
     cache_bucket(r, p).is_none_or(|b| b == selected)
 }
 
@@ -762,31 +747,17 @@ fn ttl_check(
         Some(usd) if usd < 0.0 => Some(Ttl::FiveMinutes),
         Some(_) => current.value,
     };
-    let opencode = profile.harness == Harness::OpenCode;
-    let controls = if opencode {
-        OPENCODE_TTL_CONTROLS
-    } else {
-        TTL_CONTROLS
-    };
     // Each install must honor the setting, since one file sets it for all, whichever
     // provider its latest request used.
-    let gate = controls.gate(&crate::version::installs(
+    let gate = TTL_CONTROLS.gate(&crate::version::installs(
         &group.members,
         crate::version::history(scan),
-        &scan.sessions,
     ));
     let supported = gate.held.is_none();
     // An unset main TTL varies with billing, so pinning the replay's winner is a change either way.
     let pinnable = current.value.is_none() && current.reason == TTL_BILLING_UNKNOWN;
     let settable = current.value.is_some() || pinnable;
-    // OpenCode's warming pings keep caches warm and time themselves from `cache.ttl`, so a
-    // change would move pings no replay here prices.
-    let warmed = opencode
-        && group
-            .members
-            .iter()
-            .any(|p| p.settings.contains_key(crate::opencode::WARMING));
-    let applies = supported && settable && !warmed;
+    let applies = supported && settable;
     // Advice names only the install an upgrade reaches, and none while an SDK app on the
     // same file is also too old.
     let upgrade = gate.advice.filter(|_| settable);
@@ -844,11 +815,7 @@ fn ttl_check(
         "gap replay assumes the same requests, stable prefixes, and no extra work; shared caches and invalidations can change the outcome",
         "unknown source identifiers are never inferred from idle time",
         "unknown part/agent attribution is conditional in both possible buckets; per-check request counts and fixed costs are not additive",
-        if opencode {
-            "the current Anthropic cache.ttl is applied to history; OpenCode records no request's write lifetime, so each replay writes every request at the lifetime it compares"
-        } else {
-            "current profile settings are applied to history; project/CLI settings and agent frontmatter may override user defaults"
-        },
+        "current profile settings are applied to history; project/CLI settings and agent frontmatter may override user defaults",
         "unknown client lifetime and unlogged discarded summaries are not measured zero",
     ]
     .into_iter()
@@ -861,11 +828,6 @@ fn ttl_check(
     if sensitivity_uncertain {
         uncertainty.insert(
             "some selected Claude requests recorded a TTL different from the current setting; holding those requests at their recorded lifetime reverses or removes the all-traffic winner, so no settings edit is offered",
-        );
-    }
-    if warmed {
-        uncertainty.insert(
-            "OpenCode's warming may ping these sessions: its unrecorded pings keep caches warm and time themselves from cache.ttl, which neither replay prices",
         );
     }
     // A plan's overflow onto usage credits gets 5m, which the transcripts don't mark.
@@ -881,21 +843,12 @@ fn ttl_check(
         uncertainty.insert(estimate.reason);
         uncertainty.extend(estimate.assumptions.iter().map(String::as_str));
     }
-    // The replays price each write at its compared lifetime, not the recorded pricing's 5m.
-    let issue = |i: &&Text| &***i != crate::opencode::WRITE_LIFETIME;
-    uncertainty.extend(
-        selected
-            .iter()
-            .flat_map(|r| &r.issues)
-            .filter(issue)
-            .map(|i| &**i),
-    );
+    uncertainty.extend(selected.iter().flat_map(|r| &r.issues).map(|i| &**i));
     uncertainty.extend(
         requests
             .iter()
             .filter(|r| predecessor(r))
             .flat_map(|r| &r.issues)
-            .filter(issue)
             .map(|i| &**i),
     );
     uncertainty.extend(short.evidence.iter().map(|e| e.reason));
@@ -931,7 +884,7 @@ fn ttl_check(
             .into(),
             baseline: format!(
                 "current {} TTL for {}",
-                if opencode { "Anthropic" } else { bucket.as_str() },
+                bucket.as_str(),
                 profile.root
             ),
             requests: selected.len() as u64,
@@ -965,11 +918,7 @@ fn ttl_check(
             .map(String::from)
             .collect(),
             uncertainty,
-            sources: if opencode {
-                vec![OPENCODE_TTL_SOURCE, ANTHROPIC_TTL_SOURCE]
-            } else {
-                vec![TTL_SOURCE]
-            }
+            sources: [TTL_SOURCE]
             .into_iter()
             .chain(PRICE_SOURCES)
                 .map(String::from)
@@ -1211,28 +1160,6 @@ fn analyze_scoped<'scope, 'env>(
             ttls.extend(ttl_check(&input, &group, &requests, bucket));
         }
     }
-    // OpenCode sends one lifetime for every agent's requests to a provider; Anthropic's is
-    // the one with documented lifetimes and write prices, so it alone is replayed.
-    let opencode = scan
-        .profiles
-        .iter()
-        .filter(|p| p.harness == Harness::OpenCode);
-    for group in crate::rows::ttl_groups(opencode, Bucket::Main) {
-        let mut requests: Vec<&Request> = scan
-            .cache_context
-            .requests
-            .iter()
-            .chain(&scan.requests)
-            .filter(|r| {
-                // A summary from any provider restarts the session's cache.
-                let summary = r.harness == Harness::OpenCode
-                    && r.parts.iter().any(|p| p.kind == PartKind::Compaction);
-                (crate::opencode::anthropic(r) || summary) && group.covers(&r.profiles)
-            })
-            .collect();
-        requests.sort_by_key(|r| r.time);
-        ttls.extend(ttl_check(&input, &group, &requests, Bucket::Main));
-    }
     for check in &mut ttls {
         crate::t3::constrain(&mut check.base, &scan.profiles);
     }
@@ -1397,8 +1324,7 @@ fn analyze_scoped<'scope, 'env>(
         calibration,
         assumptions: [
             "component tokens are characters times a per-model ratio calibrated against recorded request totals",
-            "Codex and OpenCode record no complete request text to calibrate against, so their components and tool output use OpenAI's rule of thumb of 4 characters per token",
-            "OpenCode keeps only each session's latest instructions, skill listing and Code Mode catalog, which every request of the session is taken to have carried at the start of its messages",
+            "Codex records no complete request text to calibrate against, so its components and tool output use OpenAI's rule of thumb of 4 characters per token",
             "each component is priced at the cache state of its position in the prompt prefix: tools, system, then message attachments in arrival order",
             "tool output stays in the conversation until it compacts; output the previous request held lies within its content, and newer output follows its input and reply",
             "Claude Code caches through the last message, so a Claude request's content ends at its cached reads plus writes",
@@ -1434,7 +1360,6 @@ fn analyze_scoped<'scope, 'env>(
             "unlogged or unresumed summary generation is unknown; a missing final boundary does not establish zero cost",
             "Claude prompt suggestions and session recaps, and Codex automatic recaps, are not logged; every other check's recorded baseline omits them and their cache refreshes",
             "Codex has no user cache-TTL control; its usage is priced but no TTL change is recommended",
-            "OpenCode's cache TTL is replayed only for requests it sent straight to Anthropic, and its compaction and warming are not replayed; the rest of its usage is priced but none of those changes is recommended for it",
             "Antigravity's cache lifetime is not replayed, and its transcripts record no prompt: its usage is priced and its compaction threshold replayed, but no cache change is recommended for it, and the cost of its MCP servers, skills and rules is unmeasured, so none is recommended on or off",
             "no summed per-check or joint savings total",
         ]
@@ -1685,58 +1610,6 @@ mod tests {
             lines,
             [&["profile".to_string()][..], &["agent".to_string()][..]]
         );
-    }
-
-    #[test]
-    fn opencode_json_and_jsonc_ttl_owners_share_native_and_t3_evidence() {
-        for extension in ["json", "jsonc"] {
-            let file = format!("/synthetic/opencode.{extension}");
-            let mut scan = data(vec![], vec![]);
-            let native = &mut scan.profiles[0];
-            native.id = "native".into();
-            native.harness = Harness::OpenCode;
-            native.settings_file = file.clone();
-            native.ttl.main.owner = SettingOwner::key(&file, crate::opencode::TTL_KEY);
-            let mut agent = crate::test_support::make_t3_profile("agent", "synthetic");
-            agent.harness = Harness::OpenCode;
-            agent.settings_file = file.clone();
-            agent.ttl.main.owner = SettingOwner::key(&file, crate::opencode::TTL_KEY);
-            scan.profiles.push(agent);
-
-            let request = |id: &str, time: Millis, profile: &str| {
-                let mut request = with(at(id, time), u(1000, 0, M5));
-                request.harness = Harness::OpenCode;
-                request.profiles = vec![profile.into()].into();
-                request
-            };
-            scan.requests = vec![
-                request("native-first", 0, "native"),
-                request("agent-first", 600_000, "agent"),
-            ];
-            scan.coverage.requests = 2;
-            scan.coverage.source_known = 2;
-            scan.coverage.tier_known = 2;
-
-            let shared_report = report_at(&scan, None, 1_200_000);
-            let shared = ttls(&shared_report);
-            assert_eq!(shared.len(), 1, "{extension} should share one TTL line");
-            assert_eq!(shared[0].base.profiles, ["native", "agent"]);
-            assert_eq!(shared[0].base.requests, 2);
-
-            scan.profiles[1].ttl.main.owner =
-                SettingOwner::thread("agent", "OPENCODE_CONFIG_CONTENT");
-            let split_report = report_at(&scan, None, 1_200_000);
-            let split = ttls(&split_report);
-            assert_eq!(
-                split.len(),
-                2,
-                "inline TTL should split {extension} evidence"
-            );
-            assert_eq!(
-                split.iter().map(|check| check.base.requests).sum::<u64>(),
-                2
-            );
-        }
     }
 
     #[test]

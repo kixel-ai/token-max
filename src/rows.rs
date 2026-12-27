@@ -92,16 +92,12 @@ fn resolved(p: &Profile) -> bool {
         .is_none_or(|t| t.enabled && !t.settings_unresolved)
 }
 
-/// A bare file needs a switch to own a row. An inline setting supplies one.
+/// A bare file needs a switch to own a row.
 fn setting_file(site: &Site) -> Option<&str> {
     match site {
         Site::Key { file, .. } => Some(&file.path),
         Site::File(_) => None,
         Site::InstanceEnv { file, .. } => Some(file),
-        Site::Inline { source, .. } => match source.as_ref() {
-            Site::File(file) => Some(&file.path),
-            site => setting_file(site),
-        },
         Site::Composite { first, .. } => setting_file(&first.site),
         Site::Unknown
         | Site::Environment(_)
@@ -134,7 +130,6 @@ pub fn canonical(owner: &SettingOwner) -> SettingOwner {
         let path = match site {
             Site::Key { file, .. } | Site::File(file) => &mut file.path,
             Site::InstanceEnv { file, .. } => file,
-            Site::Inline { source, .. } => return resolve(source),
             Site::Composite { first, other, .. } => {
                 resolve(&mut first.site);
                 return resolve(&mut other.site);
@@ -195,34 +190,12 @@ pub fn lifetime(p: &Profile, bucket: Bucket) -> Lifetime {
     }
 }
 
-/// OpenCode shares only direct settings and ignores notes. Claude compares the full owner.
+/// Compare the full TTL owner, including its notes.
 pub fn ttl_key(p: &Profile, bucket: Bucket) -> Key<Lifetime> {
-    ttl_key_for(p, bucket, true)
-}
-
-/// The TTL owner used while attributing unsettled T3 requests. It recognizes any rooted
-/// file-backed owner, including an inline OpenCode setting, while report rows keep OpenCode's
-/// direct-key-only boundary through [`ttl_key`].
-pub fn ttl_attribution_key(p: &Profile, bucket: Bucket) -> Key<Lifetime> {
-    ttl_key_for(p, bucket, false)
-}
-
-fn ttl_key_for(p: &Profile, bucket: Bucket, direct_opencode: bool) -> Key<Lifetime> {
-    let mut ttl = lifetime(p, bucket);
-    if p.harness == Harness::OpenCode {
-        let shared = if direct_opencode {
-            ttl.owner.setting().is_some()
-        } else {
-            owner_file(p, &ttl.owner).is_some()
-        };
-        if !resolved(p) || !shared {
-            return Key::Profile(p.id.clone());
-        }
-        ttl.owner.notes.clear();
-    } else if owner_file(p, &p.ttl.get(bucket).owner).is_none() {
+    if owner_file(p, &p.ttl.get(bucket).owner).is_none() {
         return Key::Profile(p.id.clone());
     }
-    Key::Shared(p.harness, ttl)
+    Key::Shared(p.harness, lifetime(p, bucket))
 }
 
 /// Group cache lifetimes by their typed owner and values.
@@ -276,23 +249,14 @@ mod tests {
         groups.iter().map(|g| g.ids.clone()).collect()
     }
 
-    fn inline(source: SettingOwner) -> SettingOwner {
-        SettingOwner::new(Site::Inline {
-            source: Box::new(source.site),
-            key: "cache.ttl".into(),
-        })
-    }
-
-    fn file_owners(file: &str) -> [SettingOwner; 5] {
+    fn file_owners(file: &str) -> [SettingOwner; 3] {
         file_owners_with_other(file, &format!("{file}.other"))
     }
 
-    fn file_owners_with_other(file: &str, other: &str) -> [SettingOwner; 5] {
+    fn file_owners_with_other(file: &str, other: &str) -> [SettingOwner; 3] {
         [
             SettingOwner::key(file, "model"),
             SettingOwner::instance_env(file, "agent", "TTL"),
-            inline(SettingOwner::file(file)),
-            inline(SettingOwner::instance_env(file, "agent", "CONFIG")),
             SettingOwner::new(Site::Composite {
                 first: Box::new(SettingOwner::key(file, "use")),
                 other: Box::new(SettingOwner::key(other, "generate")),
@@ -306,7 +270,7 @@ mod tests {
     fn only_rooted_settings_share_a_row_and_name_a_file() {
         let a = make_profile("a", "/home");
         let b = t3("b", "/home");
-        for file in ["/a/settings.json", "/b/opencode.jsonc", "/c/config.toml"] {
+        for file in ["/a/settings.json", "/c/config.toml"] {
             for owner in file_owners(file) {
                 assert_eq!(owner_file(&a, &owner), Some(file));
                 assert_eq!(key(&a, &owner), key(&b, &owner));
@@ -319,7 +283,6 @@ mod tests {
             SettingOwner::key("settings.json", "key"),
             SettingOwner::env("TTL"),
             SettingOwner::thread("agent", "model"),
-            inline(SettingOwner::env("CONFIG")),
             SettingOwner::new(Site::Recorded),
             SettingOwner::new(Site::NoSetting("unavailable")),
             SettingOwner::new(Site::Unresolved("/a.json, /b.json".into())),
@@ -328,39 +291,6 @@ mod tests {
             assert_ne!(key(&a, &owner), key(&b, &owner));
         }
         assert_eq!(settings_key(&a), settings_key(&b));
-    }
-
-    #[test]
-    fn only_opencode_ttl_rows_ignore_notes_and_require_a_direct_key() {
-        let mut a = make_profile("a", "/home");
-        let mut b = t3("b", "/home");
-        b.ttl.main.owner.notes.push(Note::Default);
-        assert_eq!(groups([&a, &b], |p| ttl_key(p, Bucket::Main)).len(), 2);
-        assert_eq!(groups([&a, &b], compaction_owner).len(), 2);
-        a.harness = crate::model::Harness::OpenCode;
-        b.harness = a.harness;
-        assert_eq!(ttl_groups([&a, &b], Bucket::Main).len(), 1);
-        for owner in file_owners("/home/settings.json").into_iter().skip(1) {
-            a.ttl.main.owner = owner.clone();
-            b.ttl.main.owner = owner;
-            assert_eq!(ttl_groups([&a, &b], Bucket::Main).len(), 2);
-        }
-    }
-
-    #[test]
-    fn opencode_ttl_attribution_shares_file_backed_inline_owners() {
-        let mut a = make_profile("a", "/home");
-        let mut b = t3("b", "/home");
-        a.harness = Harness::OpenCode;
-        b.harness = Harness::OpenCode;
-        let owner = inline(SettingOwner::key("/home/opencode.json", "cache.ttl"));
-        a.ttl.main.owner = owner.clone();
-        b.ttl.main.owner = owner;
-        assert_eq!(ttl_groups([&a, &b], Bucket::Main).len(), 2);
-        assert_eq!(
-            groups([&a, &b], |p| ttl_attribution_key(p, Bucket::Main)).len(),
-            1
-        );
     }
 
     #[cfg(unix)]
@@ -546,25 +476,6 @@ mod tests {
                 "c",
                 &w.home.join(".claude-other").to_string_lossy()
             ))
-        );
-    }
-
-    #[test]
-    fn jsonc_file_owners_share_a_line() {
-        let native = make_profile("native", "/home/.config/opencode/opencode.jsonc");
-        let mut agent = t3("agent", "/home/.config/opencode/opencode.jsonc");
-        agent.ttl.main.owner = SettingOwner::key(
-            "/home/.config/opencode/opencode.jsonc",
-            "providers.anthropic.settings.cache.ttl",
-        );
-        let mut native = native;
-        native.ttl.main.owner = SettingOwner::key(
-            "/home/.config/opencode/opencode.jsonc",
-            "providers.anthropic.settings.cache.ttl",
-        );
-        assert_eq!(
-            ids(&ttl_groups([&native, &agent], Bucket::Main)),
-            [["native".to_string(), "agent".to_string()]]
         );
     }
 }

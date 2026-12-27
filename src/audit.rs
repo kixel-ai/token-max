@@ -51,30 +51,21 @@ pub const ASSUMPTIONS: [&str; 7] = [
 ];
 
 /// The assumption naming what `host`'s audit skipped, None for this host; none when it
-/// skipped nothing. Only OpenCode and Antigravity count, whatever a destination sent.
+/// skipped nothing. Only Antigravity counts, whatever a destination sent.
 pub fn unaudited(host: Option<&str>, skipped: &[Harness]) -> Option<String> {
-    let names: Vec<String> = [
-        (Harness::OpenCode, "OpenCode"),
-        (Harness::Antigravity, "Antigravity"),
-    ]
-    .into_iter()
-    .filter(|(h, _)| skipped.contains(h))
-    .map(|(_, name)| name.to_string())
-    .collect();
-    if names.is_empty() {
+    if !skipped.contains(&Harness::Antigravity) {
         return None;
     }
     let host = host.map_or_else(|| "this host".to_string(), crate::safe::terminal_text);
     Some(format!(
-        "{} sessions on {host} are not audited: the audit reads only Claude Code and Codex transcripts.",
-        crate::report::list(&names)
+        "Antigravity sessions on {host} are not audited: the audit reads only Claude Code and Codex transcripts."
     ))
 }
 
 /// The harnesses an audit of `scan` skipped: `native`'s default directories, which
 /// [`crate::discovery::unaudited`] found, and the enabled T3 instances it passed over.
 pub fn skipped(native: &[Harness], scan: &Scan) -> Vec<Harness> {
-    [Harness::OpenCode, Harness::Antigravity]
+    [Harness::Antigravity]
         .into_iter()
         .filter(|h| native.contains(h) || scan.t3.iter().any(|s| s.unaudited.contains(h)))
         .collect()
@@ -332,8 +323,8 @@ pub struct Audit {
     pub cache_misses: CacheMisses,
     pub tool_outputs: ToolOutputs,
     pub sessions: Shapes,
-    /// The harnesses a host has profiles of whose sessions no audit reads, OpenCode and
-    /// Antigravity, as [`crate::discovery::unaudited`] finds them; a merge keeps none.
+    /// The host's unaudited harnesses, as [`crate::discovery::unaudited`] finds them.
+    /// A merge keeps none.
     pub unaudited: Vec<Harness>,
 }
 
@@ -622,8 +613,8 @@ impl Turn<'_> {
                     false => reusable - reusable % CODEX_CACHE_STEP,
                 })
             }
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("audits skip OpenCode and Antigravity")
+            Harness::Antigravity => {
+                unreachable!("audits skip Antigravity")
             }
         }
     }
@@ -720,8 +711,7 @@ pub fn audit(scan: &Scan, catalog: &Catalog, options: &Options) -> Result<Audit,
     let owners = Owners::new(&scan.sessions);
     // Each session's requests, in the order read, which sorts below.
     let mut sessions: IndexMap<&str, Vec<&Request>> = IndexMap::default();
-    // Audits read Claude Code's and Codex's tool and cache records, which OpenCode's history
-    // does not keep alike.
+    // Audits read Claude Code's and Codex's tool and cache records.
     for r in scan.requests.iter().filter(|r| r.harness.replayed()) {
         for key in owners.holding(r) {
             sessions.entry(key).or_default().push(r);
@@ -1006,8 +996,8 @@ fn misses(
                     .unwrap_or(Ttl::FiveMinutes),
             ),
             Harness::Codex => codex_ttl,
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("audits skip OpenCode and Antigravity")
+            Harness::Antigravity => {
+                unreachable!("audits skip Antigravity")
             }
         };
         let began = prev.request.time;
@@ -1024,8 +1014,8 @@ fn misses(
                     .map_or(Millis::MIN, |j| turns[j].request.time);
                 events.started(before + 1, began + 1)
             }
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("audits skip OpenCode and Antigravity")
+            Harness::Antigravity => {
+                unreachable!("audits skip Antigravity")
             }
         };
         let waited = calls.iter().any(|start| {
@@ -1271,8 +1261,8 @@ fn shape(
     let finished = match harness {
         Harness::Claude => &events.ends,
         Harness::Codex => &events.done,
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("audits skip OpenCode and Antigravity")
+        Harness::Antigravity => {
+            unreachable!("audits skip Antigravity")
         }
     };
     let finished: Vec<&StructuralEvent> = finished
@@ -1353,15 +1343,15 @@ mod tests {
         assert_eq!(
             unaudited(
                 Some("devbox"),
-                &[Harness::Antigravity, Harness::OpenCode, Harness::OpenCode]
+                &[Harness::Antigravity, Harness::Antigravity]
             )
             .unwrap(),
-            "OpenCode and Antigravity sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
+            "Antigravity sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
         );
         assert!(
-            unaudited(None, &[Harness::OpenCode])
+            unaudited(None, &[Harness::Antigravity])
                 .unwrap()
-                .starts_with("OpenCode sessions on this host ")
+                .starts_with("Antigravity sessions on this host ")
         );
     }
     use crate::reader::scan;

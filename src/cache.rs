@@ -434,12 +434,7 @@ impl<'b> CacheChain<'b> {
         let cohort = CohortRef {
             model: p.model.as_deref(),
             provider: r.provider.as_deref(),
-            // OpenCode records no speed: it lists a fast mode as a model of its own, so the
-            // model ID already tells cohorts apart.
-            speed: p
-                .speed
-                .as_deref()
-                .or((r.harness == Harness::OpenCode).then_some("standard")),
+            speed: p.speed.as_deref(),
             kind: match p.kind {
                 PartKind::Unknown => None,
                 PartKind::UnknownCompaction => Some(PartKind::Compaction),

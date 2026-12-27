@@ -1,7 +1,7 @@
 //! `token-max doctor`'s changes: the settings edit behind each recommendation, offered one
 //! at a time on a terminal and written to a user settings file only after a yes.
 //!
-//! Only a profile's own `settings.json`, Codex `config.toml` or global OpenCode config is
+//! Only a profile's own `settings.json` or Codex `config.toml` is
 //! edited (plus `.claude.json` when removing a user- or local-scope Claude MCP server). A change some other
 //! owner would still override, such as a shell variable, a project or managed settings file
 //! or T3, is a step to take by hand that names that owner.
@@ -471,16 +471,9 @@ pub(crate) fn how(profiles: &[Profile], source: &Source<'_>, defaults: bool) -> 
             reason: "its profile is no longer selected".into(),
         },
         (Some(profile), Source::Check(result)) => check_how(result, profile),
-        (Some(_), Source::Piece(c)) => match (&c.control, &c.setting_file) {
-            // Only under --defaults, which drops the inline config that could outrank an
-            // OpenCode project file: its switch is set in that file.
-            (Some(control), Some(file)) => How::Edit(Patch {
-                file: file.path.clone(),
-                harness: c.harness,
-                edits: vec![control.into()],
-            }),
-            (Some(control), None) => switch(&members, control.into(), defaults),
-            (None, _) => How::Manual {
+        (Some(_), Source::Piece(c)) => match &c.control {
+            Some(control) => switch(&members, control.into(), defaults),
+            None => How::Manual {
                 step: "disable it in config.toml with [[skills.config]]".into(),
                 reason: "the recorded catalog does not give its SKILL.md path".into(),
             },
@@ -586,7 +579,6 @@ fn fix(report: &Report, line: Recommendation<'_>) -> Fix {
                     d,
                     &members,
                     crate::version::history(&report.scan),
-                    &report.scan.sessions,
                     &patch.file,
                 ),
             })
@@ -642,15 +634,13 @@ fn gate<'a>(
     definition: Definition,
     members: &[&'a Profile],
     requests: impl IntoIterator<Item = &'a crate::model::Request>,
-    sessions: &crate::sessions::Sessions,
     file: &str,
 ) -> Definition {
     let Definition::Deny(deny) = definition else {
         return definition;
     };
     let (minor, patch) = deny.since;
-    let gate =
-        Needs::claude(minor, patch).gate(&crate::version::installs(members, requests, sessions));
+    let gate = Needs::claude(minor, patch).gate(&crate::version::installs(members, requests));
     let Some(upgrade) = gate.held else {
         return Definition::Deny(deny);
     };
@@ -776,16 +766,6 @@ fn switch(members: &[&Profile], edit: Edit, defaults: bool) -> How {
         edits: vec![edit],
     };
     let key = patch.edits[0].path.join(".");
-    if profile.harness == Harness::OpenCode
-        && let Some(reason) = profile
-            .unresolved_settings
-            .get(crate::opencode::MANAGED_UNRESOLVED)
-    {
-        return How::Manual {
-            step: format!("check OpenCode managed policy before changing {key}"),
-            reason: reason.clone(),
-        };
-    }
     if let Some(reason) = members.iter().find_map(|m| m.unresolved_settings.get(&key)) {
         return How::Manual {
             step: format!("check admin-console policy before changing {key}"),
@@ -872,13 +852,6 @@ fn outranking(profile: &Profile, edit: &Edit, defaults: bool) -> Result<Vec<Stri
 /// Any such file counts, even one that a higher file overrides back: the maintainer chose
 /// to keep offering the switch in that case rather than resolve each chain here.
 pub(crate) fn outranked(profile: &Profile, control: &Control) -> bool {
-    if profile.harness == Harness::OpenCode
-        && profile
-            .unresolved_settings
-            .contains_key(crate::opencode::MANAGED_UNRESOLVED)
-    {
-        return true;
-    }
     if profile
         .unresolved_settings
         .contains_key(&control.path.join("."))
@@ -1177,8 +1150,8 @@ pub(crate) fn subagent_effort_how(owner: &SettingOwner, profile: &Profile, level
             "agents.default_subagent_reasoning_effort",
             Edit::set("agents.default_subagent_reasoning_effort", level),
         ),
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity have no subagent effort control")
+        Harness::Antigravity => {
+            unreachable!("Antigravity has no subagent effort control")
         }
     };
     // T3 keeps an instance's variables as entries named in a list.
@@ -1223,7 +1196,7 @@ fn effort_edit(harness: Harness, key: &str, level: &str) -> Option<Edit> {
             "model_reasoning_effort" | "models.new_thread.model_reasoning_effort"
         )
         .then(|| Edit::set(key, level)),
-        Harness::OpenCode | Harness::Antigravity => None,
+        Harness::Antigravity => None,
     }
 }
 
@@ -1267,15 +1240,6 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
             let Some(ttl) = t.base.recommended else {
                 return unknown(&t.base.owner);
             };
-            if t.harness == Harness::OpenCode {
-                let key = crate::opencode::TTL_KEY;
-                return owned(
-                    &t.base.owner,
-                    profile,
-                    vec![(key.into(), vec![Edit::set(key, ttl.as_str())])],
-                    format!("set {} to {}", t.base.owner, ttl.as_str()),
-                );
-            }
             let (key, variable) = ttl_keys(t.bucket);
             let set = vec![Edit::set(key, ttl.as_str())];
             let candidates = vec![
@@ -1352,8 +1316,8 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                     "service_tier".into(),
                     vec![Edit::set("service_tier", "default")],
                 )],
-                Harness::OpenCode | Harness::Antigravity => {
-                    unreachable!("OpenCode and Antigravity have no speed control")
+                Harness::Antigravity => {
+                    unreachable!("Antigravity has no speed control")
                 }
             };
             owned(&s.base.owner, profile, candidates, s.replacement.clone())
@@ -1431,8 +1395,8 @@ pub(crate) fn check_how(result: &CheckResult, profile: &Profile) -> How {
                     "features.memories".into(),
                     vec![Edit::set("features.memories", false)],
                 )],
-                Harness::OpenCode | Harness::Antigravity => {
-                    unreachable!("OpenCode and Antigravity have no memory control")
+                Harness::Antigravity => {
+                    unreachable!("Antigravity has no memory control")
                 }
             };
             owned(
@@ -1752,7 +1716,7 @@ fn keys(harness: Harness, edits: &[Edit]) -> Vec<String> {
     };
     let value = |value: &Value| -> String {
         match harness {
-            Harness::Claude | Harness::OpenCode | Harness::Antigravity => value.to_string(),
+            Harness::Claude | Harness::Antigravity => value.to_string(),
             Harness::Codex => toml_value(value).to_string(),
         }
     };
@@ -2842,10 +2806,9 @@ pub fn opening(found: &[Found], destinations: &[String], style: &Style) -> Strin
         out.push_str(&style.spans(&spans, style.width, MARGIN, None));
     }
     out.push('\n');
-    out.push_str(
-        &style
-            .line("About to scan this host's Claude Code, Codex, OpenCode and Antigravity transcripts for savings."),
-    );
+    out.push_str(&style.line(
+        "About to scan this host's Claude Code, Codex and Antigravity transcripts for savings.",
+    ));
     out.push_str(&style.dim("Replays them at public API prices; prints no prompt or reply text."));
     out.push('\n');
     if found.is_empty() {
@@ -4385,7 +4348,6 @@ fn diff(pending: &Pending, after: &str, style: &Style, title: &str) -> String {
     let edited = shown(&pending.edits);
     let hide = |text: &str| match target.harness {
         Harness::Claude => mask_json(text, mask, |path| secret_json(path, &edited)),
-        Harness::OpenCode => mask_json(text, mask, secret_opencode),
         Harness::Codex => mask_toml(text, mask),
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     };
@@ -4445,19 +4407,6 @@ fn secret_json(path: &[Option<&str>], edited: &[&[String]]) -> bool {
             .any(|p| matches!(p, [env, k] if env == "env" && k == key)),
         _ => false,
     }
-}
-
-/// Whether the OpenCode config value at `path` may hold a secret: anything under a key
-/// that holds variables, headers, OAuth settings or an API key, wherever it sits, such as
-/// an MCP server's, a provider's or an agent's request headers, and each part of an MCP
-/// server's command line, under `mcp` or OpenCode 2's `mcp.servers`.
-fn secret_opencode(path: &[Option<&str>]) -> bool {
-    path.iter().any(|key| {
-        matches!(
-            key,
-            Some("environment" | "env" | "headers" | "oauth" | "apiKey" | "api_key")
-        )
-    }) || matches!(path, [.., Some("command"), None]) && path.contains(&Some("mcp"))
 }
 
 /// `text` with each scalar value that `secret` names by its path replaced by `mask` in
@@ -4740,10 +4689,6 @@ fn apply(target: &Target, edits: &[Edit], removals: &[Entry]) -> Result<String, 
                 apply_toml(text, edits)
             }
         }
-        Harness::OpenCode => {
-            let paths: Vec<&[String]> = removals.iter().map(|e| e.path.as_slice()).collect();
-            crate::opencode::edit(text, edits, &paths)
-        }
         Harness::Antigravity => unreachable!("Antigravity takes no edit"),
     }
     .map_err(|reason| format!("{reason} in {shown}"))
@@ -4756,13 +4701,7 @@ fn removals_unchanged(walked: &Target, now: &Target, removals: &[Entry]) -> bool
     if removals.is_empty() {
         return true;
     }
-    let parse = |t: &Target| -> Option<Value> {
-        let text = t.before.as_deref()?;
-        match t.harness {
-            Harness::OpenCode => crate::opencode::parse_config(text),
-            _ => serde_json::from_str(text).ok(),
-        }
-    };
+    let parse = |t: &Target| serde_json::from_str(t.before.as_deref()?).ok();
     let (walked, now) = (parse(walked), parse(now));
     let at = |root: &Option<Value>, path: &[String]| {
         path.iter()
@@ -7410,21 +7349,16 @@ mod tests {
                 .collect()
         };
         let both = [&native, &other];
-        let none = crate::sessions::Sessions::default();
         // Every profile's latest Claude Code must match it by name.
         let new = ran(&[
             ("native", "cli", Some("2.1.182")),
             ("other", "cli", Some("2.1.331")),
         ]);
-        assert_eq!(
-            gate(blocked("p"), &both, &new, &none, "s.json"),
-            blocked("p")
-        );
+        assert_eq!(gate(blocked("p"), &both, &new, "s.json"), blocked("p"));
         let Definition::Manual { step, reason } = gate(
             blocked("p"),
             &both,
             &ran(&[("native", "cli", Some("2.1.90")), ("other", "cli", None)]),
-            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7443,7 +7377,6 @@ mod tests {
                 ("other", "cli", Some("2.1.331")),
                 ("native", "cli", Some("2.1.90")),
             ]),
-            &none,
             "s.json",
         ) else {
             panic!("an older Claude Code is a step by hand")
@@ -7729,15 +7662,6 @@ mod tests {
     }
 
     #[test]
-    fn the_confirm_masks_opencode_credentials_past_its_comments() {
-        let text = "{\n  // a \"quoted\" \"mcp\": {\n  \"mcp\": {\"servers\": {\"gh\": {\"headers\": {\"Authorization\": \"Bearer t\"}, \"oauth\": {\"client_secret\": \"s\"}, \"environment\": {\"T\": \"1\"}, /* x\" */ \"url\": \"https://x\"}}},\n  \"provider\": {\"p\": {\"options\": {\"apiKey\": \"k\", \"baseURL\": \"u\"}}},\n  \"model\": \"m\"\n}\n";
-        assert_eq!(
-            mask_json(text, "****", secret_opencode),
-            "{\n  // a \"quoted\" \"mcp\": {\n  \"mcp\": {\"servers\": {\"gh\": {\"headers\": {\"Authorization\": \"****\"}, \"oauth\": {\"client_secret\": \"****\"}, \"environment\": {\"T\": \"****\"}, /* x\" */ \"url\": \"https://x\"}}},\n  \"provider\": {\"p\": {\"options\": {\"apiKey\": \"****\", \"baseURL\": \"u\"}}},\n  \"model\": \"m\"\n}\n"
-        );
-    }
-
-    #[test]
     fn the_confirm_masks_secret_toml_values_and_keeps_the_rest() {
         let text = "model = \"m\" # mine\n\n[mcp_servers.gh]\ncommand = \"gh\"\nenv = { GITHUB_TOKEN = \"ghp_1\" }\n\n[mcp_servers.web]\nurl = \"https://x\"\n[mcp_servers.web.http_headers]\nAuthorization = \"Bearer t\"  # theirs\nCookie = \"\"\"\na\nb\"\"\"\nX = [\n  \"c\",\n]\n\n[shell_environment_policy.set]\nKEY = \"v\"\n";
         let masked = mask_toml(text, "****");
@@ -7765,22 +7689,6 @@ mod tests {
         assert_eq!(
             mask_json(text, "****", |path| secret_json(path, &[])),
             masked
-        );
-        // An OpenCode local server's command line may carry a credential, as an argument.
-        assert_eq!(
-            mask_json(
-                r#"{"mcp": {"l": {"command": ["npx", "--key", "k"]}, "servers": {"n": {"command": ["k2"]}}}, "command": {"c": {"template": "t"}}}"#,
-                "****",
-                secret_opencode
-            ),
-            r#"{"mcp": {"l": {"command": ["****", "****", "****"]}, "servers": {"n": {"command": ["****"]}}}, "command": {"c": {"template": "t"}}}"#
-        );
-        // OpenCode's remote servers take the same URL masking.
-        let text =
-            "{ \"mcp\": { \"r\": { \"type\": \"remote\", \"url\": \"https://h/mcp?token=t\" } } }";
-        assert_eq!(
-            mask_json(text, "****", secret_opencode),
-            "{ \"mcp\": { \"r\": { \"type\": \"remote\", \"url\": \"https://h/mcp?token=****\" } } }"
         );
         // Text that only looks like part of a URL is kept.
         assert_eq!(mask_urls("a://b", "*"), None);
@@ -7827,8 +7735,8 @@ mod tests {
                 allowlist: None,
             }),
             Harness::Codex => crate::effort::codex_effort(&scopes, file, Some(&catalog), None),
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity have no effort control")
+            Harness::Antigravity => {
+                unreachable!("Antigravity has no effort control")
             }
         }
         .unwrap()

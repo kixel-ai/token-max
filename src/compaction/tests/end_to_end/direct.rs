@@ -46,11 +46,7 @@ fn direct_summaries_follow_the_latest_install() {
     // window change on that same request would use the new install's summaries.
     let requests: Vec<_> = scan.requests.iter().collect();
     let events: Vec<_> = scan.events.iter().collect();
-    let installs = crate::version::installs(
-        &[&scan.profiles[0]],
-        requests.iter().copied(),
-        &scan.sessions,
-    );
+    let installs = crate::version::installs(&[&scan.profiles[0]], requests.iter().copied());
     let samples =
         crate::compaction::compaction_samples(&prices(), &requests, &events, &[], &installs);
     let old = requests[0];

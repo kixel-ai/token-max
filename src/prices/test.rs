@@ -850,13 +850,6 @@ fn model_name_rules_follow_the_documented_patterns() {
     assert_eq!(write_billing("gpt-5.6.1"), None);
     assert_eq!(write_billing("gpt-5."), None);
     assert_eq!(write_billing("codex-auto-review"), None);
-    assert!(uncached_instructions("gpt-6.2-sol"));
-    assert!(uncached_instructions("gpt-6.2-astra-2026-10-01"));
-    assert!(uncached_instructions("gpt-6.3-astra"));
-    assert!(uncached_instructions("gpt-6.3-astra-2026-12-11"));
-    assert!(!uncached_instructions("gpt-6.1-sol"));
-    assert!(!uncached_instructions("gpt-6-astra"));
-    assert!(!uncached_instructions("gpt-6.2.1"));
     assert_eq!(threshold("openai", "gpt-6.1-sol"), Some(272_000));
     assert_eq!(threshold("openai", "gpt-6.3-astra"), Some(272_000));
     assert_eq!(threshold("openai", "gpt-5.40"), None);
@@ -1191,7 +1184,7 @@ fn a_legacy_context_rate_applies_only_above_a_documented_threshold() {
     }
 }
 
-/// models.dev lists the legacy field beside a `tiers` entry on many OpenCode and Gemini
+/// models.dev lists the legacy field beside a `tiers` entry on many Gemini
 /// models; the tier names the threshold, so the request is priced instead of refused.
 #[test]
 fn a_legacy_field_beside_tiers_prices_by_the_tiers() {
@@ -1707,16 +1700,7 @@ fn unpriced_requests_name_a_code_for_each_gap() {
 #[test]
 fn a_charge_tells_missing_usage_from_a_missing_rate() {
     let catalog = prices();
-    let mut r = make_request();
-    r.harness = Harness::OpenCode;
-    r.provider = Some("opencode".into());
-    // The catalog lists no cache rates for it.
-    r.parts[0].model = Some("zen-plain".into());
-    r.parts[0].usage = claude_usage(ClaudeUsage {
-        read: 100,
-        write: 0,
-        ..ClaudeUsage::default()
-    });
+    let mut r = google_request("google", "gemini-no-cache-rate", 0);
     let unknown = |r: &Request| {
         let cost = price_request(&catalog, r);
         assert_eq!(cost.total_usd, None);

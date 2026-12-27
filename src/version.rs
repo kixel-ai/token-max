@@ -42,11 +42,10 @@ pub(crate) struct Install<'a> {
 pub(crate) fn installs<'a>(
     members: &[&'a Profile],
     requests: impl IntoIterator<Item = &'a Request>,
-    sessions: &crate::sessions::Sessions,
 ) -> Vec<Install<'a>> {
     // A request whose owner T3 could not settle may have run another install's binary.
     let settled = requests.into_iter().filter(|r| !crate::t3::unsettled(r));
-    latest_runs(members, settled, sessions)
+    latest_runs(members, settled)
         .into_iter()
         .map(|run| Install {
             profile: run.profile,
@@ -69,14 +68,7 @@ pub(crate) struct Run<'a> {
 pub(crate) fn latest_runs<'a>(
     members: &[&'a Profile],
     requests: impl IntoIterator<Item = &'a Request>,
-    sessions: &crate::sessions::Sessions,
 ) -> Vec<Run<'a>> {
-    // OpenCode records the version that created a session on each of its requests, so a
-    // resumed older session is not the latest.
-    let when = |r: &Request| match r.harness {
-        Harness::OpenCode => (sessions.created(&r.session), r.time),
-        _ => (None, r.time),
-    };
     let requests: Vec<&Request> = requests
         .into_iter()
         .filter(|r| members.iter().any(|p| r.profiles.contains(&p.id)))
@@ -100,12 +92,12 @@ pub(crate) fn latest_runs<'a>(
     // Each member's own install is keyed None, and each pinned client by its name. On a native
     // Claude profile, a request whose client stays unknown may be a pinned client's, so it
     // joins the install but any request that names its client outranks it there, and while
-    // it is the latest it is not taken as one an upgrade reaches. Every Codex, OpenCode and
+    // it is the latest it is not taken as one an upgrade reaches. Every Codex and
     // T3 request is the install's, so the latest wins whatever it recorded.
     type Key<'k> = (usize, Option<&'k str>);
     let rank = |p: &Profile, r: &'a Request| {
         let native = p.harness == Harness::Claude && p.t3.is_none();
-        (native && client(r).is_some(), when(r))
+        (native && client(r).is_some(), r.time)
     };
     let mut last: Vec<(Key<'a>, &'a Request)> = Vec::new();
     for &r in &requests {
@@ -180,15 +172,6 @@ impl Needs {
         }
     }
 
-    /// OpenCode 2.`minor`.`patch`.
-    pub const fn opencode(minor: u64, patch: u64) -> Self {
-        Needs {
-            harness: Harness::OpenCode,
-            minor,
-            patch,
-        }
-    }
-
     /// Antigravity's CLI 1.`minor`.`patch`.
     pub const fn antigravity(minor: u64, patch: u64) -> Self {
         Needs {
@@ -202,7 +185,6 @@ impl Needs {
         match self.harness {
             Harness::Claude => 2,
             Harness::Codex => 0,
-            Harness::OpenCode => 2,
             Harness::Antigravity => 1,
         }
     }
@@ -436,7 +418,7 @@ mod tests {
             request("codex", 10, "codex_cli_rs", "0.140.0"),
         ];
         let members = [&quiet, &codex, &t3, &legacy, &native];
-        let installs = super::installs(&members, &requests, &Default::default());
+        let installs = super::installs(&members, &requests);
         // By member, its own install first, then each pinned client; a member with no
         // request shows none. T3 runs its own binary and Codex has no pinned client. An
         // upgrade is not taken to reach a request that recorded no client.
@@ -457,10 +439,7 @@ mod tests {
         unsettled.profiles = vec!["native".into(), "t3".into()].into();
         unsettled.issues = vec![format!("{}: synthetic", crate::t3::UNSETTLED).into()];
         let with: Vec<_> = requests.iter().cloned().chain([unsettled]).collect();
-        assert_eq!(
-            listed(&super::installs(&members, &with, &Default::default())),
-            listed(&installs)
-        );
+        assert_eq!(listed(&super::installs(&members, &with)), listed(&installs));
         // Nor does a later Codex session T3 started, as under `--codex-dir`, which reads no
         // T3 instance: its originator says it is no native install's. T3's own keeps it.
         let started = |profile: &str| {
@@ -477,7 +456,7 @@ mod tests {
             .collect();
         let both = [&codex, &t3_codex];
         assert_eq!(
-            listed(&super::installs(&both, &with, &Default::default())),
+            listed(&super::installs(&both, &with)),
             [
                 ("codex", true, true, Some("0.150.0")),
                 ("t3-codex", true, true, Some("0.171.0")),
@@ -506,7 +485,7 @@ mod tests {
             r
         };
         let listed = |requests: &[crate::model::Request]| {
-            listed(&super::installs(&[&native], requests, &Default::default()))
+            listed(&super::installs(&[&native], requests))
                 .into_iter()
                 .map(|(_, own, interactive, v)| (own, interactive, v.map(String::from)))
                 .collect::<Vec<_>>()
@@ -546,7 +525,7 @@ mod tests {
         };
         for (old, new) in [(Some("codex_cli_rs"), None), (None, Some("codex_cli_rs"))] {
             let requests = [request(10, old, "0.155.0"), request(20, new, "0.171.0")];
-            let installs = super::installs(&[&codex], &requests, &Default::default());
+            let installs = super::installs(&[&codex], &requests);
             assert_eq!(
                 self::listed(&installs),
                 [("codex", true, true, Some("0.171.0"))],
@@ -569,9 +548,8 @@ mod tests {
             r.version = Some(version.into());
             r
         };
-        let gate = |requests: &[crate::model::Request]| {
-            needs.gate(&super::installs(&[&native], requests, &Default::default()))
-        };
+        let gate =
+            |requests: &[crate::model::Request]| needs.gate(&super::installs(&[&native], requests));
         // Whether the old SDK app ran before or after the install, the gate and its advice
         // agree: the setting waits on it, and upgrading the install alone would not help.
         for cli in ["2.1.300", "2.1.100"] {

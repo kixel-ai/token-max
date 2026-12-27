@@ -3,7 +3,7 @@
 //! dedup key; no scan leaves the host.
 
 use crate::collections::{HashSet, IndexMap};
-use crate::owner::{FileOwner, SettingOwner};
+use crate::owner::SettingOwner;
 use serde::{Deserialize, Serialize};
 
 /// Milliseconds since the Unix epoch.
@@ -226,8 +226,6 @@ pub enum Harness {
     Claude,
     /// Codex.
     Codex,
-    /// OpenCode, whose history is one SQLite database rather than transcript files.
-    OpenCode,
     /// Antigravity's CLI and ACP server, whose history is a transcript per conversation that
     /// its own module reads.
     Antigravity,
@@ -235,19 +233,13 @@ pub enum Harness {
 
 impl Harness {
     /// Every harness.
-    pub const ALL: [Harness; 4] = [
-        Harness::Claude,
-        Harness::Codex,
-        Harness::OpenCode,
-        Harness::Antigravity,
-    ];
+    pub const ALL: [Harness; 3] = [Harness::Claude, Harness::Codex, Harness::Antigravity];
 
     /// The lowercase name it serializes as.
     pub fn as_str(self) -> &'static str {
         match self {
             Harness::Claude => "claude",
             Harness::Codex => "codex",
-            Harness::OpenCode => "opencode",
             Harness::Antigravity => "antigravity",
         }
     }
@@ -257,27 +249,15 @@ impl Harness {
         match self {
             Harness::Claude => "Claude Code",
             Harness::Codex => "Codex",
-            Harness::OpenCode => "OpenCode",
             Harness::Antigravity => "Antigravity",
         }
     }
 
-    /// Whether token-max replays its keepalive settings and audits its transcripts: Claude
-    /// Code's and Codex's are, Antigravity's not; of OpenCode's, only the Anthropic cache TTL
-    /// is replayed, by its own check.
+    /// Whether token-max replays its keepalive settings and audits its transcripts.
     pub fn replayed(self) -> bool {
         match self {
             Harness::Claude | Harness::Codex => true,
-            Harness::OpenCode | Harness::Antigravity => false,
-        }
-    }
-
-    /// Whether token-max replays its compaction window: Claude Code's, Codex's and
-    /// Antigravity's, not OpenCode's.
-    pub fn compaction_replayed(self) -> bool {
-        match self {
-            Harness::Claude | Harness::Codex | Harness::Antigravity => true,
-            Harness::OpenCode => false,
+            Harness::Antigravity => false,
         }
     }
 
@@ -285,7 +265,7 @@ impl Harness {
     pub fn own_reader(self) -> bool {
         match self {
             Harness::Claude | Harness::Codex => false,
-            Harness::OpenCode | Harness::Antigravity => true,
+            Harness::Antigravity => true,
         }
     }
 }
@@ -618,8 +598,7 @@ pub struct RequestMeta {
     #[serde(with = "crate::evidence::shared")]
     pub session: Text,
     pub agent: Agent,
-    /// The named agent that sent it, whose system prompt it opened with, such as OpenCode's
-    /// `build`; None where unrecorded.
+    /// The named agent that sent it, when recorded.
     pub mode: Option<Text>,
     pub model: Option<Text>,
     pub provider: Option<Text>,
@@ -1298,8 +1277,7 @@ pub struct Profile {
     /// How a Claude profile pays, when doctor asked; None when unasked or for a cloud provider.
     pub billing: Option<Billing>,
     pub settings: IndexMap<String, Scalar>,
-    /// MCP server ids the settings file declares, which its own switches can turn off; for
-    /// OpenCode, each switched-on server's key path as a JSON list.
+    /// MCP server ids the settings file declares, which its own switches can turn off.
     pub mcp_servers: Vec<String>,
     /// Claude plugins whose names can collide with an MCP skill namespace.
     pub(crate) claude_plugins: HashSet<String>,
@@ -1387,27 +1365,6 @@ pub struct Profile {
     pub cached_denials: Vec<Control>,
     /// A cached provider selection leaves even the implicit API price unknown.
     pub provider_unresolved: bool,
-    /// Under `doctor --defaults`, each switch an OpenCode project file leaves off in a
-    /// directory this profile's sessions ran in during the window. Apart from `pretended_on`,
-    /// which every request on a line reads, since a project's file reaches only the sessions
-    /// under it. Empty otherwise.
-    pub project_resets: Vec<ProjectReset>,
-    /// Under `doctor --defaults`, an OpenCode profile's global config layers as the files
-    /// really are, which each project's skill switches resolve over; empty otherwise.
-    pub(crate) real_global: Vec<crate::opencode::Layer>,
-    /// An OpenCode profile's config layers for the Anthropic prompt cache, read with its own
-    /// environment, which each project's files join; None for other harnesses.
-    pub(crate) cache_stack: Option<crate::opencode::CacheStack>,
-}
-
-/// A switch an OpenCode project file leaves off for the sessions in one directory.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProjectReset {
-    /// The sessions' recorded working directory.
-    pub directory: String,
-    /// The project file whose declaration or permission decides the switch there.
-    pub file: FileOwner,
-    pub control: Control,
 }
 
 /// Files and identity discovered for one harness installation.
@@ -1480,9 +1437,6 @@ impl Profile {
             unresolved_settings: IndexMap::default(),
             cached_denials: vec![],
             provider_unresolved: false,
-            project_resets: vec![],
-            real_global: vec![],
-            cache_stack: None,
         }
     }
 
@@ -1546,12 +1500,6 @@ pub struct AgentDefinition {
     pub effort: Option<String>,
     /// When the file last changed, so runs from before a change are not attributed to it.
     pub modified: Option<Millis>,
-    /// The key that names its model and effort, where a harness has more than one: OpenCode
-    /// 2's `agents` or OpenCode 1's `agent`.
-    pub key: Option<String>,
-    /// The provider its model is selected through, where the harness names one, such as
-    /// OpenCode's `providerID`.
-    pub provider: Option<String>,
 }
 
 /// T3's three idle policies, independent of native Claude's interactive idle setting.
@@ -2349,8 +2297,7 @@ pub struct TtlSensitivity {
 pub struct TtlCheck {
     pub base: CheckBase<Ttl>,
     pub window_basis_kind: WindowBasisKind,
-    /// Claude Code's TTL for one bucket, or OpenCode's one Anthropic TTL, which covers every
-    /// agent and is reported as the main bucket's.
+    /// The harness that owns this bucket's TTL.
     pub harness: Harness,
     pub bucket: Bucket,
     /// How much less 1h costs than 5m on the parts both replays price; negative when 5m is cheaper.
@@ -2964,7 +2911,6 @@ pub enum Category {
     Instructions,
     Agents,
     PluginInstructions,
-    AppInstructions,
     ManagedInstructions,
     /// Auto memory the harness loads on its own: Claude's MEMORY.md and system
     /// prompt section, or Codex's memory summary.
@@ -2985,7 +2931,6 @@ impl Category {
             Category::Instructions => "instructions",
             Category::Agents => "agents",
             Category::PluginInstructions => "plugin-instructions",
-            Category::AppInstructions => "app-instructions",
             Category::ManagedInstructions => "managed-instructions",
             Category::Memory => "memory",
             Category::Other => "other",
@@ -3420,16 +3365,7 @@ pub struct Calibration {
 pub enum ControlValue {
     Text(String),
     Bool(bool),
-    Skill {
-        path: String,
-        enabled: bool,
-    },
-    /// An OpenCode 2 `permissions` rule: `effect` for `action` on `resource`.
-    Rule {
-        action: String,
-        resource: String,
-        effect: String,
-    },
+    Skill { path: String, enabled: bool },
 }
 
 /// One settings.json change: set `path` to `value`, or add `value` to the list at `path`.
@@ -3554,9 +3490,6 @@ pub struct ContextCost {
     /// Under `doctor --defaults`, for a feature the settings files turn off: every request on
     /// its line, which `estimated_usd` is scaled to from the requests that carried it.
     pub pretended_requests: Option<u64>,
-    /// Under `doctor --defaults`, the OpenCode project file whose switch this line restores,
-    /// named in place of the profile's own settings file.
-    pub setting_file: Option<FileOwner>,
 }
 
 /// The requests on a line that one set of profiles recorded, and what the piece cost in them.

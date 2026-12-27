@@ -241,15 +241,12 @@ impl Workspace {
                 env: Env::default(),
                 claude_dirs: vec![],
                 codex_dirs: vec![],
-                opencode_dirs: vec![],
                 antigravity_dirs: vec![],
                 unreplayed: true,
                 harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: text(self.managed_settings_file()),
                 managed_preferences: vec![],
-                opencode_system_dir: text(self.home.join("opencode-system")),
-                opencode_managed_preferences: vec![],
                 codex_system_config_file: text(self.home.join("system.toml")),
                 codex_requirements_file: text(self.home.join("requirements.toml")),
                 skills: true,
@@ -376,9 +373,6 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         unresolved_settings: IndexMap::default(),
         cached_denials: vec![],
         provider_unresolved: false,
-        project_resets: vec![],
-        real_global: vec![],
-        cache_stack: None,
         id: id.into(),
         harness: Harness::Claude,
         root: root.into(),
@@ -618,166 +612,12 @@ pub fn report_line(text: &str, head: &str) -> ReportLine {
         .unwrap_or_else(|| panic!("no line starts with {head:?} in {rows:#?}"))
 }
 
-/// When the synthetic OpenCode history starts: 2026-01-01T00:00:00Z.
-pub const OPENCODE_START: Millis = 1_767_225_600_000;
-
 /// Open a synthetic SQLite database for writing without syncing each commit: synced commits
 /// are slow on Windows, and a test fixture never needs to survive a crash.
 pub fn sqlite_writer(path: impl AsRef<Path>) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
     db
-}
-
-/// A synthetic OpenCode 2 database at OpenCode's default data directory under `home`: a main
-/// session `ses_main` in `/work/repo` with two priced steps, a running step with no usage
-/// and a user message, the `explore` subagent `ses_sub` it started, and `ses_main`'s
-/// recorded instructions, two listed skills and T3's Code Mode server. The first step loads
-/// the skill `used-skill`; the second's script calls the T3 server's `thread_list`.
-pub fn opencode_database(home: &Path) -> PathBuf {
-    use serde_json::json;
-    let dir = home.join(".local/share/opencode");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("opencode.db");
-    let db = sqlite_writer(&file);
-    db.execute_batch(
-        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
-           version TEXT NOT NULL, time_created INTEGER NOT NULL);
-         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
-           data TEXT NOT NULL);
-         CREATE TABLE instruction_state (session_id TEXT PRIMARY KEY, current_values TEXT NOT NULL);
-         CREATE TABLE instruction_blob (hash TEXT PRIMARY KEY, value TEXT);",
-    )
-    .unwrap();
-    let t = OPENCODE_START;
-    for (id, parent, time) in [
-        ("ses_main", None, t),
-        ("ses_sub", Some("ses_main"), t + 5_000),
-    ] {
-        db.execute(
-            "INSERT INTO session_v2 VALUES (?1, ?2, '/work/repo', '2.2.0', ?3)",
-            rusqlite::params![id, parent, time],
-        )
-        .unwrap();
-    }
-    let step =
-        |agent: &str, time: Millis, tokens: serde_json::Value, content: serde_json::Value| {
-            json!({
-                "model": {"id": "zen-flash", "providerID": "opencode", "variant": "high"},
-                "agent": agent,
-                "time": {"created": time, "completed": time + 500},
-                "tokens": tokens,
-                "content": content,
-            })
-        };
-    let messages = [
-        (
-            "msg_user",
-            "ses_main",
-            "user",
-            0,
-            json!({"text": "SYNTHETIC_PROMPT"}),
-        ),
-        (
-            "msg_1",
-            "ses_main",
-            "assistant",
-            1,
-            step(
-                "build",
-                t + 1_000,
-                json!({"input": 1000, "output": 100, "reasoning": 50, "cache": {"read": 0, "write": 2000}}),
-                json!([{"type": "tool", "id": "call_1", "name": "skill",
-                        "state": {"status": "completed", "input": {"id": "used-skill"}}}]),
-            ),
-        ),
-        (
-            "msg_2",
-            "ses_main",
-            "assistant",
-            2,
-            step(
-                "build",
-                t + 2_000,
-                json!({"input": 100, "output": 10, "reasoning": 0, "cache": {"read": 3000, "write": 0}}),
-                json!([{"type": "tool", "id": "call_2", "name": "execute",
-                "state": {"status": "completed", "metadata": {"toolCalls": [
-                    {"tool": "t3-code-0123456789abcdef.thread_list", "status": "completed"}
-                ]}}}]),
-            ),
-        ),
-        // Still running, so OpenCode has recorded no usage for it yet.
-        (
-            "msg_3",
-            "ses_main",
-            "assistant",
-            3,
-            json!({"agent": "build"}),
-        ),
-        (
-            "msg_4",
-            "ses_sub",
-            "assistant",
-            1,
-            step(
-                "explore",
-                t + 6_000,
-                json!({"input": 500, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}}),
-                json!([]),
-            ),
-        ),
-    ];
-    for (id, session, kind, seq, data) in messages {
-        db.execute(
-            "INSERT INTO session_message VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![id, session, kind, seq, t, data.to_string()],
-        )
-        .unwrap();
-    }
-    let blobs = [
-        (
-            "h1",
-            json!([{"path": "/work/repo/AGENTS.md", "content": "Be brief.\n"}]),
-        ),
-        (
-            "h2",
-            json!([
-                {"id": "used-skill", "name": "used", "description": "Used."},
-                {"id": "idle-skill", "name": "idle", "description": "Never used."}
-            ]),
-        ),
-        (
-            "h3",
-            json!({"namespaces": [{"name": "t3-code-0123456789abcdef", "description": "T3",
-                "entries": [{"line": "- thread_list", "path": "t3-code.thread_list"}],
-                "count": 1}], "shown": 1, "total": 1}),
-        ),
-        (
-            "h4",
-            json!({"header": "# Code Mode", "blocks": [
-                {"_tag": "namespace", "path": ["t3-code-0123456789abcdef"],
-                    "text": "- t3-code-0123456789abcdef (1 tool) // T3"},
-                {"_tag": "tool", "path": ["t3-code-0123456789abcdef", "thread_list"],
-                    "text": "- thread_list"}
-            ]}),
-        ),
-    ];
-    for (hash, value) in blobs {
-        db.execute(
-            "INSERT INTO instruction_blob VALUES (?1, ?2)",
-            rusqlite::params![hash, value.to_string()],
-        )
-        .unwrap();
-    }
-    let state =
-        json!({"core/instructions": "h1", "core/skill-guidance": "h2", "core/codemode": "h3"});
-    db.execute(
-        "INSERT INTO instruction_state VALUES ('ses_main', ?1)",
-        [state.to_string()],
-    )
-    .unwrap();
-    file
 }
 
 /// A synthetic Antigravity root at `root`, such as `~/.gemini/antigravity-cli`: a main

@@ -847,11 +847,7 @@ fn check(
 ) -> Option<KeepaliveCheck> {
     let profile = line.lead;
     let history = History::new(options.scan, line);
-    let installs = crate::version::installs(
-        &line.members,
-        history.requests.iter().copied(),
-        &options.scan.sessions,
-    );
+    let installs = crate::version::installs(&line.members, history.requests.iter().copied());
     let requests: Vec<_> = history
         .requests
         .into_iter()
@@ -860,8 +856,8 @@ fn check(
                 && ((match r.harness {
                     Harness::Claude => r.agent == Agent::Main,
                     Harness::Codex => r.agent != Agent::Subagent,
-                    Harness::OpenCode | Harness::Antigravity => {
-                        unreachable!("OpenCode's and Antigravity's cache is not replayed")
+                    Harness::Antigravity => {
+                        unreachable!("Antigravity's cache is not replayed")
                     }
                 }) || r.parts.iter().any(|p| p.kind.is_compaction()))
         })
@@ -880,8 +876,8 @@ fn check(
             cache: Cache::Codex,
             reason: "documented 30m minimum cache lifetime, refreshed by reads".into(),
         }),
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode's and Antigravity's cache is not replayed")
+        Harness::Antigravity => {
+            unreachable!("Antigravity's cache is not replayed")
         }
     };
     let interval = lifetime.as_ref().map(|l| l.ms / 6 * 5);
@@ -1266,7 +1262,7 @@ fn check(
             owner: crate::owner::SettingOwner::new(crate::owner::Site::NoSetting(match profile.harness {
                 Harness::Claude => "a /loop task pings on a fixed schedule with no idle cap, and stops only when cancelled or after seven days",
                 Harness::Codex => "Codex has no way to schedule pings",
-                Harness::OpenCode | Harness::Antigravity => unreachable!("OpenCode's and Antigravity's cache is not replayed"),
+                Harness::Antigravity => unreachable!("Antigravity's cache is not replayed"),
             })),
             since: Some(since), until: Some(options.now),
             window_basis: if options.since.is_some() {"explicit --since window"} else {"available transcript window"}.into(),

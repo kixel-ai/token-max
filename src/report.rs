@@ -354,10 +354,7 @@ fn base<'a, V>(
 fn common(result: &CheckResult) -> Common<'_> {
     match result {
         CheckResult::Ttl(c) => base(
-            match c.harness {
-                Harness::OpenCode => "anthropic-cache-ttl",
-                _ => "claude-cache-ttl",
-            },
+            "claude-cache-ttl",
             c.bucket.as_str(),
             &c.base,
             &c.usage_estimates,
@@ -604,8 +601,7 @@ fn default_item(e: &EffortCheck, profile: &str, scan: &Scan, out: &Out<'_>) -> O
     // Check the installs of every profile that would switch models, including
     // those that read this settings file as their project's.
     let gate = if !quiet && e.harness == Harness::Claude && c.model.as_deref() != Some(model) {
-        let installs =
-            crate::version::installs(&members, crate::version::history(scan), &scan.sessions);
+        let installs = crate::version::installs(&members, crate::version::history(scan));
         CLAUDE_5_6.gate(&installs)
     } else {
         Default::default()
@@ -656,8 +652,8 @@ fn default_item(e: &EffortCheck, profile: &str, scan: &Scan, out: &Out<'_>) -> O
             "Kixel's pick of a default. OpenAI's guidance:",
             &[OPENAI_REASONING],
         ),
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("Kixel picks no OpenCode or Antigravity default")
+        Harness::Antigravity => {
+            unreachable!("Kixel picks no Antigravity default")
         }
     };
     Some(Item {
@@ -796,8 +792,8 @@ fn subagent_item(line: &SubagentLine<'_>, out: &Out<'_>) -> Option<Item> {
             "Kixel's pick of a subagent default. OpenAI's guidance:".into(),
             OPENAI_REASONING.into(),
         ],
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity have no subagent effort control")
+        Harness::Antigravity => {
+            unreachable!("Antigravity has no subagent effort control")
         }
     };
     if gate.held.is_some() {
@@ -2404,7 +2400,7 @@ fn details(report: &Report, out: &mut Out<'_>) {
         &format!(
             "{} selected requests in {} files; {measured} with measured usage; {} missing usage{skipped}",
             coverage.requests,
-            report.scan.snapshots.len() + databases(&report.scan),
+            report.scan.snapshots.len(),
             coverage.missing_usage
         ),
     );
@@ -2432,7 +2428,7 @@ fn details(report: &Report, out: &mut Out<'_>) {
             .filter(|c| c.verdict == Some(Verdict::Off))
             .count();
     if no_history(&report.scan) {
-        out.line("No transcript histories found. Select an existing profile with --claude-dir, --codex-dir, --opencode-dir or --antigravity-dir; run after using that agent.", 0, PLAIN);
+        out.line("No transcript histories found. Select an existing profile with --claude-dir, --codex-dir or --antigravity-dir; run after using that agent.", 0, PLAIN);
     } else if coverage.requests == 0 {
         out.line(
             "No selected requests. Try an earlier --since or select another profile.",
@@ -2864,7 +2860,6 @@ fn subagent_name(c: &SubagentCost) -> String {
         (Harness::Claude, kind) => format!("{kind} subagent"),
         (Harness::Codex, kind) if c.native => format!("Codex {kind} subagent"),
         (Harness::Codex, kind) => format!("{kind} agent role"),
-        (Harness::OpenCode, kind) => format!("OpenCode {kind} agent"),
         (Harness::Antigravity, kind) => format!("Antigravity {kind} agent"),
     }
 }
@@ -4072,9 +4067,6 @@ fn reason(result: &CheckResult, r: &Common<'_>) -> String {
 /// Plain name for the setting a check is about.
 fn setting_name(result: &CheckResult) -> String {
     match result {
-        CheckResult::Ttl(t) if t.harness == Harness::OpenCode => {
-            "Anthropic prompt cache TTL".into()
-        }
         CheckResult::Ttl(t) => match t.bucket {
             crate::model::Bucket::Main => "Main-agent prompt cache TTL".into(),
             crate::model::Bucket::Subagent => "Subagent prompt cache TTL".into(),
@@ -4098,8 +4090,8 @@ fn setting_name(result: &CheckResult) -> String {
         CheckResult::Memory(m) => match m.harness {
             Harness::Codex => CODEX_MEMORY.into(),
             Harness::Claude => CLAUDE_MEMORY.into(),
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity have no memory check")
+            Harness::Antigravity => {
+                unreachable!("Antigravity has no memory check")
             }
         },
         CheckResult::Effort(_) => "Main-session effort".into(),
@@ -4676,9 +4668,6 @@ fn instructions_what(c: &ContextCost) -> String {
         Harness::Codex => {
             "Instructions Codex loads from this file into each session it applies to."
         }
-        Harness::OpenCode => {
-            "Instructions OpenCode loads from this file into each session it applies to."
-        }
         Harness::Antigravity => unreachable!("Antigravity records no instructions"),
     }
     .into()
@@ -4858,7 +4847,7 @@ fn context_guidance(c: &ContextCost, profiles: &[Profile], name: &str) -> Vec<St
                     omission.append = true;
                     vec![format!("Exposure: {} omits this server's initial tools.", control_text(&omission, Harness::Codex))]
                 }).unwrap_or_default(),
-            Harness::OpenCode | Harness::Antigravity => vec![],
+            Harness::Antigravity => vec![],
         };
     }
     if c.kind != ContextKind::Instructions {
@@ -4875,7 +4864,7 @@ fn context_guidance(c: &ContextCost, profiles: &[Profile], name: &str) -> Vec<St
             count(n as u64)
         ),
         (Harness::Codex, Err(reason)) => format!(" {reason}"),
-        (Harness::Claude | Harness::OpenCode | Harness::Antigravity, _) => String::new(),
+        (Harness::Claude | Harness::Antigravity, _) => String::new(),
     };
     vec![format!(
         "{name}: {}, {} UTF-8 bytes{}.{budget}",
@@ -5015,7 +5004,7 @@ fn output_cap(report: &Report, c: &ContextCost) -> Option<Cap> {
                 None,
             ),
         },
-        Harness::Claude | Harness::OpenCode | Harness::Antigravity => return None,
+        Harness::Claude | Harness::Antigravity => return None,
     })
 }
 
@@ -7790,9 +7779,6 @@ pub(crate) fn context_tally(context: &[ContextCost], scan: &Scan, now: Millis) -
 
 /// The settings file a piece's switch lives in: its first profile's.
 fn piece_file(c: &ContextCost, out: &Out<'_>) -> String {
-    if let Some(file) = &c.setting_file {
-        return out.home(&file.path);
-    }
     out.profiles
         .get(first_profile(c))
         .map_or_else(|| "settings.json".into(), |p| out.home(&p.settings_file))
@@ -7952,20 +7938,9 @@ pub(crate) fn sessions(scan: &crate::model::Scan) -> u64 {
     roots.len() as u64
 }
 
-/// How many OpenCode databases the scan read, which are no snapshots.
-fn databases(scan: &Scan) -> usize {
-    let files: HashSet<&str> = scan
-        .profiles
-        .iter()
-        .filter(|p| p.harness == Harness::OpenCode)
-        .flat_map(|p| p.histories.iter().map(String::as_str))
-        .collect();
-    files.len()
-}
-
-/// Whether the scan read no history: no transcript file or OpenCode database.
+/// Whether the scan found no transcript files.
 fn no_history(scan: &Scan) -> bool {
-    scan.snapshots.is_empty() && databases(scan) == 0
+    scan.snapshots.is_empty()
 }
 
 /// What `--details` says before the headline: the `--defaults` pretence, the profiles read,
@@ -7975,7 +7950,7 @@ fn preamble(report: &Report, conditional: u64, out: &mut Out<'_>) {
     let coverage = &report.scan.coverage;
     if report.scan.defaults {
         out.line(
-            "As a user with no settings files would see it (--defaults): every user, project and local settings file, T3 Code's settings and the shell's setting variables are pretended away, so each setting is at its Claude Code, Codex, OpenCode or Antigravity default and every tool, skill and MCP server is on. Managed and system policy still apply.",
+            "As a user with no settings files would see it (--defaults): every user, project and local settings file, T3 Code's settings and the shell's setting variables are pretended away, so each setting is at its Claude Code, Codex or Antigravity default and every tool, skill and MCP server is on. Managed and system policy still apply.",
             0,
             PLAIN,
         );
@@ -8178,7 +8153,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         preamble(report, conditional, out);
     }
     if no_history(&report.scan) {
-        out.line("No transcript histories found. Select a profile with --claude-dir, --codex-dir, --opencode-dir or --antigravity-dir after using that agent.", 0, PLAIN);
+        out.line("No transcript histories found. Select a profile with --claude-dir, --codex-dir or --antigravity-dir after using that agent.", 0, PLAIN);
     } else if coverage.requests == 0 {
         out.line(
             "Try an earlier --since or select another profile.",
@@ -8846,22 +8821,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         row
     };
     let mut rows: Vec<Row> = checks.iter().map(|c| check_row(c, out)).collect();
-    let managed_reason = |c: &ContextCost| {
-        (c.harness == Harness::OpenCode
-            && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill))
-        .then(|| {
-            report
-                .scan
-                .profiles
-                .iter()
-                .filter(|p| c.profiles.contains(&p.id))
-                .find_map(|p| {
-                    p.unresolved_settings
-                        .get(crate::opencode::MANAGED_UNRESOLVED)
-                })
-        })
-        .flatten()
-    };
     // Advice the transcripts cannot price, which `vibes` shows instead of this report.
     let mut vibes: Vec<Item> = vec![];
     // Each Main-session default card that offers an edit: its index among `vibes`, its name,
@@ -9077,11 +9036,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             } else {
                 tag(&ids, &|p| setting(p, subagent_owner(p)), out)
             };
-            let installs = crate::version::installs(
-                &members,
-                crate::version::history(&report.scan),
-                &report.scan.sessions,
-            );
+            let installs =
+                crate::version::installs(&members, crate::version::history(&report.scan));
             let line = SubagentLine {
                 lead: members[0],
                 profile,
@@ -9135,40 +9091,30 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         let mut row = Row::new(Mark::Unknown, short_label(c, out), piece_what(c));
         row.profile = tag(&c.profiles, &switch, out);
         row.location = skill_location(c, out);
-        let managed = managed_reason(c);
-        row.value = if managed.is_some() { "unknown" } else { "on" }.into();
+        row.value = "on".into();
         // Still sent, so what it costs is unknown rather than nothing.
         row.costs(c.estimate(), false, &spend);
         let uses = uses(c);
-        let mut text = if let Some(reason) = managed {
-            format!("{}.", not_enough(reason))
-        } else {
-            not_enough(&match c.estimated_usd {
-                None => format!("None of its requests could be priced; {uses}."),
-                Some(_) if c.tier_unknown_requests > 0 => format!(
-                    "{} requests have unresolved tier evidence ({} priced using assumed tiers), so tier sensitivity could reverse keep or off; {uses}.",
-                    c.tier_unknown_requests, c.conditional_requests
-                ),
-                Some(_) => "Its recorded uses are unknown, so keep or off is unresolved.".into(),
-            })
-        };
-        if managed.is_some() {
-            text.push_str(
-                " No edit is offered because the managed source may override this feature.",
-            );
-        }
+        let mut text = not_enough(&match c.estimated_usd {
+            None => format!("None of its requests could be priced; {uses}."),
+            Some(_) if c.tier_unknown_requests > 0 => format!(
+                "{} requests have unresolved tier evidence ({} priced using assumed tiers), so tier sensitivity could reverse keep or off; {uses}.",
+                c.tier_unknown_requests, c.conditional_requests
+            ),
+            Some(_) => "Its recorded uses are unknown, so keep or off is unresolved.".into(),
+        });
         text += &pretended_note(c);
         if c.kind == ContextKind::McpTool {
             text += " Included in its server's cost.";
         }
-        if managed.is_none() && c.skill.is_some() {
+        if c.skill.is_some() {
             let _ = write!(
                 text,
                 " {}. {}.",
                 capitalize(&catalog_evidence(c)),
                 catalog_control(c)
             );
-        } else if managed.is_none() {
+        } else {
             let _ = write!(
                 text,
                 " Turn off: {}.",
@@ -9212,17 +9158,12 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         .as_ref()
                         .is_some_and(|k| crate::defaults::same_switch(k, control))
             });
-            let managed = group.iter().find_map(|q| {
-                q.unresolved_settings
-                    .get(crate::opencode::MANAGED_UNRESOLVED)
-            });
             // A file that outranks this one for any profile sharing it may turn it back on,
             // and a feature still sent though no request predates the change has something
             // outranking the file; either way the feature's own line, if any, says what it
             // costs.
-            if managed.is_none()
-                && (group.iter().any(|q| crate::doctor::outranked(q, control))
-                    || piece.is_some_and(|c| c.current && !applied(c)))
+            if group.iter().any(|q| crate::doctor::outranked(q, control))
+                || piece.is_some_and(|c| c.current && !applied(c))
             {
                 continue;
             }
@@ -9233,106 +9174,71 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .iter()
                 .filter(|r| r.harness == p.harness && r.profiles.iter().any(|id| ids.contains(id)))
                 .count() as u64;
-            let (name, what, saving, margin, evidence) = if let Some(reason) = managed {
-                (
+            let (name, what, saving, margin, evidence) = match piece {
+                Some(c) => {
+                    // A Codex catalog skill's cost is no saving: removing it can backfill the catalog.
+                    let estimate = crate::defaults::estimate(
+                        c.estimated_usd.filter(|_| c.skill.is_none()),
+                        c.requests,
+                        requests,
+                        spend.since,
+                        Some(spend.until),
+                    );
+                    let saving = estimate.map_or(crate::defaults::Saving::NotMeasured, |usd| {
+                        crate::defaults::Saving::Estimated(usd)
+                    });
+                    // Scaled as the saving is, from the requests that carried it to 30 days.
+                    let margin = c.margin.filter(|_| estimate.is_some()).map(|m| {
+                        m.scale(
+                            requests as f64 / c.requests as f64
+                                * monthly(1.0, spend.since, Some(spend.until)),
+                        )
+                    });
+                    let evidence = match estimate {
+                        Some(_) => format!(
+                            "Off in {shown}. While still sent it cost {} on {} requests; the estimate assumes each of this line's {} requests in the window would have carried it.",
+                            figure(c.estimate()),
+                            count(c.requests),
+                            count(requests)
+                        ),
+                        _ => format!(
+                            "Off in {shown}. What it cost while still sent can't stand for what it saves, so the saving is unknown."
+                        ),
+                    };
+                    (short_label(c, out), piece_what(c), saving, margin, evidence)
+                }
+                None => (
                     crate::defaults::switch_name(control),
                     crate::defaults::switch_what(control),
                     crate::defaults::Saving::NotMeasured,
                     None,
                     format!(
-                        "{}. The setting in {shown} may be overridden by the managed source, so its cost and effective state are unresolved.",
-                        not_enough(reason)
+                        "Off in {shown}. No request in the window carried it, so what it saves is unknown."
                     ),
-                )
-            } else {
-                match piece {
-                    Some(c) => {
-                        // A Codex catalog skill's cost is no saving: removing it can backfill the catalog.
-                        let estimate = crate::defaults::estimate(
-                            c.estimated_usd.filter(|_| c.skill.is_none()),
-                            c.requests,
-                            requests,
-                            spend.since,
-                            Some(spend.until),
-                        );
-                        let saving = estimate.map_or(crate::defaults::Saving::NotMeasured, |usd| {
-                            crate::defaults::Saving::Estimated(usd)
-                        });
-                        // Scaled as the saving is, from the requests that carried it to 30 days.
-                        let margin = c.margin.filter(|_| estimate.is_some()).map(|m| {
-                            m.scale(
-                                requests as f64 / c.requests as f64
-                                    * monthly(1.0, spend.since, Some(spend.until)),
-                            )
-                        });
-                        let evidence = match estimate {
-                            Some(_) => format!(
-                                "Off in {shown}. While still sent it cost {} on {} requests; the estimate assumes each of this line's {} requests in the window would have carried it.",
-                                figure(c.estimate()),
-                                count(c.requests),
-                                count(requests)
-                            ),
-                            _ => format!(
-                                "Off in {shown}. What it cost while still sent can't stand for what it saves, so the saving is unknown."
-                            ),
-                        };
-                        (short_label(c, out), piece_what(c), saving, margin, evidence)
-                    }
-                    None => (
-                        crate::defaults::switch_name(control),
-                        crate::defaults::switch_what(control),
-                        crate::defaults::Saving::NotMeasured,
-                        None,
-                        format!(
-                            "Off in {shown}. No request in the window carried it, so what it saves is unknown."
-                        ),
-                    ),
-                }
+                ),
             };
-            let mut row = Row::new(
-                if managed.is_some() {
-                    Mark::Unknown
-                } else {
-                    Mark::Info
-                },
-                name,
-                what,
-            );
+            let mut row = Row::new(Mark::Info, name, what);
             row.profile = tag(&ids, &switch, out);
-            row.value = if managed.is_some() {
-                "unknown".into()
-            } else {
-                crate::defaults::switch_value(control)
-            };
+            row.value = crate::defaults::switch_value(control);
             row.setting = format!("{shown}:{}", control.path.join("."));
             (row.group, row.key) = (
                 crate::defaults::switch_kind(control).and_then(kind_group),
                 format!("{shown}:{}", kind_path(&control.path)),
             );
             row.evidence = evidence;
-            if managed.is_none() {
-                row.baseline = Some(crate::defaults::Baseline {
-                    default: "on".into(),
-                    saving,
-                    margin,
-                });
-            }
+            row.baseline = Some(crate::defaults::Baseline {
+                default: "on".into(),
+                saving,
+                margin,
+            });
             rows.push(row);
         }
     }
     // Under --defaults, a feature a settings file turns off that no request in the window
     // carried: on, at a cost no transcript shows. An allowlist names no tool it leaves out.
-    // An OpenCode project file's switch is carried only by a line naming that file, since
-    // the same switch in another project reaches other sessions; the profile's own switch
-    // by any line restoring it, which a project file's measured line already prices.
     let mut seen_on: Vec<(String, &crate::model::Control)> = vec![];
     for p in &report.scan.profiles {
-        let global = p.pretended_on.iter().map(|(f, k)| (f, k, false));
-        let project = p
-            .project_resets
-            .iter()
-            .map(|r| (&r.file.path, &r.control, true));
-        for (file, control, project) in global.chain(project) {
+        for (file, control) in &p.pretended_on {
             // A server recommended off hides its tools' lines, which still say what was sent.
             let carried = report
                 .context
@@ -9344,8 +9250,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                         && c.control
                             .as_ref()
                             .is_some_and(|k| crate::defaults::covers(control, k))
-                        && (!project
-                            || c.setting_file.as_ref().map(|f| real(&f.path)) == Some(real(file)))
                 });
             let real_file = real(file);
             if carried
@@ -9363,51 +9267,29 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .iter()
                 .filter(|q| {
                     q.harness == p.harness
-                        && q.pretended_on
-                            .iter()
-                            .map(|(f, k)| (f, k))
-                            .chain(q.project_resets.iter().map(|r| (&r.file.path, &r.control)))
-                            .any(|(f, k)| {
-                                real(f) == real_file && crate::defaults::same_switch(k, control)
-                            })
+                        && q.pretended_on.iter().any(|(f, k)| {
+                            real(f) == real_file && crate::defaults::same_switch(k, control)
+                        })
                 })
                 .map(|q| q.id.clone())
                 .collect();
             let shown = out.home(file);
-            let managed = p
-                .unresolved_settings
-                .get(crate::opencode::MANAGED_UNRESOLVED);
             let mut row = Row::new(
                 Mark::Unknown,
                 crate::defaults::switch_name(control),
                 crate::defaults::switch_what(control),
             );
             row.profile = tag(&ids, &switch, out);
-            row.value = if managed.is_some() {
-                "unknown".into()
-            } else {
-                "on".into()
-            };
+            row.value = "on".into();
             row.costs(None, false, &spend);
             row.setting = format!("{shown}:{}", control.path.join("."));
             (row.group, row.key) = (
                 crate::defaults::switch_kind(control).and_then(kind_group),
                 format!("{shown}:{}", kind_path(&control.path)),
             );
-            row.evidence = if let Some(reason) = managed {
-                format!(
-                    "{}. The setting in {shown} may be overridden by the managed source, so its effective state is unresolved.",
-                    not_enough(reason)
-                )
-            } else if project {
-                format!(
-                    "{shown} turns it off for the sessions under it, and what it costs on there is unknown."
-                )
-            } else {
-                format!(
-                    "{shown} turns it off, so no request in the window carried it, and what it costs on is unknown."
-                )
-            };
+            row.evidence = format!(
+                "{shown} turns it off, so no request in the window carried it, and what it costs on is unknown."
+            );
             rows.push(row);
         }
     }
@@ -9439,23 +9321,14 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .map(|q| q.id.clone())
                 .collect();
             let shown = out.home(file);
-            let managed = p
-                .unresolved_settings
-                .get(crate::opencode::MANAGED_UNRESOLVED);
             let allowlist = control.path.last().is_some_and(|k| k == "enabled_tools");
             let mut row = Row::new(
-                if managed.is_some() {
-                    Mark::Unknown
-                } else {
-                    Mark::Info
-                },
+                Mark::Info,
                 crate::defaults::switch_name(control),
                 crate::defaults::switch_what(control),
             );
             row.profile = tag(&ids, &switch, out);
-            row.value = if managed.is_some() {
-                "unknown".into()
-            } else if allowlist {
+            row.value = if allowlist {
                 "listed tools only".into()
             } else {
                 crate::defaults::switch_value(control)
@@ -9465,12 +9338,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 crate::defaults::switch_kind(control).and_then(kind_group),
                 format!("{shown}:{}", kind_path(&control.path)),
             );
-            row.evidence = if let Some(reason) = managed {
-                format!(
-                    "{}. The policy in {shown} may be overridden by the managed source, so its effective state is unresolved.",
-                    not_enough(reason)
-                )
-            } else if allowlist {
+            row.evidence = if allowlist {
                 format!(
                     "Policy in {shown} keeps every tool it doesn't list off, which a user can't change."
                 )
@@ -9861,13 +9729,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         }
         vibes.push(item);
     }
-    for p in &report.scan.profiles {
-        if let Some(mut item) = crate::vibes::opencode_upgrade(p, &report.scan, out.arrow) {
-            let profile = tag(std::slice::from_ref(&p.id), &|_| None, out);
-            item.name = tagged(item.name, &profile);
-            vibes.push(item);
-        }
-    }
     vibes.extend(crate::skill::item(
         &report.scan.profiles,
         out.home.as_deref(),
@@ -10193,25 +10054,7 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
             .find(|p| p.id == first)
             .and_then(|p| p.memory.as_ref())
             .filter(|_| c.kind == ContextKind::Memory);
-        let managed = (c.harness == Harness::OpenCode
-            && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill))
-        .then(|| {
-            report
-                .scan
-                .profiles
-                .iter()
-                .filter(|p| c.profiles.contains(&p.id))
-                .find_map(|p| {
-                    p.unresolved_settings
-                        .get(crate::opencode::MANAGED_UNRESOLVED)
-                })
-        })
-        .flatten();
         let text = match &c.control {
-            _ if let Some(reason) = managed => format!(
-                "{}. No edit is offered because the managed source may override this feature.",
-                not_enough(reason)
-            ),
             _ if crate::defaults::applied(&report.scan.profiles, c).is_some() => {
                 "Already off in its settings file, since the latest request that carried it"
                     .into()
@@ -10225,16 +10068,7 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
                 }
             }
             Some(control) => {
-                let file = match &c.setting_file {
-                    Some(file) => out.home(&file.path),
-                    None => report
-                        .scan
-                        .profiles
-                        .iter()
-                        .rev()
-                        .find(|p| p.id == first)
-                        .map_or_else(|| "settings.json".into(), |p| out.home(&p.settings_file)),
-                };
+                let file = piece_file(c, out);
                 format!(
                     "{}: {} in {file}",
                     match c.verdict {
@@ -10631,7 +10465,6 @@ pub(crate) mod tests {
             description: None,
             shares: vec![],
             pretended_requests: None,
-            setting_file: None,
             profiles: vec!["profile".into()],
             kind,
             name: name.into(),
@@ -16587,7 +16420,6 @@ pub(crate) mod tests {
             description: None,
             shares: vec![],
             pretended_requests: None,
-            setting_file: None,
             profiles: vec![report.scan.profiles[0].id.clone()],
             kind: ContextKind::Skill,
             name: name.into(),
@@ -16712,7 +16544,6 @@ pub(crate) mod tests {
             description: None,
             shares: vec![],
             pretended_requests: None,
-            setting_file: None,
             profiles: vec![profile.clone()],
             kind,
             name: name.into(),

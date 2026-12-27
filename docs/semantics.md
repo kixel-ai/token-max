@@ -907,8 +907,10 @@ Claude attribution starts with the first request listing both the skill and its
 server's tools or instructions. Later listings of that skill in the session
 keep the attribution if the server disappears. Earlier listings, other skills
 sharing the prefix and claude.ai synced skills gain no such attribution.
-A matching plugin name in the profile's `enabledPlugins` entries keeps the
-source unresolved, including under `--defaults`. A plugin's MCP server has
+A matching name in user or managed `enabledPlugins` entries keeps the
+source unresolved across the profile. Project and local entries apply only
+to requests in the directory that reads them, including under `--defaults`.
+A plugin's MCP server has
 its own `plugin_<plugin>_<server>` namespace, so its skills can still be
 attributed when the same request records that server. A change in attribution
 does not move an unchanged listing out of the cached prefix.

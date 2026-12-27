@@ -264,6 +264,54 @@ fn claude_plugin_and_server_sharing_a_namespace_leave_the_skill_unresolved() {
 }
 
 #[test]
+fn claude_project_plugin_only_blocks_mcp_attribution_in_its_own_directory() {
+    let w = crate::test_support::Workspace::new();
+    let plugin = w.home.join("plugin");
+    let server = w.home.join("server");
+    std::fs::create_dir_all(plugin.join(".claude")).unwrap();
+    std::fs::create_dir(&server).unwrap();
+    std::fs::write(
+        plugin.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"docs@market":true}}"#,
+    )
+    .unwrap();
+    for defaults in [false, true] {
+        let mut options = w.scan_options().discovery;
+        options.defaults = defaults;
+        let mut profiles = [make_profile("profile", w.claude.to_str().unwrap())];
+        let mut scan = docs_listing();
+        let mut requests = vec![];
+        for (id, cwd, time) in [("a", &plugin, 1), ("b", &server, 3)] {
+            let mut r = request(id, time, 0, 0, 200);
+            r.cwd = Some(cwd.to_str().unwrap().into());
+            r.session = id.into();
+            requests.push(r);
+            scan.requests
+                .push(exposure(id, &["server", "listing"], 1, 200));
+            scan.invocations.push(Invocation {
+                session: id.into(),
+                ..skill_use(InvocationKind::SkillCall, "docs:deploy", time + 1)
+            });
+        }
+        crate::discovery::discover_claude_controls(&options, &mut profiles, &requests).unwrap();
+        let rows = costs_of(&scan, &requests, &profiles, 1.0);
+        let docs = row(&rows, "docs");
+        assert_eq!(
+            (docs.calls, docs.last_used),
+            (Some(1), Some(4)),
+            "defaults={defaults}"
+        );
+        for (source, last_used) in [(None, 2), (Some("docs"), 4)] {
+            let skill = rows
+                .iter()
+                .find(|c| c.name == "docs:deploy" && c.mcp_server.as_deref() == source)
+                .unwrap();
+            assert_eq!((skill.calls, skill.last_used), (Some(1), Some(last_used)));
+        }
+    }
+}
+
+#[test]
 fn claude_mcp_evidence_applies_from_the_first_joint_listing_and_only_to_that_skill() {
     let mut scan = docs_listing();
     scan.components.extend([

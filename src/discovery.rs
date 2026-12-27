@@ -159,11 +159,7 @@ impl DiscoveryOptions {
         let harness = profile.harness;
         let config = settings(file, harness)?;
         let found = match harness {
-            Harness::Claude => {
-                // Defaults reset settings, but attribution still describes the recorded skills.
-                profile.claude_plugins.extend(plugin_names(&config));
-                switched_off(harness, &config)
-            }
+            Harness::Claude => switched_off(harness, &config),
             Harness::Codex => {
                 let mut found = switched_off(harness, &config);
                 found.extend(allowlists(&config));
@@ -280,7 +276,8 @@ impl DiscoveryOptions {
     /// Read a settings file as this run sees it. Under `--defaults` a user, project or
     /// local file sets nothing, except that a Codex file keeps the MCP servers it
     /// declares, each on, since a server is something installed, not a setting's value,
-    /// and either CLI's file keeps the provider its requests went to.
+    /// Claude keeps plugin namespaces for attribution and either CLI's file keeps
+    /// the provider its requests went to.
     pub(crate) fn settings(
         &self,
         file: &str,
@@ -295,6 +292,11 @@ impl DiscoveryOptions {
             return Ok(crate::opencode::pretended(real));
         }
         if harness == Harness::Claude {
+            // Plugin names identify recorded skills even when replaying default switches.
+            // Keep them at the scope of the file that declared them.
+            if let Some(plugins) = real.remove("enabledPlugins") {
+                pretended.insert("enabledPlugins".into(), plugins);
+            }
             // Which cloud the requests went to, and so how they were billed.
             let env: Map<String, Value> = members(real.get("env"))
                 .iter()
@@ -1100,20 +1102,7 @@ fn directory_ttls(
                 continue;
             }
         };
-        let project_plugins = profile
-            .claude_project_plugins
-            .entry(cwd.to_string())
-            .or_default();
-        for config in [&project, &legacy, &local] {
-            project_plugins.extend(plugin_names(config));
-        }
-        if options.defaults {
-            for file in [&project_file, &legacy_file, &local_file] {
-                if let Ok(config) = settings(file, Harness::Claude) {
-                    project_plugins.extend(plugin_names(&config));
-                }
-            }
-        }
+        record_project_plugins(profile, cwd, [&project, &legacy, &local]);
         // Even when T3 policy or launch settings prevent resolving controls,
         // a project provider override makes the profile price unsafe to assume.
         let Some(env) = env else {
@@ -1992,20 +1981,7 @@ pub fn discover_claude_controls(
                     continue;
                 }
             };
-            let project_plugins = profile
-                .claude_project_plugins
-                .entry(cwd.to_string())
-                .or_default();
-            for config in [&project, &legacy, &local] {
-                project_plugins.extend(plugin_names(config));
-            }
-            if options.defaults {
-                for file in [&project_file, &legacy_file, &local_file] {
-                    if let Ok(config) = settings(file, Harness::Claude) {
-                        project_plugins.extend(plugin_names(&config));
-                    }
-                }
-            }
+            record_project_plugins(profile, cwd, [&project, &legacy, &local]);
             for file in [&project_file, &legacy_file, &local_file] {
                 options.pretend_project_on(profile, file)?;
             }
@@ -3376,6 +3352,13 @@ fn plugin_names(config: &Map<String, Value>) -> impl Iterator<Item = String> + '
             .map_or(id.as_str(), |(name, _)| name)
             .to_owned()
     })
+}
+
+fn record_project_plugins(profile: &mut Profile, cwd: &str, configs: [&Map<String, Value>; 3]) {
+    let names: HashSet<_> = configs.into_iter().flat_map(plugin_names).collect();
+    if !names.is_empty() {
+        profile.claude_project_plugins.insert(cwd.into(), names);
+    }
 }
 
 /// Resolve one canonical root's current settings into a profile, without walking its histories.

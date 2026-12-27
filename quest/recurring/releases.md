@@ -51,8 +51,9 @@ Each run:
 
 The recurrence ends when the maintainer drops this quest.
 
-Baseline checked 2026-12-26: Claude Code 2.1.358, codex-cli 0.180.0 and
-agy 1.6.4. Read stable notes since 2.1.340, 0.175.0 and 1.5.27 respectively. `agy changelog` on 1.6.1 included 1.6.4.
+The 2026-12-26 survey checked Claude Code 2.1.358, codex-cli 0.180.0 and
+agy 1.6.4. It covered stable releases since 2.1.340, 0.175.0 and 1.5.27
+respectively. `agy changelog` on 1.6.1 included 1.6.4.
 `code.claude.com` was unreachable from the host, so the Claude Code references
 came from web archive captures: settings and model configuration from
 2026-12-25, and environment variables, fast mode and MCP from 2026-12-24, all
@@ -66,19 +67,17 @@ small`, Codex `goals.max_goal_token_budget`), telemetry opt-outs (privacy, not c
 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` tuning (decided 2026-11-17, rejected
 replaying modeled thresholds; in `quest/m0/README.md` git history).
 
-agy coverage, decided 2026-11-29 (maintainer, `/quest-plan`
-asking which Antigravity and Gemini settings token-max misses): track agy from
-now. Keep the earlier rejections unless changed: agy's `showThinking`,
-`agentMode`, `trustedWorkspaces`, themes and telemetry (not cost or capability);
-the Antigravity IDE and desktop app (`~/.gemini/antigravity`, out of the epic's
-scope); and a `Main-session default` card for agy, since Kixel has no agy pick
-yet.
+Continue tracking the Antigravity CLI (`agy`) as the maintainer decided on
+2026-11-29. Tracking for OpenCode ended when token-max dropped support for it.
+Keep skipping `showThinking`, `agentMode`, `trustedWorkspaces`, themes and
+telemetry unless they affect cost or capability. The Antigravity IDE and
+desktop app (`~/.gemini/antigravity`) remain outside scope. Kixel has no agy pick yet
+for a `Main-session default` card.
 
-Survey, 2026-12-26. Three quests proposed in
-[token-max#546](https://github.com/kixel-ai/token-max/pull/546), where the
-maintainer picks which to keep: Opus 5.6 and Sonnet 5.6 effort with Kixel's
-pick, current Claude models in the fast mode and advisor checks, and skills
-from Claude Code MCP servers.
+The 2026-12-26 survey retained three relevant proposals from
+[token-max#546](https://github.com/kixel-ai/token-max/pull/546). They covered
+Kixel's effort picks for Opus 5.6 and Sonnet 5.6, current Claude models in
+the fast mode and advisor checks, and skills from Claude Code MCP servers.
 
 Watch:
 

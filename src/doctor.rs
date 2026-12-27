@@ -403,7 +403,7 @@ fn conflicts(how: &How, patch: &Patch) -> bool {
 }
 
 /// The edits as steps to take by hand.
-fn steps(patch: &Patch) -> String {
+pub(crate) fn steps(patch: &Patch) -> String {
     steps_in(patch, &patch.file)
 }
 
@@ -7877,7 +7877,7 @@ mod tests {
         assert_eq!(
             patch.edits,
             [
-                Edit::set("model", "claude-opus-5-5"),
+                Edit::set("model", "claude-opus-5-6"),
                 env("CLAUDE_CODE_EFFORT_LEVEL", "medium")
             ]
         );
@@ -7886,14 +7886,14 @@ mod tests {
         let after = default_in(&file, Harness::Claude, &[]);
         assert_eq!(
             (after.model.as_deref(), after.effective.as_deref()),
-            (Some("claude-opus-5-5"), Some("medium"))
+            (Some("claude-opus-5-6"), Some("medium"))
         );
         assert!(crate::effort::accepted(&after, Harness::Claude));
         assert_eq!(default_how(&after, &claude), None);
         // Only the level: the pick's model's own entry, keyed as the file spells it.
         std::fs::write(
             &file,
-            r#"{"model": "claude-opus-5-5", "modelSettings": {"claude-opus-5-5[1m]": {"effortLevel": "low"}}}"#,
+            r#"{"model": "claude-opus-5-6", "modelSettings": {"claude-opus-5-6[1m]": {"effortLevel": "low"}}}"#,
         )
         .unwrap();
         let control = default_in(&file, Harness::Claude, &[]);
@@ -7903,7 +7903,7 @@ mod tests {
         let path: Vec<&str> = patch.edits[0].path.iter().map(String::as_str).collect();
         assert_eq!(
             path,
-            ["modelSettings", "claude-opus-5-5[1m]", "effortLevel"]
+            ["modelSettings", "claude-opus-5-6[1m]", "effortLevel"]
         );
         assert_eq!(patch.edits.len(), 1);
         // A shell variable outranks the file, so the whole change is by hand, naming each step.
@@ -7919,7 +7919,7 @@ mod tests {
         assert_eq!(
             step,
             format!(
-                "set {file}:model to claude-opus-5-5 and set CLAUDE_CODE_EFFORT_LEVEL to medium"
+                "set {file}:model to claude-opus-5-6 and set CLAUDE_CODE_EFFORT_LEVEL to medium"
             )
         );
         assert!(
@@ -7931,7 +7931,7 @@ mod tests {
         let control = default_in(
             &file,
             Harness::Claude,
-            &[("ANTHROPIC_MODEL", "claude-opus-5-5")],
+            &[("ANTHROPIC_MODEL", "claude-opus-5-6")],
         );
         let Some(How::Manual { step, .. }) = default_how(&control, &claude) else {
             panic!("a cap is raised by hand")
@@ -7946,7 +7946,7 @@ mod tests {
         let Some(How::Edit(patch)) = default_how(&control, &claude) else {
             panic!("the model is in the user file")
         };
-        assert_eq!(patch.edits, [Edit::set("model", "claude-opus-5-5[1m]")]);
+        assert_eq!(patch.edits, [Edit::set("model", "claude-opus-5-6[1m]")]);
         // A cloud provider spells its models its own way, so the model is changed by hand,
         // and the step names the level too.
         std::fs::write(
@@ -7999,7 +7999,7 @@ mod tests {
         // An invalid level in the pick's own row is fixed by hand before the switch.
         std::fs::write(
             &file,
-            r#"{"model": "claude-fable-5-2", "modelSettings": {"claude-opus-5-5": {"effortLevel": "max"}}}"#,
+            r#"{"model": "claude-fable-5-2", "modelSettings": {"claude-opus-5-6": {"effortLevel": "max"}}}"#,
         )
         .unwrap();
         let control = default_in(&file, Harness::Claude, &[]);
@@ -8017,7 +8017,7 @@ mod tests {
         let odd = make_profile("odd", &odd.to_string_lossy());
         std::fs::write(
             &odd.settings_file,
-            r#"{"model": "claude-opus-5-5", "env": {"CLAUDE_CODE_EFFORT_LEVEL": "xhigh"}}"#,
+            r#"{"model": "claude-opus-5-6", "env": {"CLAUDE_CODE_EFFORT_LEVEL": "xhigh"}}"#,
         )
         .unwrap();
         let control = default_in(&odd.settings_file, Harness::Claude, &[]);

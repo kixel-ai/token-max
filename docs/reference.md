@@ -1069,14 +1069,15 @@ session ran: the cache TTLs Claude Code 2.1.242, the idle compaction toggle
 per-model compaction window 2.1.288 (2.1.304 for a `k` or `m` suffix), a
 `deniedMcpServers` entry 2.1.0 to 2.1.330 by the server's kind,
 `CLAUDE_CODE_SUBAGENT_EFFORT` 2.1.316,
-`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES` 2.1.318, Codex's turn-end
+`CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES` 2.1.318, Opus 5.6 and Sonnet 5.6
+in 2.1.354, Codex's turn-end
 compaction threshold 0.156.0, OpenCode's Anthropic prompt cache TTL 2.2.0, and
 Antigravity's `AGY_CLI_AUTO_COMPACT_OVERRIDE` 1.5.15,
 the release that applied it to every model. Antigravity's version is the one
 its newest log in the profile's `log/` records, since its transcripts record none. When the version is the only thing
 holding a verdict back, its line keeps its unknown mark and exit code, and the
 line under it says which version the setting needs, which version the latest
-session ran, and to upgrade. `vibes`' window cap and
+session ran, and to upgrade. `vibes`' window cap, main-session default and
 subagent default cards and a step by hand to block an MCP server say so too,
 as does its OpenCode upgrade card for OpenCode 2.3.2 on GPT-6.2 and later. token-max never upgrades a
 harness itself. A version the session didn't record, or one that isn't plain
@@ -2720,9 +2721,9 @@ Skills get no card: Google publishes no size limit for a `SKILL.md`, though
 
 ### Main-session default
 
-Kixel's pick of a main-session default is Claude Opus 5.5
-(`claude-opus-5-5`) at `medium` for Claude Code and Sol 6.2 (`gpt-6.2-sol`)
-at `high` for Codex; Opus 5.5 at `high` and Sol 6.2 at `xhigh` are fine
+Kixel's pick of a main-session default is Claude Opus 5.6
+(`claude-opus-5-6`) at `medium` for Claude Code and Sol 6.2 (`gpt-6.2-sol`)
+at `high` for Codex; Opus 5.6 at `high` and Sol 6.2 at `xhigh` are fine
 defaults too (`PICKS` in `src/effort.rs`); Kixel picks no Antigravity
 default. Each resolved Claude Code and Codex
 [`Main-session effort`](#main-session-effort) line gets a card comparing the
@@ -2748,15 +2749,15 @@ T3 thread's or one a managed policy token-max can't read may lock (see
 The change writes the settings that decide the default, model and effort
 together in one edit to the profile's own settings file: Claude's `model` (or
 the `ANTHROPIC_MODEL` that file's `env` sets) and the level setting the pick's
-model resolves to, such as `modelSettings.claude-opus-5-5.effortLevel` or
+model resolves to, such as `modelSettings.claude-opus-5-6.effortLevel` or
 `env.CLAUDE_CODE_EFFORT_LEVEL`; Codex's `model` and `model_reasoning_effort`,
 each under `[models.new_thread]` when set there, otherwise at the top level.
 These are saved defaults for new local threads. Per-run overrides go unseen.
 `doctor --details` also shows the file setting `plan_mode_reasoning_effort`
 for each configured profile. The card leaves that separate Plan-mode value alone.
 The level is resolved for the pick's model, since Claude keeps a level per
-model: moving from Fable to Opus 5.5 with no level set for Opus needs only the
-model, since Opus 5.5 defaults to `medium`. When no setting names the model,
+model. Moving from Opus 5.5 to Opus 5.6 with a level saved only for 5.5
+changes just the model, since Opus 5.6 defaults to `medium`. When no setting names the model,
 the edit sets it in the profile's file, and a `[1m]` the current model names
 carries over to the pick. When another file or a shell variable decides
 either setting, a managed `lockedEffortLevel` owns the level, or a
@@ -2766,6 +2767,11 @@ a cloud provider, such as Bedrock, which spells model IDs its own way, whether
 the profile's or the project's settings turn it on. The Windows registry is
 not read, so a `lockedEffortLevel` set there goes unseen and the card still
 offers its edit. A Codex level with no model set or recorded has no card.
+
+Switching to Opus 5.6 requires Claude Code 2.1.354 or later. If an install
+that reads the model setting is older, the card puts the
+[harness upgrade](#harness-upgrades) before the manual settings change. For a
+pinned client or an unknown version, it asks you to check the version first.
 
 A Claude pick that the [`availableModels` allowlist](#model-allowlist) blocks,
 for any profile on the card or any other whose model the edit would change,

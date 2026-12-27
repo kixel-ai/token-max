@@ -6,7 +6,7 @@
 </h1>
 
 **The default settings are costing you money.** token-max replays your Claude
-Code, Codex, OpenCode and Antigravity transcripts under other settings, at API
+Code, Codex and Antigravity transcripts under other settings, at API
 prices, and shows which ones to change. Run this:
 
 ```sh
@@ -49,7 +49,7 @@ count. Your sessions differ: run it to see yours.
 
 ## How it knows
 
-1. **Reads every transcript.** Claude Code, Codex, OpenCode, Antigravity and
+1. **Reads every transcript.** Claude Code, Codex, Antigravity and
    T3 Code record each request's token counts. token-max reads those and
    keeps the counts, times and IDs, never a prompt or a reply. It caches what it
    reads from Claude Code and Codex in `~/.cache/token-max/scan`, so a rerun
@@ -107,7 +107,7 @@ nix run github:kixel-ai/token-max -- doctor
 ## Run
 
 ```sh
-token-max doctor                     # every Claude Code, Codex, OpenCode and Antigravity profile here
+token-max doctor                     # every Claude Code, Codex and Antigravity profile here
 token-max doctor --since 2026-11-01  # only sessions from that date on
 token-max doctor --details           # the evidence behind every line
 token-max doctor --ssh devbox       # this host and devbox, each change made on its own host
@@ -125,7 +125,7 @@ token-max doctor --help
 | Turn-end compaction | Whether Codex compacting at the end of a large turn would have cost less |
 | Idle compaction | Whether compacting sessions you walked away from paid for itself |
 | Tools, skills and MCP servers | What each cost to send with every request, and how often it was used |
-| Instruction files | What each CLAUDE.md, AGENTS.md or OpenCode instruction file cost, and what shortening it would save |
+| Instruction files | What each CLAUDE.md or AGENTS.md cost, and what shortening it would save |
 | Fast mode | What the premium cost |
 | Main-session effort | What each model and effort cost |
 | Auto memory | What loading, reading and writing it cost, and how often it was read or written |

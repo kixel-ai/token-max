@@ -91,7 +91,7 @@ is replaced whole, so an interrupted or concurrent run leaves the old entry or
 the new one, and a damaged entry is read as none. A deleted transcript's entry
 is removed at the end of the next run.
 
-Settings, prices, T3 Code's database, OpenCode and Antigravity are read on every
+Settings, prices, T3 Code's database and Antigravity transcripts are read on every
 run, and the analysis always runs again, so the cache changes only how long a
 run takes, never its report. Deleting the directory is always safe: the next
 run reads every transcript. `sessions`, `audit` and the scans on `--ssh`
@@ -190,7 +190,7 @@ added ones in green. Values that may be secrets show as `••••` (`****`
 without Unicode), keeping their keys: each variable, header or launch argument
 of an MCP server (`env`, `headers` and `args` in Claude Code, `env`,
 `http_headers`, `bearer_token` and `args` in Codex, a profile's servers
-included; see [OpenCode](#opencode) for OpenCode's masking), each variable in a Claude settings
+included), each variable in a Claude settings
 file's `env` block that no accepted change sets, Claude Code's credential
 helpers (`apiKeyHelper`, `awsAuthRefresh`, `awsCredentialExport`,
 `gcpAuthRefresh`, `otelHeadersHelper`) and signed-in `oauthAccount`, each Codex
@@ -216,8 +216,7 @@ this host does. When a destination's reply to its write is lost or its write is
 cut short, none of its accepted edits is listed, and the error says it may have
 written its settings files and to run `doctor` again.
 
-Only a profile's own `settings.json`, Codex `config.toml` or global OpenCode
-config (`opencode.json`, `opencode.jsonc` or `config.json`) is edited,
+Only a profile's own `settings.json` or Codex `config.toml` is edited,
 including Claude's `env` block (plus `~/.claude.json`, or `.claude.json` under
 `CLAUDE_CONFIG_DIR`, when removing a user- or local-scope Claude MCP server). An edit sets the setting that decides the
 current value, as its line's `Set in` names it, so a change is applied only
@@ -463,14 +462,13 @@ cuts nothing short, so the run reports what it wrote and exits 0.
 
 Without directory flags, discovery includes `~/.claude`, `~/.codex`,
 `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, recognizable `~/.claude*` and `~/.codex*`
-profiles, [OpenCode](#opencode)'s data directory and the
-[Antigravity](#antigravity) CLI's directory. Codex includes archived
-sessions; Claude includes nested subagents.
+profiles and the [Antigravity](#antigravity) CLI's directory. Codex includes
+archived sessions and Claude includes nested subagents.
 T3 instances are included from `~/.t3/userdata`, an existing `~/.t3/dev`,
 and `$T3CODE_HOME/userdata`. Repeatable `--claude-dir`, `--codex-dir`,
-`--opencode-dir`, `--antigravity-dir` and `--t3-dir` flags select only those roots across every
-harness. `--t3-dir`
-takes a state directory containing `settings.json` and optionally `statev2.sqlite`. `--details` shows every discovered root's selection. A missing or
+`--antigravity-dir` and `--t3-dir` flags select only those roots across every
+harness. `--t3-dir` takes a state directory containing `settings.json` and
+optionally `statev2.sqlite`. `--details` shows every discovered root's selection. A missing or
 inaccessible explicitly selected root fails the run. Missing default roots do not.
 
 The report gives each setting, tool, skill or MCP server one line per settings
@@ -495,79 +493,6 @@ a piece of context gets one line naming every file. A tool, skill or MCP
 server's use counts on every line that shares a settings file with the
 profiles that recorded it, so no line offers to turn off what one of its
 files used.
-
-### OpenCode
-
-An OpenCode profile is a data directory, `$XDG_DATA_HOME/opencode` or
-`~/.local/share/opencode` on every platform, and its history is the
-`opencode.db` there, or the database `OPENCODE_DB` names when the shell's
-OpenCode uses that directory (`:memory:` keeps none). `--opencode-dir` takes
-such a directory. Its settings are
-the global `config.json`, `opencode.json` and `opencode.jsonc` under
-`$XDG_CONFIG_HOME/opencode` or `~/.config/opencode`, merged in that order, and
-the file `OPENCODE_CONFIG` names when the shell's OpenCode uses that data
-directory. A session's project files are each `opencode.json` and
-`opencode.jsonc` from its repository root down to its directory, then the same
-files in each of those directories' `.opencode/`, which outrank them. A confirmed
-change is written to the global file with the highest precedence that exists,
-or a new `opencode.json`, keeping its comments, key order and layout; a change
-the file's shape cannot take, such as a key under a value that is no object,
-is shown as a step by hand instead. Credentials in the file, anything under
-a `headers`, `env`, `environment` or `oauth` key, any API key, each element of
-an MCP server's `command` array, and the
-userinfo, query values and fragment of any URL in a value, show masked in the
-confirm's diff. The `sessions` export, T3's `opencode` instances and
-`--ssh` hosts read OpenCode the same way; `audit` does not.
-
-OpenCode's machine-managed `opencode.json` and `opencode.jsonc` files under
-`/etc/opencode`, `/Library/Application Support/opencode` or the Windows system
-drive's `ProgramData\opencode` outrank every user, project and inline file.
-token-max reads those files and never offers an edit that would override them.
-It notices macOS's `ai.opencode.managed.plist` and Windows Group Policy's
-`HKLM\SOFTWARE\Policies\opencode\Config`, but does not read either source, so
-the cache TTL, MCP and skill switches, and subagent model lines they could set
-remain unresolved. OpenCode Console workspace configuration is held in the
-running process below user configuration, so token-max cannot observe it. The
-experimental per-project overlay under `~/.config/opencode/project/` is disabled
-in released OpenCode versions.
-
-Every assistant step OpenCode recorded usage for is one request, priced from
-its recorded `providerID` and model ID (see [Prices](#prices)); OpenCode's own
-`cost` field is never read. A step OpenCode 2.4.4 or later may have recorded at
-its context size instead of as billed, on a Claude or Gemini model or a Google
-provider, prices only its output, and nothing on a model priced by context tier (see [Replay semantics](semantics.md#opencode)). Its main session and each subagent session it
-spawned, such as `explore`, are split as Claude Code's are. Skills, MCP
-servers and instruction files are sized from the instructions, skill listing
-and Code Mode catalog OpenCode 2 recorded for each session, and judged by their
-recorded uses: the `skill` tool's calls, a skill picked with `@` and a skill
-message count for a skill, and Code Mode calls for an MCP server. A skill is
-turned off with a `{"action": "skill", "resource": "<id>", "effect": "deny"}`
-rule appended to `permissions` when a global file orders its permissions there,
-since the last matching rule wins, and with `permission.skill.<id> = "deny"`
-otherwise. When a rule OpenCode reads later could allow the skill again, an
-agent's own `permissions`, a file `OPENCODE_CONFIG` names or a project the
-sessions ran in, the skill's line offers no switch. The same applies when
-editing the global file would shadow another file's permissions list, or a
-later list would replace the edit. An MCP server is turned off with `disabled: true` under
-`mcp.servers.<name>`, or `enabled: false` under OpenCode 1's `mcp.<name>`, in
-the shape its file declares it; a file may mix both, and `mcp.servers` wins a
-name both declare. That switch is the whole offer: the walk offers no removal or
-`deniedMcpServers` entry after it. A server a project the sessions ran in
-declares, which replaces the global declaration there, gets a line with no
-switch, and so do OpenCode's built-in Code Mode namespaces, `automation`,
-`browser`, `machine` and `opencode`. A project whose settings cannot be read leaves every OpenCode
-switch to the person, and the report's coverage notes name its directory.
-Profiles that share a settings file but take different switches get lines of
-their own. A subagent model line credits a definition only when the run's
-model came through the provider it names. Subagent model lines name `agents.<name>.model`, whose variant (a
-`#variant` suffix, or `variant` in its object form) sets the effort, or
-OpenCode 1's `agent.<name>.model` and `variant`. Requests OpenCode sent
-straight to Anthropic (provider `anthropic`) get an Anthropic prompt cache TTL
-line, which replays 5m against 1h and edits
-`providers.anthropic.settings.cache.ttl` (see [Cache TTL](#cache-ttl)). An
-OpenCode profile's spend counts in the report's totals, but it gets no
-compaction window, keepalive, audit or effort line.
-See [Replay semantics](semantics.md#opencode) for what each piece assumes.
 
 ### Antigravity
 
@@ -728,13 +653,6 @@ nor the bundled snapshot lists, such as an OpenAI-compatible proxy, is priced
 at the `openai` entry of its model as a labelled OpenAI API equivalent; a model
 `openai` lacks stays unpriced. A provider models.dev lists, such as `azure` or
 `openrouter`, is priced only at its own entry.
-
-An OpenCode request is priced only at the catalog entry of the provider and
-model it recorded, such as `opencode`, `opencode-go` or `anthropic`; a model
-that provider's catalog lacks stays unpriced, even when another provider
-lists it. OpenCode records no service tier, so every request is priced at the
-standard rate, and one cache-write count without its lifetime, so writes are
-priced at the catalog's cache-write rate, Anthropic's 5-minute one.
 
 An Antigravity request on Gemini is priced at the `google` catalog entry of its
 model with the effort suffix removed. One on Claude or GPT-OSS is priced at the
@@ -1063,25 +981,24 @@ no applicable changes does not imply complete visibility or optimal settings.
 
 ### Harness upgrades
 
-Some settings need a newer Claude Code, Codex, OpenCode or Antigravity than the profile's latest
+Some settings need a newer Claude Code, Codex or Antigravity than the profile's latest
 session ran: the cache TTLs Claude Code 2.1.242, the idle compaction toggle
 2.1.290 (2.1.314 without the server flag that earlier versions needed), a
 per-model compaction window 2.1.288 (2.1.304 for a `k` or `m` suffix), a
 `deniedMcpServers` entry 2.1.0 to 2.1.330 by the server's kind,
 `CLAUDE_CODE_SUBAGENT_EFFORT` 2.1.316,
 `CLAUDE_CODE_DISABLE_AGENT_PROGRESS_SUMMARIES` 2.1.318, Opus 5.6 and Sonnet 5.6
-in 2.1.354, Codex's turn-end
-compaction threshold 0.156.0, OpenCode's Anthropic prompt cache TTL 2.2.0, and
+in 2.1.354, Codex's turn-end compaction threshold 0.156.0, and
 Antigravity's `AGY_CLI_AUTO_COMPACT_OVERRIDE` 1.5.15,
 the release that applied it to every model. Antigravity's version is the one
 its newest log in the profile's `log/` records, since its transcripts record none. When the version is the only thing
 holding a verdict back, its line keeps its unknown mark and exit code, and the
 line under it says which version the setting needs, which version the latest
 session ran, and to upgrade. `vibes`' window cap, main-session default and
-subagent default cards and a step by hand to block an MCP server say so too,
-as does its OpenCode upgrade card for OpenCode 2.3.2 on GPT-6.2 and later. token-max never upgrades a
-harness itself. A version the session didn't record, or one that isn't plain
-digits, still holds the setting back but advises no upgrade and names no
+subagent default cards and a step by hand to block an MCP server say so too.
+token-max never upgrades a harness itself. A version the session didn't
+record, or one that isn't plain digits, still holds the setting back but
+advises no upgrade and names no
 command, since that release may already meet it: a `doctor` line then gets no
 upgrade line, and a card or step by hand that explains the wait calls it "an
 unrecorded version" or "a version token-max cannot read".
@@ -1098,22 +1015,19 @@ its own Claude Code, which `claude update` doesn't reach, so each such client
 counts as an install of its own. On a native Claude profile, a request that
 recorded no client takes the one client the rest of its session recorded.
 Otherwise it counts toward the interactive install, below any request that
-names its client, and advises no upgrade while it is the latest. Codex,
-OpenCode and T3 have one install each, so their latest request counts whatever
-client it recorded. OpenCode
-records the version that created a session, so its latest is the session
-created last, not the latest request. The setting applies only when every
-install meets the version it needs. A pinned client that is too old holds the line
+names its client, and advises no upgrade while it is the latest. Codex and
+T3 have one install each, so their latest request counts whatever client it
+recorded. The setting applies only when every install meets the version it
+needs. A pinned client that is too old holds the line
 back, even when the interactive install ran later, and the line then advises
 no upgrade, since upgrading the interactive install alone would still leave
 it held back. The idle compaction toggle, which only an interactive client
 runs, counts interactive installs alone. A T3 instance's own requests and
-every Codex and OpenCode request, whatever its provider, count as the
-profile's install.
+every Codex request, whatever its provider, count as the profile's install.
 
 It names an upgrade command only when it knows how the harness was installed:
 `claude update` when Claude Code's state file records a native install
-(`"installMethod": "native"`). An npm, Nix or Homebrew install, Codex, OpenCode,
+(`"installMethod": "native"`). An npm, Nix or Homebrew install, Codex,
 Antigravity, and a T3 instance, which runs the binary its settings name or `claude` or `codex`
 on its own PATH, get the version alone. A version gate that explains a past
 request, such as which model a built-in Explore ran on, uses that request's
@@ -1128,7 +1042,7 @@ setting differs from its default gets a note under it naming the default and
 what the current value saves against it, such as `default 5m, saves $410/mo`,
 or `costs $12/mo more` when the current value costs more. The line shows on
 every run, including one with nothing left to change, and reads "No
-setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default." when none
+setting was found to differ from its Claude Code, Codex or Antigravity default." when none
 differs. A line whose current value is unknown gets no note, and that
 sentence does not claim it matches its default. On a terminal the same line
 also opens `doctor`'s walk, under its header, before the first question.
@@ -1144,7 +1058,6 @@ one that cannot be measured is counted, never priced at zero.
 | Setting | Default | What the current value saves |
 | --- | --- | --- |
 | Subagent prompt cache TTL | 5m | The TTL replay's gap, when the line has a verdict; otherwise not measured. |
-| Anthropic prompt cache TTL (OpenCode) | 5m | The TTL replay's gap, when the line has a verdict; otherwise not measured. |
 | Main-agent prompt cache TTL | 1h on a Claude plan within its included usage, 5m on usage credits or an API key; 5m under a cloud provider | The replay's gap as "up to", saved only while the default would be the other value; against the answered default alone when `doctor` asked [how the profile pays](#how-a-profile-pays); under a cloud provider, the replay's gap against 5m. "Up to" savings and costs are bounded apart, never netted. |
 | Compaction window | The model's tuned window (see [Compaction window](#compaction-window)), Codex's per-model limit, or the threshold Antigravity's server sends | Not measured: a window smaller than the default can't be replayed at the default, since the detail its summaries dropped is gone. |
 | Turn-end compaction | Off | Not measured: a threshold in force can't be replayed off, since the detail its summaries dropped is gone. |
@@ -1157,15 +1070,14 @@ one that cannot be measured is counted, never priced at zero.
 | Bash, MCP and Codex tool output caps | 30,000 characters, 25,000 tokens, Codex's built-in limit | Not measured, as their lines say. A cap set to its default counts as the default. |
 | A tool, skill or MCP server turned off in the profile's settings file | On | Estimated: what it cost per request while it was still sent, over every request its line made in the window. |
 
-A tool, skill or MCP server is off when the profile's own `settings.json`,
-`config.toml` or global OpenCode config turns it off: `"enableArtifact": false`, `"enableWorkflows":
-false` or `"syncClaudeAiSkills": false`, a bare tool or `mcp__server` name in
-`permissions.deny`, a `skillOverrides` value other than `on`,
-`features.apps = false`, an MCP server's `enabled = false` or a tool in its
-`disabled_tools`, a `[[skills.config]]` entry with `enabled = false`, or
-OpenCode's `permission.skill.<id> = "deny"`, a `permissions` deny rule,
-`mcp.servers.<name>.disabled = true` or `mcp.<name>.enabled = false`. It
-gets its own `info` line, showing `off` or `typed only`, and its saving is an
+A tool, skill or MCP server counts as off when the profile's own
+`settings.json` or `config.toml` turns it off. The switches include
+`"enableArtifact": false`, `"enableWorkflows": false` or `"syncClaudeAiSkills": false`,
+a bare tool or `mcp__server` name in `permissions.deny`, a `skillOverrides`
+value other than `on`, `features.apps = false`, an MCP server's `enabled = false`,
+a tool in its `disabled_tools`, or a `[[skills.config]]` entry with
+`enabled = false`. The feature gets its own `info` line, showing `off` or
+`typed only`, and its saving is an
 estimate. When no request in the window carried it, the saving is unknown,
 never zero, and so is a Codex catalog skill's, since removing one can backfill
 the catalog. A switch set after the latest request, such as one the walk just
@@ -1180,24 +1092,22 @@ be on.
 ## As a default user sees it
 
 `token-max doctor --defaults` prints the report a user with no settings files
-would get on this host's own transcripts. Every user, project and local
-Claude Code, Codex and OpenCode settings file, Codex's named profile files,
+would get on this host's own transcripts. It treats user, project and local
+settings files for Claude Code and Codex, Codex's named profile files,
 Antigravity's `config/config.json` and `settings.json`, T3 Code's
-`settings.json` and the shell's setting variables, such as
-`CLAUDE_CODE_PROMPT_CACHE_TTL`, `OPENCODE_CONFIG_CONTENT` and
-`AGY_CLI_AUTO_COMPACT_OVERRIDE`, read as unset, so each setting is at its
+`settings.json` and shell variables such as `CLAUDE_CODE_PROMPT_CACHE_TTL`
+and `AGY_CLI_AUTO_COMPACT_OVERRIDE` as unset. Each setting takes its
 documented default. Managed and system policy (`managed-settings.json`,
-`/etc/codex/config.toml`, `/etc/codex/requirements.toml` and OpenCode's machine
-managed config directory) still apply, since a user can't change them. For every Claude Code check, a nonempty
+`/etc/codex/config.toml` and `/etc/codex/requirements.toml`) still apply,
+since a user can't change them. For every Claude Code check, a nonempty
 `remote-settings.json` in the profile replaces `managed-settings.json`.
 The scan skips the replaced file, even if malformed. An unreadable or empty
 cache leaves the file in place. The cache may be stale, so settings it
 names stay unknown. For example, a cached switch counts as neither turned
 off by policy nor restored by `--defaults`.
-What says where each CLI keeps its files stays:
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `T3CODE_HOME`, `XDG_DATA_HOME`,
-`XDG_CONFIG_HOME`, `OPENCODE_DB` and each T3 instance's home.
-So does where its requests went, which sets their prices:
+The scan still locates profiles using `CLAUDE_CONFIG_DIR`, `CODEX_HOME`,
+`T3CODE_HOME` and each T3 instance's home.
+Pricing still uses the provider settings, including
 `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`,
 `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_ANTHROPIC_AWS` and
 `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`, from the shell or a settings file's `env`, and
@@ -1206,21 +1116,10 @@ the current project and local overrides for each recorded working directory,
 with managed settings taking precedence. Unreadable project settings or a
 project provider override under unresolved T3 settings leave the catalog
 unknown. The historical endpoint is unknown.
-Each MCP server a Codex file declares stays declared, without its `enabled`,
-`enabled_tools` or `disabled_tools`, since a server is something installed
-rather than a setting's value. So does each server an OpenCode global or
-project file declares, without its `enabled` or `disabled`. A switch an OpenCode
-project file leaves off, as OpenCode resolves its files (a later declaration
-of a server replaces an earlier one whole, and a skill's permission is read over
-the profile's global files and then the project's, so a global rule can still
-allow it), belongs to the profiles that ran sessions under it. A server or
-skill line names that file when it is the only project file turning the
-feature off in every directory the line's requests ran in; otherwise each
-file's switch is a line of its own whose cost on is unknown. A global file's
-switch for a feature on such a line adds no line of its own. A project whose
-files can't be read names no switch, and the coverage notes name its
-directory. A T3 thread's model selection is T3's
-default, so fast mode is off.
+The scan keeps each MCP server a Codex file declares, since the server is
+installed. It ignores the server's `enabled`, `enabled_tools` and
+`disabled_tools` settings. A T3 thread uses T3's default model selection,
+so fast mode is off.
 
 The header ends `as a default user (--defaults)`, and `--details` says under
 it what was pretended away. Every check then runs as it would for that user,
@@ -1319,8 +1218,7 @@ than adding its tools'.
 Removing a piece can also shift later cache writes and compaction, which this
 does not model. Claude requests without a recorded shape cannot price their
 context pieces. Codex prices rendered chronological context with a quarter-token
-per-character estimate; metadata-only pieces remain unknown. OpenCode's pieces
-use the same estimate, each at the start of every request of its session.
+per-character estimate. Metadata-only pieces remain unknown.
 
 Comparisons use the requests priced under both options and extrapolate to the
 rest, assuming requests with missing usage resemble the measured ones, so a
@@ -1509,11 +1407,11 @@ token-max sessions --since 7d --harness codex --limit 20
 token-max sessions --descendants --session 019a1b2c-3d4e-7f00-8a9b-0c1d2e3f4a5b --ssh devbox
 ```
 
-`--harness` accepts `claude`, `codex`, `opencode` or `antigravity`, and repeats
-to select several. Each host, this one and every `--ssh` destination, then
-discovers and reads only the selected harnesses: the others' directories, T3
-Code provider instances, OpenCode database and Antigravity transcripts are never
-opened, so a missing or unreadable one cannot fail the run. Directory flags
+`--harness` accepts `claude`, `codex` or `antigravity`. Repeat it to select
+several. Each host, including every `--ssh` destination, discovers and reads
+only the selected harnesses. It skips the other harnesses' directories, T3
+Code provider instances and transcripts, so a missing or unreadable one
+cannot fail the run. Directory flags
 still bound the scan, so `--claude-dir DIR --harness codex` reads nothing rather
 than the default Codex home. Without `--harness` every harness is read.
 `--repo DIR` selects sessions for the Git checkout containing `DIR`, with the
@@ -1538,7 +1436,7 @@ starts with `-` as `--session=ID`.
 
 `--descendants` requires `--session`. It follows `parent` links through all
 generations on the same host and harness, including Claude Code subagents,
-Codex spawned threads and reviews, and OpenCode and Antigravity children.
+Codex spawned threads and reviews, and Antigravity children.
 Claude and Codex forks stay separate. Their copied requests still count only once.
 Overlapping trees print each session once. With `--limit N`, the newest N
 matching roots across hosts bring their whole trees, so more than N rows
@@ -1664,8 +1562,7 @@ start the choice, so a wide window reads no unrelated session in it, and the
 window then bounds which of their requests count. Identifiers are compared by
 their 64-bit hashes, so another identifier sharing one can only make a
 transcript read; the printed lines match IDs exactly. Antigravity reads only
-the selected conversations' transcripts, and OpenCode its whole database, as
-without `--session`.
+the selected conversations' transcripts.
 
 What that first scan finds in each Claude Code and Codex transcript holds for
 any `--since`, so `sessions`, `audit` and the scans on `--ssh` destinations keep
@@ -1784,13 +1681,12 @@ The object holds:
   compactions, cache hit ratio and largest prompt, points `at` its first request,
   and lists the lines of its first requests in that file (`earlyLines`), to
   sample how it started, and of its first failed tool results (`errorLines`).
-- `assumptions`: what the prices assume, which
-  [the semantics](semantics.md#transcript-audit) explain, and for each host
-  with OpenCode or Antigravity profiles in their default directories, or
-  enabled OpenCode or Antigravity instances in a selected T3 state, that their
-  sessions are not audited, since the audit reads only Claude Code and Codex
-  transcripts. Directory flags select this host's profiles, so with them this
-  host names only the T3 instances they select.
+- `assumptions` lists what the prices assume, as explained in
+  [the semantics](semantics.md#transcript-audit). The audit reads only
+  Claude Code and Codex transcripts. It reports skipped Antigravity sessions
+  for each host with a default Antigravity profile or an enabled Antigravity
+  instance in a selected T3 state. Directory flags limit this host's notice
+  to the T3 instances they select.
 
 Every list is ranked and keeps `--limit` entries, 10 by default, so the object
 fits an agent's context. A cost is a lower bound where `unpriced` counts
@@ -1866,9 +1762,8 @@ npx skills add kixel-ai/token-max --skill token-audit -g
 ```
 
 Then ask for `/token-audit` in Claude Code, `$token-audit` in Codex, or a
-transcript audit in OpenCode, Antigravity or any harness that reads Agent
-Skills. Whichever harness runs it, the audit reads Claude Code's and Codex's
-transcripts.
+transcript audit in Antigravity or any harness that reads Agent Skills.
+Whichever harness runs it, the audit reads Claude Code's and Codex's transcripts.
 
 The installed `SKILL.md` checks for `token-max audit slice`, then runs
 `token-max skill audit` to load the instructions from the binary. When
@@ -1894,10 +1789,10 @@ person, with its file and line.
 
 `token-max skill install` writes `token-audit/SKILL.md` into the `skills`
 directory of Claude Code's home (`CLAUDE_CONFIG_DIR` or `~/.claude`) when it
-exists, and of `~/.agents` when it, a Codex home (`CODEX_HOME` or `~/.codex`),
-or OpenCode's or Antigravity's default directory exists. OpenCode and
-Antigravity read user skills from `~/.agents/skills` too. Codex reads user skills from `~/.agents/skills` whatever its home, and
-still reads its deprecated `$CODEX_HOME/skills`, so a copy there too would list
+exists. It also installs in `~/.agents/skills` when `~/.agents`, a Codex home
+(`CODEX_HOME` or `~/.codex`) or Antigravity's default directory exists.
+Antigravity and Codex both read user skills from `~/.agents/skills`.
+Codex also reads its deprecated `$CODEX_HOME/skills`, so a copy there too would list
 the skill twice. `--claude-dir` names the Claude Code homes instead and installs
 nowhere else. `--project` writes the current directory's `.agents`, and
 its `.claude` when that exists. A directory two of them reach through a
@@ -1912,8 +1807,8 @@ argument, read or write failure.
 `token-max vibes` has a `Token audit skill` card for each host,
 Kixel's pick, since what the audit saves is not measured. It looks for
 `skills/token-audit/SKILL.md`, through any link, in each Claude Code
-home, for Codex in `~/.agents` or its home, for OpenCode in `~/.agents` or
-`~/.claude`, and for Antigravity where its inventory resolves the user skill
+home, for Codex in `~/.agents` or its home, and for Antigravity where its
+inventory resolves the user skill
 for each Gemini directory that selected it (`~/.gemini` or a T3 instance's
 `--gemini-dir`): that home's `config`
 and plugins and the root, else `~/.agents`, since Antigravity loads its own
@@ -1931,13 +1826,13 @@ whose earlier release's copy Antigravity loads in a `skills/token-audit`
 directory, quoted when its path needs it. Such a copy that is a link is named
 for removal first, since the install never writes through a link. One a
 manifest names elsewhere is to be replaced where it is, or the manifest
-changed, since others may read it. When Codex, OpenCode or Antigravity
+changed, since others may read it. When Codex or Antigravity
 needs the shared copy, the card names `--claude-dir ~/.agents` and asks to
 create that directory if absent. This leaves an edited Claude Code copy alone.
 When the shell's Claude Code home also needs the skill, a bare install covers
-both. When no home needs naming, the card also offers `npx skills add`. A host with only OpenCode or
-Antigravity gets the card too: the audit reads only Claude Code's and Codex's
-transcripts, but the skill there can audit them on another host with `--ssh`.
+both. When no home needs naming, the card also offers `npx skills add`. A host
+with only Antigravity gets the card too, since the skill can audit Claude
+Code and Codex transcripts on another host with `--ssh`.
 With `--ssh`, each host looks in its own homes and the step runs there. Every
 step also names `npx @kixel/crabx token-max` for a host where token-max isn't
 on the `PATH`, such as an `--ssh` destination holding only the cached copy
@@ -1973,25 +1868,6 @@ within one five-minute cache lifetime, with their IDs and assumptions reported;
 original usage and historical billing stay unknown. Unsupported inputs leave their
 own parts unpriced. Sensitivity scenarios accompany the aggregate
 winner, and unknown fixed charges can cancel without pretending they cost zero.
-
-OpenCode sends the Anthropic provider's `settings.cache.ttl` as given on every
-cache marker of its requests to Anthropic, main agent, subagents and summaries
-alike, so its line covers all of them at once and is named "Anthropic prompt
-cache TTL". Unset, OpenCode sends no lifetime and Anthropic keeps its 5m
-default. A value an Anthropic model sets for itself under
-`providers.anthropic.models`, a value other than `5m` or `1h`, which Anthropic
-rejects, a project file that changes the lifetime an Anthropic session there
-ran with or the file that sets it, `warming` left on where an Anthropic session
-ran, whose unrecorded pings keep caches warm on a schedule timed from
-`cache.ttl`, or a latest session that ran OpenCode older than 2.2.0, which added
-the setting, leaves the line advisory. A project file that cannot be read where
-an Anthropic session ran may do either, so it does too. Except where a machine-managed
-OpenCode config overrides it, `OPENCODE_CONFIG_CONTENT`, which OpenCode reads after
-every other user or project file, outranks them: the lifetime and warming it sets
-are the ones every session runs with, and its lifetime is changed there.
-Requests to any other provider, including OpenCode's own
-gateways, are not replayed: their cache lifetimes and write prices are not
-documented the same way.
 
 Cache replay preserves known, estimated and unknown predecessor states, including
 unsupported attempts before the selected window. Missing cohort metadata spans
@@ -2199,15 +2075,8 @@ stay unknown; `postTokens` alone cannot establish the full request.
 
 ## T3 Code
 
-T3's Claude Code, Codex and OpenCode instances reuse their native histories,
-including retained histories of disabled instances. An OpenCode instance owns
-the sessions its threads name and the subagent sessions they spawned; the rest
-of the database stays native OpenCode's. An OpenCode instance with a
-`serverUrl` runs on a server whose history token-max does not read, so its
-spend is an explicit coverage gap. An OpenCode instance reads
-`OPENCODE_CONFIG_CONTENT` from its own environment, never this shell's, and
-names that entry in T3's settings where the lifetime it sets is changed; a
-secret value leaves its cache TTL unknown. Only an enabled instance the settings
+T3's Claude Code and Codex instances reuse their native histories, including
+retained histories of disabled instances. Only an enabled instance the settings
 name counts toward the missing history homes. An Antigravity instance owns every
 conversation in the private directory T3 gives it. Shared homes, Codex shadow-home
 symlinks and request identities are deduplicated. T3 Usage aggregates are never
@@ -2377,7 +2246,7 @@ digest-named copies and partial uploads older than 30 whole days, so it needs
 refresh timestamps, so they may need to upload their copies again after
 pruning. An audit already underway finishes even if its cache entry is pruned.
 
-`--claude-dir`, `--codex-dir`, `--opencode-dir`, `--antigravity-dir` and `--t3-dir` select this host's profiles only.
+`--claude-dir`, `--codex-dir`, `--antigravity-dir` and `--t3-dir` select this host's profiles only.
 
 Each host is analyzed on its own, and a run of several hosts prints one
 report whose rows span them: a row's tag names its host, as `[this host]`,
@@ -2563,8 +2432,7 @@ an exit code.
 | [Advisor model](#advisor-model) | Every Claude settings file: with no `advisorModel`, the advisor one rank above the main-session default, citing Claude Code's [advisor page](https://code.claude.com/docs/en/advisor). |
 | [Auto memory](#auto-memory-in-vibes) | Every auto memory or Codex memories line: off is advised when most main sessions ran in a repository with a CLAUDE.md or AGENTS.md. |
 | [Code intelligence](#code-intelligence) | Claude sessions read or edited files of a typed language whose official language server plugin a new session wouldn't load: Anthropic's [costs page](https://code.claude.com/docs/en/costs#install-code-intelligence-plugins-for-typed-languages). |
-| OpenCode upgrade | An OpenCode profile whose latest session, by the creation time OpenCode recorded, was created by a version before 2.3.2 and sent a request to GPT-6.2 or later (such as `gpt-6.2-sol`, `gpt-6.2-astra` or `gpt-6.3-astra`), which never cache a Responses request's top-level instructions but do cache a leading developer message ([prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching), [openai/codex#62312](https://github.com/openai/codex/issues/62312)); a [user's report](https://x.com/TekonBurns/status/2123525121168314876) says 2.3.2 moved OpenCode's system prompt there. A resumed older session is not the latest, since a session records the version that created it. It names the version alone, as for Codex, prices nothing, and a version that isn't plain digits gets no card. |
-| [Token audit skill](#token-audit-skill) | Every Claude Code, Codex, OpenCode and Antigravity profile: the `token-audit` skill's install step for the profiles whose harness doesn't find it, and quiet when all do. |
+| [Token audit skill](#token-audit-skill) | Every Claude Code, Codex and Antigravity profile. The card shows how to install `token-audit` for profiles that can't find it and stays quiet when all do. |
 
 The effort, instruction-file, subagent, Fable and advisor lines stay in `doctor`, where
 their costs are measured; only the advice about them is here.
@@ -2973,17 +2841,15 @@ resolves.
 
 The report gives every Claude Code subagent
 type (Explore, Plan, general-purpose, forks and each custom agent), every
-Codex agent role, every OpenCode subagent and every Antigravity agent its own line: what it cost over
-how many runs, the models and reasoning efforts it ran on, where its model came
+Codex agent role and every Antigravity agent its own line. It shows what the
+agent cost over how many runs, the models and reasoning efforts it ran on, where its model came
 from, and what the same recorded tokens would cost on the provider's cheapest
-current model (the newest Haiku, the cheapest current GPT, the cheapest current
-model on the OpenCode run's provider, or the cheapest
+current model (the newest Haiku, the cheapest current GPT, or the cheapest
 Gemini model Antigravity offers, Gemini 3.8 Flash). Like feature costs, these
 are totals over the whole window. Each line names the settings that change the
 model and the effort, such as `model:` and `effort:` in
 `~/.claude/agents/Explore.md`, a Codex role file's `model` and `[agents]
-default_subagent_model`, OpenCode's `agents.<name>.model` (and its variant, or
-OpenCode 1's `agent.<name>.model` and `variant`), or an Antigravity agent file's `model:` tier; an
+default_subagent_model`, or an Antigravity agent file's `model:` tier. An
 Antigravity built-in such as `pro` has no setting, and no Antigravity agent
 file sets an effort. A file that replaces a built-in such as Explore must
 restate its tool restriction and system prompt.

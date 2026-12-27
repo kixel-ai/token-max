@@ -6,10 +6,10 @@
 #   assets/bench/doctor.sh freeze DIR [TRANSCRIPT]
 #   assets/bench/doctor.sh run DIR BIN [cold|unchanged|append]...
 #
-# freeze reflinks ~/.claude, ~/.claude.json, ~/.codex (without worktrees or credentials),
-# OpenCode's data into DIR/home, backs up T3's statev2.sqlite there where present, refuses
-# T3 settings that point a provider outside ~, pins the
-# price catalog this checkout bundles, and cuts the last 20 lines off TRANSCRIPT (by default
+# freeze reflinks ~/.claude, ~/.claude.json and ~/.codex (without worktrees or credentials)
+# into DIR/home, backs up T3's statev2.sqlite there where present, refuses T3 settings
+# that point a provider outside ~, pins the price catalog this checkout bundles,
+# and cuts the last 20 lines off TRANSCRIPT (by default
 # the newest Claude transcript over 1 MB) into DIR/tail, so `append` can restore them. It
 # refuses a transcript that resolves outside DIR/home, so a symlink can never let it cut a live
 # transcript, and creates everything private to the caller, since the copy holds session text.
@@ -53,7 +53,7 @@ freeze() {
             exit 1
         }
     fi
-    mkdir -p "$dir/home/.local/share"
+    mkdir -p "$dir/home"
     # Copy what a symlinked ~/.claude points at, never the link itself, and leave its login out.
     cp -a --reflink=always "$(realpath -e ~/.claude)" "$dir/home/.claude"
     rm -f "$dir/home/.claude/.credentials.json"
@@ -63,7 +63,6 @@ freeze() {
         case "$(basename "$entry")" in worktrees | auth.json* | auth.lock) continue ;; esac
         [ -e "$entry" ] && cp -a --reflink=always "$entry" "$dir/home/.codex/"
     done
-    [ ! -d ~/.local/share/opencode ] || cp -a --reflink=always ~/.local/share/opencode "$dir/home/.local/share/"
     if [ -e ~/.t3/userdata/statev2.sqlite ]; then
         mkdir -p "$dir/home/.t3/userdata"
         [ ! -e ~/.t3/userdata/settings.json ] ||

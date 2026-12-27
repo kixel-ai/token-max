@@ -85,7 +85,7 @@ pick, current Claude models in the fast mode and advisor checks, skills from
 Claude Code MCP servers, OpenCode's managed config, and the new form OpenCode
 2.6.0 stores its Code Mode catalog in, which hides MCP servers from `doctor`.
 OpenCode 2.6.0's context caps went into the
-[parked OpenCode replays](/quest/parked/opencode-replays.md).
+parked OpenCode replays.
 
 Watch:
 
@@ -143,7 +143,7 @@ Unchanged:
 - The eight typed-language LSP entries match the table's commands and extension
   keys, and none sets `defaultEnabled`.
 - agy 1.6.1 still ignores the custom extension fields, so the
-  [extension quest](/quest/parked/antigravity-plugin-extensions.md) stays parked.
+  extension quest stays parked.
 - The price refresh accepted one confirmed zero rate, OpenRouter's cache reads
   for GLM 5.3. Empty `accepted.json` before the next refresh, as the
   [price reference](/docs/reference.md#prices) specifies.

@@ -844,10 +844,11 @@ also credits the server total. Parent coverage remains unpriced for a request
 with any opaque member even when some detail rows can be priced. Tool calls
 credit both their server and their own schema row. Details and server totals
 must not be added together. A discovery listing and a subsequently surfaced
-schema remain distinct even when their names match. A Claude or OpenCode MCP skill
-detail is nested under its server when the source and server switch are resolved,
-and its cost and recorded calls credit that server. The skill detail and server
-total must likewise be counted once.
+schema remain distinct even when their names match. An OpenCode MCP skill detail
+is nested under its server when the source and server switch are resolved, and
+its cost and recorded calls credit that server. Claude MCP skills have no
+measured switch and remain standalone, so their costs and calls do not credit a
+Claude MCP server total.
 One-off attachments and skill bodies are excluded because no setting removes
 them up front. Rows group by the settings files of the profiles that own each
 request, so a request native Claude Code and a T3 instance share, or that T3
@@ -895,22 +896,15 @@ reserves it, including commands unavailable in that session.
 Every replacement rebuilds those aliases. Explicit typed-name evidence stays
 separate from catalog membership. A namespaced skill can come from a plugin or
 added directory, or it can be an MCP server skill named `<server>:<skill>`.
-token-max classifies the latter only when the same Claude session recorded
-exactly one matching MCP server in its tools, schemas or discovery records. A
-name with no matching server, or with an ambiguous match, keeps today's
-unswitchable line. A classified MCP skill can be turned off with
-`Skill(<server>:<skill>)`, `Skill(mcp__<server>__*)` or `mcp__<server>` in
-`permissions.deny`; managed `disableDirectMcpSkills` covers every MCP server
-except `claude_ai_*` connectors. These controls block typed requests as well as
-model calls, so both uses count. Its cost is included in the server line when
-the server switch covers it, and the walk counts that saving once.
-The Claude Code 2.1.354 probe on the maintainer host reached initialization and
-confirmed that an ordinary deny rule removes a denied tool from the model-visible
-tool list. It could not authenticate an account to expose an MCP skill listing,
-so no empirical result is claimed for whether `Skill(...)`,
-`Skill(mcp__<server>__*)` or `mcp__<server>` leaves that listing entry present.
-The replay records the documented deny behavior and keeps this unavailable
-listing check as an explicit caveat.
+The signed-in Claude Code 2.1.358 probe used a synthetic stdio server named
+`docs` whose prompt `deploy` appeared as `mcp__docs__deploy` in the init event's
+model-visible slash-command listing. The listing entry remained present under
+`Skill(docs:deploy)`, `Skill(mcp__docs__*)` and `mcp__docs` deny rules. The
+`mcp__docs` rule removed the synthetic tool from the init event's tool list but
+left the skill listing. Claude MCP skills therefore keep today's unswitchable
+line with no verdict, saving or server parent. Their measured context cost stays
+visible as a standalone row. OpenCode MCP skills retain the server-switch
+behavior described below.
 For Codex, `mcp_servers.<id>.enabled = false`
 in `config.toml` removes a server the request's own profile declares (a request
 copied into several profiles gets one only when each declares it under the same id),

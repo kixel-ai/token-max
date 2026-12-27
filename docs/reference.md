@@ -1029,17 +1029,15 @@ recorded give no verdict, as do lines whose price depends on a service tier a
 request that carried or wrote memory did not record. A transcript line that could not be read could hold a
 read or write, so memory with none recorded is then only worth considering
 off. A profile with memory off shows it as kept.
-Claude plugin and added-directory skills, which `skillOverrides` does not
+Claude plugin, added-directory and MCP skills, which `skillOverrides` does not
 reach, and the system prompt, core tools such as Bash and Read, and the skill
-and subagent lists have no switch, so their lines give no verdict. Claude MCP
-skills use `<server>:<skill>` names. token-max offers a `Skill(...)` deny rule
-only when that session recorded exactly one matching MCP server, keeping a
-plugin or nested-directory skill with no matching evidence unswitchable. The
-server-wide `Skill(mcp__<server>__*)` and `mcp__<server>` deny rules, plus the
-managed `disableDirectMcpSkills` switch for non-`claude_ai_*` servers, also
-cover the skill. Typed and model uses both count because these deny rules block
-both. A server-off line includes its MCP skill costs and covers its skill
-detail, so the same saving is not counted twice. OpenCode's `mcp.<name>` or
+and subagent lists have no switch, so their lines give no verdict. A signed-in
+Claude Code 2.1.358 probe exposed an MCP prompt as `mcp__docs__deploy` in the
+model-visible slash-command listing. `Skill(docs:deploy)`,
+`Skill(mcp__docs__*)` and `mcp__docs` deny rules all left that listing entry
+present. The server rule removed the synthetic tool from the tool list but did
+not remove the skill listing, so token-max leaves Claude MCP skill rows
+standalone with an unknown verdict and saving. OpenCode's `mcp.<name>` or
 `mcp.servers.<name>` server switch covers a `<server>:<skill>` line in the same
 way.
 A switch is an edit such as `"enableArtifact": false` or a bare tool name added
@@ -1148,9 +1146,8 @@ one that cannot be measured is counted, never priced at zero.
 A tool, skill or MCP server is off when the profile's own `settings.json`,
 `config.toml` or global OpenCode config turns it off: `"enableArtifact": false`, `"enableWorkflows":
 false` or `"syncClaudeAiSkills": false`, a bare tool or `mcp__server` name in
-`permissions.deny` entry naming a tool, server or `Skill(...)` MCP skill, a
-`skillOverrides` value other than `on`, or the managed-only
-`disableDirectMcpSkills` switch,
+`permissions.deny` entry naming a tool or server, or a `skillOverrides` value
+other than `on`,
 `features.apps = false`, an MCP server's `enabled = false` or a tool in its
 `disabled_tools`, a `[[skills.config]]` entry with `enabled = false`, or
 OpenCode's `permission.skill.<id> = "deny"`, a `permissions` deny rule,

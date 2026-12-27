@@ -270,22 +270,7 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
             ControlValue::Text(rule),
             ["permissions", "deny"],
             ControlValue::Text(tool),
-        ) => {
-            denied_server(rule).is_some_and(|server| {
-                tool_of(tool, server)
-                    || skill_of(tool, server)
-                    || skill_server(tool).is_some_and(|skill_server| skill_server == server)
-            }) || denied_skill(rule).is_some_and(|target| target == tool)
-                || skill_server(tool).is_some_and(|server| skill_of(rule, server))
-        }
-        // Claude's managed switch disables direct skills from every MCP server except
-        // claude.ai connectors.
-        (
-            ["disableDirectMcpSkills"],
-            ControlValue::Bool(true),
-            ["permissions", "deny"],
-            ControlValue::Text(skill),
-        ) => skill_server(skill).is_some_and(|server| !server.starts_with("claude_ai_")),
+        ) => denied_server(rule).is_some_and(|server| tool_of(tool, server)),
         // A server turned off with `/mcp` in a project, against its rule or its tools'.
         (
             ["projects", _, "disabledMcpServers"],
@@ -295,8 +280,6 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
         ) => {
             let server = crate::mcp::tool_name(name);
             tool_of(rule, &server)
-                || skill_of(rule, &server)
-                || skill_server(rule).is_some_and(|skill| skill == server)
         }
         // And a rule over the server turns off what `/mcp` would.
         (
@@ -349,34 +332,6 @@ fn denied_server(rule: &str) -> Option<&str> {
     (!server.is_empty() && !server.contains("__")).then_some(server)
 }
 
-/// The MCP skill target in a Claude `permissions.deny` rule, such as
-/// `Skill(docs:deploy)` or `Skill(mcp__docs__*)`.
-fn denied_skill(rule: &str) -> Option<&str> {
-    rule.strip_prefix("Skill(")?.strip_suffix(')')
-}
-
-/// The MCP server named by a skill id, if it is a direct server skill or wildcard.
-fn skill_server(skill: &str) -> Option<&str> {
-    let target = denied_skill(skill).unwrap_or(skill);
-    let (server, _) = target.split_once(':')?;
-    (!server.is_empty()).then_some(server)
-}
-
-/// Whether a Claude deny rule over one MCP server also turns off this server skill.
-fn skill_of(rule: &str, server: &str) -> bool {
-    let Some(target) = denied_skill(rule) else {
-        return false;
-    };
-    let Some(mcp) = target.strip_prefix("mcp__") else {
-        return false;
-    };
-    let mcp = mcp.strip_suffix("__*").unwrap_or(mcp);
-    mcp == server && target.ends_with("__*")
-        || target
-            .strip_prefix(server)
-            .is_some_and(|rest| rest.starts_with(':'))
-}
-
 /// Whether the deny rule `rule` names the server `server` (as its tools carry it) or one of
 /// its tools, wildcard included.
 fn tool_of(rule: &str, server: &str) -> bool {
@@ -420,9 +375,6 @@ pub fn switch_name(control: &Control) -> String {
             let dir = path.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
             let name = dir.rsplit_once(['/', '\\']).map_or(dir, |(_, name)| name);
             format!("Skill {name}")
-        }
-        (_, ControlValue::Text(rule)) if denied_skill(rule).is_some() => {
-            format!("Skill {}", denied_skill(rule).expect("checked above"))
         }
         (_, ControlValue::Text(rule)) => match rule.strip_prefix("mcp__") {
             Some(rest) if denied_server(rule).is_some() => {
@@ -482,13 +434,11 @@ pub fn switch_kind(control: &Control) -> Option<crate::model::ContextKind> {
         (["skillOverrides", _], _)
         | (["permission", "skill", _], _)
         | (_, ControlValue::Skill { .. } | ControlValue::Rule { .. }) => Some(ContextKind::Skill),
-        (["disableDirectMcpSkills"], ControlValue::Bool(true)) => Some(ContextKind::Skill),
         (["mcp", .., "enabled" | "disabled"], _) => Some(ContextKind::McpServer),
         (_, ControlValue::Text(rule)) => Some(match rule.strip_prefix("mcp__") {
             Some(_) if denied_server(rule).is_some() => ContextKind::McpServer,
             Some(rest) if rest.contains("__") => ContextKind::McpTool,
             Some(_) => ContextKind::McpServer,
-            None if denied_skill(rule).is_some() => ContextKind::Skill,
             None => ContextKind::Tool,
         }),
         _ => None,
@@ -781,7 +731,6 @@ impl Credit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ContextKind;
 
     fn b(saving: Saving) -> Baseline {
         Baseline {
@@ -974,11 +923,12 @@ mod tests {
         let server = |id: &str| codex(&["mcp_servers", id, "enabled"], ControlValue::Bool(false));
         assert!(covers(&server("docs"), &tool()));
         assert!(!covers(&server("web"), &tool()));
+        // Claude's MCP skill deny rules do not remove the skill listing, so none of them
+        // covers an MCP skill row.
         let mcp_skill = deny("Skill(docs:deploy)");
-        assert!(covers(&deny("Skill(docs:deploy)"), &mcp_skill));
-        assert!(covers(&deny("Skill(mcp__docs__*)"), &mcp_skill));
-        assert!(covers(&deny("mcp__docs"), &mcp_skill));
-        assert!(covers(
+        assert!(!covers(&deny("Skill(mcp__docs__*)"), &mcp_skill));
+        assert!(!covers(&deny("mcp__docs"), &mcp_skill));
+        assert!(!covers(
             &Control {
                 path: vec![
                     "projects".into(),
@@ -989,22 +939,6 @@ mod tests {
                 append: true,
             },
             &mcp_skill
-        ));
-        assert!(covers(
-            &Control {
-                path: vec!["disableDirectMcpSkills".into()],
-                value: ControlValue::Bool(true),
-                append: false,
-            },
-            &mcp_skill
-        ));
-        assert!(!covers(
-            &Control {
-                path: vec!["disableDirectMcpSkills".into()],
-                value: ControlValue::Bool(true),
-                append: false,
-            },
-            &deny("Skill(claude_ai_docs:deploy)")
         ));
         assert!(covers(
             &codex(
@@ -1020,8 +954,6 @@ mod tests {
         assert_eq!(switch_value(&overrides("off")), "off");
         assert_eq!(switch_value(&deny("Monitor")), "off");
         assert_eq!(switch_name(&deny("Monitor")), "Monitor tool");
-        assert_eq!(switch_name(&mcp_skill), "Skill docs:deploy");
-        assert_eq!(switch_kind(&mcp_skill), Some(ContextKind::Skill));
         assert_eq!(switch_name(&deny("mcp__github")), "MCP server github");
         assert_eq!(
             switch_name(&deny("mcp__github__issue")),

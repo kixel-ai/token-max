@@ -501,6 +501,8 @@ const SYNCED_SKILLS_KEY: &str = "setting:syncClaudeAiSkills";
 /// plugin skills, and synced skills only turn off together through `syncClaudeAiSkills`.
 /// An MCP server skill is identified by the server recorded in the same session, rather
 /// than by the shape of its name, since plugin and added-directory skills may be namespaced.
+/// Claude Code's deny rules do not remove an MCP skill from its model-visible listing, so the
+/// classified row deliberately has no control or server parent until a measured switch exists.
 fn skill(member: &str, servers: &[String]) -> (String, String, Option<Control>) {
     if synced_short(member).is_some() {
         return (
@@ -512,11 +514,7 @@ fn skill(member: &str, servers: &[String]) -> (String, String, Option<Control>) 
     let key = format!("skill:{member}");
     if let Some((server, _)) = member.split_once(':') {
         if servers.iter().any(|name| name == server) {
-            return (
-                format!("skill:mcp:{server}:{member}"),
-                member.into(),
-                deny(format!("Skill({member})")),
-            );
+            return (format!("skill:mcp:{server}:{member}"), member.into(), None);
         }
         // Keep a namespaced plugin or added-directory skill separate from an MCP skill with
         // the same display name in another session or settings owner.
@@ -669,26 +667,7 @@ fn pieces(
                 .map(|(m, n)| {
                     let member = m.name.as_str();
                     let (key, name, control) = skill(member, servers);
-                    let mcp_skill = control.as_ref().is_some_and(|control| {
-                        matches!(&control.value, ControlValue::Text(rule) if rule.starts_with("Skill("))
-                    });
-                    let parent = mcp_skill.then(|| {
-                        member.split_once(':').and_then(|(server, _)| {
-                            servers.iter().any(|name| name == server)
-                                .then(|| {
-                                    interned.intern(
-                                        format!("mcp:{server}"),
-                                        ContextKind::McpServer,
-                                        server.into(),
-                                        deny(format!("mcp__{server}")),
-                                    )
-                                })
-                        })
-                    }).flatten();
                     let id = interned.intern(key, ContextKind::Skill, name, control);
-                    if let Some(parent) = parent {
-                        interned.kinds[id].parent = Some(parent);
-                    }
                     // Synced skills share one line, which no one skill's description fits.
                     if synced_short(member).is_none() {
                         interned.describe(id, m);
@@ -2043,9 +2022,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         current.entry(owner).or_default().extend(keys);
     }
     let mut details: HashMap<(usize, usize), Vec<ContextCost>> = HashMap::default();
-    // A Claude or OpenCode MCP skill is part of its server's switch and cost. Its calls also
-    // count as uses of that parent, so an otherwise idle server is not recommended off while
-    // one of its skills is being used.
+    // OpenCode MCP skills are part of their server's switch and cost. Their calls also count as
+    // uses of that parent, so an otherwise idle server is not recommended off while one of its
+    // skills is being used. Claude MCP skills have no measured switch and remain standalone.
     let skill_calls: HashMap<(usize, usize), u64> = rows
         .values()
         .filter_map(|row| {
@@ -3764,20 +3743,16 @@ mod tests {
         let plugin = row(&rows, "tools:deploy");
         assert_eq!(plugin.control, None);
         assert_eq!((plugin.calls, plugin.verdict), (Some(1), None));
-        let mcp = row(&rows, "docs")
-            .details
-            .iter()
-            .find(|c| c.name == "docs:deploy")
-            .expect("docs:deploy detail");
-        assert_eq!(
-            control_text(mcp.control.as_ref().unwrap(), Harness::Claude),
-            r#""permissions": {"deny": ["Skill(docs:deploy)"]}"#
-        );
+        // Claude's deny rules leave MCP skills in the model-visible listing, so the measured
+        // skill row has no switch, verdict or server parent.
+        let mcp = row(&rows, "docs:deploy");
+        assert_eq!(mcp.control, None);
         assert_eq!(mcp.calls, Some(2));
         let server = row(&rows, "docs");
-        assert_eq!(server.calls, Some(2));
-        assert_eq!(server.last_used, Some(9));
-        assert_eq!(server.verdict, Some(Verdict::Keep));
+        assert_eq!(server.calls, Some(0));
+        assert_eq!(server.last_used, None);
+        assert_eq!(server.details.len(), 1);
+        assert_eq!(server.details[0].name, "mcp__docs__read");
         let unused = ExposureScan {
             invocations: vec![],
             ..scan.clone()
@@ -3848,24 +3823,26 @@ mod tests {
         second.session = "without-mcp".into();
         let rows = costs(&scan, &[first, second], 1.0);
 
-        let docs = row(&rows, "docs");
-        let mcp = docs
-            .details
+        let mcp_rows: Vec<_> = rows
             .iter()
-            .find(|detail| detail.name == "docs:deploy")
-            .expect("MCP skill detail");
-        assert!(matches!(
-            mcp.control.as_ref().map(|control| &control.value),
-            Some(ControlValue::Text(rule)) if rule == "Skill(docs:deploy)"
-        ));
-        assert_eq!(mcp.calls, Some(1));
-        let unresolved = rows
-            .iter()
-            .find(|cost| cost.name == "docs:deploy" && cost.control.is_none())
-            .expect("unresolved skill row");
-        assert_eq!(unresolved.kind, ContextKind::Skill);
-        assert_eq!(unresolved.verdict, None);
-        assert_eq!(unresolved.calls, Some(1));
+            .filter(|cost| cost.name == "docs:deploy")
+            .collect();
+        assert_eq!(mcp_rows.len(), 2);
+        assert!(mcp_rows.iter().all(|cost| {
+            cost.kind == ContextKind::Skill
+                && cost.control.is_none()
+                && cost.verdict.is_none()
+                && cost.calls == Some(1)
+        }));
+        assert!(
+            rows.iter()
+                .find(|cost| cost.name == "docs")
+                .is_some_and(|cost| {
+                    cost.details
+                        .iter()
+                        .all(|detail| detail.name != "docs:deploy")
+                })
+        );
     }
 
     #[test]

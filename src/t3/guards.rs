@@ -8,7 +8,8 @@
 //!
 //! T3 records no version, so nothing says which revision of its idle predicate checked a gap.
 //! The guards mirror the pinned one (`super::SOURCE`) and are known only where a later one,
-//! pingdotgg/t3code@3dbb3cfe75b4db425b8bbc4723cf7199cf8c05d0, agrees.
+//! pingdotgg/t3code@3dbb3cfe75b4db425b8bbc4723cf7199cf8c05d0, agrees. Each difference is judged
+//! alone, since a revision between them may have only some of them.
 
 use std::sync::Arc;
 
@@ -1047,9 +1048,10 @@ impl<'a> Log<'a> {
             }
         };
         // Background work reports into the next turn, unless another run is active. Newer
-        // revisions wait only for untyped tasks, session crons and tools, not for subagents
-        // or commands. They read a tool under the kind of any other work with its id, so a
-        // tool holds the timer in every revision only when nothing else is pending.
+        // revisions wait only for the kind `background_task`, which T3 also gives a tool item
+        // (`pendingTaskFromTurnItem`), and for session crons, not for subagents or commands.
+        // They read a tool under the kind of any other work with its id, so a tool holds the
+        // timer in every revision only when nothing else is pending.
         unsure = unsure
             .or(self.poison(Kind::ProviderThread).err())
             .or(self.poison(Kind::Item).err())

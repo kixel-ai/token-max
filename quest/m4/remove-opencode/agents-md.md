@@ -15,10 +15,6 @@ accurate after OpenCode support is removed.
   cleanup can land unblocked.
 - Run `just check` and verify `rg -i opencode AGENTS.md` returns no matches.
 
-## Required
-
-- [Remove OpenCode harness support from the CLI, library and tests](/quest/m4/remove-opencode/code.md) - `AGENTS.md` should match the codebase once OpenCode support is gone
-
 ## Role
 
 - code

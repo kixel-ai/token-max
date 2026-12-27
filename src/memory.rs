@@ -204,8 +204,8 @@ fn check(
             _ if current.is_none() => false,
             Harness::Claude => carried != on,
             Harness::Codex => carried && !on,
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity have no memory control")
+            Harness::Antigravity => {
+                unreachable!("Antigravity has no memory control")
             }
         })
         .count();

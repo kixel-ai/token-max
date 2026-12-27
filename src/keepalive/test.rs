@@ -19,8 +19,8 @@ fn scan(profile: Profile, requests: Vec<Request>) -> Scan {
             let cache = match source.harness {
                 Harness::Claude => Cache::Claude(Ttl::OneHour),
                 Harness::Codex => Cache::Codex,
-                Harness::OpenCode | Harness::Antigravity => {
-                    unreachable!("tests replay no OpenCode or Antigravity request")
+                Harness::Antigravity => {
+                    unreachable!("tests replay no Antigravity request")
                 }
             };
             before.parts = vec![BillingPart {

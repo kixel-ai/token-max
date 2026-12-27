@@ -3,7 +3,7 @@ name = "token-max"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Recommends cheaper agent settings from Claude Code, Codex, OpenCode and Antigravity histories"
+description = "Recommends cheaper agent settings from Claude Code, Codex and Antigravity histories"
 license = "MIT"
 repository = "https://github.com/kixel-ai/token-max"
 readme = "README.md"
@@ -18,7 +18,7 @@ foldhash = "0.2.0"
 indexmap = { version = "2.15.0", features = ["serde"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "limits"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
-jsonc-parser = { version = "0.34.2", default-features = false, features = ["cst", "serde"] }
+jsonc-parser = { version = "0.34.2", default-features = false, features = ["serde"] }
 memchr = "2.8.4"
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 similar = "3.3.0"

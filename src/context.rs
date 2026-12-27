@@ -9,7 +9,7 @@ use crate::exposure::{MEMORY_OUTPUT, NAMESPACE_DESCRIPTION, UNMAPPED_DELTA, code
 use crate::model::{
     Calibration, Category, Component, ContextCost, ContextKind, Control, ControlValue,
     ExposureScan, Harness, Invocation, InvocationKind, InvocationStatus, Linkage, Millis, Profile,
-    ProjectReset, Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
+    Request, ResultTotals, Snapshot, Text, Usage, Usd, Verdict, Via,
 };
 use crate::prices::{Catalog, Sample, conditional_tier, prefix_spans, pricing_assumptions};
 use crate::rows::Key;
@@ -108,11 +108,6 @@ pub(crate) fn json_value(value: &ControlValue) -> Value {
         ControlValue::Skill { path, enabled } => {
             serde_json::json!({ "path": path, "enabled": enabled })
         }
-        ControlValue::Rule {
-            action,
-            resource,
-            effect,
-        } => serde_json::json!({ "action": action, "resource": resource, "effect": effect }),
     }
 }
 
@@ -231,36 +226,13 @@ fn covering<'a>(
 /// `--defaults`, whose profiles carry no such switches.
 fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
     let mine = || profiles.iter().filter(|p| c.profiles.contains(&p.id));
-    if c.harness == Harness::OpenCode
-        && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill)
-        && mine().any(|p| {
-            p.unresolved_settings
-                .contains_key(crate::opencode::MANAGED_UNRESOLVED)
-        })
-    {
-        return None;
-    }
     let control = c.control.as_ref()?;
     let covered = |switch: &Control| crate::defaults::covers(switch, control);
     if mine()
-        .flat_map(|p| {
-            p.policy_off
-                .iter()
-                .map(move |(file, switch)| (p, file, switch))
-        })
-        .any(|(p, file, switch)| {
-            covered(switch)
-                && (!p.harness.eq(&Harness::OpenCode)
-                    || switch.path.first().is_none_or(|key| key != "policies")
-                    || crate::opencode::policy_file_covers(file, switch, c.name.as_str()))
-        })
+        .flat_map(|p| &p.policy_off)
+        .any(|(_, switch)| covered(switch))
     {
         return Some(false);
-    }
-    // A project file's switch is lower than managed policy, so it is only a default when no
-    // managed source keeps the feature unresolved or off.
-    if c.setting_file.is_some() {
-        return Some(true);
     }
     // Restoring a server does not establish whether policy allows each of its tools.
     if mine().flat_map(|p| &p.cached_denials).any(covered) {
@@ -270,51 +242,6 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
         .flat_map(|p| p.pretended_on.iter().map(|(_, switch)| switch))
         .any(covered)
         .then_some(true)
-}
-
-/// Under `doctor --defaults`, the one OpenCode project file switch that turns off the
-/// server or skill on line `c` in every directory `directories` its requests ran in, with
-/// the directories that file reaches among the line's profiles' sessions. A line with a
-/// request outside such a directory, or two files that each qualify, keeps its own setting,
-/// and each file's switch is listed apart.
-fn project_reset<'a>(
-    c: &ContextCost,
-    directories: &IndexSet<Option<Text>>,
-    profiles: &'a [Profile],
-) -> Option<(&'a ProjectReset, IndexSet<&'a str>)> {
-    if c.harness != Harness::OpenCode || directories.is_empty() {
-        return None;
-    }
-    let resets: Vec<&ProjectReset> = profiles
-        .iter()
-        .filter(|p| c.profiles.contains(&p.id))
-        .flat_map(|p| &p.project_resets)
-        .filter(|r| crate::opencode::feature(&r.control) == Some((c.kind, c.name.as_str())))
-        .collect();
-    let same = |a: &ProjectReset, b: &ProjectReset| {
-        a.file == b.file && crate::defaults::same_switch(&a.control, &b.control)
-    };
-    let mut found: Vec<&ProjectReset> = vec![];
-    for &r in &resets {
-        let everywhere = || {
-            directories.iter().all(|d| {
-                d.as_deref()
-                    .is_some_and(|d| resets.iter().any(|o| same(o, r) && o.directory == d))
-            })
-        };
-        if !found.iter().any(|f| same(f, r)) && everywhere() {
-            found.push(r);
-        }
-    }
-    let [one] = found[..] else {
-        return None;
-    };
-    let reached = resets
-        .iter()
-        .filter(|o| same(o, one))
-        .map(|o| o.directory.as_str())
-        .collect();
-    Some((one, reached))
 }
 
 /// What scales `c`'s cost over the window under `doctor --defaults`: every request on its
@@ -456,9 +383,8 @@ struct Pieces<'a> {
     /// By component and owning profile set, since a Codex server's switch
     /// depends on the profiles that declare it.
     of: IndexMap<PieceSource<'a>, ComponentPieces>,
-    /// The rows a skill invocation counts for, by hashed `skill:<name>` target: one, or for an
-    /// OpenCode skill one per switch its profiles take. The scan already resolved a short
-    /// name to the synced skill it reached.
+    /// Rows by hashed `skill:<name>` target. The scan already resolved a short name
+    /// to the synced skill it reached.
     skills: HashMap<String, Vec<usize>>,
     /// Codex members are keyed by path, with name-only members left unswitchable.
     catalog: HashMap<usize, Option<String>>,
@@ -865,121 +791,6 @@ fn codex_pieces(
     vec![(interned.intern(key, kind, name, control), characters)]
 }
 
-/// How an OpenCode request's profiles order skill permissions.
-#[derive(Clone, Copy)]
-enum Rules {
-    /// OpenCode 1's `permission` object alone.
-    Legacy,
-    /// An ordered `permissions` list, where an appended rule wins.
-    Ordered,
-    /// A rule read after any appended one could allow the skill again.
-    Reallowed,
-}
-
-/// Split one OpenCode context record into switchable pieces: each instruction file, each
-/// listed skill, which its `skill` permission hides, and each Code Mode namespace, which
-/// is an MCP server's when a profile's config declares it or T3 gives it.
-fn opencode_pieces(
-    component: &Component,
-    servers: &[&[String]],
-    rules: Rules,
-    components: &HashMap<&str, &Component>,
-    interned: &mut Pieces<'_>,
-) -> Vec<Split> {
-    let characters = component.size.characters;
-    let name = component.name.as_str();
-    let (key, kind, name, control) = match component.category {
-        Category::Instructions => (
-            format!("opencode:instructions:{name}"),
-            ContextKind::Instructions,
-            name.to_string(),
-            None,
-        ),
-        Category::SkillListing if !component.members.is_empty() => {
-            let mut result = vec![];
-            let mut listed = 0;
-            for member in &component.members {
-                let m = components[member.as_str()];
-                let n = m.size.characters.unwrap_or(0);
-                listed += n;
-                // The switch depends on how the request's profiles order permissions, so
-                // profiles that differ get rows of their own.
-                let (shape, control) = match rules {
-                    Rules::Reallowed => ("manual", None),
-                    Rules::Ordered => ("rules", Some(crate::opencode::skill_off(&m.name, true))),
-                    Rules::Legacy => ("legacy", Some(crate::opencode::skill_off(&m.name, false))),
-                };
-                let key = interned.intern(
-                    format!("opencode:skill:{shape}:{}", m.name),
-                    ContextKind::Skill,
-                    m.name.clone(),
-                    control,
-                );
-                let keys = interned
-                    .skills
-                    .entry(identity(&format!("opencode-skill:{}", m.name)))
-                    .or_default();
-                if !keys.contains(&key) {
-                    keys.push(key);
-                }
-                result.push((key, Some(n)));
-            }
-            let framing = interned.intern(
-                "opencode:other:skill-list-framing".into(),
-                ContextKind::Other,
-                "Skill list framing".into(),
-                None,
-            );
-            result.push((framing, characters.map(|c| (c - listed).max(0))));
-            return result;
-        }
-        Category::McpSchema => {
-            // Every profile the request belongs to must declare the server alike to share
-            // one switch.
-            let declared: Vec<Option<crate::opencode::Server>> = servers
-                .iter()
-                .map(|entries| {
-                    crate::opencode::declared(entries)
-                        .into_iter()
-                        .find(|s| s.name == name)
-                })
-                .collect();
-            let control = match declared.first() {
-                Some(Some(first)) if declared.iter().all(|d| d.as_ref() == Some(first)) => {
-                    Some(crate::opencode::server_off(first))
-                }
-                _ => None,
-            };
-            if crate::opencode::BUILT_IN.contains(&name) {
-                (
-                    format!("opencode:tool:{name}"),
-                    ContextKind::Tool,
-                    format!("{name} tools"),
-                    None,
-                )
-            } else {
-                // A server no profile's global config declares alike, such as a project's,
-                // has no switch of its own. Each switch is a row of its own.
-                let shape = control.as_ref().map_or(String::new(), |c| c.path.join("."));
-                (
-                    format!("opencode:mcp:{name}:{shape}"),
-                    ContextKind::McpServer,
-                    name.to_string(),
-                    control,
-                )
-            }
-        }
-        Category::AppInstructions => (
-            format!("opencode:other:{name}"),
-            ContextKind::Other,
-            name.to_string(),
-            None,
-        ),
-        _ => return vec![],
-    };
-    vec![(interned.intern(key, kind, name, control), characters)]
-}
-
 /// The report name for Claude's auto memory.
 pub const CLAUDE_MEMORY: &str = "Auto memory";
 
@@ -1103,9 +914,6 @@ struct Row {
     /// For instructions, what each priced request paid for it divided by the lines its own
     /// revision held, so a line is priced at the revision that sent it.
     per_hundred: Sample,
-    /// The working directories of an OpenCode line's requests, which decide the project
-    /// files that reach it.
-    directories: IndexSet<Option<Text>>,
     /// Whether a request carried a revision of these instructions whose size is unknown.
     size_unknown: bool,
 }
@@ -1146,7 +954,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         .map(|p| (p.id.as_str(), crate::rows::settings_key(p)))
         .collect();
     let mut sources: IndexSet<Vec<&str>> = IndexSet::default();
-    let mut owners: HashMap<(Vec<&Key<String>>, Vec<&str>), usize> = HashMap::default();
+    let mut owners: HashMap<Vec<&Key<String>>, usize> = HashMap::default();
     let mut owner_files = vec![];
     let mut owner_profiles: Vec<IndexSet<&str>> = vec![];
     let mut rows: IndexMap<(usize, usize), Row> = IndexMap::default();
@@ -1163,8 +971,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
-    // Those by each OpenCode session directory, which a project file's switch reaches.
-    let mut shaped_directories: HashMap<(usize, &str), u64> = HashMap::default();
     let mut ordered: Vec<_> = scan
         .requests
         .iter()
@@ -1173,25 +979,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     ordered.sort_by_key(|(_, r)| r.time);
     // A request no selected profile owns, such as a removed T3 instance's, has no setting to change.
     ordered.retain(|(_, r)| r.profiles.iter().any(|p| files.contains_key(p.as_str())));
-    // OpenCode's system prompt leads its context pieces at a length it does not record. Its
-    // agent and model choose it, so the prompt and the pieces fit in the smallest window any
-    // of the session's requests from that agent on that model filled, which bounds it. A
-    // request with neither recorded is bounded by its own input.
-    let prompt = |r: &Request| -> Option<(Text, Text, Text)> {
-        Some((r.session.clone(), r.mode.clone()?, r.model.clone()?))
-    };
-    let mut smallest: HashMap<(Text, Text, Text), i64> = HashMap::default();
-    for (_, r) in &ordered {
-        if r.harness == Harness::OpenCode
-            && r.source.is_none()
-            && let Some(key) = prompt(r)
-            && let [part] = r.parts.as_slice()
-            && let Some(input) = part.usage.window()
-        {
-            let n = smallest.entry(key).or_insert(input);
-            *n = (*n).min(input);
-        }
-    }
     // A deferred-tool delta can remove a server while its skill remains listed.
     // Only carry forward names that appeared alongside their server in this session.
     let mut classified: HashSet<(&str, &str)> = HashSet::default();
@@ -1206,27 +993,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         let mut keys: Vec<_> = source.iter().map(|p| &files[p]).collect();
         keys.sort_unstable();
         keys.dedup();
-        // OpenCode profiles sharing a settings file can still take different switches, through
-        // a file that outranks it or a project's own declarations; each such set of switches
-        // is a line of its own, so no line offers one profile another's switch.
-        let mut switches: Vec<&str> = vec![];
-        if r.harness == Harness::OpenCode {
-            let own = input
-                .profiles
-                .iter()
-                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id));
-            for p in own {
-                switches.extend(p.settings.keys().map(String::as_str));
-                switches.extend(p.mcp_servers.iter().map(String::as_str));
-            }
-            switches.sort_unstable();
-            switches.dedup();
-        }
-        let owner = match owners.get(&(keys.clone(), switches.clone())) {
+        let owner = match owners.get(&keys) {
             Some(&id) => id,
             None => {
                 let id = owner_files.len();
-                owners.insert((keys.clone(), switches), id);
+                owners.insert(keys.clone(), id);
                 owner_files.push(keys);
                 owner_profiles.push(IndexSet::default());
                 shaped_requests.push(0);
@@ -1237,41 +1008,31 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         let share = sources.insert_full(source).0;
         let view = &exposure.view;
         let codex = r.harness == Harness::Codex;
-        // Codex, OpenCode and Antigravity record no request's shape, so nothing is known to
+        // Codex and Antigravity record no request's shape, so nothing is known to
         // lead it.
         let chronological = match r.harness {
             Harness::Claude => false,
-            Harness::Codex | Harness::OpenCode | Harness::Antigravity => true,
+            Harness::Codex | Harness::Antigravity => true,
         };
         // Claude's recorded request shapes are exact. Codex records each change to
         // the context it sends, so its chronological state is what the model saw.
-        // OpenCode keeps each session's latest context, taken as every request's.
         // Antigravity records no context, so its requests show none.
         // Any other request still prices its tool output, but cannot say what else it sent.
         let (shown, shaped): (Vec<&Text>, bool) = match (r.harness, view.linkage) {
             (Harness::Claude, Linkage::Wire) => (view.components.iter().collect(), true),
-            (Harness::Codex | Harness::OpenCode, Linkage::Chronological) => {
-                (view.candidates.iter().collect(), true)
-            }
+            (Harness::Codex, Linkage::Chronological) => (view.candidates.iter().collect(), true),
             _ => (vec![], false),
         };
         if shaped {
             first_shaped.entry((owner, share)).or_insert(&*r.id);
             shaped_requests[owner] += 1;
-            if r.harness == Harness::OpenCode
-                && let Some(cwd) = r.cwd.as_deref()
-            {
-                *shaped_directories.entry((owner, cwd)).or_default() += 1;
-            }
         }
         let first = first_shaped.get(&(owner, share)) == Some(&&*r.id);
         // The pieces at the start of the input: Claude's tools and system prompt. Codex
-        // records changes as they are appended. OpenCode renders its context records when
-        // a session starts, after its own system prompt, so they lead its messages.
+        // records changes as they are appended.
         let leading = match r.harness {
             Harness::Claude => view.prefix,
             Harness::Codex | Harness::Antigravity => 0,
-            Harness::OpenCode => shown.len(),
         };
         // The MCP servers each of this request's own Codex profiles declares.
         let servers: Vec<&[String]> = input
@@ -1280,21 +1041,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             .filter(|p| p.harness == r.harness && r.profiles.contains(&p.id))
             .map(|p| p.mcp_servers.as_slice())
             .collect();
-        // How this request's OpenCode profiles order skill permissions, which decides the
-        // switch a skill takes.
-        let own = || {
-            input
-                .profiles
-                .iter()
-                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id))
-        };
-        let rules = if own().any(|p| p.settings.contains_key(crate::opencode::REALLOWED)) {
-            Rules::Reallowed
-        } else if own().any(|p| p.settings.contains_key(crate::opencode::RULES)) {
-            Rules::Ordered
-        } else {
-            Rules::Legacy
-        };
         let component = |id: &str| {
             *components
                 .get(id)
@@ -1371,9 +1117,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             } else {
                 let mut split = match r.harness {
                     Harness::Codex => codex_pieces(component, &servers, &components, &mut interned),
-                    Harness::OpenCode => {
-                        opencode_pieces(component, &servers, rules, &components, &mut interned)
-                    }
                     Harness::Antigravity => unreachable!("Antigravity records no context"),
                     Harness::Claude => pieces(component, &components, &source.2, &mut interned)
                         .into_iter()
@@ -1538,7 +1281,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                         description: None,
                         shares: vec![],
                         pretended_requests: None,
-                        setting_file: None,
                     },
                     shares: IndexMap::default(),
                     sample: Sample::default(),
@@ -1548,13 +1290,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     assumptions: IndexSet::default(),
                     from_start: IndexMap::default(),
                     per_hundred: Sample::default(),
-                    directories: IndexSet::default(),
                     size_unknown: false,
                 }
             });
-            if r.harness == Harness::OpenCode {
-                row.directories.insert(r.cwd.clone());
-            }
             *row.from_start.entry(share).or_default() |= first;
             row.cost.requests += 1;
             let counts = row.shares.entry(share).or_default();
@@ -1648,14 +1386,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 slots.len() - 1
             };
             let prefix_end: f64 = parts.iter().filter(|x| x.prefix).map(size).sum();
-            // How far an unrecorded system prompt may push the leading pieces.
-            let slack = (r.harness == Harness::OpenCode).then(|| {
-                let bound = prompt(r)
-                    .filter(|_| r.source.is_none())
-                    .and_then(|key| smallest.get(&key).copied())
-                    .unwrap_or(end);
-                bound as f64 - prefix_end
-            });
             let known = prior
                 .as_ref()
                 .filter(|prior| prior.prefix == prefix)
@@ -1677,18 +1407,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     continue;
                 }
                 if piece.prefix {
-                    match slack {
-                        None => entry.1 += charge(offset, tokens),
-                        // Priced only when every start the slack allows pays one rate.
-                        Some(slack) => {
-                            let first = slot(offset);
-                            if slack >= 0.0 && first == slot(offset + slack + tokens - 1e-9) {
-                                entry.1 += tokens * slots[first].1;
-                            } else {
-                                entry.2 = true;
-                            }
-                        }
-                    }
+                    entry.1 += charge(offset, tokens);
                     offset += tokens;
                     continue;
                 }
@@ -2094,11 +1813,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             c.current = current
                 .get(&row.owner)
                 .is_some_and(|keys| keys.contains(&row.key));
-            let reset = project_reset(&c, &row.directories, input.profiles);
-            if let Some((r, _)) = &reset {
-                c.control = Some(r.control.clone());
-                c.setting_file = Some(r.file.clone());
-            }
             // Under --defaults, policy keeps a feature off whatever the latest request
             // carried, and a feature only the user's files turn off is on, as though every
             // request on its line carried it.
@@ -2106,14 +1820,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 Some(false) => c.current = false,
                 Some(true) => {
                     c.current = true;
-                    // A project file's switch reaches only the sessions under it.
-                    let all = match &reset {
-                        Some((_, reached)) => reached
-                            .iter()
-                            .filter_map(|d| shaped_directories.get(&(row.owner, *d)))
-                            .sum(),
-                        None => shaped_requests[row.owner],
-                    };
+                    let all = shaped_requests[row.owner];
                     c.pretended_requests = (all > c.requests).then_some(all);
                 }
                 None => {}
@@ -2177,21 +1884,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     _ if usd / calls as f64 > input.max_cost_per_use_usd => Verdict::Consider,
                     _ => Verdict::Keep,
                 });
-            }
-            if c.harness == Harness::OpenCode
-                && matches!(c.kind, ContextKind::McpServer | ContextKind::Skill)
-                && c.profiles.iter().any(|id| {
-                    input
-                        .profiles
-                        .iter()
-                        .find(|p| p.id == *id)
-                        .is_some_and(|p| {
-                            p.unresolved_settings
-                                .contains_key(crate::opencode::MANAGED_UNRESOLVED)
-                        })
-                })
-            {
-                c.verdict = None;
             }
             if let Some(parent) = interned.kinds[row.key].parent {
                 details.entry((row.owner, parent)).or_default().push(c);
@@ -4032,7 +3724,6 @@ mod tests {
             description: None,
             shares: vec![],
             pretended_requests: (requests < 3).then_some(3),
-            setting_file: None,
         };
         // The server's own part rode on the two requests that carried a tool, and its
         // discovery, which has no switch of its own, on the first.
@@ -4043,14 +3734,12 @@ mod tests {
         let discovery = ContextCost {
             kind: ContextKind::McpDiscovery,
             pretended_requests: None,
-            setting_file: None,
             ..piece("discovery", 1, 1.0, vec![])
         };
         // A tool policy keeps off, whose switch could not be proven, stays as recorded.
         let kept = ContextCost {
             kind: ContextKind::McpTool,
             pretended_requests: None,
-            setting_file: None,
             ..piece("kept", 1, 1.0, vec![])
         };
         let mut server = piece(

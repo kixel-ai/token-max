@@ -13,10 +13,9 @@ use crate::doctor::{
     Answer, Card, Change, Event, Fix, How, Joint, Kind, Offers, Owner, Section, Selection,
     Standing, Style, Total,
 };
-use crate::model::{Harness, Profile, Scan};
+use crate::model::Harness;
 use crate::report::Origin;
 use crate::terminal::BOLD;
-use crate::version::Needs;
 
 /// One piece of advice, as its card shows it. Its text is ready to print: paths already
 /// read from the home directory of the host it is about.
@@ -113,72 +112,7 @@ pub fn window_cap(harness: Harness) -> Option<i64> {
     match harness {
         Harness::Claude | Harness::Antigravity => Some(400_000),
         Harness::Codex => Some(240_000),
-        Harness::OpenCode => None,
     }
-}
-
-/// The OpenCode release that, by a user's report, sends its system prompt as a leading
-/// developer message, which GPT-6.2 and later cache, rather than as top-level instructions.
-const OPENCODE_PROMPT_CACHE: Needs = Needs::opencode(3, 2);
-
-/// OpenAI's prompt caching guide documenting that GPT-6.2 and later do not cache top-level
-/// Responses `instructions`.
-const OPENAI_PROMPT_CACHING: &str = "https://developers.openai.com/api/docs/guides/prompt-caching";
-
-/// The open OpenAI issue on GPT-6.2 never caching a Responses request's instructions.
-const GPT_6_2_INSTRUCTIONS: &str = "https://github.com/openai/codex/issues/62312";
-
-/// The user's report that OpenCode 2.3.2 moved its system prompt into a developer message.
-const OPENCODE_PROMPT_REPORT: &str = "https://x.com/TekonBurns/status/2123525121168314876";
-
-/// A card advising an OpenCode upgrade when `profile`'s latest session ran a release before
-/// 2.3.2 and sent any request to GPT-6.2 or later (such as `gpt-6.2-sol`, `gpt-6.2-astra` or
-/// `gpt-6.3-astra`). None for any other profile, and for a version that is unrecorded or not
-/// plain digits, which may already send the prompt where it caches. `arrow` joins the version
-/// ran and the one advised.
-pub fn opencode_upgrade(profile: &Profile, scan: &Scan, arrow: &str) -> Option<Item> {
-    if profile.harness != Harness::OpenCode || profile.t3.as_ref().is_some_and(|t| !t.enabled) {
-        return None;
-    }
-    // The latest session may have run before `--since`.
-    let mine = || crate::version::history(scan).filter(|r| r.profiles.contains(&profile.id));
-    // A session records the version that created it, so a resumed older session is not the
-    // latest: the latest is the one OpenCode created last.
-    let latest = mine()
-        .filter_map(|r| Some((scan.sessions.created(&r.session)?, r)))
-        .max_by_key(|(created, _)| *created)?
-        .1;
-    let install = crate::version::Install {
-        profile,
-        interactive: true,
-        own: true,
-        version: latest.version.as_deref(),
-    };
-    let upgrade = OPENCODE_PROMPT_CACHE.gate(&[install]).advice?;
-    let model = mine()
-        .filter(|r| r.session == latest.session)
-        .filter_map(|r| r.model.as_deref())
-        .find(|m| crate::prices::uncached_instructions(m))?;
-    let ran = upgrade.ran.as_deref()?;
-    Some(Item {
-        name: "OpenCode upgrade".into(),
-        value: format!("{ran} {arrow} {}", OPENCODE_PROMPT_CACHE.number()),
-        target: OPENCODE_PROMPT_CACHE.number().to_string(),
-        what: String::new(),
-        text: format!(
-            "GPT-6.2 and later models never cache a Responses request's top-level instructions, but they do cache the same text sent as a leading developer message, so a session that sends OpenCode's system prompt as instructions pays full input price for it on every request. A user's report says OpenCode 2.3.2 moved the prompt into that message. Caching it on {model} needs {OPENCODE_PROMPT_CACHE} or later, but OpenCode {ran} created the latest session: {}. What the uncached prompt cost is not measured.",
-            upgrade.step()
-        ),
-        sources: vec![
-            format!("OpenAI's prompt caching guide: {OPENAI_PROMPT_CACHING}"),
-            format!("OpenAI's open issue: {GPT_6_2_INSTRUCTIONS}"),
-            format!("The user's report: {OPENCODE_PROMPT_REPORT}"),
-        ],
-        how: None,
-        quiet: false,
-        after: vec![],
-        defers: None,
-    })
 }
 
 /// `items` as they read once a walk has written the changes of the lines `written`, which

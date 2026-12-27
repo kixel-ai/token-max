@@ -89,7 +89,6 @@ impl Entry {
                 let key = toml_edit::Key::new(self.server.as_str());
                 format!("[mcp_servers.{}]", key.display_repr())
             }
-            (Harness::OpenCode, path) => path.join("."),
             (Harness::Antigravity, _) => unreachable!("Antigravity's servers take no switch"),
         }
     }
@@ -112,9 +111,7 @@ pub fn definitions(
     let Some(profile) = profiles.first() else {
         return vec![];
     };
-    // OpenCode's switch is the server's own `enabled` key, and deniedMcpServers and the
-    // other places below are Claude Code's, which OpenCode never reads.
-    if matches!(profile.harness, Harness::OpenCode | Harness::Antigravity) {
+    if profile.harness == Harness::Antigravity {
         return vec![];
     }
     if profile.harness == Harness::Codex {

@@ -292,7 +292,6 @@ fn check(options: &TurnEndOptions, group: &crate::rows::Group<'_>) -> Option<Tur
     let gate = TURN_END.gate(&crate::version::installs(
         &group.members,
         crate::version::history(scan),
-        &scan.sessions,
     ));
     let applicable = control.unresolved.is_none() && gate.held.is_none();
     let upgrade = gate.advice.filter(|_| control.unresolved.is_none());

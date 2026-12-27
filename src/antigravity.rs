@@ -466,7 +466,7 @@ fn summaries(root: &str) -> Result<HashMap<String, Summary>, ScanError> {
             ));
         }
     }
-    crate::sqlite::Store::Antigravity.read(&file, |tx| {
+    crate::sqlite::read_summaries(&file, |tx| {
         if !crate::sqlite::has_table(tx, "conversation_summaries")? {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -1233,6 +1233,30 @@ const NAMESPACE: &str = "com.google.antigravity";
 /// The most of a Markdown file read for its frontmatter; Antigravity caps a rule file at 24 KB.
 const FRONTMATTER_BYTES: u64 = 64 * 1024;
 
+/// Allow comments and trailing commas but no other extensions to JSON.
+fn parse_options() -> jsonc_parser::ParseOptions {
+    jsonc_parser::ParseOptions {
+        allow_comments: true,
+        allow_trailing_commas: true,
+        allow_loose_object_property_names: false,
+        allow_missing_commas: false,
+        allow_single_quoted_strings: false,
+        allow_hexadecimal_numbers: false,
+        allow_unary_plus_numbers: false,
+        allow_bare_decimal_point_numbers: false,
+        allow_extended_string_escapes: false,
+        allow_non_finite_numbers: false,
+    }
+}
+
+/// Parse a JSONC config, treating a blank file as an empty object.
+fn parse_config(text: &str) -> Option<Value> {
+    if text.trim().is_empty() {
+        return Some(Value::Object(Map::new()));
+    }
+    jsonc_parser::parse_to_serde_value::<Value>(text, &parse_options()).ok()
+}
+
 /// The object a JSON config file holds; empty when the file is missing or blank, as
 /// Antigravity leaves `mcp_config.json` until a server is added. Comments, trailing commas
 /// and a byte order mark are accepted, as Antigravity accepts them.
@@ -1244,7 +1268,7 @@ fn config(file: &str) -> Result<Map<String, Value>, ScanError> {
         Err(_) => return Err(error("cannot read Antigravity config", file, 0)),
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    match crate::opencode::parse_config(text) {
+    match parse_config(text) {
         Some(Value::Object(map)) => Ok(map),
         _ => Err(error("invalid Antigravity config", file, 0)),
     }
@@ -2271,8 +2295,6 @@ pub(crate) fn features(
                     model: frontmatter(file, "model")?.filter(|m| !m.is_empty()),
                     effort: None,
                     modified: crate::subagents::modified(file),
-                    key: None,
-                    provider: None,
                 });
             }
         }

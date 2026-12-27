@@ -119,13 +119,12 @@ pub(crate) const VARIABLES: &[&str] = &[
 /// Whether some reader reads the environment variable `key`: every reader's table, so
 /// the allowlist can't drift from what the readers read.
 pub(crate) fn readable(key: &str) -> bool {
-    let tables: [&[&str]; 8] = [
+    let tables: [&[&str]; 7] = [
         VARIABLES,
         crate::discovery::VARIABLES,
         crate::advisor::VARIABLES,
         crate::effort::VARIABLES,
         crate::subagents::VARIABLES,
-        crate::opencode::VARIABLES,
         crate::antigravity::VARIABLES,
         crate::t3::ENVIRONMENT,
     ];
@@ -1805,7 +1804,7 @@ fn observe<'a>(
     undated: &dyn Fn(&str) -> String,
 ) -> Observation<'a> {
     let history = crate::version::history(scan).filter(|r| group.covers(&r.profiles));
-    let runs = latest_runs(&group.members, history.clone(), &scan.sessions);
+    let runs = latest_runs(&group.members, history.clone());
     let mut largest: IndexMap<String, i64> = IndexMap::default();
     let mut started = Starts::default();
     for r in history {
@@ -2370,8 +2369,8 @@ pub fn speed_controls(
         replacement: match harness {
             Harness::Claude => "fastMode: false; /fast off for an active session",
             Harness::Codex => "service_tier = \"default\"; /fast off for an active session",
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity have no speed control")
+            Harness::Antigravity => {
+                unreachable!("Antigravity has no speed control")
             }
         }
         .into(),
@@ -2537,7 +2536,6 @@ mod tests {
             ("DISABLE_AUTO_COMPACT", "1"),
             ("CLAUDE_CODE_USE_VERTEX", "1"),
             ("DO_NOT_TRACK", "1"),
-            ("OPENCODE_CONFIG_CONTENT", "{}"),
         ]);
         let mut kept: Vec<&str> = shell.keys().map(String::as_str).collect();
         kept.sort();
@@ -2547,14 +2545,13 @@ mod tests {
                 "CLAUDE_CODE_USE_VERTEX",
                 "DISABLE_AUTO_COMPACT",
                 "DO_NOT_TRACK",
-                "OPENCODE_CONFIG_CONTENT"
             ]
         );
         // A settings file's `env` block is filtered the same way.
         let config = map(json!({"env": {"GITHUB_TOKEN": "ghp", "BASH_MAX_TIMEOUT_MS": "1"}}));
         let scopes = [scope(&config, "s.json")];
         let environment = scoped_environment(&scopes, &shell);
-        assert_eq!(environment.values.len(), 5);
+        assert_eq!(environment.values.len(), 4);
         assert!(environment.is("BASH_MAX_TIMEOUT_MS", "1"));
         assert!(!environment.owners.contains_key("GITHUB_TOKEN"));
         // What a reader reads is kept, so the reader still sees it.

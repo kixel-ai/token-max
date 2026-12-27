@@ -35,10 +35,6 @@ pub(crate) enum Site {
         id: String,
         selection: String,
     },
-    Inline {
-        source: Box<Site>,
-        key: String,
-    },
     Recorded,
     NoSetting(&'static str),
     // Multiple sources, with the leading setting still identifiable for reporting.
@@ -146,7 +142,6 @@ impl fmt::Display for Site {
                 write!(f, "{file}:providerInstances.{id}.environment.{variable}")
             }
             Self::Thread { id, selection } => write!(f, "T3 instance {id}: thread {selection}"),
-            Self::Inline { source, key } => write!(f, "{source}:{key}"),
             Self::Recorded => f.write_str("the latest recorded main-session model"),
             Self::NoSetting(why) => write!(f, "no setting: {why}"),
             Self::Composite {

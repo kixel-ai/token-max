@@ -74,15 +74,6 @@ fn readable_variable(name: &str) -> bool {
             .any(|p| p.variable == name)
 }
 
-/// The variables that move OpenCode's data directory or config, which only an OpenCode
-/// instance reads.
-const OPENCODE_LOCATIONS: [&str; 4] = [
-    "XDG_DATA_HOME",
-    "XDG_CONFIG_HOME",
-    "OPENCODE_CONFIG",
-    "OPENCODE_DB",
-];
-
 /// The variables only subagent discovery reads, whose secret value leaves just the subagent
 /// controls unresolved.
 pub(crate) const SUBAGENT_ENVIRONMENT: &[&str] = &[
@@ -279,15 +270,14 @@ fn driver_harness(driver: &str) -> Option<Harness> {
     match driver {
         "claudeAgent" => Some(Harness::Claude),
         "codex" => Some(Harness::Codex),
-        "opencode" => Some(Harness::OpenCode),
         "antigravity" => Some(Harness::Antigravity),
         _ => None,
     }
 }
 
 impl Instance {
-    /// Decodes a `providerInstances` entry. Only a selected Claude Code, Codex or OpenCode
-    /// instance must have a valid `enabled` and `environment`: nothing reads the others'.
+    /// Only a selected Claude Code or Codex instance must have a valid `enabled`
+    /// and `environment`. Antigravity reads just its compaction threshold.
     fn parse(json: &RawValue, harnesses: Harnesses) -> serde_json::Result<Self> {
         #[derive(Default, Deserialize)]
         #[serde(default)]
@@ -512,10 +502,7 @@ impl<'de> Deserialize<'de> for Environment {
                 value,
             });
         }
-        let allowed = (readable_variable(&entry.name)
-            || OPENCODE_LOCATIONS.contains(&entry.name.as_str())
-            || entry.name == crate::opencode::CONFIG_CONTENT)
-            && readable;
+        let allowed = readable_variable(&entry.name) && readable;
         let value = if allowed {
             entry
                 .value
@@ -760,7 +747,6 @@ pub(crate) fn discover_with_policy(
                 // Only the variables that choose its home or its provider stay.
                 instance.environment.retain(|e| {
                     matches!(e.name.as_str(), "CLAUDE_CONFIG_DIR" | "CODEX_HOME")
-                        || OPENCODE_LOCATIONS.contains(&e.name.as_str())
                         || crate::controls::CLAUDE_PROVIDERS
                             .iter()
                             .any(|p| p.variable == e.name)
@@ -807,25 +793,19 @@ pub(crate) fn discover_with_policy(
             }
             let harness = match driven {
                 Some(harness @ (Harness::Claude | Harness::Codex)) => harness,
-                // The transcript audit reads no OpenCode or Antigravity history, and names
-                // what it skipped.
+                // The audit names the Antigravity history it skipped.
                 Some(harness) if !options.unreplayed => {
                     if enabled && !state.unaudited.contains(&harness) {
                         state.unaudited.push(harness);
                     }
                     continue;
                 }
-                Some(harness) => {
+                Some(Harness::Antigravity) => {
                     if !slug(&id) {
                         return Err(fail("invalid supported T3 provider identity", &file));
                     }
-                    let found = if harness == Harness::OpenCode {
-                        opencode_instance(options, &state.path, &id, instance, &file)?
-                    } else {
-                        let threshold = antigravity_override(&id, &instance, &options.env, &file);
-                        antigravity_instance(&state.path, &id, threshold)?
-                    };
-                    match found {
+                    let threshold = antigravity_override(&id, &instance, &options.env, &file);
+                    match antigravity_instance(&state.path, &id, threshold)? {
                         Ok((mut profile, environment)) => {
                             profile.t3 = Some(T3Instance {
                                 state: state.path.clone(),
@@ -850,19 +830,10 @@ pub(crate) fn discover_with_policy(
                             });
                             profiles.push(profile);
                         }
-                        Err(exclusion) => {
-                            let reason = match exclusion {
-                                Excluded::Missing(reason) => {
-                                    if enabled && named.contains(&id) {
-                                        state.missing += 1;
-                                    }
-                                    reason
-                                }
-                                Excluded::Unsupported(reason) => {
-                                    state.unsupported += 1;
-                                    reason
-                                }
-                            };
+                        Err(reason) => {
+                            if enabled && named.contains(&id) {
+                                state.missing += 1;
+                            }
                             state.exclusions.push(reason);
                         }
                     }
@@ -1144,112 +1115,8 @@ pub(crate) fn discover_with_policy(
     Ok(states)
 }
 
-/// Why a T3 OpenCode or Antigravity instance has no profile.
-enum Excluded {
-    Missing(String),
-    Unsupported(String),
-}
-
-/// A T3 OpenCode or Antigravity instance's profile, before its T3 side is filled in, with the
-/// variables the instance's own environment sets; or why it has none.
-type SideProfile = Result<(Profile, Vec<String>), Excluded>;
-
-/// The T3 instance `id`'s history home `native_root` resolved, or why it is excluded.
-fn instance_root(id: &str, native_root: &Path) -> Result<Result<String, Excluded>, ScanError> {
-    match crate::discovery::realpath(&native_root.to_string_lossy()) {
-        Ok(root) => Ok(Ok(root)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Err(Excluded::Missing(format!(
-            "T3 instance {id}: native history home {} is missing",
-            native_root.display()
-        )))),
-        Err(_) => Err(fail("cannot inspect T3 provider home", native_root)),
-    }
-}
-
-/// A T3 OpenCode instance's profile: the data directory and config the server T3 spawns
-/// reads, under T3's environment and the instance's own. An instance that connects to a
-/// server at `serverUrl` keeps its history wherever that server runs, so it is excluded.
-fn opencode_instance(
-    options: &DiscoveryOptions,
-    state: &str,
-    id: &str,
-    instance: Instance,
-    file: &Path,
-) -> Result<SideProfile, ScanError> {
-    #[derive(Default, Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    struct OpenCodeConfig {
-        server_url: String,
-    }
-    let config = instance
-        .config
-        .map(|raw| serde_json::from_str::<OpenCodeConfig>(raw.get()))
-        .transpose()
-        .map_err(|_| fail("invalid supported T3 provider controls", file))?
-        .unwrap_or_default();
-    if !config.server_url.trim().is_empty() {
-        return Ok(Err(Excluded::Unsupported(format!(
-            "T3 instance {id} connects to an OpenCode server at its serverUrl, whose history token-max does not read; its spend is excluded"
-        ))));
-    }
-    let mut env = options.env.clone();
-    // The server T3 spawns reads inline config from the instance's environment only, so this
-    // shell's never reaches it.
-    env.remove(crate::opencode::CONFIG_CONTENT);
-    let mut secret = None;
-    let mut own_environment = vec![];
-    for entry in instance.environment {
-        if entry.name == crate::opencode::CONFIG_CONTENT {
-            match entry.value {
-                Some(value) => {
-                    secret = None;
-                    own_environment.push(entry.name.clone());
-                    env.insert(entry.name, value);
-                }
-                None => {
-                    env.remove(&entry.name);
-                    secret = Some(format!(
-                        "T3 instance {id} sets {} to a secret value",
-                        entry.name
-                    ));
-                }
-            }
-            continue;
-        }
-        if !OPENCODE_LOCATIONS.contains(&entry.name.as_str()) {
-            continue;
-        }
-        let Some(value) = entry.value else {
-            return Ok(Err(Excluded::Unsupported(format!(
-                "T3 instance {id} sets {} to a secret value, so its OpenCode history is not located; its spend is excluded",
-                entry.name
-            ))));
-        };
-        own_environment.push(entry.name.clone());
-        env.insert(entry.name, value);
-    }
-    let native_root = crate::opencode::data_dir(&options.home, &env);
-    let root = match instance_root(id, Path::new(&native_root))? {
-        Ok(root) => root,
-        Err(excluded) => return Ok(Err(excluded)),
-    };
-    let local = DiscoveryOptions {
-        env,
-        ..options.clone()
-    };
-    let key = profile_key(state, id);
-    // The instance's entry in T3's settings owns its inline config.
-    let inline = crate::opencode::Inline {
-        owner: SettingOwner::instance_env(
-            &file.to_string_lossy(),
-            id,
-            crate::opencode::CONFIG_CONTENT,
-        ),
-        secret: secret.as_deref(),
-    };
-    let profile = crate::opencode::profile(&local, root.clone(), root, &key, &inline)?;
-    Ok(Ok((profile, own_environment)))
-}
+/// An Antigravity profile with its environment overrides, or why its home is missing.
+type SideProfile = Result<(Profile, Vec<String>), String>;
 
 /// A T3 instance's main-session default, which T3 picks per thread.
 fn thread_effort(id: &str) -> crate::model::EffortControl {
@@ -1301,9 +1168,15 @@ fn antigravity_instance(
     threshold: crate::antigravity::Override<'_>,
 ) -> Result<SideProfile, ScanError> {
     let native_root = antigravity_home(state, id).join(crate::antigravity::ACP);
-    let root = match instance_root(id, &native_root)? {
+    let root = match crate::discovery::realpath(&native_root.to_string_lossy()) {
         Ok(root) => root,
-        Err(excluded) => return Ok(Err(excluded)),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(Err(format!(
+                "T3 instance {id}: native history home {} is missing",
+                native_root.display()
+            )));
+        }
+        Err(_) => return Err(fail("cannot inspect T3 provider home", &native_root)),
     };
     let key = profile_key(state, id);
     let own = threshold.owner.variable().is_none();
@@ -1471,19 +1344,6 @@ pub(crate) struct NativeIds {
     last_message: (String, String),
 }
 impl NativeIds {
-    /// Record one OpenCode session's native id, and its parent's for a subagent; `session`
-    /// is the key the reader gave it.
-    pub(crate) fn opencode(&mut self, session: &str, native: &str, parent: Option<&str>) {
-        self.ids
-            .entry(identity(native))
-            .or_insert_with(|| native.into());
-        if let Some(parent) = parent {
-            let key = identity(parent);
-            self.ids.entry(key.clone()).or_insert_with(|| parent.into());
-            self.parents.insert(session.into(), key);
-        }
-    }
-
     /// Record one transcript record's native keys; `session` is the key the reader gave it.
     #[cfg(test)]
     pub(crate) fn observe(&mut self, raw: &Map<String, Value>, harness: Harness, session: &str) {
@@ -1644,8 +1504,7 @@ fn native_request<'a>(r: &'a Request, ids: &'a NativeIds) -> Option<NativeReques
         root,
         native_session: ids.ids.get(root)?,
         // T3 records turns for the main conversation only; a subagent shares its root's owner.
-        native_turns: if r.agent == Agent::Subagent || r.harness == Harness::OpenCode {
-            // T3 records no OpenCode turn token-max joins; the session's owner decides.
+        native_turns: if r.agent == Agent::Subagent {
             vec![]
         } else if r.harness == Harness::Codex {
             r.turn
@@ -1676,7 +1535,7 @@ fn native_request<'a>(r: &'a Request, ids: &'a NativeIds) -> Option<NativeReques
 // arbitrary JSON objects leave SQLite.
 const PROVIDER_THREADS: &str = "SELECT provider_thread_id, driver,
  json_extract(payload_json,'$.nativeThreadRef.nativeId'), provider_instance_id, updated_at<=?1
- FROM orchestration_v2_projection_provider_threads WHERE driver IN ('claudeAgent','codex','opencode')";
+ FROM orchestration_v2_projection_provider_threads WHERE driver IN ('claudeAgent','codex')";
 // A provider thread updated after the native bound owns its session only through an
 // earlier event that already linked it.
 const OWNER_EVENT: &str = "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads pt
@@ -2083,7 +1942,6 @@ fn metadata(
         match h {
             Harness::Claude => "claudeAgent",
             Harness::Codex => "codex",
-            Harness::OpenCode => "opencode",
             Harness::Antigravity => "antigravity",
         }
     };
@@ -2116,7 +1974,6 @@ fn metadata(
         };
         let driver = match driver.as_str() {
             "claudeAgent" => "claudeAgent",
-            "opencode" => "opencode",
             _ => "codex",
         };
         if !wanted.contains_key(&(driver, native.as_str())) {
@@ -3038,9 +2895,7 @@ impl Control {
                 .speed
                 .as_ref()
                 .map(|s| ControlKey::Speed(crate::rows::key(p, &s.owner))),
-            Control::Ttl(bucket) => {
-                Some(ControlKey::Ttl(crate::rows::ttl_attribution_key(p, bucket)))
-            }
+            Control::Ttl(bucket) => Some(ControlKey::Ttl(crate::rows::ttl_key(p, bucket))),
             Control::Compaction => Some(ControlKey::Compaction(crate::rows::compaction_owner(p))),
             Control::Bash => crate::bash::owner(p).map(ControlKey::Bash),
         }
@@ -5442,82 +5297,33 @@ mod tests {
     }
 
     #[test]
-    fn a_t3_opencode_instance_owns_the_sessions_its_threads_name_and_their_subagents() {
-        use crate::test_support::{OPENCODE_START, opencode_database};
+    fn enabled_opencode_instance_is_unsupported_and_excluded() {
         let w = Workspace::new();
-        let file = opencode_database(&w.home);
-        // A session OpenCode's own CLI ran, in the same database.
-        let native_db = crate::test_support::sqlite_writer(&file);
-        native_db
-            .execute(
-                "INSERT INTO session_v2 VALUES ('ses_cli', NULL, '/work/repo', '2.2.0', ?1)",
-                [OPENCODE_START + 10_000],
-            )
-            .unwrap();
-        let step = json!({"model": {"id": "zen-flash", "providerID": "opencode"},
-            "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}});
-        native_db
-            .execute(
-                "INSERT INTO session_message VALUES ('msg_cli', 'ses_cli', 'assistant', 1, ?1, ?2)",
-                params![OPENCODE_START + 10_000, step.to_string()],
-            )
-            .unwrap();
-        drop(native_db);
-        let root = state(
+        state(
             &w,
             json!({"providerInstances": {
-                "opencode": {"driver": "opencode", "enabled": true},
-                "remote": {"driver": "opencode", "enabled": true,
-                    "config": {"serverUrl": "http://127.0.0.1:4096"}}
+                "legacy": {"driver": "opencode", "enabled": true}
             }}),
         );
-        let db = db(&root);
-        db.execute(
-            "INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt','thread','opencode','opencode','2026-01-01T00:00:10Z',?1)",
-            [json!({"nativeThreadRef": {"nativeId": "ses_main"}}).to_string()],
-        )
-        .unwrap();
         let scan = scan(&w.scan_options()).unwrap();
-        let instance = t3_profile(&scan.profiles, "opencode");
-        let native = scan
-            .profiles
-            .iter()
-            .find(|p| p.harness == Harness::OpenCode && p.t3.is_none())
-            .unwrap();
-        assert_eq!(instance.histories, native.histories);
-        let owners = |session: &str| -> Vec<Vec<String>> {
-            let key = identity(session);
-            scan.requests
-                .iter()
-                .filter(|r| *r.session == *key)
-                .map(|r| r.profiles.to_vec())
-                .collect()
-        };
-        // The thread T3 ran, and the subagent it started, are the instance's alone.
-        assert_eq!(
-            owners("ses_main"),
-            [[instance.id.as_str()], [instance.id.as_str()]]
-        );
-        assert_eq!(owners("ses_sub"), [[instance.id.as_str()]]);
-        assert_eq!(owners("ses_cli"), [[native.id.as_str()]]);
+        assert_eq!(scan.t3[0].unsupported, 1);
+        assert!(scan.t3[0].exclusions.iter().any(|e| e ==
+            "T3 instance legacy (opencode) is unsupported; its spend is excluded"));
         assert!(
-            scan.t3[0]
-                .exclusions
+            !scan
+                .profiles
                 .iter()
-                .any(|e| e.starts_with("T3 instance remote connects to an OpenCode server"))
+                .any(|p| p.t3.as_ref().is_some_and(|i| i.instance == "legacy"))
         );
     }
 
     #[test]
     fn unselected_harnesses_t3_instances_are_never_read() {
-        use crate::test_support::opencode_database;
         let w = Workspace::new();
-        // A database that fails any scan that opens it.
-        std::fs::write(opencode_database(&w.home), "not a database").unwrap();
-        state(
+        let root = state(
             &w,
             json!({"providerInstances": {
-                "opencode": {"driver": "opencode", "enabled": true},
+                "agy": {"driver": "antigravity", "enabled": true},
                 "claude": {"driver": "claudeAgent", "enabled": true},
                 // Settings that fail any scan that selects Claude Code.
                 "bad": {
@@ -5527,12 +5333,22 @@ mod tests {
                 }
             }}),
         );
+        let agy = antigravity_home(root.to_str().unwrap(), "agy").join(crate::antigravity::ACP);
+        crate::test_support::antigravity_root(&agy);
+        std::fs::write(agy.join("conversation_summaries.db"), "not a database").unwrap();
         assert!(scan(&w.scan_options()).is_err());
         let only = |harness| {
             let mut options = w.scan_options();
             options.discovery.harnesses = [harness].into_iter().collect();
             options
         };
+        let error = scan(&only(Harness::Antigravity)).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read Antigravity conversation summaries"),
+            "{error}"
+        );
         let error = scan(&only(Harness::Claude)).err().unwrap();
         assert!(error.to_string().contains("invalid T3 settings"), "{error}");
         let scan = scan(&only(Harness::Codex)).unwrap();
@@ -5664,122 +5480,5 @@ mod tests {
             )),
             [(key.to_string(), None)]
         );
-    }
-
-    #[test]
-    fn a_t3_opencode_instance_reads_inline_config_from_its_own_environment() {
-        let w = Workspace::new();
-        // Its own database, so no native session shares its history.
-        let native = crate::test_support::opencode_database(&w.home);
-        let moved = w.home.join("moved.db");
-        std::fs::rename(&native, &moved).unwrap();
-        let ttl = |own: Value| {
-            let mut environment =
-                vec![json!({"name": "OPENCODE_DB", "value": moved.to_str().unwrap()})];
-            environment.extend(own.as_array().unwrap().iter().cloned());
-            state(
-                &w,
-                json!({"providerInstances": {"opencode": {"driver": "opencode", "enabled": true,
-                    "environment": environment}}}),
-            );
-            let mut options = w.scan_options();
-            options.discovery.env.insert(
-                crate::opencode::CONFIG_CONTENT.into(),
-                r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "5m"}}}}}"#.into(),
-            );
-            let scan = scan(&options).unwrap();
-            t3_profile(&scan.profiles, "opencode").ttl.main.clone()
-        };
-        // This shell's inline config never reaches the server T3 spawns.
-        let host = ttl(json!([]));
-        assert!(
-            !host
-                .owner
-                .to_string()
-                .starts_with("OPENCODE_CONFIG_CONTENT"),
-            "{host:?}"
-        );
-        // The instance's own is read after every file.
-        let own = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT",
-            "value": r#"{"providers": {"anthropic": {"settings": {"cache": {"ttl": "1h"}}}}}"#}]));
-        assert_eq!(own.value, Some(crate::model::Ttl::OneHour), "{own:?}");
-        // Named by the instance's entry in T3's settings, where it is changed, not this shell's.
-        let entry = format!(
-            "{}:providerInstances.opencode.environment.OPENCODE_CONFIG_CONTENT",
-            w.home
-                .join(".t3")
-                .join("userdata")
-                .join("settings.json")
-                .display()
-        );
-        assert_eq!(
-            own.owner.to_string(),
-            format!("{entry}:providers.anthropic.settings.cache.ttl")
-        );
-        // A secret value may set any lifetime.
-        let secret = ttl(json!([{"name": "OPENCODE_CONFIG_CONTENT", "sensitive": true}]));
-        assert_eq!(secret.value, None);
-        assert_eq!(secret.owner.to_string(), entry);
-        assert_eq!(
-            secret.reason,
-            "T3 instance opencode sets OPENCODE_CONFIG_CONTENT to a secret value, so the cache.ttl it may set is unknown"
-        );
-    }
-
-    #[test]
-    fn a_t3_opencode_instance_s_warming_comes_from_its_own_config() {
-        use crate::test_support::{OPENCODE_START, opencode_database};
-        let w = Workspace::new();
-        let native = opencode_database(&w.home);
-        let moved = w.home.join("moved.db");
-        std::fs::copy(&native, &moved).unwrap();
-        std::fs::remove_file(&native).unwrap();
-        let db = crate::test_support::sqlite_writer(&moved);
-        db.execute(
-            "INSERT INTO session_v2 VALUES ('ses_anthropic', NULL, '/work/repo', '2.4.1', ?1)",
-            params![OPENCODE_START],
-        )
-        .unwrap();
-        let step = json!({"model": {"id": "claude-opus-5-5", "providerID": "anthropic"},
-            "agent": "build", "time": {"created": OPENCODE_START, "completed": OPENCODE_START + 1_000},
-            "tokens": {"input": 100, "output": 50, "reasoning": 0,
-                "cache": {"read": 0, "write": 10_000}}});
-        db.execute(
-            "INSERT INTO session_message VALUES ('msg_a', 'ses_anthropic', 'assistant', 0, ?1, ?2)",
-            params![OPENCODE_START, step.to_string()],
-        )
-        .unwrap();
-        drop(db);
-        // Only the instance's config, which the host's shell never reads, turns warming on.
-        let config = w.home.join("instance-config");
-        std::fs::create_dir_all(config.join("opencode")).unwrap();
-        std::fs::write(
-            config.join("opencode/opencode.json"),
-            r#"{"warming": {"duration": "30 minutes"}}"#,
-        )
-        .unwrap();
-        state(
-            &w,
-            json!({"providerInstances": {"opencode": {"driver": "opencode", "enabled": true,
-                "environment": [{"name": "OPENCODE_DB", "value": moved.to_str().unwrap()},
-                    {"name": "XDG_CONFIG_HOME", "value": config.to_str().unwrap()}]}}}),
-        );
-        // `--defaults` keeps where the instance's history is.
-        for defaults in [false, true] {
-            let mut options = w.scan_options();
-            options.discovery.defaults = defaults;
-            let scan = scan(&options).unwrap();
-            let instance = t3_profile(&scan.profiles, "opencode");
-            assert!(
-                scan.requests
-                    .iter()
-                    .any(|r| r.profiles.contains(&instance.id)),
-                "defaults: {defaults}"
-            );
-            assert_eq!(
-                instance.settings.contains_key(crate::opencode::WARMING),
-                !defaults
-            );
-        }
     }
 }

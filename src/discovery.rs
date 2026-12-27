@@ -26,10 +26,7 @@ use crate::safe::{ScanError, identity, label};
 pub(crate) const VARIABLES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
-    "OPENCODE_DB",
     "T3CODE_HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
     "DISABLE_PROMPT_CACHING",
     "FORCE_PROMPT_CACHING_5M",
     "ENABLE_PROMPT_CACHING_1H",
@@ -51,12 +48,9 @@ pub struct DiscoveryOptions {
     pub claude_dirs: Vec<String>,
     /// Explicit Codex home directories.
     pub codex_dirs: Vec<String>,
-    /// Explicit OpenCode data directories, each holding an `opencode.db`.
-    pub opencode_dirs: Vec<String>,
     /// Explicit Antigravity directories, such as `~/.gemini/antigravity-cli`.
     pub antigravity_dirs: Vec<String>,
-    /// Whether to discover the harnesses whose history is not replayed, OpenCode and
-    /// Antigravity, at all; the transcript audit reads neither.
+    /// Whether to discover Antigravity profiles, which the transcript audit skips.
     pub unreplayed: bool,
     /// Explicit T3 state directories: settings.json, and statev2.sqlite when it exists.
     pub t3_dirs: Vec<String>,
@@ -68,10 +62,6 @@ pub struct DiscoveryOptions {
     /// Where an MDM profile delivers Claude Code's managed settings, which token-max only
     /// checks for: macOS's managed preferences, and none elsewhere.
     pub managed_preferences: Vec<String>,
-    /// OpenCode's platform managed configuration directory.
-    pub opencode_system_dir: String,
-    /// OpenCode's macOS managed preferences, or the synthetic paths used by tests.
-    pub opencode_managed_preferences: Vec<String>,
     /// The system Codex config file.
     pub codex_system_config_file: String,
     /// The managed Codex requirements file.
@@ -106,15 +96,12 @@ impl DiscoveryOptions {
                 .collect(),
             claude_dirs: vec![],
             codex_dirs: vec![],
-            opencode_dirs: vec![],
             antigravity_dirs: vec![],
             unreplayed: true,
             harnesses: Harnesses::ALL,
             t3_dirs: vec![],
             managed_settings_file: managed_settings_path(std::env::consts::OS).into(),
             managed_preferences: managed_preferences_paths(std::env::consts::OS),
-            opencode_system_dir: opencode_system_directory(std::env::consts::OS),
-            opencode_managed_preferences: opencode_managed_preferences_paths(std::env::consts::OS),
             codex_system_config_file: "/etc/codex/config.toml".into(),
             codex_requirements_file: "/etc/codex/requirements.toml".into(),
             skills: false,
@@ -130,12 +117,7 @@ impl DiscoveryOptions {
         self.env.retain(|k, _| {
             matches!(
                 k.as_str(),
-                "CLAUDE_CONFIG_DIR"
-                    | "CODEX_HOME"
-                    | "T3CODE_HOME"
-                    | "XDG_DATA_HOME"
-                    | "XDG_CONFIG_HOME"
-                    | "OPENCODE_DB"
+                "CLAUDE_CONFIG_DIR" | "CODEX_HOME" | "T3CODE_HOME"
             ) || CLAUDE_PROVIDERS.iter().any(|p| p.variable == k)
         });
     }
@@ -165,7 +147,7 @@ impl DiscoveryOptions {
                 found.extend(allowlists(&config));
                 found
             }
-            Harness::OpenCode | Harness::Antigravity => {
+            Harness::Antigravity => {
                 unreachable!("only Claude and Codex use discovery's profile switches")
             }
         };
@@ -251,7 +233,6 @@ impl DiscoveryOptions {
     pub(crate) fn explicit(&self) -> bool {
         !self.claude_dirs.is_empty()
             || !self.codex_dirs.is_empty()
-            || !self.opencode_dirs.is_empty()
             || !self.antigravity_dirs.is_empty()
             || !self.t3_dirs.is_empty()
     }
@@ -288,9 +269,6 @@ impl DiscoveryOptions {
         }
         let mut real = settings(file, harness)?;
         let mut pretended = Map::new();
-        if harness == Harness::OpenCode {
-            return Ok(crate::opencode::pretended(real));
-        }
         if harness == Harness::Claude {
             // Plugin names identify recorded skills even when replaying default switches.
             // Keep them at the scope of the file that declared them.
@@ -559,7 +537,6 @@ fn read_settings(file: &str, harness: Harness, max: u64) -> Result<Map<String, V
     let value = match harness {
         Harness::Claude => serde_json::from_str::<Value>(text).ok(),
         Harness::Codex => parse_toml(text),
-        Harness::OpenCode => crate::opencode::parse_config(text),
         Harness::Antigravity => serde_json::from_str::<Value>(text).ok(),
     };
     match value {
@@ -598,41 +575,6 @@ fn managed_preferences_paths(os: &str) -> Vec<String> {
         paths.push(format!("/Library/Managed Preferences/{user}/{PLIST}"));
     }
     paths
-}
-
-/// OpenCode's platform managed configuration directory. Windows follows the drive containing
-/// the system directory, rather than the process's `ProgramData` environment override.
-fn opencode_system_directory(os: &str) -> String {
-    match os {
-        "macos" => "/Library/Application Support/opencode".into(),
-        "windows" => {
-            let drive = std::env::var_os("SystemDrive")
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| "C:".into());
-            format!(r"{}\ProgramData\opencode", drive.to_string_lossy())
-        }
-        _ => "/etc/opencode".into(),
-    }
-}
-
-/// OpenCode's macOS managed preferences, most specific first. OpenCode only reads the first
-/// one that exists. Other platforms have no file-backed preference source.
-fn opencode_managed_preferences_paths(os: &str) -> Vec<String> {
-    if os != "macos" {
-        return vec![];
-    }
-    let machine = "/Library/Managed Preferences/ai.opencode.managed.plist";
-    let Some(user) = std::env::var_os("USER") else {
-        return vec![machine.into()];
-    };
-    let user = user.to_string_lossy();
-    if user.is_empty() || user == "." || user == ".." || user.contains(['/', '\\', '\0']) {
-        return vec![machine.into()];
-    }
-    vec![
-        format!("/Library/Managed Preferences/{user}/ai.opencode.managed.plist"),
-        machine.into(),
-    ]
 }
 
 /// Claude Code selects a single managed source per profile. Never open a displaced file.
@@ -2875,7 +2817,7 @@ fn pretend_t3_projects_on(
                     .iter()
                     .map(|path| join(&[path, ".codex", "config.toml"]))
                     .collect(),
-                Harness::OpenCode | Harness::Antigravity => {
+                Harness::Antigravity => {
                     unreachable!("only Claude and Codex use discovery's profile switches")
                 }
             };
@@ -3369,11 +3311,7 @@ pub(crate) fn profile(
     alias: String,
     key: &str,
 ) -> Result<Profile, ScanError> {
-    debug_assert_ne!(
-        harness,
-        Harness::OpenCode,
-        "OpenCode profiles are its own module's"
-    );
+    debug_assert!(matches!(harness, Harness::Claude | Harness::Codex));
     let claude = harness == Harness::Claude;
     let settings_file = join(&[
         &canonical,
@@ -3687,9 +3625,6 @@ pub(crate) fn profile(
         unresolved_settings: IndexMap::default(),
         cached_denials: vec![],
         provider_unresolved,
-        project_resets: vec![],
-        real_global: vec![],
-        cache_stack: None,
     };
     if let Some(policy) = &policy {
         if let Some(speed) = &mut profile.speed {
@@ -3899,35 +3834,15 @@ fn allowlists(config: &Map<String, Value>) -> Vec<Control> {
         .collect()
 }
 
-/// The default roots of OpenCode and Antigravity, whose history is not replayed; a missing
-/// one is skipped.
-fn unreplayed_roots(home: &str, env: &Env) -> Vec<(Harness, String)> {
-    let empty = Env::default();
-    let mut roots = vec![
-        (Harness::OpenCode, crate::opencode::data_dir(home, &empty)),
-        (Harness::Antigravity, crate::antigravity::cli_root(home)),
-    ];
-    // `XDG_DATA_HOME` is set for every XDG program, not to select OpenCode, so the data
-    // directory it implies is a default one too.
-    if env.get("XDG_DATA_HOME").is_some_and(|d| !d.is_empty()) {
-        roots.push((Harness::OpenCode, crate::opencode::data_dir(home, env)));
-    }
-    roots
-}
-
-/// The harnesses whose sessions the transcript audit reads none of, OpenCode and Antigravity,
-/// that discovery would find a profile of here; none when directory flags select the profiles.
+/// The audit skips Antigravity's default profile when it exists and no directories were selected.
 pub fn unaudited(options: &DiscoveryOptions) -> Vec<Harness> {
-    let mut found = vec![];
-    if options.explicit() {
-        return found;
+    if !options.explicit()
+        && std::path::Path::new(&crate::antigravity::cli_root(&options.home)).is_dir()
+    {
+        vec![Harness::Antigravity]
+    } else {
+        vec![]
     }
-    for (harness, root) in unreplayed_roots(&options.home, &options.env) {
-        if !found.contains(&harness) && std::path::Path::new(&root).is_dir() {
-            found.push(harness);
-        }
-    }
-    found
 }
 
 /// Discover configuration aliases and freeze every selected file's length before parsing.
@@ -3953,9 +3868,12 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let empty = Env::default();
     if options.unreplayed {
-        for (harness, root) in unreplayed_roots(home, env) {
-            add(&mut candidates, harness, &root, RootOrigin::Default);
-        }
+        add(
+            &mut candidates,
+            Harness::Antigravity,
+            &crate::antigravity::cli_root(home),
+            RootOrigin::Default,
+        );
     }
     for (harness, variable) in [
         (Harness::Claude, "CLAUDE_CONFIG_DIR"),
@@ -4015,14 +3933,6 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     for path in &options.codex_dirs {
         add(&mut candidates, Harness::Codex, path, RootOrigin::Explicit);
-    }
-    for path in &options.opencode_dirs {
-        add(
-            &mut candidates,
-            Harness::OpenCode,
-            path,
-            RootOrigin::Explicit,
-        );
     }
     for path in &options.antigravity_dirs {
         add(
@@ -4085,13 +3995,6 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             Harness::Claude | Harness::Codex => {
                 profile(options, root.harness, canonical, root.path.clone(), &key)?
             }
-            Harness::OpenCode => crate::opencode::profile(
-                options,
-                canonical,
-                root.path.clone(),
-                &key,
-                &crate::opencode::Inline::shell(),
-            )?,
             Harness::Antigravity => {
                 let mut profile = crate::antigravity::profile(
                     canonical,
@@ -4109,10 +4012,8 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     let mut profiles: Vec<Profile> = profiles.into_values().collect();
     let t3 = crate::t3::discover(options, &mut profiles)?;
     // Each profile, T3's included, finds the token-audit skill against the homes a bare
-    // `token-max skill install` from the shell writes, never one T3 injects. OpenCode and
-    // Antigravity read it from `~/.agents`, which a bare install writes when it, the shell's
-    // Codex home or either's default directory exists; Antigravity reads its own copies
-    // first. Only the card looks, so `--defaults` reads none.
+    // `token-max skill install` from the shell writes, never one T3 injects. Antigravity
+    // reads its own copies before `~/.agents`. Only the card looks, so `--defaults` reads none.
     if options.skills && !options.defaults {
         // The install reads an empty variable as unset.
         let installer = |variable: &str, default: &str| {
@@ -4143,17 +4044,16 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
             }
             // Each path that names a native Antigravity root sits in the GEMINI_HOME it
             // selects; T3 gives an instance its own, whatever its root links to.
-            let gemini: Vec<String> = match (profile.harness, &profile.t3) {
-                (Harness::Antigravity, Some(t3)) => {
+            let gemini: Vec<String> = match &profile.t3 {
+                Some(t3) => {
                     let home = crate::t3::antigravity_home(&t3.state, &t3.instance);
                     vec![home.to_string_lossy().into_owned()]
                 }
-                (Harness::Antigravity, None) => profile
+                None => profile
                     .aliases
                     .iter()
                     .map(|alias| dirname(alias).to_string())
                     .collect(),
-                _ => vec![],
             };
             let homes = crate::skill::Homes {
                 user: home,
@@ -4171,7 +4071,7 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
         }
     }
     let mut walk = Walk::default();
-    // OpenCode's database and Antigravity's transcripts are read by their own modules.
+    // Antigravity's own module reads its transcripts.
     for (index, profile) in profiles.iter_mut().enumerate() {
         if profile.harness.own_reader() {
             continue;
@@ -4365,15 +4265,12 @@ mod tests {
             env: Env::default(),
             claude_dirs: vec![],
             codex_dirs: vec![],
-            opencode_dirs: vec![],
             antigravity_dirs: vec![],
             unreplayed: true,
             harnesses: Harnesses::ALL,
             t3_dirs: vec![],
             managed_settings_file: native_path(w.managed_settings_file()),
             managed_preferences: vec![],
-            opencode_system_dir: native_path(w.home.join("opencode-system")),
-            opencode_managed_preferences: vec![],
             codex_system_config_file: native_path(w.home.join("system.toml")),
             codex_requirements_file: native_path(w.home.join("requirements.toml")),
             skills: true,
@@ -4661,8 +4558,7 @@ mod tests {
     #[test]
     fn only_a_state_file_read_as_one_gets_its_larger_budget() {
         let w = Workspace::new();
-        // Named as Claude Code's state file but past a settings file's budget, as an
-        // `OPENCODE_CONFIG` could name it: the name alone buys no larger read.
+        // The state file's name alone doesn't raise the byte limit for settings.
         let file = w.home.join("project").join(".claude.json");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::File::create(&file)
@@ -4672,7 +4568,7 @@ mod tests {
         let file = native_path(&file);
         let message = |r: Result<Map<String, Value>, ScanError>| r.unwrap_err().message;
         assert_eq!(
-            message(settings(&file, Harness::OpenCode)),
+            message(settings(&file, Harness::Claude)),
             "cannot read settings"
         );
         // Read as a profile's state file it is read whole, and then fails as not JSON.

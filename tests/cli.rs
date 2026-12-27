@@ -227,15 +227,12 @@ fn analysis(
         env: Env::default(),
         claude_dirs: vec![],
         codex_dirs: vec![],
-        opencode_dirs: vec![],
         antigravity_dirs: vec![],
         unreplayed: true,
         harnesses: Default::default(),
         t3_dirs: vec![],
         managed_settings_file: native_path(w.home.join("managed-settings.json")),
         managed_preferences: vec![],
-        opencode_system_dir: native_path(w.home.join("opencode-system")),
-        opencode_managed_preferences: vec![],
         codex_system_config_file: native_path(w.home.join("system.toml")),
         codex_requirements_file: native_path(w.home.join("requirements.toml")),
         skills: true,
@@ -446,7 +443,7 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
     assert_eq!(
         skill,
         format!(
-            "\n  [6/6] Token audit skill  not measured\n        What    An agent skill for Claude Code, Codex, OpenCode and Antigravity that audits Claude Code's and Codex's transcripts for token waste beyond settings.\n        Advice  Missing or out of date for Claude Code in {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.\n        Source  Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill\n        Change  by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install --claude-dir {}`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.\n",
+            "\n  [6/6] Token audit skill  not measured\n        What    An agent skill for Claude Code, Codex and Antigravity that audits Claude Code's and Codex's transcripts for token waste beyond settings.\n        Advice  Missing or out of date for Claude Code in {}. /token-audit has an agent run token-max audit and rank by dollars the waste no setting changes: commands that bust the prompt cache, bloated or repeated tool calls, always-loaded context the sessions never needed, and context they kept rediscovering. It offers each fix and makes it only after a yes. What it saves is not measured.\n        Source  Kixel's pick, token-max's own skill: https://github.com/kixel-ai/token-max/blob/main/docs/reference.md#token-audit-skill\n        Change  by hand, since doctor and vibes write only settings files, not skills: run `token-max skill install --claude-dir {}`, then start a new session. Where token-max isn't on the PATH, such as on a host reached with --ssh, run it as `npx @kixel/crabx token-max`.\n",
             support::native_path("~/.claude"),
             support::native_path("~/.claude")
         )
@@ -1356,7 +1353,7 @@ fn sessions_prints_one_json_line_per_session_and_only_takes_its_options() {
         ),
         (
             &["--harness", "t3"],
-            "--harness requires claude, codex, opencode or antigravity",
+            "--harness requires claude, codex or antigravity",
         ),
         (
             &["--limit", "0"],
@@ -1448,112 +1445,6 @@ fn relative_since_reaches_all_scan_commands() {
             "{name}: {status}: {stderr}"
         );
     }
-}
-
-/// `--opencode-dir` selects an OpenCode data directory alone, whose database it reads
-/// without writing, and exports each session once.
-#[test]
-fn sessions_exports_an_opencode_database_the_directory_flag_selects() {
-    let w = Workspace::new();
-    let dir = w.home.join("opencode-data");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("opencode.db");
-    let db = rusqlite::Connection::open(&file).unwrap();
-    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
-    db.execute_batch(
-        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
-           version TEXT NOT NULL, time_created INTEGER NOT NULL);
-         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
-           data TEXT NOT NULL);
-         INSERT INTO session_v2 VALUES ('ses_one', NULL, '/work', '2.2.0', 1767225600000);",
-    )
-    .unwrap();
-    let step = json!({
-        "model": {"id": "zen-flash", "providerID": "opencode"},
-        "time": {"created": 1767225601000_i64, "completed": 1767225602000_i64},
-        "tokens": {"input": 1000, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
-        "content": [{"type": "text", "text": "SYNTHETIC_PRIVATE"}],
-    });
-    db.execute(
-        "INSERT INTO session_message VALUES ('msg_one', 'ses_one', 'assistant', 1, 1, ?1)",
-        [step.to_string()],
-    )
-    .unwrap();
-    drop(db);
-    let before = std::fs::read(&file).unwrap();
-    // The Claude fixture is left out: a directory flag limits the run to what it selects.
-    w.fixture();
-    let prices = native_path(fixture("prices.json"));
-    let dir = native_path(&dir);
-    let args = ["sessions", "--opencode-dir", &dir, "--prices-file", &prices];
-    let (status, stdout, stderr) = run(&mut command(&w, &args));
-    assert_eq!((status, &*stderr), (0, ""));
-    assert!(!stdout.contains("SYNTHETIC_PRIVATE"));
-    let lines: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 1, "{stdout}");
-    assert_eq!(lines[0]["harness"], "opencode");
-    assert_eq!(lines[0]["session"], "ses_one");
-    assert_eq!(lines[0]["files"], json!([native_path(&file)]));
-    assert_eq!(lines[0]["complete"], true);
-    // 1,000 input and 10 output tokens at the fixture's $1 and $4 per million.
-    assert!((lines[0]["costUsd"].as_f64().unwrap() - 0.00104).abs() < 1e-12);
-    assert_eq!(std::fs::read(&file).unwrap(), before);
-}
-
-/// A step OpenCode 2.4.4 or later may have recorded at its context size rather than as billed
-/// prices only its output, and leaves its session incomplete, even in a session an earlier
-/// version created and priced in full.
-#[test]
-fn sessions_prices_only_the_output_of_a_step_recorded_at_its_context_size() {
-    let w = Workspace::new();
-    let dir = w.home.join("opencode-data");
-    std::fs::create_dir_all(&dir).unwrap();
-    let db = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
-    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
-    db.execute_batch(
-        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
-           version TEXT NOT NULL, time_created INTEGER NOT NULL);
-         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
-           data TEXT NOT NULL);
-         INSERT INTO session_v2 VALUES ('ses_one', NULL, '/work', '2.4.3', 1796000000000);",
-    )
-    .unwrap();
-    // One step before OpenCode began storing context sizes on 2026-12-02 at 19:49:12 UTC,
-    // and one after.
-    for (seq, created) in [(1, 1_796_240_951_999_i64), (2, 1_796_240_952_000)] {
-        let step = json!({
-            "model": {"id": "claude-opus-5-5", "providerID": "anthropic"},
-            "time": {"created": created, "completed": created + 1000},
-            "tokens": {"input": 1000, "output": 10, "reasoning": 0,
-                "cache": {"read": 0, "write": 0}},
-        });
-        db.execute(
-            "INSERT INTO session_message VALUES (?1, 'ses_one', 'assistant', ?2, ?3, ?4)",
-            rusqlite::params![format!("msg_{seq}"), seq, created, step.to_string()],
-        )
-        .unwrap();
-    }
-    drop(db);
-    w.fixture();
-    let prices = native_path(fixture("prices.json"));
-    let dir = native_path(&dir);
-    let args = ["sessions", "--opencode-dir", &dir, "--prices-file", &prices];
-    let (status, stdout, stderr) = run(&mut command(&w, &args));
-    assert_eq!((status, &*stderr), (0, ""));
-    let line: Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(line["complete"], false);
-    let model = &line["models"][0];
-    assert_eq!(model["requests"], 2);
-    // Only the earlier step's input is known as billed.
-    assert_eq!(model["inputTokens"], 1000);
-    assert_eq!(model["outputTokens"], 20);
-    // 1,000 input at $4 per million, and each step's 10 output at $20 per million.
-    assert!((line["costUsd"].as_f64().unwrap() - 0.0044).abs() < 1e-12);
 }
 
 /// `--antigravity-dir` selects an Antigravity directory alone and exports each conversation
@@ -1822,122 +1713,6 @@ fn doctor_names_the_antigravity_model_setting_without_a_verdict() {
     assert!(!vibes.contains("Main-session default"), "{vibes}");
 }
 
-/// `vibes` advises an OpenCode upgrade only when a plain version before 2.3.2 created the
-/// profile's latest session, which sent a request to GPT-6.2 or later, citing the docs and
-/// issue and pricing nothing.
-#[test]
-fn vibes_advises_an_opencode_upgrade_when_its_latest_session_ran_gpt_6_2_or_later_before_2_3_2() {
-    // Each request: its session's ID, the version that created the session and when, the
-    // request's own time and model; the session created last decides.
-    type Step = (&'static str, &'static str, i64, i64, &'static str);
-    let cases: [(&[Step], bool); 9] = [
-        (&[("ses_old", "2.3.1", 0, 1_000, "gpt-6.2-sol")], true),
-        (&[("ses_old", "2.3.1", 0, 1_000, "gpt-6.3-astra")], true),
-        // An older session on GPT-6.2 is not the latest, which ran another model.
-        (
-            &[
-                ("ses_a", "2.2.0", 0, 1_000, "gpt-6.2-astra-2026-10-01"),
-                ("ses_b", "2.2.0", 10_000, 11_000, "zen-flash"),
-            ],
-            false,
-        ),
-        // The latest session ran 2.3.2, though an earlier one ran 2.2.0.
-        (
-            &[
-                ("ses_a", "2.2.0", 0, 1_000, "gpt-6.2-sol"),
-                ("ses_b", "2.3.2", 10_000, 11_000, "gpt-6.2-sol"),
-            ],
-            false,
-        ),
-        // Resuming a session 2.2.0 created doesn't make it the latest.
-        (
-            &[
-                ("ses_a", "2.2.0", 0, 1_000, "gpt-6.2-sol"),
-                ("ses_b", "2.3.2", 10_000, 11_000, "gpt-6.2-sol"),
-                ("ses_a", "2.2.0", 0, 20_000, "gpt-6.2-sol"),
-            ],
-            false,
-        ),
-        // Nor does a session 2.2.0 created whose first request came after the 2.3.2 one's.
-        (
-            &[
-                ("ses_b", "2.3.2", 10_000, 11_000, "gpt-6.2-sol"),
-                ("ses_a", "2.2.0", 0, 20_000, "gpt-6.2-sol"),
-            ],
-            false,
-        ),
-        (&[("ses_new", "3.0.0", 0, 1_000, "gpt-6.2-sol")], false),
-        // A version that isn't plain digits may already send the prompt where it caches.
-        (&[("ses_dev", "0.0.0-dev", 0, 1_000, "gpt-6.2-sol")], false),
-        (&[("ses_other", "2.2.0", 0, 1_000, "gpt-6.1-sol")], false),
-    ];
-    for (sessions, advised) in cases {
-        let w = Workspace::new();
-        let dir = w.home.join("opencode-data");
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
-        db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
-        db.execute_batch(
-            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
-               version TEXT NOT NULL, time_created INTEGER NOT NULL);
-             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-               type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
-               data TEXT NOT NULL);",
-        )
-        .unwrap();
-        for (seq, &(id, version, created, sent, model)) in sessions.iter().enumerate() {
-            const START: i64 = 1767225600000;
-            db.execute(
-                "INSERT OR IGNORE INTO session_v2 VALUES (?1, NULL, '/work', ?2, ?3)",
-                rusqlite::params![id, version, START + created],
-            )
-            .unwrap();
-            let step = json!({
-                "model": {"id": model, "providerID": "openai"},
-                "time": {"created": START + sent, "completed": START + sent + 1000},
-                "tokens": {"input": 1000, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
-            });
-            db.execute(
-                "INSERT INTO session_message VALUES (?1, ?2, 'assistant', ?3, ?3, ?4)",
-                rusqlite::params![format!("msg_{seq}"), id, seq as i64, step.to_string()],
-            )
-            .unwrap();
-        }
-        drop(db);
-        let prices = native_path(fixture("prices.json"));
-        let dir = native_path(&dir);
-        let args = ["vibes", "--opencode-dir", &dir, "--prices-file", &prices];
-        let (status, stdout, stderr) = run(&mut command(&w, &args));
-        assert_eq!((status, &*stderr), (0, ""), "{stdout}");
-        assert_eq!(
-            stdout.contains("OpenCode upgrade"),
-            advised,
-            "{sessions:?}\n{stdout}"
-        );
-        if advised {
-            let model = sessions[0].4;
-            assert!(
-                stdout.contains(
-                    "        2.3.1 -> 2.3.2\n        Advice  GPT-6.2 and later models never cache"
-                ),
-                "{stdout}"
-            );
-            assert!(
-                stdout.contains(&format!(
-                    "Caching it on {model} needs OpenCode 2.3.2 or later, but OpenCode 2.3.1 created the latest session: upgrade OpenCode. What the uncached prompt cost is not measured"
-                )),
-                "{stdout}"
-            );
-            assert!(
-                stdout.contains(
-                    "Source  OpenAI's prompt caching guide: https://developers.openai.com/api/docs/guides/prompt-caching OpenAI's open issue: https://github.com/openai/codex/issues/62312 The user's report: https://x.com/TekonBurns/status/2123525121168314876\n"
-                ),
-                "{stdout}"
-            );
-        }
-    }
-}
-
 /// Floats print in shortest form: integers without a fraction, no `1.0`.
 #[test]
 fn session_numbers_print_like_javascript() {
@@ -2039,15 +1814,12 @@ fn explicit_windows_match_the_library_replay() {
                 env: Env::default(),
                 claude_dirs: vec![],
                 codex_dirs: vec![],
-                opencode_dirs: vec![],
                 antigravity_dirs: vec![],
                 unreplayed: true,
                 harnesses: Default::default(),
                 t3_dirs: vec![],
                 managed_settings_file: native_path(w.home.join("managed-settings.json")),
                 managed_preferences: vec![],
-                opencode_system_dir: native_path(w.home.join("opencode-system")),
-                opencode_managed_preferences: vec![],
                 codex_system_config_file: native_path(w.home.join("system.toml")),
                 codex_requirements_file: native_path(w.home.join("requirements.toml")),
                 skills: true,
@@ -3703,8 +3475,8 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
     assert_eq!(all["totals"]["sessions"], 2);
     assert_eq!(all["scope"]["all"], true);
     assert_eq!(all["sessions"]["costliest"].as_array().unwrap().len(), 1);
-    // OpenCode's and Antigravity's sessions are not audited, which it says when they have
-    // profiles here, unless directory flags select the profiles, as `invoke`'s do.
+    // The audit names Antigravity when it has a profile here, unless directory flags
+    // select the profiles, as `invoke`'s do.
     let skipped = |found: &Value| -> Vec<String> {
         found["assumptions"]
             .as_array()
@@ -3714,7 +3486,6 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
             .filter(|a| a.contains("not audited"))
             .collect()
     };
-    std::fs::create_dir_all(w.home.join(".local/share/opencode")).unwrap();
     std::fs::create_dir_all(w.home.join(".gemini/antigravity-cli")).unwrap();
     assert!(skipped(&parse(invoke(&elsewhere, &["--all"]))).is_empty());
     let prices = native_path(fixture("prices.json"));
@@ -3731,21 +3502,22 @@ fn audit_covers_the_current_repository_and_prints_no_transcript_text() {
             run(command(&w, &discovered).current_dir(&elsewhere))
         )),
         [
-            "OpenCode and Antigravity sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
+            "Antigravity sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
         ]
     );
-    // So is a selected T3 state's enabled OpenCode instance, but not a disabled one's.
+    // So is a selected T3 state's enabled Antigravity instance, but not a disabled one's.
     let state = w.home.join("t3-state");
     std::fs::create_dir_all(&state).unwrap();
     let instances = |enabled: bool| {
-        json!({"providerInstances": {"oc": {"driver": "opencode", "enabled": enabled}}}).to_string()
+        json!({"providerInstances": {"agy": {"driver": "antigravity", "enabled": enabled}}})
+            .to_string()
     };
     let t3 = native_path(&state);
     std::fs::write(state.join("settings.json"), instances(true)).unwrap();
     assert_eq!(
         skipped(&parse(invoke(&elsewhere, &["--all", "--t3-dir", &t3]))),
         [
-            "OpenCode sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
+            "Antigravity sessions on this host are not audited: the audit reads only Claude Code and Codex transcripts."
         ]
     );
     std::fs::write(state.join("settings.json"), instances(false)).unwrap();
@@ -4050,15 +3822,14 @@ fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     assert_eq!(status, 2, "{stderr}");
     assert!(stderr.contains("is not a directory"), "{stderr}");
 
-    // OpenCode's or Antigravity's default directory has it write ~/.agents, which they read,
-    // even with no Codex home.
+    // Antigravity's default directory has it write ~/.agents even with no Codex home.
     let bare = Workspace::new();
     std::fs::remove_dir_all(&bare.codex).unwrap();
     std::fs::remove_dir_all(&bare.claude).unwrap();
     let (status, _, stderr) = run(&mut command(&bare, &["skill", "install"]));
     assert_eq!(status, 2);
     assert!(
-        stderr.contains("found no Claude Code, Codex, OpenCode"),
+        stderr.contains("found no Claude Code, Codex, Antigravity"),
         "{stderr}"
     );
     std::fs::create_dir_all(bare.home.join(".gemini/antigravity-cli")).unwrap();
@@ -4469,14 +4240,11 @@ fn sessions_read_only_the_selected_harnesses() {
     let w = Workspace::new();
     w.fixture();
     std::fs::copy(fixture("codex.jsonl"), w.codex.join("sessions/main.jsonl")).unwrap();
-    let opencode = w.home.join("opencode");
-    std::fs::create_dir_all(&opencode).unwrap();
-    std::fs::write(opencode.join("opencode.db"), "not a database").unwrap();
     // An Antigravity root that is a file fails discovery.
     let antigravity = w.home.join("antigravity");
     std::fs::write(&antigravity, "").unwrap();
     let (claude, codex) = (native_path(&w.claude), native_path(&w.codex));
-    let (opencode, antigravity) = (native_path(&opencode), native_path(&antigravity));
+    let antigravity = native_path(&antigravity);
     let prices = native_path(fixture("prices.json"));
     let sessions = |extra: &[&str]| {
         let mut args = vec![
@@ -4498,32 +4266,28 @@ fn sessions_read_only_the_selected_harnesses() {
         .map(|l| serde_json::from_str::<Value>(l).unwrap()["harness"].to_string())
         .collect();
     assert_eq!(harnesses, [r#""claude""#, r#""codex""#]);
-    for broken in [
-        ["--opencode-dir", &opencode],
-        ["--antigravity-dir", &antigravity],
+    let broken = ["--antigravity-dir", &antigravity];
+    let (status, _, stderr) = sessions(&broken);
+    assert_eq!(status, 2, "{broken:?} {stderr}");
+    for selected in [
+        &["claude", "codex"][..],
+        &["codex"],
+        &["claude"],
+        &["codex", "claude", "codex"],
     ] {
-        let (status, _, stderr) = sessions(&broken);
-        assert_eq!(status, 2, "{broken:?} {stderr}");
-        for selected in [
-            &["claude", "codex"][..],
-            &["codex"],
-            &["claude"],
-            &["codex", "claude", "codex"],
-        ] {
-            let mut args = broken.to_vec();
-            for harness in selected {
-                args.extend(["--harness", harness]);
-            }
-            let (status, stdout, stderr) = sessions(&args);
-            assert_eq!((status, stderr.as_str()), (0, ""), "{args:?}");
-            let expected: String = all
-                .lines()
-                .zip(&harnesses)
-                .filter(|(_, h)| selected.iter().any(|s| h.trim_matches('"') == *s))
-                .map(|(line, _)| format!("{line}\n"))
-                .collect();
-            assert_eq!(stdout, expected, "{args:?}");
+        let mut args = broken.to_vec();
+        for harness in selected {
+            args.extend(["--harness", harness]);
         }
+        let (status, stdout, stderr) = sessions(&args);
+        assert_eq!((status, stderr.as_str()), (0, ""), "{args:?}");
+        let expected: String = all
+            .lines()
+            .zip(&harnesses)
+            .filter(|(_, h)| selected.iter().any(|s| h.trim_matches('"') == *s))
+            .map(|(line, _)| format!("{line}\n"))
+            .collect();
+        assert_eq!(stdout, expected, "{args:?}");
     }
     // Directory flags still bound the scan: a Claude directory with only Codex selected
     // reads nothing, not the default Codex home.
@@ -4543,179 +4307,7 @@ fn sessions_read_only_the_selected_harnesses() {
     let (status, _, stderr) = sessions(&["--harness", "claude", "--harness", "t3"]);
     assert_eq!(status, 2);
     assert!(
-        stderr.contains("--harness requires claude, codex, opencode or antigravity"),
+        stderr.contains("--harness requires claude, codex or antigravity"),
         "{stderr}"
     );
-}
-
-/// Under `--defaults`, each OpenCode project file's switch is named where it applies: a skill
-/// the sessions under it carried is a measured line naming that file, and a server two
-/// projects turn off, which none of their requests carried, is an unmeasured line per file.
-/// A project whose sessions all predate the window is not named, a project denial a global
-/// rule allows again names nothing, a global switch beside a project's measured line adds
-/// none, and an ordinary run names no project file.
-#[test]
-fn defaults_name_each_opencode_project_file_that_turns_a_feature_off() {
-    let w = Workspace::new();
-    let project = |name: &str, config: Value| {
-        let dir = w.home.join(name);
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(dir.join("opencode.json"), config.to_string()).unwrap();
-        native_path(&dir)
-    };
-    let docs_off = json!({"type": "remote", "url": "https://docs.invalid", "disabled": true});
-    // `alpha` turned off a skill its session still listed, and both turned `docs` off.
-    let alpha = project(
-        "alpha",
-        json!({"mcp": {"servers": {"docs": docs_off}},
-            "permission": {"skill": {"listed-skill": "deny", "ruled-skill": "deny"}}}),
-    );
-    let beta = project("beta", json!({"mcp": {"servers": {"docs": docs_off}}}));
-    // The global file also turns `listed-skill` off, and its rule, which OpenCode reads after
-    // every `permission`, allows `ruled-skill` again wherever a project denies it.
-    let global = w.home.join(".config").join("opencode");
-    std::fs::create_dir_all(&global).unwrap();
-    std::fs::write(
-        global.join("opencode.json"),
-        json!({"permission": {"skill": {"listed-skill": "deny"}},
-            "permissions": [{"action": "skill", "resource": "ruled-skill", "effect": "allow"}]})
-        .to_string(),
-    )
-    .unwrap();
-    // `old`'s only session ran before the window, so its file reaches no line.
-    let old = project("old", json!({"mcp": {"servers": {"docs": docs_off}}}));
-    let data = w.home.join("opencode-data");
-    std::fs::create_dir_all(&data).unwrap();
-    let db = rusqlite::Connection::open(data.join("opencode.db")).unwrap();
-    db.execute_batch("PRAGMA synchronous=OFF;").unwrap();
-    db.execute_batch(
-        "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
-           version TEXT NOT NULL, time_created INTEGER NOT NULL);
-         CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
-           type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
-           data TEXT NOT NULL);
-         CREATE TABLE instruction_state (session_id TEXT PRIMARY KEY, current_values TEXT NOT NULL);
-         CREATE TABLE instruction_blob (hash TEXT PRIMARY KEY, value TEXT);",
-    )
-    .unwrap();
-    let start = 1_793_491_200_000_i64;
-    let sessions = [
-        ("ses_alpha", &alpha, start),
-        ("ses_beta", &beta, start + 60_000),
-        ("ses_old", &old, 1_780_000_000_000),
-    ];
-    for (session, dir, time) in sessions {
-        db.execute(
-            "INSERT INTO session_v2 VALUES (?1, NULL, ?2, '2.2.0', ?3)",
-            rusqlite::params![session, dir, time],
-        )
-        .unwrap();
-        let step = json!({
-            "model": {"id": "zen-flash", "providerID": "opencode"},
-            "agent": "build",
-            "time": {"created": time + 1_000, "completed": time + 2_000},
-            "tokens": {"input": 5000, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}},
-        });
-        db.execute(
-            "INSERT INTO session_message VALUES (?1, ?2, 'assistant', 1, ?3, ?4)",
-            rusqlite::params![format!("msg_{session}"), session, time, step.to_string()],
-        )
-        .unwrap();
-    }
-    let listing = json!([{"id": "listed-skill", "name": "listed", "description": "Synthetic."}]);
-    db.execute(
-        "INSERT INTO instruction_blob VALUES ('skills', ?1)",
-        [listing.to_string()],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO instruction_state VALUES ('ses_alpha', ?1)",
-        [json!({"core/skill-guidance": "skills"}).to_string()],
-    )
-    .unwrap();
-    drop(db);
-    let prices = native_path(fixture("prices.json"));
-    let data = native_path(&data);
-    let doctor = |extra: &[&str]| {
-        let mut args = vec![
-            "doctor",
-            "--details",
-            "--since",
-            "2026-10-01",
-            "--opencode-dir",
-            &data,
-            "--prices-file",
-            &prices,
-        ];
-        args.extend(extra);
-        run(&mut command(&w, &args))
-    };
-    // The report names a file under home with the platform's separator.
-    let home = |rel: &str| {
-        format!(
-            "~{0}{1}",
-            std::path::MAIN_SEPARATOR,
-            rel.replace('/', std::path::MAIN_SEPARATOR_STR)
-        )
-    };
-    let (status, stdout, stderr) = doctor(&["--defaults"]);
-    assert_eq!(status, 1, "{stderr}{stdout}");
-    // Listed by `alpha`'s session and never used: on, and off in `alpha`'s own file.
-    let (word, heading, _) = report_line(&stdout, "Skill listed-skill");
-    assert_eq!(word, "change", "{heading}");
-    assert!(
-        stdout.contains(&format!(
-            "{}:permission.skill.listed-skill",
-            home("alpha/opencode.json")
-        )),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains(&format!("\n  EDITS  {}\n", home("alpha/opencode.json"))),
-        "{stdout}"
-    );
-    // The global file's own switch for it adds no unmeasured line beside the measured one.
-    assert!(
-        !stdout.contains(&format!(
-            "{}:permission.skill.listed-skill",
-            home(".config/opencode/opencode.json")
-        )),
-        "{stdout}"
-    );
-    // The global rule allows `ruled-skill`, so `alpha`'s denial switches nothing.
-    assert!(!stdout.contains("ruled-skill"), "{stdout}");
-    // No request carried `docs`, so each file's switch is a line of its own.
-    for file in ["alpha", "beta"] {
-        let setting = format!(
-            "{}:mcp.servers.docs.disabled",
-            home(&format!("{file}/opencode.json"))
-        );
-        let line = stdout
-            .lines()
-            .find(|l| l.starts_with("    unknown  MCP server docs") && l.ends_with(&setting))
-            .unwrap_or_else(|| panic!("no {setting} line in {stdout}"));
-        assert!(line.contains(" on "), "{line}");
-        assert!(
-            stdout.contains(&format!(
-                "{} turns it off for the sessions under it, and what it costs on there is unknown.",
-                home(&format!("{file}/opencode.json"))
-            )),
-            "{stdout}"
-        );
-    }
-
-    assert!(!stdout.contains(&home("old/")), "{stdout}");
-
-    // An ordinary run reads each project file as it is and names neither.
-    let (status, stdout, stderr) = doctor(&[]);
-    assert_eq!(status, 1, "{stderr}{stdout}");
-    assert!(
-        stdout.contains(&format!(
-            "{}:permission.skill.listed-skill",
-            home(".config/opencode/opencode.json")
-        )),
-        "{stdout}"
-    );
-    assert!(!stdout.contains(&home("alpha/")), "{stdout}");
-    assert!(!stdout.contains(&home("beta/")), "{stdout}");
 }

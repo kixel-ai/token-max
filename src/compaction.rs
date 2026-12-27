@@ -626,7 +626,6 @@ fn prefix(harness: Harness, u: &Usage) -> Option<i64> {
     match harness {
         Harness::Codex | Harness::Antigravity => u.input,
         Harness::Claude => u.cached_prefix(),
-        Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
     }
 }
 
@@ -1481,7 +1480,6 @@ impl<'r, 'o> Simulator<'r, 'o> {
                                         *model == req.parts[index].model && gap <= *s
                                     }))
                         }
-                        Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
                     };
                 // Antigravity records no writes for Claude, which its cache bills.
                 if req.harness == Harness::Antigravity && u.write.is_none() {
@@ -2226,18 +2224,13 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
     } = *options;
     let selected_ids: HashSet<&str> = scan.requests.iter().map(|r| &*r.id).collect();
     let mut checks = Vec::new();
-    let replayed = scan
-        .profiles
-        .iter()
-        .filter(|p| p.harness.compaction_replayed());
-    for group in crate::rows::groups(replayed, crate::rows::compaction_owner) {
+    for group in crate::rows::groups(&scan.profiles, crate::rows::compaction_owner) {
         let profile = group.lead;
         let in_profile = |profiles: &[String]| group.covers(profiles);
         let history = History::new(scan, &group);
         let History { requests, events } = &history;
         // What each profile's next session runs, whichever model it last used.
-        let installs =
-            crate::version::installs(&group.members, requests.iter().copied(), &scan.sessions);
+        let installs = crate::version::installs(&group.members, requests.iter().copied());
         let selected: Vec<&Request> = requests
             .iter()
             .copied()
@@ -2374,7 +2367,6 @@ pub fn compaction_checks(options: &CompactionOptions) -> Vec<CompactionCheck> {
                     facts.providers.iter().copied(),
                     catalog,
                 ),
-                Harness::OpenCode => unreachable!("OpenCode's compaction is not replayed"),
             };
             let (owned, models) = groups
                 .entry(control.owner.clone())

@@ -92,8 +92,6 @@ pub fn check(result: &CheckResult, profile: Option<&Profile>) -> Option<Baseline
                 .filter(|_| measured)
                 .map(|m| m.scale(monthly(1.0, b.since, b.until)));
             let default = match profile.and_then(|p| p.billing) {
-                // OpenCode sends no lifetime by default, so Anthropic keeps its 5m.
-                _ if t.harness == crate::model::Harness::OpenCode => Ttl::FiveMinutes,
                 Some(billing) if t.bucket == Bucket::Main => billing.main_ttl(),
                 None if t.bucket == Bucket::Main && !cloud => {
                     return baseline(
@@ -256,20 +254,6 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
     if same_switch(switch, control) {
         return true;
     }
-    if crate::opencode::policy_covers(switch, control_kind(control), control_name(control)) {
-        return true;
-    }
-    if let (
-        Some((crate::model::ContextKind::Skill, switch_skill)),
-        Some((crate::model::ContextKind::Skill, control_skill)),
-        ControlValue::Rule { action, effect, .. },
-    ) = (
-        crate::opencode::feature(switch),
-        crate::opencode::feature(control),
-        &switch.value,
-    ) {
-        return action == "skill" && effect == "deny" && switch_skill == control_skill;
-    }
     fn path(c: &Control) -> Vec<&str> {
         c.path.iter().map(String::as_str).collect()
     }
@@ -316,18 +300,6 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
     }
 }
 
-fn control_kind(control: &Control) -> crate::model::ContextKind {
-    crate::opencode::feature(control)
-        .map(|(kind, _)| kind)
-        .unwrap_or(crate::model::ContextKind::Other)
-}
-
-fn control_name(control: &Control) -> &str {
-    crate::opencode::feature(control)
-        .map(|(_, name)| name)
-        .unwrap_or("")
-}
-
 /// The server a Claude deny rule turns every tool of off: `mcp__<server>` or
 /// `mcp__<server>__*`.
 fn denied_server(rule: &str) -> Option<&str> {
@@ -359,8 +331,6 @@ pub fn switch_value(control: &Control) -> String {
 pub fn switch_name(control: &Control) -> String {
     let path: Vec<&str> = control.path.iter().map(String::as_str).collect();
     match (path.as_slice(), &control.value) {
-        (["policies", "mcp.use", resource], _) => format!("MCP server {resource}"),
-        (["policies", "skill.use", resource], _) => format!("Skill {resource}"),
         (["enableArtifact"], _) => "Artifact tool".into(),
         (["enableWorkflows"], _) => "Workflow tool".into(),
         (["syncClaudeAiSkills"], _) => "Skills synced from claude.ai".into(),
@@ -373,10 +343,6 @@ pub fn switch_name(control: &Control) -> String {
         (["projects", _, "disabledMcpServers"], ControlValue::Text(name)) => {
             format!("MCP server {name}")
         }
-        // OpenCode's switches.
-        (["permission", "skill", id], _) => format!("Skill {id}"),
-        (_, ControlValue::Rule { resource, .. }) => format!("Skill {resource}"),
-        (["mcp", .., name, "enabled" | "disabled"], _) => format!("MCP server {name}"),
         (_, ControlValue::Skill { path, .. }) => {
             let dir = path.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
             let name = dir.rsplit_once(['/', '\\']).map_or(dir, |(_, name)| name);
@@ -437,12 +403,7 @@ pub fn switch_kind(control: &Control) -> Option<crate::model::ContextKind> {
         (["mcp_servers", ..] | ["projects", _, "disabledMcpServers"], _) => {
             Some(ContextKind::McpServer)
         }
-        (["policies", "mcp.use", _], _) => Some(ContextKind::McpServer),
-        (["skillOverrides", _], _)
-        | (["permission", "skill", _], _)
-        | (["policies", "skill.use", _], _)
-        | (_, ControlValue::Skill { .. } | ControlValue::Rule { .. }) => Some(ContextKind::Skill),
-        (["mcp", .., "enabled" | "disabled"], _) => Some(ContextKind::McpServer),
+        (["skillOverrides", _], _) | (_, ControlValue::Skill { .. }) => Some(ContextKind::Skill),
         (_, ControlValue::Text(rule)) => Some(match rule.strip_prefix("mcp__") {
             Some(_) if denied_server(rule).is_some() => ContextKind::McpServer,
             Some(rest) if rest.contains("__") => ContextKind::McpTool,
@@ -460,19 +421,7 @@ pub fn applied<'a>(profiles: &'a [Profile], c: &ContextCost) -> Option<&'a Contr
     let control = c.control.as_ref()?;
     let mut found = None;
     for p in profiles.iter().filter(|p| c.profiles.contains(&p.id)) {
-        if let Some((_, policy)) = p.policy_off.iter().find(|(file, k)| {
-            covers(k, control)
-                && (p.harness != crate::model::Harness::OpenCode
-                    || k.path.first().is_none_or(|key| key != "policies")
-                    || crate::opencode::policy_file_covers(
-                        file,
-                        k,
-                        crate::opencode::feature(control).map_or(
-                            control.path.last().map(String::as_str).unwrap_or_default(),
-                            |(_, name)| name,
-                        ),
-                    ))
-        }) {
+        if let Some((_, policy)) = p.policy_off.iter().find(|(_, k)| covers(k, control)) {
             found = Some(policy);
             continue;
         }
@@ -693,7 +642,7 @@ impl Credit {
     pub fn text(&self, monthly: Rate, whose: &str) -> String {
         let (measured, up_to, up_to_more) = (&self.measured, &self.up_to, &self.up_to_more);
         if self.priced() + self.unmeasured == 0 {
-            return "No setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default.".into();
+            return "No setting was found to differ from its Claude Code, Codex or Antigravity default.".into();
         }
         let settings = |n: usize| crate::report::plural(n, "setting");
         // "saves" for one setting, "save" for several.
@@ -817,7 +766,7 @@ mod tests {
         };
         assert_eq!(
             text(&[], 10_000.0, "this host's"),
-            "No setting was found to differ from its Claude Code, Codex, OpenCode or Antigravity default."
+            "No setting was found to differ from its Claude Code, Codex or Antigravity default."
         );
         assert_eq!(
             text(

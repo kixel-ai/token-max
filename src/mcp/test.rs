@@ -331,27 +331,6 @@ fn a_codex_server_is_its_table_and_codex_apps_have_none() {
 }
 
 #[test]
-fn an_opencode_server_needs_nothing_past_its_switch() {
-    let w = Workspace::new();
-    let root = w
-        .home
-        .join(".config/opencode")
-        .to_string_lossy()
-        .into_owned();
-    let mut p = make_profile("opencode", &root);
-    p.harness = Harness::OpenCode;
-    p.settings_file = format!("{root}/opencode.json");
-    write(&p.settings_file, r#"{"mcp": {"docs": {"type": "local"}}}"#);
-    let control = Control {
-        path: vec!["mcp".into(), "docs".into(), "enabled".into()],
-        value: ControlValue::Bool(false),
-        append: false,
-    };
-    // Not a deniedMcpServers entry, which only Claude Code reads, in opencode.json.
-    assert_eq!(definitions("docs", &control, &[&p], &[&p]), vec![]);
-}
-
-#[test]
 fn turned_off_servers_are_those_denied_disabled_in_their_project_or_not_enabled() {
     let w = Workspace::new();
     let project = w.home.join("project").to_string_lossy().into_owned();

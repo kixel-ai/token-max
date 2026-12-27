@@ -88,8 +88,8 @@ impl Names {
                     branch: branch(git.and_then(|git| git.get("branch"))).map(str::to_string),
                 })))
             }
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity sessions come from their own modules")
+            Harness::Antigravity => {
+                unreachable!("Antigravity sessions come from its own module")
             }
         }
     }
@@ -210,8 +210,7 @@ impl Sessions {
         self.facts.get(session)?.repository.as_ref()
     }
 
-    /// Note a session its harness's own module read whole, such as an OpenCode database row,
-    /// which names everything a session's records would.
+    /// Note an Antigravity session read as a whole by its own module.
     pub(crate) fn recorded(&mut self, harness: Harness, session: &Native, file: &Text) {
         let facts = self.facts.entry(session.key.clone()).or_default();
         facts.created = Some(session.created);
@@ -2125,18 +2124,13 @@ mod tests {
             "INSERT INTO conversation_summaries VALUES ('leaf','','[]','','sub-id');
              UPDATE conversation_summaries SET parent_conversation_id='leaf' WHERE conversation_id='main-id';"
         ).unwrap();
-        let db = crate::test_support::opencode_database(&w.home);
-        crate::test_support::sqlite_writer(db).execute_batch(
-            "INSERT INTO session_v2 SELECT 'ses_leaf','ses_sub',directory,version,time_created FROM session_v2 WHERE id='ses_sub';
-             INSERT INTO session_message SELECT 'msg_leaf','ses_leaf',type,seq,time_created,data FROM session_message WHERE id='msg_4';"
-        ).unwrap();
         let (tree, read) = targeted(
             &w.scan_options(),
-            &["main-id", "ses_main"],
+            &["main-id"],
             Harnesses::ALL,
-            Some(&["sub-id", "leaf", "ses_sub", "ses_leaf"]),
+            Some(&["sub-id", "leaf"]),
         );
-        assert_eq!(tree.len(), 6);
+        assert_eq!(tree.len(), 3);
         assert!(!read.iter().any(|name| name == "other"));
         // A retained summary still joins the leaf after the middle transcript disappears.
         std::fs::remove_file(logs("sub-id").join("transcript.jsonl")).unwrap();

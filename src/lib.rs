@@ -1,4 +1,4 @@
-//! token-max replays local Claude Code, Codex, OpenCode and Antigravity transcripts against public API prices.
+//! token-max replays local Claude Code, Codex and Antigravity transcripts against public API prices.
 #![warn(missing_docs)]
 
 mod advisor;
@@ -34,7 +34,6 @@ mod lsp;
 mod mcp;
 mod memory;
 mod model;
-mod opencode;
 mod owner;
 mod prices;
 mod reader;

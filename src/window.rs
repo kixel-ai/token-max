@@ -229,8 +229,8 @@ impl Summarizer {
         let schema = match snapshot.harness {
             Harness::Claude => &CLAUDE,
             Harness::Codex => &CODEX,
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity are read by their own modules")
+            Harness::Antigravity => {
+                unreachable!("Antigravity is read by its own module")
             }
         };
         joins.clear();
@@ -713,8 +713,8 @@ mod tests {
         let schema = match harness {
             Harness::Claude => &CLAUDE,
             Harness::Codex => &CODEX,
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity are read by their own modules")
+            Harness::Antigravity => {
+                unreachable!("Antigravity is read by its own module")
             }
         };
         let mut ids = vec![];

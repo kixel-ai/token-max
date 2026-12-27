@@ -62,7 +62,6 @@ Usage: token-max doctor [options]
   --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
-  --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
   --antigravity-dir DIR   Select an Antigravity directory, such as ~/.gemini/antigravity-cli (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also audit an SSH destination, putting this build there first if needed (repeatable)
@@ -87,7 +86,7 @@ Prints which settings to change, with the evidence for each. When stdin and stdo
 both a terminal, it then offers the changes it can make in sections, such as never-used
 skills or the cache TTLs, as a checklist (Space checks, s splits a section, Enter shows
 the checked edits as a diff of each file, y writes, q stops), and writes the profile's own
-settings.json, config.toml or OpenCode config (plus .claude.json for removed Claude MCP servers) only after that y. With --plain or --details it asks about
+settings.json or config.toml (plus .claude.json for removed Claude MCP servers) only after that y. With --plain or --details it asks about
 each section instead (y, n, s to split a section, or q to stop) and writes after a final
 yes. A change another owner would override, such as a shell variable, a project or managed
 settings file or T3, is listed to make by hand. Without a terminal, or with --no-interactive,
@@ -104,11 +103,11 @@ when one matches no line; the headline still counts every line, and the exit cod
 the lines shown.
 
 With --defaults it reads every user, project and local settings file, T3 Code's settings
-and the shell's setting variables as unset, so each setting is at its Claude Code, Codex, OpenCode or Antigravity
+and the shell's setting variables as unset, so each setting is at its Claude Code, Codex or Antigravity
 default and every tool, skill and MCP server is on; managed and system policy still apply.
 It prints that report and edits nothing, even on a terminal.
 
-Without profile flags, discover local Claude, Codex, OpenCode and Antigravity profiles and T3 instances. Explicit profiles
+Without profile flags, discover local Claude, Codex and Antigravity profiles and T3 instances. Explicit profiles
 limit the entire run. This host is always audited, and directory flags select its profiles
 only. Each SSH destination discovers its own profiles with this build of token-max, copied
 there or downloaded there from this version's release and cached; it prices its own history
@@ -155,7 +154,6 @@ Usage: token-max vibes [options]
   --since DATE|ISO|SPAN   Select from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
-  --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
   --antigravity-dir DIR   Select an Antigravity directory, such as ~/.gemini/antigravity-cli (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also read an SSH destination, putting this build there first if needed (repeatable)
@@ -194,14 +192,13 @@ const SESSIONS_HELP: &str =
 Usage: token-max sessions [options]
 
   --since DATE|ISO|SPAN   Count from a UTC date, zoned instant or span ago (e.g. 24h, 7d)
-  --harness NAME          Select claude, codex, opencode or antigravity (repeatable)
+  --harness NAME          Select claude, codex or antigravity (repeatable)
   --session ID            Select the session with this native ID (repeatable)
   --descendants           Include all generations of children of --session IDs
   --repo DIR              Select sessions for the Git checkout at DIR
   --limit N               Keep the newest N matching sessions across hosts, oldest first
   --claude-dir DIR        Select a Claude profile (repeatable)
   --codex-dir DIR         Select a Codex home, including archived sessions (repeatable)
-  --opencode-dir DIR      Select an OpenCode data directory, which holds opencode.db (repeatable)
   --antigravity-dir DIR   Select an Antigravity directory, such as ~/.gemini/antigravity-cli (repeatable)
   --t3-dir DIR            Select a T3 state directory (repeatable)
   --ssh HOST              Also export an SSH destination's sessions, putting this build there first if needed (repeatable)
@@ -209,9 +206,9 @@ Usage: token-max sessions [options]
   -v, --version           Show the package version
   -h, --help              Show this help
 
-Prints one JSON object per line for each Claude Code, Codex, OpenCode or Antigravity session with a
+Prints one JSON object per line for each Claude Code, Codex or Antigravity session with a
 request in the window, ordered across hosts by its first request. A Claude subagent, a Codex
-review or spawned thread and an OpenCode or Antigravity subagent are sessions of their own. Fields: host, the --ssh destination as given, or
+review or spawned thread and an Antigravity subagent are sessions of their own. Fields: host, the --ssh destination as given, or
 null for this host; harness; session, its native ID; parent, the session it was spawned
 from; forkedFrom, the immediate Claude or Codex fork source when recorded;
 accounting, incremental for usage attributed to this session;
@@ -248,7 +245,7 @@ Each SSH destination exports its own sessions with this host's prices, and only 
 lines cross SSH. A session found on several hosts is printed once per host. Any failed host
 fails the whole run.
 
-Costs are public API prices, not an invoice. Reads transcripts, OpenCode's and Antigravity's databases and Git
+Costs are public API prices, not an invoice. Reads transcripts, Antigravity's database and Git
 config only, and prints no prompt or reply text. Errors go to stderr as JSON.
 Exit 0: printed. Exit 2: scan, pricing, argument or cancellation failure.
 ";
@@ -285,7 +282,7 @@ toolOutputs lists tool results by tool and the ones later requests carried the m
 what carrying them cost. sessions lists the sessions that stand out by cost, uncached input, total input, first prompt, subagent cost, tool calls,
 tool errors and repeated calls to one tool, each once with the lines of its first
 requests and first failed tool results, and ranks them per measure by index. assumptions names what the prices assume,
-and each host whose OpenCode or Antigravity sessions the audit did not read.
+and each host whose Antigravity sessions the audit did not read.
 Each ranking keeps --limit entries.
 
 This host is always audited, and directory flags select its profiles only. Each SSH
@@ -349,8 +346,8 @@ skill audit prints those instructions.
 
 skill install writes token-audit/SKILL.md into the skills directory of this host's Claude
 Code home (CLAUDE_CONFIG_DIR or ~/.claude) when it exists, and of ~/.agents, where Codex,
-OpenCode, Antigravity and other harnesses look, when it, a Codex home (CODEX_HOME or
-~/.codex), or OpenCode's or Antigravity's default directory exists; a
+Antigravity and other harnesses look, when it, a Codex home (CODEX_HOME or
+~/.codex), or Antigravity's default directory exists; a
 directory two of them share through a symlink is written once. --claude-dir installs into
 the named Claude Code homes only. A SKILL.md that already matches is left as it is, and an
 earlier release's is replaced; one that differs otherwise is replaced only with --force,
@@ -1156,7 +1153,6 @@ struct Values {
     force: bool,
     claude_dirs: Vec<String>,
     codex_dirs: Vec<String>,
-    opencode_dirs: Vec<String>,
     antigravity_dirs: Vec<String>,
     t3_dirs: Vec<String>,
     ssh: Vec<String>,
@@ -1182,7 +1178,6 @@ impl Values {
             "descendants" => Flag(&mut self.descendants),
             "claude-dir" => Repeat(&mut self.claude_dirs),
             "codex-dir" => Repeat(&mut self.codex_dirs),
-            "opencode-dir" => Repeat(&mut self.opencode_dirs),
             "antigravity-dir" => Repeat(&mut self.antigravity_dirs),
             "t3-dir" => Repeat(&mut self.t3_dirs),
             "ssh" => Repeat(&mut self.ssh),
@@ -1255,7 +1250,7 @@ impl Options {
                 matches!(self, Doctor | Vibes | Sessions | Audit | Slice | Install),
                 "doctor, vibes, sessions, audit, audit slice or skill install",
             ),
-            "opencode-dir" | "antigravity-dir" => (
+            "antigravity-dir" => (
                 matches!(self, Doctor | Vibes | Sessions),
                 "doctor, vibes or sessions",
             ),
@@ -1950,7 +1945,7 @@ fn sessions(args: &[String]) -> Result<(Output, u8), ScanError> {
                     .into_iter()
                     .find(|harness| harness.as_str() == name)
                     .ok_or_else(|| {
-                        ScanError::new("--harness requires claude, codex, opencode or antigravity")
+                        ScanError::new("--harness requires claude, codex or antigravity")
                     })
             })
             .collect::<Result<_, _>>()?,
@@ -2315,7 +2310,6 @@ fn hosts(values: &mut Values) -> Result<(DiscoveryOptions, Vec<String>), ScanErr
     let mut discovery = DiscoveryOptions::host()?;
     discovery.claude_dirs = std::mem::take(&mut values.claude_dirs);
     discovery.codex_dirs = std::mem::take(&mut values.codex_dirs);
-    discovery.opencode_dirs = std::mem::take(&mut values.opencode_dirs);
     discovery.antigravity_dirs = std::mem::take(&mut values.antigravity_dirs);
     discovery.t3_dirs = std::mem::take(&mut values.t3_dirs);
     Ok((discovery, std::mem::take(&mut values.ssh)))

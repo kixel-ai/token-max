@@ -63,10 +63,6 @@ Verification:
   returns no matches (or only a brief historical note in `quest/recurring/releases.md`
   if kept).
 
-## Required
-
-- [Remove OpenCode harness support from the CLI, library and tests](/quest/m4/remove-opencode/code.md) - docs, `social.gif`, and site copy must reflect the removed OpenCode support and `doctor`'s updated opening prompt
-
 ## Role
 
 - code

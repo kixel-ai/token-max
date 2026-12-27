@@ -122,8 +122,8 @@ fn transcript(
     let file = match harness {
         Harness::Codex => w.codex.join("sessions/main.jsonl"),
         Harness::Claude => w.claude.join("projects/project/main.jsonl"),
-        Harness::OpenCode | Harness::Antigravity => {
-            unreachable!("OpenCode and Antigravity are read by their own modules")
+        Harness::Antigravity => {
+            unreachable!("Antigravity is read by its own module")
         }
     };
     std::fs::write(file, jsonl(records)).unwrap();

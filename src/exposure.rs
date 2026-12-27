@@ -949,7 +949,7 @@ impl ExposureReader {
                     parts.len() > 3 && parts[0] == "projects" && parts[2] == "memory"
                 }
                 Harness::Codex => parts.len() > 1 && matches!(parts[0], "memories" | "memories_v2"),
-                Harness::OpenCode | Harness::Antigravity => false,
+                Harness::Antigravity => false,
             }
         })
     }
@@ -987,151 +987,6 @@ impl ExposureReader {
             None => {
                 self.remove(Category::Memory, MEMORY_SECTION);
                 None
-            }
-        }
-    }
-
-    /// One OpenCode database's sessions: the context each last recorded, which every request
-    /// of the session is taken to have carried, and the skill and MCP calls each made.
-    /// `servers` names the configured MCP servers, whose direct tools OpenCode names
-    /// `server_tool`.
-    pub(crate) fn opencode(
-        &mut self,
-        file: &Text,
-        profiles: &[String],
-        servers: &HashMap<Text, Vec<String>>,
-        history: &crate::opencode::History,
-    ) {
-        use crate::opencode::Use;
-        let snapshot = Snapshot {
-            file: file.to_string(),
-            harness: Harness::OpenCode,
-            profiles: profiles.to_vec(),
-            archives: vec![],
-            bytes: 0,
-            device: 0,
-            inode: 0,
-            times: None,
-            deferred_bytes: 0,
-            skipped_lines: 0,
-            unreadable: Default::default(),
-            lines: 0,
-        };
-        let mut lines: HashMap<&Text, Vec<u64>> = HashMap::default();
-        for r in &history.requests {
-            lines
-                .entry(&r.session)
-                .or_default()
-                .extend(r.locations.iter().map(|l| l.line));
-        }
-        let mut calls: HashMap<&Text, Vec<&crate::opencode::Call>> = HashMap::default();
-        for call in &history.calls {
-            calls.entry(&call.session).or_default().push(call);
-        }
-        for session in &history.sessions {
-            self.switch(&snapshot);
-            self.session = session.key.clone();
-            if let Some(context) = history.contexts.get(&session.key) {
-                for (path, text) in &context.instructions {
-                    self.component(
-                        New::active(Category::Instructions, path, "opencode-instruction-state"),
-                        Content::Text(text),
-                    );
-                }
-                if let Some((body, entries)) = &context.skills {
-                    let aggregate = self.component(
-                        New::active(Category::SkillListing, "skills", "opencode-skill-guidance"),
-                        Content::Text(body),
-                    );
-                    let mut members = vec![];
-                    for (id, entry) in entries {
-                        self.know_skill(id);
-                        let new = New {
-                            role: Role::Member,
-                            ..New::active(Category::SkillListing, id, "opencode-skill-entry")
-                        };
-                        members.push(self.component(new, Content::Text(entry)).to_string());
-                    }
-                    self.set(aggregate, Field::Members(members));
-                }
-                for (name, text) in &context.namespaces {
-                    self.component(
-                        New::active(Category::McpSchema, name, "opencode-code-mode-catalog"),
-                        Content::Text(text),
-                    );
-                }
-                for (key, text) in &context.apps {
-                    self.component(
-                        New::active(Category::AppInstructions, key, "opencode-app-instructions"),
-                        Content::Text(text),
-                    );
-                }
-            }
-            // The context is the session's latest, not what a request's start had.
-            for &line in lines.get(&session.key).into_iter().flatten() {
-                let observed = self.chronological();
-                let tools = self.held_results();
-                self.effects.push(Effect::Line {
-                    line,
-                    observed,
-                    tools,
-                });
-            }
-            for call in calls.get(&session.key).into_iter().flatten() {
-                let status = if call.failed {
-                    InvocationStatus::Failed
-                } else {
-                    InvocationStatus::Completed
-                };
-                match &call.what {
-                    Use::Skill(id) => {
-                        let invoke = Invoke {
-                            kind: InvocationKind::SkillCall,
-                            via: Via::Tool,
-                            status,
-                            call: call.id.clone(),
-                            group: None,
-                        };
-                        self.invocation(target("opencode-skill", id), invoke, call.time);
-                    }
-                    // OpenCode's own namespaces are one row each.
-                    Use::Mcp { server, .. }
-                        if crate::opencode::BUILT_IN.contains(&server.as_str()) =>
-                    {
-                        self.call(&call.id, &format!("{server} tools"), Some(call.time));
-                    }
-                    Use::Mcp { server, tool } => {
-                        self.call(&call.id, &format!("mcp__{server}__{tool}"), Some(call.time));
-                    }
-                    Use::Selected(id) => {
-                        let invoke = Invoke {
-                            kind: InvocationKind::SkillRequest,
-                            via: Via::Typed,
-                            status: InvocationStatus::Requested,
-                            call: call.id.clone(),
-                            group: None,
-                        };
-                        self.invocation(target("opencode-skill", id), invoke, call.time);
-                    }
-                    // A tool named `<server>_<tool>` for one server this session could call;
-                    // a name two servers could own credits neither.
-                    Use::Tool(name) => {
-                        let mut owners: Vec<(&String, &str)> = servers
-                            .get(&session.key)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|server| {
-                                let tool = name.strip_prefix(server.as_str())?.strip_prefix('_')?;
-                                Some((server, tool))
-                            })
-                            .collect();
-                        owners.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                        owners.dedup_by(|a, b| a.0 == b.0);
-                        if let [(server, tool)] = owners.as_slice() {
-                            self.call(&call.id, &format!("mcp__{server}__{tool}"), Some(call.time));
-                        }
-                    }
-                }
             }
         }
     }
@@ -1644,7 +1499,7 @@ impl ExposureReader {
         // Boolean policy flags cannot establish the rendered plugin/app instruction body.
         for (field, category) in [
             ("plugins_instructions", Category::PluginInstructions),
-            ("apps_instructions", Category::AppInstructions),
+            ("apps_instructions", Category::Other),
         ] {
             if let Some(value) = state.get(field) {
                 self.component(
@@ -4389,6 +4244,7 @@ mod tests {
                 json!({ "type": "world_state", "timestamp": at(0), "payload": { "full": true,
                     "state": {
                         "agents_md": { "text": "instructions" },
+                        "apps_instructions": true,
                         "tools": { "mcp__a": "description a", "mcp__b": "description b" },
                         "top_level_tools": { "mcp__replaced": "abcdef", "functions": "0123456789" },
                     } } }),
@@ -4419,7 +4275,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let view = |i: usize| &scan.requests[i].view;
-        assert_eq!(view(0).candidates.len(), 6);
+        assert_eq!(view(0).candidates.len(), 7);
         assert_eq!(
             names(&view(1).candidates),
             [
@@ -4427,16 +4283,33 @@ mod tests {
                 "mcp__kept",
                 "agents_md",
                 "mcp__b",
-                "functions"
+                "functions",
+                "apps_instructions"
             ]
         );
         assert_eq!(
             names(&view(2).candidates),
-            ["mcp__replaced", "mcp__kept", "agents_md", "functions"]
+            [
+                "mcp__replaced",
+                "mcp__kept",
+                "agents_md",
+                "functions",
+                "apps_instructions"
+            ]
         );
-        assert_eq!(names(&view(3).candidates), ["mcp__kept", "agents_md"]);
+        assert_eq!(
+            names(&view(3).candidates),
+            ["mcp__kept", "agents_md", "apps_instructions"]
+        );
         // Compaction drops the world state's context, not independently provided tools.
         assert_eq!(names(&view(4).candidates), ["mcp__kept"]);
+        let policy = scan
+            .components
+            .iter()
+            .find(|c| c.name == "apps_instructions")
+            .unwrap();
+        assert_eq!(&*policy.provenance, "world-state-policy-only");
+        assert_eq!(policy.size.characters, None);
         let opaque = scan
             .components
             .iter()

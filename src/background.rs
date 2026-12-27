@@ -476,11 +476,7 @@ fn check(
     // An install older than the switch writes summaries whatever it says; a profile that
     // ran none has no install to hold it back, and one left on needs no upgrade.
     let installs = if summaries && control.value == Some(false) {
-        crate::version::installs(
-            &line.members,
-            crate::version::history(input.scan),
-            &input.scan.sessions,
-        )
+        crate::version::installs(&line.members, crate::version::history(input.scan))
     } else {
         vec![]
     };

@@ -2316,8 +2316,8 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
             })
             .collect()
     };
-    // OpenCode's sessions there are not audited, which it says naming the host.
-    std::fs::create_dir_all(home.join(".local/share/opencode")).unwrap();
+    // Antigravity's sessions there are not audited, which it says naming the host.
+    std::fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
     // Every host's sessions, in one ranking, each pointer naming its host.
     let all = audit(&["--all"]);
     let skipped: Vec<&Value> = all["assumptions"]
@@ -2329,7 +2329,7 @@ fn audits_from_every_host_rank_together_with_each_pointer_on_its_host() {
     assert_eq!(
         skipped,
         [&json!(
-            "OpenCode sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
+            "Antigravity sessions on devbox are not audited: the audit reads only Claude Code and Codex transcripts."
         )]
     );
     assert_eq!(all["hosts"], json!([null, "devbox"]));
@@ -2591,9 +2591,9 @@ fn sessions_select_harnesses_on_each_host_before_scanning() {
     assert_eq!((status, stderr.as_str()), (0, ""));
     assert_eq!(lines(&before).len(), 2);
     for home in [hosts.root.join("homes/local"), home] {
-        let data = home.join(".local/share/opencode");
+        let data = home.join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("opencode.db"), "not a database").unwrap();
+        std::fs::write(data.join("conversation_summaries.db"), "not a database").unwrap();
     }
     let (status, _, stderr) = run_sessions(&["--ssh", "devbox"]);
     assert_ne!(status, 0, "{stderr}");

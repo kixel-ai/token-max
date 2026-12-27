@@ -49,9 +49,6 @@ fn abbreviation(before: &str) -> bool {
 /// What a checked setting does.
 pub fn check(result: &CheckResult) -> &'static str {
     match result {
-        CheckResult::Ttl(t) if t.harness == crate::model::Harness::OpenCode => {
-            "How long OpenCode asks Anthropic to keep each session's prompt cached between requests: a 1h cache costs more to write than 5m but survives longer pauses."
-        }
         CheckResult::Ttl(t) => match t.bucket {
             Bucket::Main => {
                 "How long the main conversation's prompt stays cached between requests: a 1h cache costs more to write than 5m but survives longer pauses."
@@ -100,8 +97,8 @@ pub fn check(result: &CheckResult) -> &'static str {
             Harness::Codex => {
                 "Codex memories save what Codex learns in a session and load it into later ones."
             }
-            Harness::OpenCode | Harness::Antigravity => {
-                unreachable!("OpenCode and Antigravity have no memory check")
+            Harness::Antigravity => {
+                unreachable!("Antigravity has no memory check")
             }
         },
         CheckResult::Effort(_) => {
@@ -251,15 +248,6 @@ pub fn subagent(c: &SubagentCost) -> &'static str {
         (Harness::Codex, _) if c.native => "Subagents Codex starts itself for this kind of work.",
         (Harness::Codex, _) => {
             "A Codex agent role: a subagent with its own model and instructions, set in config.toml."
-        }
-        (Harness::OpenCode, "general") => {
-            "OpenCode's built-in subagent for multi-step tasks that need both research and changes."
-        }
-        (Harness::OpenCode, "explore") => {
-            "OpenCode's built-in read-only subagent for searching and reading a codebase."
-        }
-        (Harness::OpenCode, _) => {
-            "An OpenCode agent run as a subagent, defined under agent in opencode.json or by an agent file."
         }
         (Harness::Antigravity, _) => {
             "An Antigravity agent another conversation started as a subagent, named in its conversation summary."

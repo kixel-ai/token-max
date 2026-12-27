@@ -3,7 +3,7 @@
 - [Shared component measurements](#shared-component-measurements) · [MCP exposure and instruction budgets](#mcp-exposure-and-instruction-budgets)
 - [Compaction windows](#compaction-windows) · [Native idle compaction](#native-idle-compaction) · [Keepalive pings](#keepalive-pings)
 - [Auto memory](#auto-memory) · [Background generation](#background-generation) · [Speed controls and premiums](#speed-controls-and-premiums)
-- [OpenCode](#opencode) · [Antigravity](#antigravity) · [SSH hosts](#ssh-hosts) · [Session ownership](#session-ownership) · [Transcript audit](#transcript-audit)
+- [Antigravity](#antigravity) · [SSH hosts](#ssh-hosts) · [Session ownership](#session-ownership) · [Transcript audit](#transcript-audit)
 - [Transcript retention](#transcript-retention) · [Bash timeout cap](#bash-timeout-cap) · [Main-session effort](#main-session-effort) · [Subagent models](#subagent-models)
 - [Fable weekly use](#fable-weekly-use) · [Advisor model](#advisor-model) · [Messages from other sessions](#messages-from-other-sessions)
 
@@ -62,17 +62,13 @@ idle compaction, cache lifetime, subagents, and for the latest session's
 directory memory, effort and the model allowlist) reads as unresolved, and a
 Codex file that can't be read counts among those that may set the turn-end
 threshold, the instruction budget, memories and the model. It doesn't hold back
-switches in the user's file, which elsewhere in the profile still apply. An
-OpenCode project settings file that can't be read leaves the MCP servers and
-skills under that project with no switch and names the project. Any other rejected file in a project, and a
-user, profile or active managed settings file or the Claude Code state file, still
-fails the scan. An
-OpenCode permission pattern or action over 4096 bytes leaves the skill it could
-match unresolved. Of the process environment, only the
-variables some reader reads by name are kept, and the environment readers
-resolve from settings files' `env` blocks keeps only those too, so a
-credential such as `ANTHROPIC_API_KEY` in the shell never enters a scan; a
-settings file is still parsed whole while it is read.
+switches in the user's file, which elsewhere in the profile still apply. Any
+other rejected project file, a rejected user, profile or active managed
+settings file, or a rejected Claude Code state file still fails the scan.
+The scan keeps only variables readers request by name, both from the process
+environment and from settings files' `env` blocks. A credential such as
+`ANTHROPIC_API_KEY` in the shell never enters a scan. The reader still parses
+each settings file in full.
 The report counts skipped lines, and `--details` the files with a deferred final line. Metadata storage grows with requests/events, not transcript text.
 
 Records whose timestamp proves they precede `--since` stay outside selected
@@ -196,9 +192,10 @@ keepalive lines say so. The
 [OpenAI caching guide](https://developers.openai.com/api/docs/guides/prompt-caching),
 checked 2026-11-07, documents the subset and lifetime rules. For catalog entries
 with the legacy `context_over_200k` field and no `tiers`, the GPT models `threshold` in
-`src/prices.rs` lists use the documented 272,000-input threshold, including reads and writes. Where
-the entry also has `tiers`, as most OpenCode and Gemini ones do, the tiers price
-the request. A tier that contradicts a documented threshold fails pricing. The full request is repriced when a
+`src/prices.rs` lists use the documented 272,000-input threshold, including
+reads and writes. When a catalog entry also has `tiers`, as many Gemini entries
+do, the tiers price the request. A tier that contradicts a documented threshold
+fails pricing. The full request is repriced when a
 counterfactual crosses a tier. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing).
 
 Google's [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing) and
@@ -1437,80 +1434,6 @@ checked 2026-12-24; [Codex speed](https://learn.chatgpt.com/docs/agent-configura
 checked 2026-11-07. Synthetic metadata follows these schemas; no real session
 content is stored or tested.
 
-## OpenCode
-
-OpenCode keeps every session in one SQLite database, which the reader opens as
-T3's adapter opens `statev2.sqlite`: read-only, `query_only`,
-`trusted_schema=OFF`, in one read transaction, never copying a live WAL file.
-SQL extracts only counts, times, model and provider IDs, tool names and skill
-IDs from each step; prompt, reasoning, reply and tool text never leave
-SQLite. OpenCode 2's `session_message` assistant rows and OpenCode 1's `part`
-`step-finish` rows are each one request. A session OpenCode 2 imported into
-its own tables is read only from them, so a database both versions wrote
-counts each step once. A step without recorded usage, such as one still
-running or one that failed before its first token, is no request. OpenCode's
-input count leaves out cache reads and writes and its output count leaves out
-reasoning, so both are added back to match the other harnesses' usage.
-
-OpenCode 2.4.4 and later store a step's input and cache counts at the size of
-the final attempt's context, which the provider reports apart from what it
-billed, rather than as billed; its output and reasoning stay billed
-([anomalyco/opencode#67833](https://github.com/anomalyco/opencode/pull/67833)).
-Two routes report such a size: Anthropic Messages, where a refusal fallback
-bills the declined attempt too, and Google Interactions, where server-side
-continuation bills the prompt again. A step records neither its route nor
-whether either happened, and no billed breakdown survives, so a step started
-from 2026-12-02T19:49:12Z, when that change merged, on a Claude or Gemini
-model, which OpenCode's own gateway can route to either, on `anthropic` or
-`google-vertex-anthropic`, or on `google`, `google-vertex` or `google-ai-plan`,
-which can route to Interactions, keeps its counts only as how
-much of the window it filled. Its input, cache reads and cache writes are left
-unpriced, so it prices only its output, or nothing on a model priced by
-context tier, whose tier the unknown billed prompt picks, and lines that price
-it extrapolate over it. This holds for a step from an older version too, since
-nothing in the database says which version wrote it. A session records only the version that created it, and a later one
-may resume it, so the step's own start decides, whichever version created its
-session; one started earlier came from a version that recorded billed counts.
-Steps read from OpenCode 1's own tables are always billed. The window a step filled still bounds
-the system prompt below.
-
-OpenCode keeps only each session's latest instructions, skill listing and Code
-Mode catalog (`instruction_state`), not what each request carried, so every
-request of a session is taken to have carried them, at the start of its
-messages, after the system prompt. They are sized at a quarter token per
-character, as Codex's are. The system prompt's length is not recorded, but it
-and those pieces fit in the smallest window the session's requests filled, so a piece is priced only
-when every start that bound allows pays one rate, and is otherwise unpriced
-and extrapolated over. A session OpenCode 1 wrote, or one OpenCode 2 recorded no
-instruction state for, prices no pieces; its requests still count. A Code
-Mode namespace is OpenCode's own when it is `automation`, `browser`, `machine` or `opencode`, and gets a
-tool line with no switch; any other is an MCP server's, with T3 Code's
-`t3-code-` and an ID named `t3-code`. A direct tool named `<server>_<tool>`
-is credited to the one switched-on server, global or from the session's own
-project, whose name it starts with; a project's declaration replaces a global
-one of the same name, and a name two such servers could own credits neither. A session whose database rows OpenCode 2
-has only partly migrated is read from both session tables, OpenCode 2's row
-winning for a session in both.
-
-OpenCode 2 records a compaction as a message of its own, holding the summary
-request's usage and model; each one with recorded usage is a request, priced
-like a step. One still running has none yet.
-
-A request OpenCode sent straight to Anthropic replays its cache TTL through the
-same cache chain as Claude Code's, with every agent's requests on one line,
-since OpenCode sends one lifetime per provider. OpenCode records one write
-count without its lifetime, so each replay writes every request at the
-lifetime it compares, and the current setting is applied to the whole history.
-A compaction, whichever provider wrote its summary, starts the session's
-conversation over, so no later request reads what was cached before it.
-OpenCode lists a fast mode as a model of its own, so its unrecorded speed is
-taken as standard and the model ID keeps cohorts apart.
-
-OpenCode's compaction and warming are not replayed, and its requests are left
-out of the transcript audit, so those checks make no claim about an OpenCode
-profile. Its spend still counts in every total, and its skills, MCP servers and
-instruction files get their measured lines.
-
 ## Antigravity
 
 Antigravity keeps one JSONL transcript per conversation. Each line is parsed
@@ -1525,8 +1448,10 @@ unfinished last line is. A finished line that doesn't parse, such as a fragment
 a crash left, is skipped, as Claude Code's and Codex's unreadable lines are.
 Either marks its conversation's `sessions` row incomplete. A last line without
 a newline that does parse, as in a copied transcript, is read.
-`conversation_summaries.db` is opened the way OpenCode's database is, and only conversation IDs, workspace URIs, agent names
-and parent IDs leave SQLite.
+The reader opens `conversation_summaries.db` read-only with `query_only=ON`
+and `trusted_schema=OFF`. It reads a consistent snapshot in one transaction
+without copying the live WAL file. Only conversation IDs, workspace URIs,
+agent names and parent IDs leave SQLite.
 
 `input_tokens` counts only uncached input: across 1,662 consecutive request
 pairs on the maintainer's host (2026-11-27), 931 read exactly the previous
@@ -2122,12 +2047,11 @@ executor's requests.
 
 ## Subagent models
 
-`Report.subagents` gives each Claude subagent type, Codex agent role, OpenCode
-subagent and Antigravity agent one
-line per set of profiles: its runs (subagent transcripts), requests, cost, the
-recorded models and efforts, where each run's model came from, and the same
-recorded tokens on the provider's cheapest current model. The lines are
-evidence only. They never recommend a model, offer no change
+`Report.subagents` gives each Claude subagent type, Codex agent role and
+Antigravity agent one line per set of profiles. It lists runs (subagent
+transcripts), requests, cost, the recorded models and efforts, where each
+run's model came from, and the cost of the same tokens on the provider's
+cheapest current model. The lines are evidence only. They never recommend a model, offer no change
 and never change the exit code: a cheaper model or lower effort trades
 capability, and the main agent's extra work after a weaker subagent lands in
 its own requests, where transcripts cannot attribute it. Claude's built-in
@@ -2196,15 +2120,6 @@ recorded, or the recorded model is not what the rule gives, for example after
 a setting changed or a Codex `spawn_agent` call asked for another model.
 Agent files are read for their frontmatter `name`, `model` and `effort` only,
 as YAML scalars without trailing comments.
-
-An OpenCode subagent is named by its session's agent name. A run credits a
-definition (`agents.<name>.model`, or OpenCode 1's `agent.<name>.model`) only
-when the file that defines it has not changed since the run started and both
-the recorded model and its provider match; a changed or mismatched definition
-leaves the run's model source unknown, and only an agent with no definition
-inherits the spawning session's model. Requests compare against the cheapest
-current model on that provider, leaving requests from another provider unpriced
-in the comparison.
 
 An Antigravity subagent is named by its conversation's `agent_name` in
 `conversation_summaries.db`. A custom agent's file, wherever the scan finds

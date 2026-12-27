@@ -2530,6 +2530,14 @@ fn replaced_revisions_leave_names_for_unreadable_calls_but_do_not_count_toward_c
             ]}),
         )
     };
+    let deferred = |name: &str| {
+        attachment(
+            0,
+            json!({"type": "deferred_tools_record", "entries": [
+                {"name": format!("anthropic-skills:{name}"), "defer_loading": true}
+            ]}),
+        )
+    };
     let compact = json!({"type": "system", "subtype": "compact_boundary", "timestamp": at(0), "sessionId": "session"});
     let records = [
         listing("retired"),
@@ -2538,15 +2546,11 @@ fn replaced_revisions_leave_names_for_unreadable_calls_but_do_not_count_toward_c
         assistant(0, json!([])),
         // Only replacements since the preceding request can still hide a use.
         memory("agent-notes"),
+        deferred("discarded"),
         compact,
         listing("pdf"),
         listing("xlsx"),
-        attachment(
-            0,
-            json!({"type": "deferred_tools_record", "entries": [
-                {"name": "anthropic-skills:slides", "defer_loading": true}
-            ]}),
-        ),
+        deferred("slides"),
         json!({"type": "api-request-shape", "shapeHash": "shape", "sessionId": "session",
             "timestamp": at(0), "shape": {"system": [{"type": "text", "text": "Intro\n# Memory\n\nGuide\n\n# Environment\nEnv\n"}], "tools": []}}),
         json!({"type": "api-request-blob", "hash": "blob", "sessionId": "session",
@@ -2578,6 +2582,8 @@ fn replaced_revisions_leave_names_for_unreadable_calls_but_do_not_count_toward_c
     for name in ["/pdf", "/xlsx", "/slides"] {
         assert_eq!(verdict(&skipped(name)), Some(Verdict::Consider), "{name}");
     }
+    // Compaction discards the local catalog without exposing it to the next request.
+    assert_eq!(verdict(&skipped("/discarded")), Some(Verdict::Off));
     let retired = skipped("/retired /repo/old-notes/note.md");
     assert_eq!(verdict(&retired), Some(Verdict::Off));
     assert_eq!(

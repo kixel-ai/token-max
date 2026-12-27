@@ -707,6 +707,7 @@ impl ExposureReader {
             || (kind == Some("system") && is(raw, "subtype", "compact_boundary"))
         {
             self.clear(None);
+            self.names.deferred = None;
             self.forget_results();
             // Codex rebuilds its developer context, memory summary included, into
             // the replacement history; a summary it left out is gone.

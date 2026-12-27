@@ -228,7 +228,8 @@ fee. Code-execution charges remain unknown without runtime, tool version, and
 free-allowance evidence. Client-side calls add no separate server-tool charge.
 These rules and Haiku 5.5's 100,000-input threshold are from
 [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked
-2026-12-24. A Claude message or compaction iteration that records no service
+2026-11-07. The fast-mode and settings pages above were checked 2026-12-24 for
+the saved-preference and recorded-speed rules. A Claude message or compaction iteration that records no service
 tier, as through some gateways, is priced at standard, with that assumption on
 its line, only when its request is priced as Anthropic's API (a custom
 `ANTHROPIC_BASE_URL` included) and no iteration of it records another tier;
@@ -1390,9 +1391,9 @@ recorded cache categories are held constant and cold-cache switching costs are
 excluded. Monthly amounts extrapolate the selected window, independently of
 other checks, with fixed work and no valuation of latency.
 
-Current primary guidance: [Claude fast mode](https://code.claude.com/docs/en/fast-mode),
-[Claude settings](https://code.claude.com/docs/en/settings-reference#fastmode),
-[Codex speed](https://learn.chatgpt.com/docs/agent-configuration/speed),
+Current primary guidance: [Claude fast mode](https://code.claude.com/docs/en/fast-mode)
+and [Claude settings](https://code.claude.com/docs/en/settings-reference#fastmode),
+checked 2026-12-24; [Codex speed](https://learn.chatgpt.com/docs/agent-configuration/speed),
 [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference),
 [profile migration](https://learn.chatgpt.com/docs/config-file/config-advanced#profiles),
 [API fast mode](https://developers.openai.com/api/docs/guides/fast-mode) and

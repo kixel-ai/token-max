@@ -2442,7 +2442,7 @@ pub fn speed_controls(
                 } else {
                     &model.owner
                 },
-                "current model does not support fast mode; saved preference is inactive",
+                "saved fast preference does not apply to the current model",
             ),
             None => result(
                 None,
@@ -3182,6 +3182,7 @@ mod tests {
             "claude-opus-4-6",
             "claude-opus-4-8",
             "claude-opus-4-8-20261101[1m]",
+            "claude-opus-5-6",
             "claude-sonnet-5",
         ] {
             assert_eq!(claude_fast_support(Some(model)), Some(false), "{model}");
@@ -3258,6 +3259,18 @@ mod tests {
         .unwrap();
         assert_eq!(haiku.value.as_deref(), Some("standard"));
         assert_eq!(haiku.owner.to_string(), "ANTHROPIC_MODEL");
+        let fable = speed(
+            claude,
+            json!({ "model": "claude-fable-5-2", "fastMode": true }),
+            json!({}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(fable.value.as_deref(), Some("standard"));
+        assert_eq!(
+            fable.reason,
+            "saved fast preference does not apply to the current model"
+        );
         assert_eq!(
             speed(claude, json!({}), json!({}), &[])
                 .unwrap()

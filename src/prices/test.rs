@@ -901,6 +901,20 @@ fn claude_fast_rates_cover_fable_and_google_cloud_raw_ids() {
         (fast.total_usd.unwrap().to_f64() - standard.total_usd.unwrap().to_f64() * 2.0).abs()
             < 1e-15
     );
+
+    // Agent Platform can record either a deployment date in the model ID or the catalog's
+    // explicit suffix. Both forms use the same family speed rules as their catalog row.
+    cloud.parts[0].model = Some("claude-haiku-4-5-20251001".into());
+    cloud.parts[0].speed = Some("standard".into());
+    assert!(
+        price_part(&catalog, &cloud, &cloud.parts[0])
+            .total_usd
+            .is_some()
+    );
+    cloud.parts[0].model = Some("claude-opus-5-6@default".into());
+    cloud.parts[0].speed = Some("fast".into());
+    let suffixed_fast = price_part(&catalog, &cloud, &cloud.parts[0]);
+    assert!(suffixed_fast.total_usd.is_some());
 }
 
 #[test]

@@ -3091,9 +3091,10 @@ to a version that changes with Claude Code releases, so only a Fable main
 model, which takes no other family, judges one. A blocker in the settings
 read doesn't stop a session that set the advisor elsewhere, so the card names
 any advisor calls the window recorded beside it.
-The current table includes explicit Opus 5.6 and Sonnet 5.6 rows. Each accepts
-the 5.6 Opus and Sonnet IDs listed for that row and leaves models outside its
-row unjudged.
+The current table includes explicit Opus 5.6 and Sonnet 5.6 rows. Sonnet 5.6
+accepts Opus and Sonnet 5.6 or later, while Opus 5.6 accepts Opus 5.6 or later.
+Both accept Fable, and models outside those rows are rejected or unjudged as
+the table specifies.
 
 Claude Code disables a set `advisorModel` that the
 [`availableModels` allowlist](#model-allowlist) blocks, so the card says no

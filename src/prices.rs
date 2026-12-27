@@ -412,6 +412,14 @@ impl Catalog {
             if provider != "google-vertex-anthropic" {
                 return None;
             }
+            if let Some((base, date)) = dated_google_model(model) {
+                let dated = format!("{base}@{date}");
+                if let Some(price) = models.get(&dated) {
+                    return Some(price);
+                }
+                let default = format!("{base}@default");
+                return models.get(&default);
+            }
             let default = format!("{model}@default");
             models.get(&default).or_else(|| {
                 let prefix = format!("{model}@");
@@ -422,6 +430,16 @@ impl Catalog {
                     .map(|(_, price)| price)
             })
         })
+    }
+
+    /// The model family ID used by pricing rules for a Google Agent Platform row.
+    /// Deployment suffixes identify the catalog row, but do not change its speed or region rules.
+    fn pricing_model<'a>(&self, provider: &str, model: &'a str) -> &'a str {
+        if provider != "google-vertex-anthropic" {
+            return model;
+        }
+        let model = model.split('@').next().unwrap_or(model);
+        dated_google_model(model).map_or(model, |(base, _)| base)
     }
 
     /// Sixteen hex digits that change with this catalog's model entries, whether it is the
@@ -1232,6 +1250,13 @@ pub(crate) fn dated(model: &str, names: &[&str]) -> bool {
     })
 }
 
+/// Split a Google Agent Platform model ID's trailing `-YYYYMMDD` deployment date.
+fn dated_google_model(model: &str) -> Option<(&str, &str)> {
+    let (base, date) = model.rsplit_once('-')?;
+    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) && !base.is_empty())
+        .then_some((base, date))
+}
+
 /// The major and minor numbers of a `gpt-<major>[.<minor>]` model name, or None.
 fn gpt_version(model: &str) -> Option<(u64, u64)> {
     let (major, rest) = digits(model.strip_prefix("gpt-")?)?;
@@ -1453,7 +1478,7 @@ pub fn pricing_assumptions(catalog: &Catalog, r: &Request, p: &BillingPart) -> V
 }
 
 fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Selected, Gap> {
-    let (Some(provider), Some(model_name)) = (
+    let (Some(provider), Some(recorded_model)) = (
         catalog.billing_provider(r),
         p.model.as_deref().filter(|s| !s.is_empty()),
     ) else {
@@ -1462,7 +1487,8 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
             "model/provider attribution is unknown",
         ));
     };
-    let Some(model) = catalog.model(provider, model_name) else {
+    let model_name = catalog.pricing_model(provider, recorded_model);
+    let Some(model) = catalog.model(provider, recorded_model) else {
         return Err(Gap(
             Code::MissingCatalogRate,
             if r.provider.as_deref() == Some(provider) {

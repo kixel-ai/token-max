@@ -631,6 +631,7 @@ mod tests {
             ("claude-sonnet-5-6", "claude-sonnet-5-5", Some(false)),
             ("claude-opus-5-6", "claude-opus-5-6", Some(true)),
             ("claude-opus-5-6", "claude-opus-5-5", Some(false)),
+            ("claude-opus-5-6", "claude-sonnet-5-6", Some(false)),
             // An alias's version moves with Claude Code, and a row the table lacks is unknown.
             ("claude-opus-5-5", "sonnet", None),
             ("claude-opus-5-6", "claude-sonnet-5-5", Some(false)),

@@ -881,10 +881,18 @@ for it only while the active catalog lists no other skill by that name and
 no [built-in command, bundled skill, or alias](https://code.claude.com/docs/en/commands)
 reserves it, including commands unavailable in that session.
 Every replacement rebuilds those aliases. Explicit typed-name evidence stays
-separate from catalog membership. Other namespaced skills come from a plugin
-or an added directory, which [`skillOverrides` does not
-reach](https://code.claude.com/docs/en/skills#override-skill-visibility-from-settings),
-so they get no settings switch. For Codex, `mcp_servers.<id>.enabled = false`
+separate from catalog membership. A namespaced skill can come from a plugin or
+added directory, or it can be an MCP server skill named `<server>:<skill>`.
+token-max classifies the latter only when the same Claude session recorded
+exactly one matching MCP server in its tools, schemas or discovery records. A
+name with no matching server, or with an ambiguous match, keeps today's
+unswitchable line. A classified MCP skill can be turned off with
+`Skill(<server>:<skill>)`, `Skill(mcp__<server>__*)` or `mcp__<server>` in
+`permissions.deny`; managed `disableDirectMcpSkills` covers every MCP server
+except `claude_ai_*` connectors. These controls block typed requests as well as
+model calls, so both uses count. Its cost is included in the server line when
+the server switch covers it, and the walk counts that saving once.
+For Codex, `mcp_servers.<id>.enabled = false`
 in `config.toml` removes a server the request's own profile declares (a request
 copied into several profiles gets one only when each declares it under the same id),
 and `features.apps = false` removes ChatGPT apps (`codex_apps`); other Codex tools

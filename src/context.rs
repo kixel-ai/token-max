@@ -508,7 +508,9 @@ const SYNCED_SKILLS_KEY: &str = "setting:syncClaudeAiSkills";
 /// The row and setting for one skill listing entry. `skillOverrides` hides a local or
 /// bundled skill from the model and keeps `/name` working, but it does not apply to
 /// plugin skills, and synced skills only turn off together through `syncClaudeAiSkills`.
-fn skill(member: &str) -> (String, String, Option<Control>) {
+/// An MCP server skill is identified by the server recorded in the same session, rather
+/// than by the shape of its name, since plugin and added-directory skills may be namespaced.
+fn skill(member: &str, servers: &[String]) -> (String, String, Option<Control>) {
     if synced_short(member).is_some() {
         return (
             SYNCED_SKILLS_KEY.into(),
@@ -517,6 +519,15 @@ fn skill(member: &str) -> (String, String, Option<Control>) {
         );
     }
     let key = format!("skill:{member}");
+    if let Some((server, _)) = member.split_once(':')
+        && servers
+            .iter()
+            .filter(|name| name.as_str() == server)
+            .count()
+            == 1
+    {
+        return (key, member.into(), deny(format!("Skill({member})")));
+    }
     // A plugin's skill, or an added directory's same-named one: no settings key turns
     // off just that skill.
     if member.contains(':') {
@@ -625,6 +636,7 @@ fn codex_tool(name: &str, servers: &[&[String]]) -> (String, ContextKind, String
 fn pieces(
     component: &Component,
     components: &HashMap<&str, &Component>,
+    servers: &[String],
     interned: &mut Pieces<'_>,
 ) -> Vec<(usize, i64)> {
     let Some(characters) = component.size.characters else {
@@ -665,8 +677,46 @@ fn pieces(
                 .into_iter()
                 .map(|(m, n)| {
                     let member = m.name.as_str();
-                    let (key, name, control) = skill(member);
+                    let (key, name, control) = skill(member, servers);
+                    let mcp_skill = control.as_ref().is_some_and(|control| {
+                        matches!(&control.value, ControlValue::Text(rule) if rule.starts_with("Skill("))
+                    });
+                    let parent = mcp_skill.then(|| {
+                        member.split_once(':').and_then(|(server, _)| {
+                            (servers
+                                .iter()
+                                .filter(|name| name.as_str() == server)
+                                .count()
+                                == 1)
+                                .then(|| {
+                                    interned.intern(
+                                        format!("mcp:{server}"),
+                                        ContextKind::McpServer,
+                                        server.into(),
+                                        deny(format!("mcp__{server}")),
+                                    )
+                                })
+                        })
+                    }).flatten();
+                    let expected_control = control.clone();
+                    let existing = interned.ids.get(&key).copied();
                     let id = interned.intern(key, ContextKind::Skill, name, control);
+                    if let Some(parent) = parent {
+                        if existing.is_none() {
+                            interned.kinds[id].parent = Some(parent);
+                        } else if interned.kinds[id].parent != Some(parent)
+                            || interned.kinds[id].control != expected_control
+                        {
+                            // The same name can be a plugin or added-directory skill in
+                            // another recorded listing. Do not infer an MCP switch from one
+                            // occurrence when the source is ambiguous.
+                            interned.kinds[id].parent = None;
+                            interned.kinds[id].control = None;
+                        }
+                    } else if existing.is_some() && interned.kinds[id].control != expected_control {
+                        interned.kinds[id].parent = None;
+                        interned.kinds[id].control = None;
+                    }
                     // Synced skills share one line, which no one skill's description fits.
                     if synced_short(member).is_none() {
                         interned.describe(id, m);
@@ -854,12 +904,53 @@ fn opencode_pieces(
                     Rules::Ordered => ("rules", Some(crate::opencode::skill_off(&m.name, true))),
                     Rules::Legacy => ("legacy", Some(crate::opencode::skill_off(&m.name, false))),
                 };
+                let parent = m.name.split_once(':').and_then(|(server, _)| {
+                    let declared: Vec<Option<crate::opencode::Server>> = servers
+                        .iter()
+                        .map(|entries| {
+                            crate::opencode::declared(entries)
+                                .into_iter()
+                                .find(|s| s.name == server)
+                        })
+                        .collect();
+                    match declared.first() {
+                        Some(Some(first)) if declared.iter().all(|s| s.as_ref() == Some(first)) => {
+                            let server_control = crate::opencode::server_off(first);
+                            let shape = server_control.path.join(".");
+                            Some(interned.intern(
+                                format!("opencode:mcp:{server}:{shape}"),
+                                ContextKind::McpServer,
+                                server.into(),
+                                Some(server_control),
+                            ))
+                        }
+                        _ => None,
+                    }
+                });
+                let expected_control = control.clone();
                 let key = interned.intern(
                     format!("opencode:skill:{shape}:{}", m.name),
                     ContextKind::Skill,
                     m.name.clone(),
                     control,
                 );
+                if let Some(parent) = parent {
+                    if interned.kinds[key].parent.is_none()
+                        && interned.kinds[key].control == expected_control
+                    {
+                        interned.kinds[key].parent = Some(parent);
+                    } else if interned.kinds[key].parent != Some(parent)
+                        || interned.kinds[key].control != expected_control
+                    {
+                        interned.kinds[key].parent = None;
+                        interned.kinds[key].control = None;
+                    }
+                } else if interned.kinds[key].parent.is_some()
+                    || interned.kinds[key].control != expected_control
+                {
+                    interned.kinds[key].parent = None;
+                    interned.kinds[key].control = None;
+                }
                 let keys = interned
                     .skills
                     .entry(identity(&format!("opencode-skill:{}", m.name)))
@@ -1112,6 +1203,39 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     ordered.sort_by_key(|(_, r)| r.time);
     // A request no selected profile owns, such as a removed T3 instance's, has no setting to change.
     ordered.retain(|(_, r)| r.profiles.iter().any(|p| files.contains_key(p.as_str())));
+    // Claude's MCP skills use the server prefix in their names, but plugin and added-directory
+    // skills can use the same shape. A server is evidence only when this session recorded its
+    // tools, and more than one matching server keeps the skill unswitchable.
+    let mut session_servers: HashMap<Text, IndexSet<String>> = HashMap::default();
+    for (exposure, r) in &ordered {
+        if r.harness != Harness::Claude {
+            continue;
+        }
+        for id in exposure
+            .view
+            .components
+            .iter()
+            .chain(exposure.view.candidates.iter())
+            .chain(exposure.view.inherited.iter())
+        {
+            let component = components
+                .get(&**id)
+                .expect("exposures reference recorded components");
+            if !matches!(
+                component.category,
+                Category::ToolSchema | Category::McpSchema | Category::McpDiscovery
+            ) {
+                continue;
+            }
+            if component.name.starts_with("mcp__") {
+                let server = mcp_server(&component.name);
+                session_servers
+                    .entry(r.session.clone())
+                    .or_default()
+                    .insert(server.to_string());
+            }
+        }
+    }
     // OpenCode's system prompt leads its context pieces at a length it does not record. Its
     // agent and model choose it, so the prompt and the pieces fit in the smallest window any
     // of the session's requests from that agent on that model filled, which bounds it. A
@@ -1236,6 +1360,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 .get(id)
                 .expect("exposures reference recorded components")
         };
+        let mcp_skill_servers: Vec<String> = session_servers
+            .get(&r.session)
+            .map(|servers| servers.iter().cloned().collect())
+            .unwrap_or_default();
         // Codex names its top-level tools by an opaque identity; a provided
         // schema of the same tool already measures it.
         let measured: HashSet<&str> = shown
@@ -1264,10 +1392,12 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                         opencode_pieces(component, &servers, rules, &components, &mut interned)
                     }
                     Harness::Antigravity => unreachable!("Antigravity records no context"),
-                    Harness::Claude => pieces(component, &components, &mut interned)
-                        .into_iter()
-                        .map(|(key, characters)| (key, Some(characters)))
-                        .collect(),
+                    Harness::Claude => {
+                        pieces(component, &components, &mcp_skill_servers, &mut interned)
+                            .into_iter()
+                            .map(|(key, characters)| (key, Some(characters)))
+                            .collect()
+                    }
                 };
                 for (key, _) in &mut split {
                     *key = mcp_detail(component, *key, &mut interned);
@@ -1887,6 +2017,21 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         current.entry(owner).or_default().extend(keys);
     }
     let mut details: HashMap<(usize, usize), Vec<ContextCost>> = HashMap::default();
+    // A Claude or OpenCode MCP skill is part of its server's switch and cost. Its calls also
+    // count as uses of that parent, so an otherwise idle server is not recommended off while
+    // one of its skills is being used.
+    let skill_calls: HashMap<(usize, usize), u64> = rows
+        .values()
+        .filter_map(|row| {
+            (row.cost.kind == ContextKind::Skill)
+                .then(|| row.cost.calls.zip(interned.kinds[row.key].parent))
+                .flatten()
+                .map(|(calls, parent)| ((row.owner, parent), calls))
+        })
+        .fold(HashMap::default(), |mut calls, (key, n)| {
+            *calls.entry(key).or_default() += n;
+            calls
+        });
     // Native MCP completions name the raw server and tool. Model-facing names
     // can be sanitized or shortened and cannot safely supply a deny-list entry.
     let raw_tools: HashSet<(&str, &str)> = scan
@@ -1973,6 +2118,15 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 .estimated_usd
                 .zip(c.calls.filter(|&calls| calls > 0))
                 .map(|(usd, calls)| usd / calls as f64);
+            if c.kind == ContextKind::McpServer {
+                c.calls = c.calls.map(|calls| {
+                    calls + skill_calls.get(&(row.owner, row.key)).copied().unwrap_or(0)
+                });
+                c.cost_per_use_usd = c
+                    .estimated_usd
+                    .zip(c.calls.filter(|&calls| calls > 0))
+                    .map(|(usd, calls)| usd / calls as f64);
+            }
             // Auto memory's own check judges it by its reads and writes.
             if let (Some(_), true, Some(usd), Some(calls)) =
                 (&c.control, c.current, c.estimated_usd, c.calls)
@@ -2735,6 +2889,48 @@ mod tests {
     }
 
     #[test]
+    fn opencode_mcp_skills_share_their_server_switch() {
+        let member = component(
+            "skill-member",
+            Category::SkillListing,
+            "docs:deploy",
+            100,
+            &[],
+        );
+        let listing = component(
+            "listing",
+            Category::SkillListing,
+            "skills",
+            100,
+            &["skill-member"],
+        );
+        let mut components = HashMap::default();
+        components.insert(&*member.id, &member);
+        let entries = vec![r#"["mcp","docs"]"#.to_string()];
+        let servers = vec![entries.as_slice()];
+        let mut interned = Pieces::default();
+        let parts = opencode_pieces(
+            &listing,
+            &servers,
+            Rules::Legacy,
+            &components,
+            &mut interned,
+        );
+        let skill = parts
+            .iter()
+            .map(|(key, _)| *key)
+            .find(|key| interned.kinds[*key].kind == ContextKind::Skill)
+            .expect("OpenCode skill");
+        let parent = interned.kinds[skill].parent.expect("server parent");
+        assert_eq!(interned.kinds[parent].kind, ContextKind::McpServer);
+        assert_eq!(interned.kinds[parent].name, "docs");
+        assert!(crate::defaults::covers(
+            interned.kinds[parent].control.as_ref().unwrap(),
+            interned.kinds[skill].control.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
     fn codex_tool_controls_require_an_unambiguous_server_id() {
         let schema = component(
             "schema",
@@ -3460,11 +3656,19 @@ mod tests {
             "anthropic-skills:pdf",
             "anthropic-skills:xlsx",
             "tools:deploy",
+            "docs:deploy",
         ];
         let mut components: Vec<Component> = members
             .iter()
             .map(|m| component(m, Category::SkillListing, m, 100, &[]))
             .collect();
+        components.push(component(
+            "docs-server",
+            Category::McpSchema,
+            "mcp__docs__read",
+            100,
+            &[],
+        ));
         components.push(component(
             "listing",
             Category::SkillListing,
@@ -3474,7 +3678,7 @@ mod tests {
         ));
         let scan = ExposureScan {
             components,
-            requests: vec![exposure("r1", &["listing"], 0, 500)],
+            requests: vec![exposure("r1", &["listing", "docs-server"], 0, 700)],
             invocations: vec![
                 // The scan resolved this short name to the local skill that owns it.
                 skill_use(InvocationKind::SkillRequest, "pdf", 1),
@@ -3485,10 +3689,12 @@ mod tests {
                 skill_use(InvocationKind::SkillCall, "anthropic-skills:slides", 5),
                 skill_use(InvocationKind::SkillRequest, "anthropic-skills:slides", 6),
                 skill_use(InvocationKind::SkillReference, "anthropic-skills:other", 7),
+                skill_use(InvocationKind::SkillRequest, "docs:deploy", 8),
+                skill_use(InvocationKind::SkillCall, "docs:deploy", 9),
             ],
             ..ExposureScan::default()
         };
-        let rows = costs(&scan, &[request("r1", 1, 0, 0, 500)], 1.0);
+        let rows = costs(&scan, &[request("r1", 1, 0, 0, 700)], 1.0);
         // Typing /pdf still works when the model cannot see it, so it is no model use.
         let pdf = row(&rows, "pdf");
         assert_eq!(
@@ -3508,6 +3714,27 @@ mod tests {
         let plugin = row(&rows, "tools:deploy");
         assert_eq!(plugin.control, None);
         assert_eq!((plugin.calls, plugin.verdict), (Some(1), None));
+        let mcp = row(&rows, "docs")
+            .details
+            .iter()
+            .find(|c| c.name == "docs:deploy")
+            .expect("docs:deploy detail");
+        assert_eq!(
+            control_text(mcp.control.as_ref().unwrap(), Harness::Claude),
+            r#""permissions": {"deny": ["Skill(docs:deploy)"]}"#
+        );
+        assert_eq!(mcp.calls, Some(2));
+        let server = row(&rows, "docs");
+        assert_eq!(server.calls, Some(2));
+        assert_eq!(server.verdict, Some(Verdict::Keep));
+        let unused = ExposureScan {
+            invocations: vec![],
+            ..scan.clone()
+        };
+        let off_rows = costs(&unused, &[request("r1", 1, 0, 0, 700)], 1.0);
+        let off = row(&off_rows, "docs");
+        assert_eq!(off.verdict, Some(Verdict::Off));
+        assert!(off.details.iter().all(|detail| detail.verdict.is_none()));
         // An unreadable line names the group by its namespace or a member's short name,
         // never by the row's label.
         let hidden =

@@ -3748,6 +3748,13 @@ fn switched_off(harness: Harness, user: &Map<String, Value>) -> Vec<Control> {
     };
     let mut result = vec![];
     if harness == Harness::Claude {
+        if user.get("disableDirectMcpSkills") == Some(&Value::Bool(true)) {
+            result.push(Control {
+                path: vec!["disableDirectMcpSkills".into()],
+                value: ControlValue::Bool(true),
+                append: false,
+            });
+        }
         for key in ["enableArtifact", "enableWorkflows", "syncClaudeAiSkills"] {
             if user.get(key) == Some(&Value::Bool(false)) {
                 result.push(off(&[key]));

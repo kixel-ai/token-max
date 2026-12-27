@@ -1451,7 +1451,7 @@ and those pieces fit in the smallest window the session's requests filled, so a 
 when every start that bound allows pays one rate, and is otherwise unpriced
 and extrapolated over. A session OpenCode 1 wrote, or one OpenCode 2 recorded no
 instruction state for, prices no pieces; its requests still count. A Code
-Mode namespace is OpenCode's own when it is `browser` or `opencode`, and gets a
+Mode namespace is OpenCode's own when it is `automation`, `browser`, `machine` or `opencode`, and gets a
 tool line with no switch; any other is an MCP server's, with T3 Code's
 `t3-code-` and an ID named `t3-code`. A direct tool named `<server>_<tool>`
 is credited to the one switched-on server, global or from the session's own

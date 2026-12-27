@@ -56,7 +56,7 @@ pub(crate) const WARMING: &str = "warming.anthropic";
 pub(crate) const CONFIG_CONTENT: &str = "OPENCODE_CONFIG_CONTENT";
 
 /// OpenCode's own Code Mode namespaces; any other is an MCP server's.
-pub(crate) const BUILT_IN: [&str; 2] = ["browser", "opencode"];
+pub(crate) const BUILT_IN: [&str; 4] = ["automation", "browser", "machine", "opencode"];
 
 /// What an OpenCode request's pricing assumes, since OpenCode records neither.
 const STANDARD_TIER: &str =
@@ -1202,6 +1202,8 @@ pub(crate) struct History {
     pub sessions: Vec<Session>,
     pub subagents: Vec<Subagent>,
     pub calls: Vec<Call>,
+    /// Coverage notes for records that could not be interpreted.
+    pub issues: Vec<String>,
     /// What each session last sent besides the conversation, by session key.
     pub contexts: IndexMap<Text, Context>,
 }
@@ -1510,6 +1512,54 @@ fn namespace(value: &Value) -> Option<(String, String)> {
     Some((server_name(name), lines.join("\n")))
 }
 
+/// A Code Mode catalog's server lines, from either OpenCode's legacy or block form.
+///
+/// The block form identifies ownership by its path. Looking at the rendered text would
+/// confuse names such as `github-enterprise` with a `github` server.
+fn catalog(value: &Value) -> Option<Vec<(String, String)>> {
+    if value.get("header").is_some() || value.get("blocks").is_some() {
+        let _header = value.get("header")?.as_str()?;
+        let blocks = value.get("blocks")?.as_array()?;
+        let mut servers: IndexMap<String, Vec<String>> = IndexMap::default();
+        for block in blocks {
+            let tag = block.get("_tag")?.as_str()?;
+            let text = block.get("text")?.as_str()?;
+            let path = match tag {
+                "tool" | "namespace" | "unlisted" => block
+                    .get("path")?
+                    .as_array()?
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?,
+                "other" | "more" => vec![],
+                _ => return None,
+            };
+            let server = match tag {
+                // A namespace always names its owning server by its first path segment.
+                "namespace" => path.first().copied(),
+                // Any nested block belongs to the server named by its first path segment.
+                // Top-level tools and unlisted tools are OpenCode's own.
+                _ if path.len() > 1 => path.first().copied(),
+                _ => None,
+            };
+            if let Some(server) = server {
+                servers
+                    .entry(server_name(server))
+                    .or_default()
+                    .push(text.to_string());
+            }
+        }
+        return Some(
+            servers
+                .into_iter()
+                .map(|(server, blocks)| (server, blocks.join("\n")))
+                .collect(),
+        );
+    }
+    let namespaces = value.get("namespaces")?.as_array()?;
+    namespaces.iter().map(namespace).collect()
+}
+
 /// A Code Mode namespace's server, without the suffix T3 adds to the MCP server it gives
 /// each thread, `t3-code-<16 hex digits>`, so that server is one row.
 fn server_name(name: &str) -> String {
@@ -1794,12 +1844,14 @@ fn read_snapshot(tx: &Transaction, file: &str, profiles: &[String]) -> rusqlite:
                     context.skills = value.as_array().and_then(|s| skill_listing(s));
                 }
                 "core/codemode" => {
-                    let namespaces = value.get("namespaces").and_then(Value::as_array);
-                    context.namespaces = namespaces
-                        .into_iter()
-                        .flatten()
-                        .filter_map(namespace)
-                        .collect();
+                    if let Some(namespaces) = catalog(&value) {
+                        context.namespaces = namespaces;
+                    } else {
+                        history.issues.push(
+                            "OpenCode Code Mode catalog has an unknown shape, so its MCP server schemas are unreadable"
+                                .into(),
+                        );
+                    }
                 }
                 app => {
                     if let Some(text) = value.as_str() {
@@ -1936,6 +1988,18 @@ mod tests {
     fn a_database_yields_steps_calls_and_the_context_each_session_last_sent() {
         let w = Workspace::new();
         let file = text(&opencode_database(&w.home));
+        let db = sqlite_writer(&file);
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_catalog', NULL, '/work/repo', '2.6.0', ?1)",
+            [OPENCODE_START + 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO instruction_state VALUES ('ses_catalog', ?1)",
+            [json!({"core/codemode": "h4"}).to_string()],
+        )
+        .unwrap();
+        drop(db);
         let history = read(&file, &["profile".into()]).unwrap();
         // Two priced main steps and the subagent's; the running step and the user message
         // are no requests.
@@ -1990,8 +2054,63 @@ mod tests {
                 "- t3-code-0123456789abcdef (1 tool) // T3\n- thread_list".to_string()
             )]
         );
+        assert_eq!(
+            history.contexts[&*identity("ses_catalog")].namespaces,
+            context.namespaces
+        );
         // Nothing a person typed survives the read.
         assert!(!format!("{history:?}").contains("SYNTHETIC_PROMPT"));
+    }
+
+    #[test]
+    fn an_unknown_codemode_shape_is_a_coverage_issue() {
+        let w = Workspace::new();
+        let file = opencode_database(&w.home);
+        sqlite_writer(&file)
+            .execute(
+                "UPDATE instruction_blob SET value = ?1 WHERE hash = 'h4'",
+                [json!({"header": "# Code Mode", "blocks": [{"_tag": "future"}]}).to_string()],
+            )
+            .unwrap();
+        let db = sqlite_writer(&file);
+        db.execute(
+            "INSERT INTO session_v2 VALUES ('ses_catalog', NULL, '/work/repo', '2.6.0', ?1)",
+            [OPENCODE_START + 10_000],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO instruction_state VALUES ('ses_catalog', ?1)",
+            [json!({"core/codemode": "h4"}).to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let scan = crate::reader::scan(&w.scan_options()).unwrap();
+        assert!(scan.coverage.issues.iter().any(|issue| {
+            issue.contains("Code Mode catalog") && issue.contains("unknown shape")
+        }));
+    }
+
+    #[test]
+    fn codemode_blocks_use_path_segments_for_server_ownership() {
+        let catalog = json!({
+            "header": "# Code Mode",
+            "blocks": [
+                {"_tag": "tool", "path": ["github-enterprise"], "text": "top-level"},
+                {"_tag": "unlisted", "path": ["standalone"], "text": "unlisted"},
+                {"_tag": "unlisted", "path": ["github-enterprise", "search"], "text": "nested-unlisted"},
+                {"_tag": "other", "text": "other"},
+                {"_tag": "more", "text": "more"},
+                {"_tag": "namespace", "path": ["github-enterprise", "issues"], "text": "namespace"},
+                {"_tag": "tool", "path": ["github-enterprise", "issues", "list"], "text": "nested"}
+            ]
+        });
+        assert_eq!(
+            super::catalog(&catalog),
+            Some(vec![(
+                "github-enterprise".into(),
+                "nested-unlisted\nnamespace\nnested".into()
+            )])
+        );
     }
 
     #[test]
@@ -3255,8 +3374,52 @@ mod tests {
         let used = row("used-skill");
         assert_eq!(used.calls, Some(1));
         assert_eq!(used.verdict, Some(Verdict::Keep));
-        assert_eq!(row("t3-code").calls, Some(1));
+        let t3 = row("t3-code");
+        assert_eq!(t3.calls, Some(1));
         assert_eq!(row("/work/repo/AGENTS.md").kind, ContextKind::Instructions);
         assert!(report.context.iter().all(|c| c.priced > 0));
+    }
+
+    #[test]
+    fn a_block_catalog_server_uses_its_opencode_switch() {
+        let w = Workspace::new();
+        opencode_database(&w.home);
+        let file = w.home.join(".local/share/opencode/opencode.db");
+        let db = sqlite_writer(&file);
+        db.execute(
+            "UPDATE instruction_blob SET value = (SELECT value FROM instruction_blob WHERE hash = 'h4') WHERE hash = 'h3'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let config = w.home.join(".config/opencode/opencode.jsonc");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"mcp":{"servers":{"t3-code":{"type":"remote","url":"https://example.invalid"}}}}"#,
+        )
+        .unwrap();
+        let scan = crate::reader::scan(&w.scan_options()).unwrap();
+        let report = crate::replay::analyze(crate::replay::AnalyzeOptions {
+            scan,
+            catalog: &prices(),
+            since: None,
+            now: OPENCODE_START + 60_000,
+            max_cost_per_use_usd: 1.0,
+            reading: None,
+        })
+        .unwrap();
+        let t3 = report
+            .context
+            .iter()
+            .flat_map(|c| std::iter::once(c).chain(&c.details))
+            .find(|c| c.name == "t3-code")
+            .expect("the block catalog server row");
+        assert_eq!(t3.calls, Some(1));
+        assert!(t3.tokens.is_some());
+        assert_eq!(
+            t3.control.as_ref().unwrap().path,
+            ["mcp", "servers", "t3-code", "disabled"]
+        );
     }
 }

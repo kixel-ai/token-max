@@ -749,6 +749,15 @@ pub fn opencode_database(home: &Path) -> PathBuf {
                 "entries": [{"line": "- thread_list", "path": "t3-code.thread_list"}],
                 "count": 1}], "shown": 1, "total": 1}),
         ),
+        (
+            "h4",
+            json!({"header": "# Code Mode", "blocks": [
+                {"_tag": "namespace", "path": ["t3-code-0123456789abcdef"],
+                    "text": "- t3-code-0123456789abcdef (1 tool) // T3"},
+                {"_tag": "tool", "path": ["t3-code-0123456789abcdef", "thread_list"],
+                    "text": "- thread_list"}
+            ]}),
+        ),
     ];
     for (hash, value) in blobs {
         db.execute(

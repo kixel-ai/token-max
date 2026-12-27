@@ -43,7 +43,6 @@ Settled maintainer goal and audit findings (2026-12-27):
   [#561](https://github.com/kixel-ai/token-max/pull/561); nothing remains in
   `quest/parked/` to touch.
 
-The remaining work covers `AGENTS.md` and a maintainer-host site capture.
+The remaining work covers a maintainer-host site capture.
 
-1. [Remove OpenCode from AGENTS.md](/quest/m4/remove-opencode/agents-md.md)
-2. [Regenerate max.kixel.me doctor transcript and og.png without OpenCode](/quest/m4/remove-opencode/regenerate-site.md)
+1. [Regenerate max.kixel.me doctor transcript and og.png without OpenCode](/quest/m4/remove-opencode/regenerate-site.md)

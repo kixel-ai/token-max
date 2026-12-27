@@ -645,7 +645,7 @@ fn extrapolate(rows: &[ProfileShare], recorded: u64, unrecorded: u64) -> (Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::owner::{SettingOwner, Site};
+    use crate::owner::SettingOwner;
 
     /// A share whose recorded requests loaded `costs` where priced, and `extra` more
     /// requests that recorded no context but read memory back for $10 each.
@@ -670,6 +670,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn codex_memory_keeps_secondary_composite_path_spelling() {
+        use crate::owner::Site;
+
         let workspace = crate::test_support::Workspace::new();
         let first = workspace.home.join("first.toml");
         let second = workspace.home.join("second.toml");

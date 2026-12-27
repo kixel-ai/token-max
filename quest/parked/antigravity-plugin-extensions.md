@@ -10,7 +10,8 @@ shipped `agy` loads them, as its `agy plugin validate` shows.
 
 `agy` 1.5.17's and 1.5.20's validators ignore `skills`, `agents`, `rules` and
 `hooks` under `extensions["com.google.antigravity"]` ("unknown field ... is
-ignored"), and 1.5.17's rejects the 1.1.0 `$schema`. Decided 2026-11-29
+ignored"), and 1.5.17's rejects the 1.1.0 `$schema`. 1.6.1 accepts that
+`$schema` and still ignores all four fields. Decided 2026-11-29
 (maintainer, /quest-run): ✅ defer until a shipped agy reads them (rejected:
 implement now; drop)
 - Decided 2026-11-30 (maintainer, /quest-run): ✅ keep this parked follow-up

@@ -53,9 +53,14 @@ Each run:
 
 The recurrence ends when the maintainer drops this quest.
 
-Baseline checked 2026-12-08: Claude Code 2.1.340, codex-cli 0.175.0,
-OpenCode 2.4.6 and agy 1.5.27. Read stable notes since 2.1.322, 0.167.1,
-2.4.1 and 1.5.20 respectively. `agy changelog` on 1.5.26 included 1.5.27.
+Baseline checked 2026-12-26: Claude Code 2.1.358, codex-cli 0.180.0,
+OpenCode 2.6.7 and agy 1.6.4. Read stable notes since 2.1.340, 0.175.0, 2.4.6
+and 1.5.27 respectively. `agy changelog` on 1.6.1 included 1.6.4.
+`code.claude.com` was unreachable from the host, so the Claude Code references
+came from web archive captures: settings and model configuration from
+2026-12-25, and environment variables, fast mode and MCP from 2026-12-24, all
+after 2.1.358. The advisor page's latest capture is from 2026-12-21, hours before
+2.1.354.
 
 Keep the earlier survey's rejections unless changed: Claude Code
 `includeGitInstructions: false` (right only
@@ -73,62 +78,79 @@ telemetry (not cost or capability); the Antigravity IDE and desktop app
 (`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
 card for agy, since Kixel has no agy pick yet.
 
-Survey, 2026-12-08:
+Survey, 2026-12-26. Five quests proposed in
+[token-max#546](https://github.com/kixel-ai/token-max/pull/546), where the
+maintainer picks which to keep: Opus 5.6 and Sonnet 5.6 effort with Kixel's
+pick, current Claude models in the fast mode and advisor checks, skills from
+Claude Code MCP servers, OpenCode's managed config, and the new form OpenCode
+2.6.0 stores its Code Mode catalog in, which hides MCP servers from `doctor`.
+OpenCode 2.6.0's context caps went into the
+[parked OpenCode replays](/quest/parked/opencode-replays.md).
 
-- Check again whether Codex makes its code-mode `wait` polling
-  [user-controllable](https://github.com/openai/codex/issues/38495). The
-  [0.175.0 handler](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/code_mode/wait_handler.rs)
-  still takes a model-chosen yield or its fixed fallback. The existing
-  `features.code_mode.default_exec_yield_time_ms` and
-  `background_terminal_max_timeout` control `exec` and nested `write_stdin`,
-  respectively. Both were already in the 0.167.1 schema. `codex debug models`
-  on 0.174.0 still showed `code_mode_only` for GPT-6.2 Sol and Astra, and
-  no catalog override for GPT-5.5. Keep the rejection of a general
-  `features.code_mode` recommendation. The transcript can't price the
-  tool-surface change where the switch is available.
-- Keep watching whether Claude Code moves the cache breakpoint ahead of a
-  subagent's per-spawn brief or adds a setting. The
-  [upstream issue](https://github.com/anthropics/claude-code/issues/112089)
-  remains open and the notes do not identify a fix. The separate change
-  to progress summaries affects side requests after spawning.
-- The Claude Code notes extend configurable prices for gateways, add a
-  switch for the invalid-thinking retry probe, and expand the short system
-  prompt default for some custom IDs. The first changes harness-side
-  estimates, the second is a gateway recovery workaround, and the last
-  changes instructions and tool descriptions. Skip new advice. The plan-mode
-  compaction model change is already priced from the linked summary request;
-  the VS Code expansion of prompt suggestions remains an unmeasured client.
-- Codex's reasoning summary picker governs what is displayed. Deferred
-  startup for cached optional stdio MCP servers does not remove their
-  recorded tool definitions. Skip cost advice for those changes and for
-  disabling incremental tool updates on legacy Vertex, whose release
-  recommends the default behavior. Custom provider pricing landed in
-  [token-max#427](https://github.com/kixel-ai/token-max/pull/427).
-- OpenCode 2.4.5's pinned-only Code Mode catalog still records namespace
-  counts and visible tool lines in the shape `token-max` reads. The title
-  model picker exposes the existing `agents.title.model` key, whose side
-  requests are outside the observed message reader. Skip advice for its
-  model choice and for `compatibility.requireSignature`, an endpoint
-  compatibility override that changes retained reasoning. The removed
-  `model_speeds` experiment had no token-max check.
-- agy 1.5.26 lazily loads client-supplied ACP MCP tools by default. Its eager
-  overrides are client launch metadata, outside the on-disk MCP settings
-  this tool reads, so skip a card. A synthetic 1.1.0 plugin still got each
-  custom extension field ignored in `agy plugin validate` on 1.5.26. Keep
-  the [extension quest](/quest/parked/antigravity-plugin-extensions.md)
-  parked. The 1.5.21 direct Gemini continuation fix describes context
-  reporting, with no separately documented change to transcript billing
-  fields.
-- The eight official typed-language LSP entries still match the table's
-  commands and extension keys, and none sets `defaultEnabled`. Leave the
-  table as is. The price refresh accepted the two confirmed zero-rate
-  changes for SubQ Savant 1.4 from Kilo and Vercel. Empty `accepted.json`
-  before the next refresh, as the [price reference](/docs/reference.md#prices)
-  specifies.
+Watch:
+
+- Claude Code's built-in Claude Platform plugin (2.1.349), on by default for Pro,
+  Max and Ultra in terminal sessions. `/plugin` turns it off. Too few sessions
+  here mention it to show what its tools or skills cost, or whether their lines
+  name that switch.
+- Codex 0.180.0 sends approval requests in a workspace-write sandbox to an
+  automatic reviewer (`approvals_reviewer`) unless a setting says otherwise.
+  Reviews run on `codex-auto-review`, which has no public price, and no 0.180.0
+  history exists on the host to show how rollouts record them. Plan a line
+  once one does.
+- Codex's [`wait` polling](https://github.com/openai/codex/issues/38495) is still
+  not user-controllable: the issue is open and the 0.180.0 config schema adds no
+  such key. `codex debug models` on 0.177.4 still shows `code_mode_only` for
+  GPT-6.x. Keep the rejection of a general `features.code_mode` recommendation,
+  whose tool-surface change the transcript can't price.
+- Codex's grouped skill catalog (`skills.catalog_layout`): every 0.180.0 model
+  leaves it unset. Grouped lines would not match the listing reader in
+  `src/exposure.rs`, so plan a fix if a model or default turns it on.
+- Whether Claude Code moves the cache breakpoint ahead of a subagent's per-spawn
+  brief. [#112089](https://github.com/anthropics/claude-code/issues/112089) was
+  closed as a duplicate of
+  [#108628](https://github.com/anthropics/claude-code/issues/108628), which is
+  open; watch that one.
+- Claude Code's `CLAUDE_CODE_WEB_SEARCH_MODEL` (2.1.349) picks the model that runs
+  web searches. The docs recommend no value, so there is no advice to quote in a
+  card, and no search request showed up in the messages of 1,500 recent
+  transcripts. Plan a line if transcripts start recording them.
+- Codex 0.178.0 made GPT-6.3 Astra its default model. token-max follows the
+  recorded model, so only Kixel's Codex pick could change, and no guidance
+  compares it with Sol 6.2 yet.
+
+Rejected, unless a later release changes them:
+
+- Codex: `features.omit_skill_descriptions`, on by default since 0.176.0, already
+  the cheaper value. Skill lines still parse without descriptions, and one that
+  turns it off pays for them on each skill's own line.
+- Codex: persistent effort on GPT-6.3 Astra (no guidance or price), per-run
+  `codex exec` flags, and features that are off or under development.
+- OpenCode: a subagent depth of 2 by default (capability, no cost advice),
+  middle truncation of tool output, `idle_compaction` (added in 2.6.0, gone by
+  2.6.7), and the Console workspace config, which is held only in memory.
+- agy: subagent nesting down to 5, reads without line numbers, subagents on any
+  Gemini model, and display or shared server settings.
+- Claude Code: up to 64 subagents at once, and `/usage` display changes.
+- From the 2026-12-08 survey: prices for gateways, the invalid-thinking probe and
+  the short system prompt for custom IDs (Claude Code); the reasoning summary
+  picker, deferred MCP startup and legacy Vertex tool updates (Codex); the title
+  model and `compatibility.requireSignature` (OpenCode); eager ACP MCP tools
+  (agy).
+
+Unchanged:
+
+- The eight typed-language LSP entries match the table's commands and extension
+  keys, and none sets `defaultEnabled`.
+- agy 1.6.1 still ignores the custom extension fields, so the
+  [extension quest](/quest/parked/antigravity-plugin-extensions.md) stays parked.
+- The price refresh accepted one confirmed zero rate, OpenRouter's cache reads
+  for GLM 5.3. Empty `accepted.json` before the next refresh, as the
+  [price reference](/docs/reference.md#prices) specifies.
 
 Decided 2026-11-25 (maintainer, /quest-plan over three posts):
 
-- Subagent spawns rewriting start-up context to cache (#112089, filed on
+- Subagent spawns rewriting start-up context to cache (#112089, now #108628, filed on
   2.1.332): ✅ watch it here (rejected: evidence on the `Subagent models`
   lines with a replay of a breakpoint before the brief; drop it). No setting
   changes it, and on the maintainer's host a spawn's first request writes a
@@ -150,4 +172,4 @@ Decided 2026-11-25 (maintainer, /quest-plan over three posts):
 
 ## Scheduled
 
-- 2026-12-21 - two weeks after the 2026-12-07 scheduled run
+- 2027-01-04 - two weeks after the 2026-12-21 scheduled run

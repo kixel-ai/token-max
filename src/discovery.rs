@@ -1118,14 +1118,14 @@ pub(crate) fn settle_ttls<'d>(
     for bucket in [crate::model::Bucket::Main, crate::model::Bucket::Subagent] {
         let ttl = profile.ttl.get(bucket);
         let pinnable = ttl.value.is_none() && ttl.reason == TTL_BILLING_UNKNOWN;
-        let owner = crate::rows::canonical(&ttl.owner.to_string());
+        let owner = crate::rows::canonical(&ttl.owner);
         // Pinning a TTL covers another default, but not a project that turns caching off.
         let varies = directories
             .clone()
             .filter_map(|cwd| profile.ttl_directories.get(cwd))
             .map(|d| d.get(bucket))
             .any(|d| {
-                crate::rows::canonical(&d.owner.to_string()) != owner
+                crate::rows::canonical(&d.owner) != owner
                     || (d.value != ttl.value && !pinnable)
                     || (pinnable && d.value.is_none() && d.reason != ttl.reason)
             });
@@ -1413,7 +1413,7 @@ fn leave_out(left_out: &mut Vec<String>, file: &str) {
 fn unknown_ttls(files: &[String]) -> PerBucket<TtlControl> {
     let control = TtlControl {
         value: None,
-        owner: SettingOwner::new(Site::Composite(files.join(", "))),
+        owner: SettingOwner::new(Site::Unresolved(files.join(", "))),
         reason: unreadable_project(files),
         varies: false,
     };
@@ -2329,10 +2329,12 @@ pub fn discover_codex_controls(
                     "named config profiles",
                     "named config profiles can override automatic recaps; --profile and CLI/session selection are not recorded",
                 );
-                base[0].owner = SettingOwner::new(Site::Composite(format!(
-                    "{}; {file}:tui.auto_recap (--profile selection unresolved)",
-                    base[0].owner
-                )));
+                base[0].owner = SettingOwner::new(Site::Composite {
+                    first: Box::new(std::mem::take(&mut base[0].owner)),
+                    other: Box::new(SettingOwner::key(&file, "tui.auto_recap")),
+                    join: "; ",
+                    suffix: " (--profile selection unresolved)",
+                });
             }
         }
         // Named profiles can set memories too, and which one launched is not recorded.
@@ -2522,7 +2524,7 @@ pub fn discover_codex_controls(
                     SpeedControl {
                         value: None,
                         resolved: false,
-                        owner: SettingOwner::new(Site::Composite(broken.join(", "))),
+                        owner: SettingOwner::new(Site::Unresolved(broken.join(", "))),
                         reason: why,
                         ..speed
                     },
@@ -3044,7 +3046,7 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
-            speed.owner = SettingOwner::new(Site::Composite(format!(
+            speed.owner = SettingOwner::new(Site::Unresolved(format!(
                 "{settings_file}; {file} (--profile selection unresolved)"
             )));
         }

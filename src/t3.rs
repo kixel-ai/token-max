@@ -3021,15 +3021,28 @@ enum Control {
     Bash,
 }
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+enum ControlKey {
+    Speed(crate::rows::Key),
+    Ttl(crate::rows::Key<crate::rows::Lifetime>),
+    Compaction(crate::rows::Key<crate::rows::Compaction>),
+    Bash(crate::bash::BashKey),
+}
+
 impl Control {
     /// The owner that puts a profile on this control's line, as its check groups them, or
     /// None when no line of this control covers the profile.
-    fn owner(self, p: &Profile) -> Option<String> {
+    fn owner(self, p: &Profile) -> Option<ControlKey> {
         match self {
-            Control::Speed => p.speed.as_ref().map(|s| s.owner.to_string()),
-            Control::Ttl(bucket) => Some(crate::rows::ttl_owner(p, bucket)),
-            Control::Compaction => Some(crate::rows::compaction_owner(p)),
-            Control::Bash => crate::bash::owner(p),
+            Control::Speed => p
+                .speed
+                .as_ref()
+                .map(|s| ControlKey::Speed(crate::rows::key(p, &s.owner))),
+            Control::Ttl(bucket) => {
+                Some(ControlKey::Ttl(crate::rows::ttl_attribution_key(p, bucket)))
+            }
+            Control::Compaction => Some(ControlKey::Compaction(crate::rows::compaction_owner(p))),
+            Control::Bash => crate::bash::owner(p).map(ControlKey::Bash),
         }
     }
 }
@@ -3057,12 +3070,12 @@ fn unsettled_for(
         profiles
             .iter()
             .find(|p| &p.id == id)
-            .and_then(|p| Some(crate::rows::key(p, &control.owner(p)?)))
+            .and_then(|p| control.owner(p))
     };
     let mut open = HashSet::default();
     for owners in unsettled {
         // A removed instance, or one no line of the control covers, is a line of its own.
-        let lines: HashSet<Option<String>> = owners
+        let lines: HashSet<Option<ControlKey>> = owners
             .profiles
             .iter()
             .chain(&owners.outside)
@@ -3073,7 +3086,7 @@ fn unsettled_for(
         }
     }
     // A check reads its line's lead, so an opened profile opens every profile on its line.
-    let opened: HashSet<String> = open.iter().filter_map(line).collect();
+    let opened: HashSet<ControlKey> = open.iter().filter_map(line).collect();
     open.extend(
         profiles
             .iter()

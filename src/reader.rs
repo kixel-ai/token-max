@@ -1553,6 +1553,9 @@ impl Reader {
         }
         for (file, ids) in databases {
             let history = crate::opencode::read(&file, &ids)?;
+            for issue in &history.issues {
+                self.issues.insert(issue.clone().into());
+            }
             let file: Text = file.into();
             for session in &history.sessions {
                 self.sessions.recorded(Harness::OpenCode, session, &file);

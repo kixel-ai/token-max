@@ -105,16 +105,13 @@ pub fn control(scopes: &[SettingsScope], env: &Env, user_file: &str) -> AdvisorC
 /// What puts a profile on an advisor line: the `advisorModel` owner, and the main-session
 /// default, control and model allowlist the line's card reads. None without an advisor
 /// control.
-pub(crate) fn owner(p: &Profile) -> Option<String> {
+pub(crate) fn owner(p: &Profile) -> Option<crate::rows::Key<impl Eq + std::hash::Hash + '_>> {
     let a = p.advisor.as_ref()?;
     let main = p
         .effort
         .as_ref()
         .map(|e| (&e.model, &e.model_owner, &e.unresolved));
-    Some(format!(
-        "{}\nmain {main:?}\n{:?} {:?} {:?}\n{:?}",
-        a.owner, a.model, a.blocked, a.gateway, p.allowlist
-    ))
+    Some(crate::rows::key(p, &a.owner).with((main, &a.model, &a.blocked, &a.gateway, &p.allowlist)))
 }
 
 /// A canonical Claude model ID's major and minor version, such as `(5, 5)` for
@@ -222,7 +219,7 @@ pub fn advisor_use(scan: &Scan, catalog: &Catalog, since: Option<Millis>) -> Vec
     // A T3 instance has no card of its own, but its threads read its settings file, so its
     // calls count on the first line whose advisorModel that file owns. A line whose owner is
     // another file, such as a project's, is a setting the threads may never read.
-    let file = |p: &Profile| crate::rows::canonical(&format!("{}:", p.settings_file));
+    let file = |p: &Profile| crate::rows::canonical_file(&p.settings_file);
     let mut t3: Vec<&Profile> = scan
         .profiles
         .iter()
@@ -236,7 +233,7 @@ pub fn advisor_use(scan: &Scan, catalog: &Catalog, since: Option<Millis>) -> Vec
         let owned = control
             .owner
             .setting()
-            .map(|(f, _)| crate::rows::canonical(&format!("{f}:")));
+            .map(|(f, _)| crate::rows::canonical_file(f));
         let mut ids = line.ids.clone();
         // Launch settings token-max can't resolve may replace the file, and a disabled
         // instance keeps a line naming it, as `rows::owner_file` does.
@@ -256,7 +253,7 @@ pub fn advisor_use(scan: &Scan, catalog: &Catalog, since: Option<Millis>) -> Vec
     // The rest read a file no card does, as in a scan of only `--t3-dir`.
     let unresolved = |p: &Profile| p.t3.as_ref().is_some_and(|t| t.settings_unresolved);
     // Unresolved launch settings leave the file unknown, and the instance on a line of its own.
-    for line in crate::rows::groups(t3, |p| format!("{}:", p.settings_file)) {
+    for line in crate::rows::groups(t3, crate::rows::settings_key) {
         let owner = (!unresolved(line.lead)).then(|| format!("{}:{KEY}", line.lead.settings_file));
         owners.push(owner.clone().unwrap_or_default());
         lines.push((line.ids.clone(), line.ids, AdvisorLine::T3 { owner }));

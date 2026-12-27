@@ -49,6 +49,16 @@ What OpenCode v2.4.1's source and this host's database show:
   usage events, so `background` cannot be priced; `keep.tokens` changes the
   resumed prefix, which recorded counts do not split; `auto: false` cannot be
   replayed.
+- OpenCode 2.6.0 lowers that window before the trigger is computed (v2.6.7's
+  `packages/core/src/plugin/provider/{claude,openai}-context-caps.ts`). Claude
+  models above 432,000 tokens are capped at 432,000 on every provider, so they
+  compact near 367,200. On the `openai` provider, GPT-6.1 and later Sol and
+  Terra are capped at 500,000 input tokens and older ones at 272,000, and with a
+  ChatGPT sign-in so is Astra at 272,000. Other metered GPT models stop at their
+  first catalog price increase. A `limit.context` the user sets overrides the
+  Claude cap; raising an OpenAI one also needs `limit.input`, which the cap sets
+  too. The `plugins` entries `"-opencode.provider.claude-context-caps"` and
+  `"-opencode.provider.openai-context-caps"` opt out.
 - On the maintainer's host: 22,459 OpenCode requests, all through `opencode`
   and `opencode-go` with no recorded cache writes, no compaction in any
   session, and warming unset. Neither check would price anything there, so
@@ -84,6 +94,10 @@ Recommendations:
 - `Harness::replayed()` in `src/model.rs` keeps OpenCode out of the
   compaction and keepalive replays (and the transcript audit) today; each
   replay this quest adds lifts that exclusion for its own check.
+- Use the capped window for what a setting would do now on OpenCode 2.6.0 or
+  later, and the model's own limit on an older one, through `Needs` in
+  `src/version.rs`. A session records only the version that created it, so an
+  older one may have run under either. Recheck the caps before building.
 - Document replay assumptions and limits in `docs/reference.md` and
   `docs/semantics.md`.
 

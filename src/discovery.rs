@@ -415,6 +415,14 @@ pub(crate) fn dirname(path: &str) -> &str {
     }
 }
 
+/// The last component of a file path.
+pub(crate) fn basename(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+}
+
 /// `fs.realpath`, as a string. Canonical Windows paths carry a `\\?\` prefix Node never shows.
 pub(crate) fn realpath(path: &str) -> std::io::Result<String> {
     let canonical = fs::canonicalize(path)?
@@ -1110,14 +1118,14 @@ pub(crate) fn settle_ttls<'d>(
     for bucket in [crate::model::Bucket::Main, crate::model::Bucket::Subagent] {
         let ttl = profile.ttl.get(bucket);
         let pinnable = ttl.value.is_none() && ttl.reason == TTL_BILLING_UNKNOWN;
-        let owner = crate::rows::canonical(&ttl.owner.to_string());
+        let owner = crate::rows::canonical(&ttl.owner);
         // Pinning a TTL covers another default, but not a project that turns caching off.
         let varies = directories
             .clone()
             .filter_map(|cwd| profile.ttl_directories.get(cwd))
             .map(|d| d.get(bucket))
             .any(|d| {
-                crate::rows::canonical(&d.owner.to_string()) != owner
+                crate::rows::canonical(&d.owner) != owner
                     || (d.value != ttl.value && !pinnable)
                     || (pinnable && d.value.is_none() && d.reason != ttl.reason)
             });
@@ -1405,7 +1413,7 @@ fn leave_out(left_out: &mut Vec<String>, file: &str) {
 fn unknown_ttls(files: &[String]) -> PerBucket<TtlControl> {
     let control = TtlControl {
         value: None,
-        owner: SettingOwner::new(Site::Composite(files.join(", "))),
+        owner: SettingOwner::new(Site::Unresolved(files.join(", "))),
         reason: unreadable_project(files),
         varies: false,
     };
@@ -2321,10 +2329,12 @@ pub fn discover_codex_controls(
                     "named config profiles",
                     "named config profiles can override automatic recaps; --profile and CLI/session selection are not recorded",
                 );
-                base[0].owner = SettingOwner::new(Site::Composite(format!(
-                    "{}; {file}:tui.auto_recap (--profile selection unresolved)",
-                    base[0].owner
-                )));
+                base[0].owner = SettingOwner::new(Site::Composite {
+                    first: Box::new(std::mem::take(&mut base[0].owner)),
+                    other: Box::new(SettingOwner::key(&file, "tui.auto_recap")),
+                    join: "; ",
+                    suffix: " (--profile selection unresolved)",
+                });
             }
         }
         // Named profiles can set memories too, and which one launched is not recorded.
@@ -2514,7 +2524,7 @@ pub fn discover_codex_controls(
                     SpeedControl {
                         value: None,
                         resolved: false,
-                        owner: SettingOwner::new(Site::Composite(broken.join(", "))),
+                        owner: SettingOwner::new(Site::Unresolved(broken.join(", "))),
                         reason: why,
                         ..speed
                     },
@@ -3036,7 +3046,7 @@ fn codex_speed(speed: &mut SpeedControl, sources: &CodexSpeedSources) -> Result<
             speed.value = None;
             speed.resolved = false;
             speed.reason = "named profile files can override speed/model/gates; --profile selection is unobserved".into();
-            speed.owner = SettingOwner::new(Site::Composite(format!(
+            speed.owner = SettingOwner::new(Site::Unresolved(format!(
                 "{settings_file}; {file} (--profile selection unresolved)"
             )));
         }
@@ -3070,34 +3080,93 @@ type FileKey = (u64, u64, String);
 /// A file's identity and length, read together so a replacement cannot pair one file's length
 /// with another's identity.
 #[cfg(unix)]
-fn file_key(info: &fs::Metadata, _canonical: &str) -> (FileKey, u64) {
+fn file_key(info: &fs::Metadata, _canonical: &str) -> std::io::Result<(FileKey, u64)> {
     use std::os::unix::fs::MetadataExt;
-    ((info.dev(), info.ino(), String::new()), info.len())
+    Ok(((info.dev(), info.ino(), String::new()), info.len()))
 }
 
 /// The volume serial number and file index Node's `stat` reports as `dev` and `ino` on Windows,
 /// with the length from the same handle.
 #[cfg(windows)]
-fn file_key(info: &fs::Metadata, canonical: &str) -> (FileKey, u64) {
+fn file_key(info: &fs::Metadata, canonical: &str) -> std::io::Result<(FileKey, u64)> {
     let handle = winapi_util::Handle::from_path_any(canonical);
-    match handle.and_then(|h| winapi_util::file::information(&h)) {
-        Ok(file) => (
-            (
-                file.volume_serial_number(),
-                file.file_index(),
-                String::new(),
+    Ok(
+        match handle.and_then(|h| winapi_util::file::information(&h)) {
+            Ok(file) => (
+                (
+                    file.volume_serial_number(),
+                    file.file_index(),
+                    String::new(),
+                ),
+                file.file_size(),
             ),
-            file.file_size(),
-        ),
-        // An unopenable file fails later at read time with a safe error.
-        Err(_) => ((0, 0, canonical.to_string()), info.len()),
-    }
+            // Moved or deleted since its metadata was read.
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
+            // An unopenable file fails later at read time with a safe error.
+            Err(_) => ((0, 0, canonical.to_string()), info.len()),
+        },
+    )
 }
 
 /// Without device and inode numbers, the canonical path is the identity.
 #[cfg(not(any(unix, windows)))]
-fn file_key(info: &fs::Metadata, canonical: &str) -> (FileKey, u64) {
-    ((0, 0, canonical.to_string()), info.len())
+fn file_key(info: &fs::Metadata, canonical: &str) -> std::io::Result<(FileKey, u64)> {
+    Ok(((0, 0, canonical.to_string()), info.len()))
+}
+
+/// Where a Codex home keeps the rollouts it archives, which it moves out of `sessions`.
+const CODEX_ARCHIVE: &str = "archived_sessions";
+
+/// The canonical directory at `path` that holds transcripts; None when it does not exist.
+fn history_directory(path: &str) -> Result<Option<String>, ScanError> {
+    match realpath(path) {
+        Ok(history) => Ok(Some(history)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(error("cannot inspect transcript directory", path, 0)),
+    }
+}
+
+/// A path under a history directory, as one look at it found it.
+struct Found {
+    canonical: String,
+    info: fs::Metadata,
+    key: FileKey,
+    length: u64,
+}
+
+impl Found {
+    fn at(path: &str, kind: Option<fs::FileType>) -> std::io::Result<Self> {
+        // A known non-symlink type means the path is already canonical: its parent was.
+        let canonical = match kind {
+            Some(kind) if !kind.is_symlink() => path.to_string(),
+            _ => realpath(path)?,
+        };
+        let info = fs::metadata(&canonical)?;
+        let (key, length) = file_key(&info, &canonical)?;
+        Ok(Self {
+            canonical,
+            info,
+            key,
+            length,
+        })
+    }
+
+    /// The rollout listed at `path`, which its Codex home has since moved to `archive`.
+    fn archived(path: &str, archive: &str) -> Option<Self> {
+        let moved = join(&[archive, basename(path)]);
+        Self::at(&moved, None).ok().filter(|f| f.info.is_file())
+    }
+}
+
+#[cfg(test)]
+type OnListed = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called with each history directory once it is listed and before its entries are
+    /// inspected, so a test can move a transcript between the two.
+    pub(crate) static ON_LISTED: std::cell::RefCell<Option<OnListed>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Snapshots in discovery order, and the directories each profile has already walked.
@@ -3109,27 +3178,30 @@ struct Walk {
 
 impl Walk {
     /// Record every `.jsonl` file under `history`, depth first in sorted order, without following a directory twice.
+    /// A Codex rollout archived after its directory was listed is recorded where it moved.
     fn history(&mut self, history: &str, index: usize, profile: &Profile) -> Result<(), ScanError> {
-        // A known non-symlink type means the path is already canonical: its parent was.
+        let archive =
+            (profile.harness == Harness::Codex).then(|| join(&[&profile.root, CODEX_ARCHIVE]));
         let mut stack: Vec<(String, Option<fs::FileType>)> = vec![(history.to_string(), None)];
         while let Some((path, kind)) = stack.pop() {
             let fail = || error("cannot snapshot selected history", &path, 0);
-            let (canonical, info) = match kind {
-                Some(kind) if !kind.is_symlink() => {
-                    let wanted = kind.is_dir() || (kind.is_file() && path.ends_with(".jsonl"));
-                    if !wanted {
-                        continue;
-                    }
-                    let info = fs::metadata(&path).map_err(|_| fail())?;
-                    (path.clone(), info)
-                }
-                _ => {
-                    let canonical = realpath(&path).map_err(|_| fail())?;
-                    let info = fs::metadata(&canonical).map_err(|_| fail())?;
-                    (canonical, info)
-                }
-            };
-            let (key, length) = file_key(&info, &canonical);
+            let transcript = path.ends_with(".jsonl");
+            if kind.is_some_and(|k| !(k.is_symlink() || k.is_dir() || k.is_file() && transcript)) {
+                continue;
+            }
+            let found = Found::at(&path, kind).or_else(|e| {
+                let gone = transcript && e.kind() == ErrorKind::NotFound;
+                let archive = archive.as_deref().filter(|_| gone);
+                archive
+                    .and_then(|archive| Found::archived(&path, archive))
+                    .ok_or_else(fail)
+            })?;
+            let Found {
+                canonical,
+                info,
+                key,
+                length,
+            } = found;
             if info.is_dir() {
                 if !self.visited.insert((key, index)) {
                     continue;
@@ -3139,9 +3211,11 @@ impl Walk {
                     let entry = entry.map_err(|_| fail())?;
                     let name = entry.file_name();
                     // Node names entries lossily; a non-UTF-8 name then fails to resolve.
-                    let kind = match name.to_str() {
-                        Some(_) => Some(entry.file_type().map_err(|_| fail())?),
-                        None => None,
+                    // Where the listing has no types, an entry moved since has none either.
+                    let kind = match name.to_str().map(|_| entry.file_type()) {
+                        Some(Ok(kind)) => Some(kind),
+                        Some(Err(e)) if e.kind() != ErrorKind::NotFound => return Err(fail()),
+                        _ => None,
                     };
                     entries.push((name.to_string_lossy().into_owned(), kind));
                 }
@@ -3150,12 +3224,19 @@ impl Walk {
                 for (name, kind) in entries.into_iter().rev() {
                     stack.push((join(&[&canonical, &name]), kind));
                 }
-            } else if info.is_file() && path.ends_with(".jsonl") {
+                #[cfg(test)]
+                ON_LISTED.with_borrow_mut(|hook| {
+                    if let Some(hook) = hook {
+                        hook(&canonical);
+                    }
+                });
+            } else if info.is_file() && transcript {
                 let id = &profile.id;
                 match self.files.get_mut(&key) {
                     Some(previous) => {
                         if !previous.profiles.contains(id) {
                             previous.profiles.push(id.clone());
+                            previous.archives.extend(archive.clone());
                         }
                     }
                     None => {
@@ -3163,6 +3244,7 @@ impl Walk {
                             file: canonical,
                             harness: profile.harness,
                             profiles: vec![id.clone()],
+                            archives: archive.iter().cloned().collect(),
                             bytes: length,
                             device: key.0,
                             inode: key.1,
@@ -3356,15 +3438,10 @@ pub(crate) fn profile(
     let names: &[&str] = if claude {
         &["projects"]
     } else {
-        &["sessions", "archived_sessions"]
+        &["sessions", CODEX_ARCHIVE]
     };
     for name in names {
-        let path = join(&[&canonical, name]);
-        match realpath(&path) {
-            Ok(history) => histories.push(history),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(error("cannot inspect transcript directory", &path, 0)),
-        }
+        histories.extend(history_directory(&join(&[&canonical, name]))?);
     }
     // Only a Claude profile on the Anthropic API has a billing-dependent default.
     let provider_unresolved = policy.as_ref().and_then(Policy::provider).is_some();
@@ -4022,12 +4099,20 @@ pub fn discover(options: &DiscoveryOptions) -> Result<Discovery, ScanError> {
     }
     let mut walk = Walk::default();
     // OpenCode's database and Antigravity's transcripts are read by their own modules.
-    for (index, profile) in profiles.iter().enumerate() {
+    for (index, profile) in profiles.iter_mut().enumerate() {
         if profile.harness.own_reader() {
             continue;
         }
         for history in &profile.histories {
             walk.history(history, index, profile)?;
+        }
+        // Codex creates its archive with the first rollout it archives, which may be now.
+        if profile.harness == Harness::Codex
+            && let Some(archive) = history_directory(&join(&[&profile.root, CODEX_ARCHIVE]))?
+            && !profile.histories.contains(&archive)
+        {
+            walk.history(&archive, index, profile)?;
+            profile.histories.push(archive);
         }
     }
     Ok(Discovery {

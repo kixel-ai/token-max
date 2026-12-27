@@ -71,7 +71,7 @@ pub fn background_checks(input: &BackgroundInput<'_>) -> Vec<BackgroundCheck> {
     let mut result = vec![];
     // These features run only in the native terminal clients, so T3's profiles have none.
     let native = input.scan.profiles.iter().filter(|p| p.t3.is_none());
-    for line in crate::rows::groups(native, |p| format!("{}:background", p.settings_file)) {
+    for line in crate::rows::groups(native, crate::rows::settings_key) {
         let profile = line.lead;
         let requests: Vec<&Request> = input
             .scan

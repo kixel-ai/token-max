@@ -25,6 +25,6 @@ A Rust CLI that reads this host's Claude Code, Codex, OpenCode and Antigravity t
 ## Upstreams & Downstreams
 
 - **Upstreams**: `kixel-ai/crabx` (release pipeline) and `kixel-ai/quest`.
-- **Downstreams**: `kixel-ai/quest` (`flake.nix`, used by `quest implementer`, `quest records flush`, `quest review`, and `quest advise`) and `kixel-ai/dotfiles` (private; host installs).
+- **Downstreams**: `kixel-ai/quest` (`flake.nix`, used by `quest review` and `quest records flush`) and `kixel-ai/dotfiles` (private; host installs).
 
 Quests: before any work, run `quest context` and follow it, unless this session already holds its rules.

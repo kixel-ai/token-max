@@ -1467,8 +1467,7 @@ impl<'a> Out<'a> {
             .iter()
             .map(|id| {
                 let p = self.profiles.get(id.as_str())?;
-                let owner = format!("{}:", p.settings_file);
-                crate::rows::owner_file(p, &owner).map(|file| self.home(file))
+                crate::rows::shared_file(p, &p.settings_file).map(|file| self.home(file))
             })
             .collect();
         match files.filter(|f| !f.is_empty()) {
@@ -8189,7 +8188,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         }
     }
     // A line names the settings file that owns it, or its profiles when no file does.
-    let tag = |ids: &[String], owner: &dyn Fn(&Profile) -> String, out: &Out<'_>| {
+    let tag = |ids: &[String], file: &dyn Fn(&Profile) -> Option<String>, out: &Out<'_>| {
         if !many {
             return String::new();
         }
@@ -8197,7 +8196,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             .iter()
             .map(|id| {
                 let p = out.profiles.get(id.as_str())?;
-                crate::rows::owner_file(p, &owner(p)).map(|file| out.home(file))
+                file(p).map(|path| out.home(&path))
             })
             .collect();
         let names = files.filter(|f| !f.is_empty()).unwrap_or_else(|| {
@@ -8212,7 +8211,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         format!("[{}]", names.into_iter().collect::<Vec<_>>().join(", "))
     };
     // A tool, skill or MCP switch lives in each profile's own settings file.
-    let switch = |p: &Profile| format!("{}:", p.settings_file);
+    let switch = |p: &Profile| crate::rows::shared_file(p, &p.settings_file).map(str::to_owned);
+    let setting =
+        |p: &Profile, owner: &SettingOwner| crate::rows::owner_file(p, owner).map(str::to_owned);
     // A switch the settings file already sets shows as off below, even while the latest
     // request, made before the change, still carried the feature.
     let applied = |c: &ContextCost| crate::defaults::applied(&report.scan.profiles, c).is_some();
@@ -8256,7 +8257,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 days(r.since, r.until)
             );
         }
-        row.profile = tag(r.profiles, &|_| r.owner.to_string(), out);
+        row.profile = tag(r.profiles, &|p| setting(p, r.owner), out);
         if let CheckResult::Background(b) = result {
             row.scopes = background_scopes(b, out);
         }
@@ -8800,7 +8801,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             .iter()
             .find(|p| p.id == cap.profile)
             .and_then(|profile| crate::doctor::bash_how(cap, profile));
-        let profile = tag(&cap.profiles, &|_| cap.owner.to_string(), out);
+        let profile = tag(&cap.profiles, &|p| setting(p, &cap.owner), out);
         let mut item = bash_item(cap, &profile, how, out);
         // A main-agent TTL change the walk writes moves the TTL this cap is compared with,
         // which the scan can't replay, so the card asks for a fresh one.
@@ -8834,13 +8835,11 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         }
         vibes.push(item);
     }
-    let owned = |p: &Profile| {
-        p.retention
-            .as_ref()
-            .map_or_else(String::new, |r| r.owner.to_string())
-    };
+    fn owned(p: &Profile) -> &SettingOwner {
+        &p.retention.as_ref().expect("filtered on retention").owner
+    }
     let retained = report.scan.profiles.iter().filter(|p| retention_settled(p));
-    for line in crate::rows::groups(retained, owned) {
+    for line in crate::rows::groups(retained, |p| crate::rows::key(p, owned(p))) {
         let control = line
             .lead
             .retention
@@ -8857,7 +8856,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             .map(|s| s.bytes)
             .sum();
         let how = crate::doctor::retention_how(control, RETENTION_DAYS, line.lead);
-        let profile = tag(&line.ids, &owned, out);
+        let profile = tag(&line.ids, &|p| setting(p, owned(p)), out);
         vibes.push(retention_item(control, days, &profile, disk, how, out));
     }
     for (index, result, r) in &checks {
@@ -8878,7 +8877,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             common: r,
             name: tagged(
                 setting_name(result),
-                &tag(r.profiles, &|_| r.owner.to_string(), out),
+                &tag(r.profiles, &|p| setting(p, r.owner), out),
             ),
             offered,
         };
@@ -8930,7 +8929,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             let named = |mut item: Item| {
                 item.name = tagged(
                     setting_name(result),
-                    &tag(r.profiles, &|_| r.owner.to_string(), out),
+                    &tag(r.profiles, &|p| setting(p, r.owner), out),
                 );
                 item.what = crate::descriptions::check(result).into();
                 item
@@ -8974,7 +8973,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .iter()
                 .find(|p| p.id == e.base.profile)
                 .and_then(|profile| crate::doctor::default_how(&e.control, profile));
-            let profile = tag(r.profiles, &|_| r.owner.to_string(), out);
+            let profile = tag(r.profiles, &|p| setting(p, r.owner), out);
             if let Some(item) = default_item(e, &profile, how, out) {
                 if let Some(How::Edit(patch)) = &item.how {
                     defaults.push((vibes.len(), item.name.clone(), r.profiles, patch.clone()));
@@ -8983,18 +8982,15 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             }
         }
     }
-    let subagent_owner = |p: &Profile| {
-        p.agents
-            .effort
-            .as_ref()
-            .map_or_else(String::new, |e| e.owner.to_string())
-    };
+    fn subagent_owner(p: &Profile) -> &SettingOwner {
+        &p.agents.effort.as_ref().expect("filtered on effort").owner
+    }
     let set = report
         .scan
         .profiles
         .iter()
         .filter(|p| p.agents.effort.is_some());
-    for group in crate::rows::groups(set, subagent_owner) {
+    for group in crate::rows::groups(set, |p| crate::rows::key(p, subagent_owner(p))) {
         // Profiles sharing the effort setting can pair it with different subagent models, or
         // with settings token-max can't read, which each card has to say.
         let mut by_model: IndexMap<(Option<&str>, Option<&str>), Vec<&Profile>> =
@@ -9009,9 +9005,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         for members in by_model.into_values() {
             let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
             let profile = if split {
-                tag(&ids, &|_| String::new(), out)
+                tag(&ids, &|_| None, out)
             } else {
-                tag(&ids, &subagent_owner, out)
+                tag(&ids, &|p| setting(p, subagent_owner(p)), out)
             };
             let installs = crate::version::installs(
                 &members,
@@ -9388,7 +9384,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     }
     for feature in &report.scan.exposure.antigravity {
         let mut row = antigravity_row(feature, out);
-        row.profile = tag(&feature.profiles, &|_| String::new(), out);
+        row.profile = tag(&feature.profiles, &|_| None, out);
         vibes.extend(rule_warning(feature, &row.profile, out));
         rows.push(row);
     }
@@ -9582,11 +9578,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     }
     for u in &report.inbound {
         let mut row = inbound_row(u, out);
-        let owner = |p: &Profile| {
-            p.inbound
-                .as_ref()
-                .map_or_else(String::new, |c| format!("{}:crossSessionInbound", c.file))
-        };
+        let owner =
+            |p: &Profile| crate::rows::shared_file(p, &p.inbound.as_ref()?.file).map(str::to_owned);
         row.profile = tag(&u.profiles, &owner, out);
         if u.idle > 0 {
             row.costs(u.estimate, false, &spend);
@@ -9621,11 +9614,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         }
         rows.push(row);
     }
-    let advisor_owner = |p: &Profile| {
-        p.advisor
-            .as_ref()
-            .map_or_else(String::new, |a| a.owner.to_string())
-    };
+    let advisor_owner = |p: &Profile| setting(p, &p.advisor.as_ref()?.owner);
     for u in &report.advisor {
         let row = match &u.line {
             AdvisorLine::Settings => {
@@ -9735,7 +9724,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
     }
     for p in &report.scan.profiles {
         if let Some(mut item) = crate::vibes::opencode_upgrade(p, &report.scan, out.arrow) {
-            let profile = tag(std::slice::from_ref(&p.id), &|_| String::new(), out);
+            let profile = tag(std::slice::from_ref(&p.id), &|_| None, out);
             item.name = tagged(item.name, &profile);
             vibes.push(item);
         }
@@ -10798,6 +10787,7 @@ pub(crate) mod tests {
                     file: format!("{ROOT}/projects/project/main.jsonl"),
                     harness: Harness::Claude,
                     profiles: vec!["profile".into()],
+                    archives: vec![],
                     bytes: 100,
                     device: 1,
                     inode: 2,

@@ -341,7 +341,7 @@ pub enum Ttl {
 }
 
 /// How a Claude profile pays for its requests, as the person running doctor answered it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Billing {
     /// A Claude plan's included usage; usage credits pay for requests past it.
@@ -1157,7 +1157,7 @@ pub struct AdvisorControl {
 }
 
 /// Claude Code's `availableModels` allowlist as the settings read now give it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Allowlist {
     /// The list Claude Code applies, read from settings files.
     Read {
@@ -1493,7 +1493,7 @@ impl Profile {
 }
 
 /// A setting's current value and the file or variable that sets it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Owned {
     pub value: String,
     pub owner: SettingOwner,
@@ -1831,6 +1831,9 @@ pub struct Snapshot {
     pub file: String,
     pub harness: Harness,
     pub profiles: Vec<String>,
+    /// Where each Codex home that reads it archives rollouts, whether or not the directory
+    /// exists yet: a rollout archived since discovery is read from there under `file`'s name.
+    pub archives: Vec<String>,
     pub bytes: u64,
     pub device: u64,
     pub inode: u64,

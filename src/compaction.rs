@@ -3316,6 +3316,7 @@ mod tests {
                     file: "synthetic".into(),
                     harness: Harness::Claude,
                     profiles: vec!["profile".into()],
+                    archives: vec![],
                     bytes: 0,
                     device: 0,
                     inode: 0,

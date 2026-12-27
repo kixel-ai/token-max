@@ -680,6 +680,45 @@ pub(crate) fn file_identity(_file: &File) -> std::io::Result<(u64, u64)> {
     Ok((0, 0))
 }
 
+/// Why a snapshot's transcript could not be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    /// No file is at its path, nor at any its Codex home would archive it to.
+    Missing,
+    Unopenable,
+    Uninspectable,
+    /// The file there is another one, or shorter than the snapshot froze it.
+    Changed,
+}
+
+/// Open the file `snapshot` froze, following a Codex rollout archived since.
+pub(crate) fn open_snapshot(snapshot: &Snapshot) -> Result<File, OpenError> {
+    let open = |path: &str| {
+        let file = crate::safe::open_regular(path).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => OpenError::Missing,
+            _ => OpenError::Unopenable,
+        })?;
+        let info = file.metadata().map_err(|_| OpenError::Uninspectable)?;
+        let identity = file_identity(&file).map_err(|_| OpenError::Uninspectable)?;
+        if identity != (snapshot.device, snapshot.inode) || info.len() < snapshot.bytes {
+            return Err(OpenError::Changed);
+        }
+        Ok(file)
+    };
+    let opened = open(&snapshot.file);
+    // Without a recorded identity, nothing shows that an archived file is this one.
+    if !matches!(opened, Err(OpenError::Missing)) || (snapshot.device, snapshot.inode) == (0, 0) {
+        return opened;
+    }
+    let name = crate::discovery::basename(&snapshot.file);
+    snapshot
+        .archives
+        .iter()
+        .map(|archive| open(&crate::discovery::join(&[archive, name])))
+        .find(|opened| !matches!(opened, Err(OpenError::Missing)))
+        .unwrap_or(opened)
+}
+
 /// Complete newline-terminated records of one snapshot, up to its frozen byte boundary.
 ///
 /// Iterating counts lines and unreadable lines on the snapshot; reaching the boundary records
@@ -718,7 +757,12 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
     mut buffer: Vec<u8>,
 ) -> Result<Records<'_, P>, ScanError> {
     let file = Text::from(snapshot.file.as_str());
-    let at = |message: &str| {
+    let handle = open_snapshot(snapshot).map_err(|e| {
+        let message = match e {
+            OpenError::Missing | OpenError::Unopenable => "cannot open snapshotted transcript",
+            OpenError::Uninspectable => "cannot inspect snapshotted transcript",
+            OpenError::Changed => "transcript changed identity or shrank after snapshot",
+        };
         ScanError::at(
             message,
             Location {
@@ -726,17 +770,7 @@ pub(crate) fn read_lines<T, P: FnMut(&[u8]) -> Option<T>>(
                 line: 0,
             },
         )
-    };
-    let handle = crate::safe::open_regular(&snapshot.file)
-        .map_err(|_| at("cannot open snapshotted transcript"))?;
-    let info = handle
-        .metadata()
-        .map_err(|_| at("cannot inspect snapshotted transcript"))?;
-    let identity =
-        file_identity(&handle).map_err(|_| at("cannot inspect snapshotted transcript"))?;
-    if identity != (snapshot.device, snapshot.inode) || info.len() < snapshot.bytes {
-        return Err(at("transcript changed identity or shrank after snapshot"));
-    }
+    })?;
     buffer.resize(snapshot.bytes.min(CHUNK as u64) as usize, 0);
     Ok(Records {
         snapshot,

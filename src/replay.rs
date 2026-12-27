@@ -1199,7 +1199,7 @@ fn analyze_scoped<'scope, 'env>(
             .filter(|p| p.harness == Harness::Claude)
     };
     for bucket in Bucket::ALL {
-        for group in crate::rows::groups(claude(), |p| crate::rows::ttl_owner(p, bucket)) {
+        for group in crate::rows::ttl_groups(claude(), bucket) {
             let mut requests: Vec<&Request> = scan
                 .cache_context
                 .requests
@@ -1420,7 +1420,7 @@ fn analyze_scoped<'scope, 'env>(
         exposure,
         context,
         max_cost_per_use_usd,
-        subagents: crate::subagents::subagent_costs(&scan, catalog),
+        subagents: crate::subagents::subagent_costs(&scan, catalog, now),
         fable: crate::fable::fable_use(&scan, catalog, since, now),
         inbound: crate::inbound::inbound_use(&scan, catalog, since, now),
         lsp: crate::lsp::lsp_use(&scan, since, now),
@@ -1821,6 +1821,7 @@ mod tests {
             file: "synthetic".into(),
             harness: Harness::Claude,
             profiles: vec!["profile".into()],
+            archives: vec![],
             bytes: 0,
             device: 0,
             inode: 0,

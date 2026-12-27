@@ -240,3 +240,280 @@ fn a_later_reply_merges_into_an_invalid_pre_window_records_fallback() {
     assert!(read("serial", 0).0 == streamed);
     assert_eq!(evidence::HITS.with(|h| h.get()), 1);
 }
+
+/// Codex rollouts archived while a scan runs, each moved at an exact point of it.
+mod archived {
+    use super::*;
+    use crate::discovery::{ON_LISTED, discover};
+    use crate::test_support::native_path;
+    use std::path::{Path, PathBuf};
+
+    const NAME: &str = "rollout-b.jsonl";
+
+    /// Two rollouts of one day, the second of which Codex archives.
+    struct Home {
+        w: Workspace,
+        rollout: PathBuf,
+        archive: PathBuf,
+    }
+
+    fn archive(rollout: &Path, archive: &Path) {
+        std::fs::create_dir_all(archive).unwrap();
+        std::fs::rename(rollout, archive.join(NAME)).unwrap();
+    }
+
+    impl Home {
+        fn new(archive_exists: bool) -> Self {
+            let w = Workspace::new();
+            let month = w.codex.join("sessions/2026/11");
+            let rollout = month.join("01").join(NAME);
+            std::fs::create_dir_all(month.join("01")).unwrap();
+            // Listed once the first day's rollouts are inspected.
+            std::fs::create_dir_all(month.join("02")).unwrap();
+            w.fixture(&rollout, "codex.jsonl");
+            let raw = std::fs::read_to_string(&rollout).unwrap();
+            put(&month.join("01/rollout-a.jsonl"), &raw, 0);
+            // Its own thread, turn and response, so neither rollout copies the other.
+            let raw = ["thread", "turn", "response"].iter().fold(raw, |raw, id| {
+                raw.replace(&format!("\"{id}-a\""), &format!("\"{id}-b\""))
+            });
+            put(&rollout, &raw, 1);
+            let archive = w.codex.join("archived_sessions");
+            if archive_exists {
+                std::fs::create_dir(&archive).unwrap();
+            }
+            Self {
+                w,
+                rollout,
+                archive,
+            }
+        }
+
+        fn archive(&self) {
+            archive(&self.rollout, &self.archive);
+        }
+
+        /// The snapshot of the rollout as discovery finds it now.
+        fn snapshot(&self) -> (Discovery, Snapshot) {
+            let discovery = discover(&self.w.scan_options().discovery).unwrap();
+            let file = native_path(&self.rollout);
+            let found = discovery.snapshots.iter().find(|s| s.file == file);
+            let snapshot = found.unwrap().clone();
+            (discovery, snapshot)
+        }
+
+        /// Run `scan`, doing `then` to the rollout and its archive once the walk has listed
+        /// the directory named `listed`.
+        fn during<T>(
+            &self,
+            listed: &'static str,
+            then: fn(&Path, &Path),
+            scan: impl FnOnce(&ScanOptions) -> T,
+        ) -> T {
+            /// Leaves no hook to a later test on this thread, even after a panic.
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    ON_LISTED.set(None);
+                }
+            }
+            let _reset = Reset;
+            let (rollout, archive) = (self.rollout.clone(), self.archive.clone());
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook = fired.clone();
+            ON_LISTED.set(Some(Box::new(move |directory| {
+                if !hook.get() && Path::new(directory).ends_with(listed) {
+                    hook.set(true);
+                    then(&rollout, &archive);
+                }
+            })));
+            let result = scan(&self.w.scan_options());
+            assert!(fired.get(), "the walk never listed {listed}");
+            result
+        }
+    }
+
+    fn records(snapshot: &Snapshot) -> Result<Vec<Map<String, Value>>, ScanError> {
+        let mut snapshot = snapshot.clone();
+        read_snapshot(&mut snapshot)?
+            .map(|record| record.map(|(raw, _)| raw))
+            .collect()
+    }
+
+    fn slice(discovery: &Discovery, file: &Path) -> Result<Vec<crate::slice::Line>, ScanError> {
+        crate::slice::read(
+            discovery,
+            &crate::slice::Request {
+                file: native_path(file),
+                lines: crate::slice::ranges("1-3").unwrap(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_rollout_archived_before_it_is_inspected_is_read_from_the_archive_once() {
+        for archive_exists in [false, true] {
+            // Before and after its own directory is listed.
+            for listed in ["11", "01"] {
+                let home = Home::new(archive_exists);
+                let before = scan(&home.w.scan_options()).unwrap();
+                assert_eq!(before.requests.len(), 2);
+                let moved = home.during(listed, archive, |o| scan(o).unwrap());
+                // As a scan begun after the move finds it: every path, count and total.
+                let settled = scan(&home.w.scan_options()).unwrap();
+                assert!(timeless(moved) == timeless(settled.clone()), "{listed}");
+                assert_eq!(settled.requests.len(), 2);
+                assert_eq!(settled.snapshots.len(), 2);
+                assert_eq!(settled.requests[1].parts, before.requests[1].parts);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rollout_archived_after_it_is_inspected_keeps_its_path_and_counts_once() {
+        // Before the archive is walked, which then lists it again, and after.
+        for (archive_exists, listed) in [(false, "02"), (true, "02"), (true, "archived_sessions")] {
+            let home = Home::new(archive_exists);
+            let before = scan(&home.w.scan_options()).unwrap();
+            let cached = |options: &ScanOptions| ScanOptions {
+                cache: Some(home.w.home.join("cache")),
+                summaries: Some(home.w.home.join("cache")),
+                since: Some(0),
+                ..options.clone()
+            };
+            let windowed = scan(&ScanOptions {
+                since: Some(0),
+                ..home.w.scan_options()
+            })
+            .unwrap();
+            let moved = home.during(listed, archive, |o| scan(&cached(o)).unwrap());
+            assert!(!home.rollout.exists());
+            assert!(moved.snapshots == before.snapshots, "{listed}");
+            assert!(moved.requests == windowed.requests, "{listed}");
+            assert!(moved.events == windowed.events, "{listed}");
+            // What that scan cached serves no wrong path to the next.
+            let next = scan(&cached(&home.w.scan_options())).unwrap();
+            let fresh = scan(&ScanOptions {
+                since: Some(0),
+                ..home.w.scan_options()
+            })
+            .unwrap();
+            assert!(timeless(next) == timeless(fresh), "{listed}");
+        }
+    }
+
+    #[test]
+    fn a_rollout_archived_after_discovery_reads_and_slices_the_same() {
+        for archive_exists in [false, true] {
+            let home = Home::new(archive_exists);
+            let (discovery, snapshot) = home.snapshot();
+            let read = records(&snapshot).unwrap();
+            let sliced = slice(&discovery, &home.rollout).unwrap();
+            assert_eq!((read.len(), sliced.len()), (8, 3));
+            home.archive();
+            assert_eq!(records(&snapshot).unwrap(), read);
+            assert_eq!(slice(&discovery, &home.rollout).unwrap(), sliced);
+            // Lines appended since are outside the snapshot, wherever the file is.
+            let mut text = std::fs::read_to_string(home.archive.join(NAME)).unwrap();
+            text.push_str("{\"type\":\"later\"}\n");
+            std::fs::write(home.archive.join(NAME), text).unwrap();
+            assert_eq!(records(&snapshot).unwrap(), read);
+        }
+    }
+
+    // Linking the directory needs a privilege on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn homes_sharing_linked_sessions_each_follow_their_own_archive() {
+        for second in [false, true] {
+            let mut home = Home::new(false);
+            let other = home.w.home.join(".codex-other");
+            std::fs::create_dir_all(&other).unwrap();
+            // The first home's sessions are themselves a link out of it.
+            let store = home.w.home.join("store");
+            std::fs::rename(home.w.codex.join("sessions"), &store).unwrap();
+            for root in [&home.w.codex, &other] {
+                std::os::unix::fs::symlink(&store, root.join("sessions")).unwrap();
+            }
+            home.rollout = store.join("2026/11/01").join(NAME);
+            if second {
+                home.archive = other.join("archived_sessions");
+            }
+            let (discovery, snapshot) = home.snapshot();
+            assert_eq!((snapshot.profiles.len(), snapshot.archives.len()), (2, 2));
+            let read = records(&snapshot).unwrap();
+            let sliced = slice(&discovery, &home.rollout).unwrap();
+            home.archive();
+            assert_eq!(records(&snapshot).unwrap(), read);
+            assert_eq!(slice(&discovery, &home.rollout).unwrap(), sliced);
+        }
+    }
+
+    #[test]
+    fn a_rollout_gone_replaced_or_truncated_after_discovery_fails() {
+        const GONE: &str = "cannot open snapshotted transcript";
+        const CHANGED: &str = "transcript changed identity or shrank after snapshot";
+        type Change = fn(&Home, &mut Snapshot);
+        let cases: [(&str, Change); 4] = [
+            (GONE, |home, _| std::fs::remove_file(&home.rollout).unwrap()),
+            (CHANGED, |home, _| {
+                // Copied while the original exists, so the copy is another file.
+                std::fs::copy(&home.rollout, home.archive.join(NAME)).unwrap();
+                std::fs::remove_file(&home.rollout).unwrap();
+            }),
+            (CHANGED, |home, snapshot| {
+                home.archive();
+                let file = std::fs::File::options()
+                    .write(true)
+                    .open(home.archive.join(NAME))
+                    .unwrap();
+                file.set_len(snapshot.bytes - 1).unwrap();
+            }),
+            // An identity discovery couldn't record matches no archived file.
+            (GONE, |home, snapshot| {
+                home.archive();
+                (snapshot.device, snapshot.inode) = (0, 0);
+            }),
+        ];
+        for (index, (message, change)) in cases.into_iter().enumerate() {
+            let home = Home::new(true);
+            let (mut discovery, mut snapshot) = home.snapshot();
+            change(&home, &mut snapshot);
+            let error = records(&snapshot).unwrap_err();
+            assert_eq!(error.message, message, "case {index}");
+            assert_eq!(&*error.location.unwrap().file, snapshot.file);
+            for s in &mut discovery.snapshots {
+                if s.file == snapshot.file {
+                    *s = snapshot.clone();
+                }
+            }
+            let error = slice(&discovery, &home.rollout).unwrap_err().message;
+            let sliced = if message == GONE {
+                error.starts_with("cannot read ")
+            } else {
+                error.contains("changed while it was read")
+            };
+            assert!(sliced, "case {index}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_listed_transcript_no_codex_archive_holds_fails_discovery() {
+        const FAILED: &str = "cannot snapshot selected history";
+        let home = Home::new(true);
+        let deleted = home.during(
+            "01",
+            |rollout, _| std::fs::remove_file(rollout).unwrap(),
+            |o| discover(&o.discovery).unwrap_err(),
+        );
+        assert_eq!(deleted.message, FAILED);
+        assert_eq!(&*deleted.location.unwrap().file, native_path(&home.rollout));
+        // Claude Code archives nothing, so a directory by that name there is not followed.
+        let mut home = Home::new(true);
+        home.rollout = home.w.claude.join("projects/project").join(NAME);
+        put(&home.rollout, "{}\n", 0);
+        home.archive = home.w.claude.join("archived_sessions");
+        let claude = home.during("project", archive, |o| discover(&o.discovery).unwrap_err());
+        assert_eq!(claude.message, FAILED);
+    }
+}

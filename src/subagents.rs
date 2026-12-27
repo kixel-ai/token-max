@@ -22,6 +22,7 @@ use crate::model::{
 };
 use crate::prices::{Catalog, Sample, Sum, price_part, price_request, server_cost};
 use crate::reader::UNRECORDED;
+use crate::rows::Key;
 use crate::safe::{ScanError, label};
 use crate::version::{Needs, plain};
 
@@ -1428,7 +1429,7 @@ fn reprice(catalog: &Catalog, r: &Request, model: &str) -> crate::model::Cost {
 
 /// One line per subagent type or agent role and the settings files its profiles share, most
 /// expensive first.
-pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
+pub fn subagent_costs(scan: &Scan, catalog: &Catalog, at: Millis) -> Vec<SubagentCost> {
     let spawns: HashMap<&str, &Subagent> =
         scan.subagents.iter().map(|s| (&*s.session, s)).collect();
     // Each conversation's requests over time, including those before the report window: a
@@ -1457,22 +1458,26 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
     };
     // Profiles whose agent files and settings one home holds share its lines; a removed T3
     // instance, which no current file controls, keeps its own.
-    let files: HashMap<&str, String> = scan
+    let files: HashMap<&str, _> = scan
         .profiles
         .iter()
         .map(|p| (p.id.as_str(), crate::rows::settings_key(p)))
         .collect();
     // A Codex source such as `review` never shares a line with a role of the same name.
-    let mut groups: IndexMap<(Harness, Vec<String>, &str, bool), Vec<&Request>> =
-        IndexMap::default();
+    let mut groups: IndexMap<_, Vec<&Request>> = IndexMap::default();
     for r in scan.requests.iter().filter(|r| r.agent == Agent::Subagent) {
         let spawn = spawns.get(&*r.session);
         let kind = spawn.map_or(UNRECORDED, |s| s.kind.as_str());
         let native = spawn.is_some_and(|s| s.native);
-        let mut keys: Vec<String> = r
+        let mut keys: Vec<_> = r
             .profiles
             .iter()
-            .map(|p| files.get(p.as_str()).cloned().unwrap_or_else(|| p.clone()))
+            .map(|p| {
+                files
+                    .get(p.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| Key::Profile(p.clone()))
+            })
             .collect();
         keys.sort();
         keys.dedup();
@@ -1624,7 +1629,7 @@ pub fn subagent_costs(scan: &Scan, catalog: &Catalog) -> Vec<SubagentCost> {
             ),
             _ => (requests.iter().find_map(|r| r.provider.as_deref()), None),
         };
-        let cheapest = provider.and_then(|p| catalog.cheapest(p, offered));
+        let cheapest = provider.and_then(|p| catalog.cheapest(p, offered, at));
         let on_cheapest = |r: &&Request| {
             cheapest.is_some_and(|c| r.parts.iter().all(|p| p.model.as_deref() == Some(c)))
         };
@@ -2224,6 +2229,7 @@ mod tests {
                 vec![spawn("Explore"), haiku],
             ),
             &prices(),
+            Millis::MAX,
         );
         let kinds: Vec<&str> = lines.iter().map(|l| l.kind.as_str()).collect();
         assert_eq!(kinds, ["Explore", UNRECORDED, "web-fetch"]);
@@ -2272,12 +2278,15 @@ mod tests {
             value: "max".into(),
             owner: SettingOwner::env("CLAUDE_CODE_SUBAGENT_EFFORT"),
         });
-        let source = |scan: &Scan| subagent_costs(scan, &prices())[0].sources[0].source;
+        let source =
+            |scan: &Scan| subagent_costs(scan, &prices(), Millis::MAX)[0].sources[0].source;
         assert_eq!(source(&shared), ModelSource::Unknown);
         shared.profiles[1].agents.unresolved = None;
         assert_eq!(source(&shared), ModelSource::Inherited);
         // The row names each sharing profile's effort setting, not only the first's.
-        let effort = subagent_costs(&shared, &prices())[0].effort_setting.clone();
+        let effort = subagent_costs(&shared, &prices(), Millis::MAX)[0]
+            .effort_setting
+            .clone();
         assert!(
             effort.contains("CLAUDE_CODE_SUBAGENT_EFFORT")
                 && effort.contains("T3 instance t3 sets a secret"),
@@ -2323,17 +2332,21 @@ mod tests {
         let mut user = spawn("Explore");
         user.built_in = Some(false);
         let run = || vec![child("a", "child", "claude-opus-5-5", None)];
-        let lines = subagent_costs(&scan(run(), vec![user]), &prices());
+        let lines = subagent_costs(&scan(run(), vec![user]), &prices(), Millis::MAX);
         assert!(!lines[0].built_in);
         let mut defined_scan = scan(run(), vec![spawn("Explore")]);
         defined_scan.profiles[0].agents.definitions = vec![defined("Explore", Some("opus"), None)];
-        assert!(!subagent_costs(&defined_scan, &prices())[0].built_in);
+        assert!(!subagent_costs(&defined_scan, &prices(), Millis::MAX)[0].built_in);
         // A run recorded as the built-in can predate an agent file of its name: today's
         // settings for its own directory say which file it needs or has, and whether the
         // forced subagent model would drop that file's model.
         let mut recorded = spawn("Explore");
         recorded.built_in = Some(true);
-        let replacement = |scan: &Scan| subagent_costs(scan, &prices())[0].replacement.clone();
+        let replacement = |scan: &Scan| {
+            subagent_costs(scan, &prices(), Millis::MAX)[0]
+                .replacement
+                .clone()
+        };
         let mut plain = scan(run(), vec![recorded.clone()]);
         assert_eq!(
             replacement(&plain),
@@ -2430,7 +2443,7 @@ mod tests {
                 ..AgentControls::default()
             },
         );
-        let found = subagent_costs(&scoped, &prices()).remove(0);
+        let found = subagent_costs(&scoped, &prices(), Millis::MAX).remove(0);
         assert!(found.built_in);
         assert_eq!(
             found.replacement,
@@ -2441,7 +2454,12 @@ mod tests {
         );
         // Only a Claude built-in can be replaced this way.
         assert_eq!(
-            subagent_costs(&scan(run(), vec![spawn("log-reader")]), &prices())[0].replacement,
+            subagent_costs(
+                &scan(run(), vec![spawn("log-reader")]),
+                &prices(),
+                Millis::MAX
+            )[0]
+            .replacement,
             Replacement::default()
         );
     }
@@ -2737,7 +2755,7 @@ mod tests {
         let mut file = defined("reviewer", Some("haiku"), None);
         file.modified = Some(50);
         data.profiles[0].agents.definitions = vec![file];
-        let lines = subagent_costs(&data, &prices());
+        let lines = subagent_costs(&data, &prices(), Millis::MAX);
         let line = |kind: &str| lines.iter().find(|l| l.kind == kind).unwrap();
         let reviewer = line("reviewer");
         assert_eq!(reviewer.requests, 1);

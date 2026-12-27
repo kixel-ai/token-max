@@ -349,8 +349,8 @@ impl<'p> Scopes<'p> {
 /// names resolve to one file.
 fn respell(control: &IdleControl, member: &Profile, lead: &Profile) -> IdleControl {
     let mut control = control.clone();
-    let same = crate::rows::canonical(&format!("{}:", member.settings_file))
-        == crate::rows::canonical(&format!("{}:", lead.settings_file));
+    let same = crate::rows::canonical_file(&member.settings_file)
+        == crate::rows::canonical_file(&lead.settings_file);
     if !same {
         return control;
     }
@@ -1976,13 +1976,11 @@ pub fn idle_checks(options: &IdleOptions) -> Vec<IdleCheck> {
         .filter(|p| p.harness == Harness::Claude && p.t3.is_none());
     // Profiles share a line when the TTLs and windows the idle replay applies match too.
     let owner = |p: &Profile| {
-        format!(
-            "{}\n{}",
-            p.idle
-                .as_ref()
-                .map_or_else(String::new, |i| i.owner.to_string()),
-            crate::rows::compaction_owner(p)
-        )
+        let idle = p.idle.as_ref().map_or_else(
+            || crate::rows::Key::Profile(p.id.clone()),
+            |i| crate::rows::key(p, &i.owner),
+        );
+        idle.with(crate::rows::compaction(p))
     };
     for group in crate::rows::groups(native, owner) {
         profile_checks(options, &group, &mut checks);
@@ -2029,11 +2027,10 @@ pub(crate) fn recommended_windows(
         .iter()
         .map(|w| {
             // Two names for one settings file, such as a symlinked home's, are one owner.
-            let owner = crate::rows::canonical(&w.owner.to_string());
+            let owner = crate::rows::canonical(&w.owner);
             let check = checks.iter().find(|c| {
                 c.base.profiles.contains(&profile.id)
-                    && (c.base.owner == w.owner
-                        || crate::rows::canonical(&c.base.owner.to_string()) == owner)
+                    && (c.base.owner == w.owner || crate::rows::canonical(&c.base.owner) == owner)
             });
             ScenarioWindow {
                 value: match check {
@@ -2334,8 +2331,8 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
     // TTLs and windows the replay applies are the same too.
     let owner = |p: &Profile| {
         let idle = &p.t3.as_ref().expect("a T3 instance").idle_owner;
-        let idle = &idle.site;
-        format!("{idle}\n{}", crate::rows::compaction_owner(p))
+        let policy = SettingOwner::new(idle.site.clone());
+        crate::rows::key(p, &policy).with(crate::rows::compaction(p))
     };
     for group in crate::rows::groups(instances, owner) {
         let profile = group.lead;
@@ -2496,7 +2493,7 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
                 baseline: format!("{}; onReturn assumes accepting the offered summary, beforeCacheExpires assumes the server remains running until its observed-expiry timer fires",instance.idle_mode.as_str()),
                 requests: requests.iter().filter(|r|since.is_none_or(|s|r.time>=s)).count() as u64, coverage: best.map(|s| s.coverage),
                 savings_usd: savings.filter(|_|applicable), margin, monthly_savings_usd: savings.filter(|_|applicable).zip(since).filter(|(_,s)| options.now>*s).map(|(v,s)| monthly(v, Some(s), Some(options.now))), break_even: None,
-                assumptions: vec!["T3 beforeCacheExpires uses observed promptCacheExpiresAt minus two minutes, at least 200000 tokens, a completed listed main thread, no pending/background work, and the active Claude session, rebuilt from T3's event log at each completed-run event and when the timer fires; 5m and 1h caches both apply".into(), "T3 keeps about one day of its event log, so the window starts where it becomes complete; gaps that open earlier stay as recorded in every mode".into(), "onReturn is conditional on the SDK offering its resume dialog when a new run resumes a cold session of at least 200000 tokens, and on user acceptance; off also suppresses that dialog".into(), "Proactive timers live in memory and disappear on restart; configured mode alone does not prove summary generation. Final eligible periods pay for a summary with no resumed-prefix benefit".into(), "Summary output and the full resumed prefix use the existing compatible native compaction calibration; absent calibration and lifecycle evidence leave a session unpriced, and each mode is extrapolated over such sessions from the priced ones some mode could act on, assuming they resemble each other; sessions no mode acts on count exactly".into()],
+                assumptions: vec!["T3 beforeCacheExpires uses observed promptCacheExpiresAt minus two minutes, at least 200000 tokens, a completed listed main thread, no pending/background work, and the active Claude session, rebuilt from T3's event log at each completed-run event and when the timer fires; state that holds the timer in only some T3 revisions, such as a running subagent or command, is unknown; 5m and 1h caches both apply".into(), "T3 keeps about one day of its event log, so the window starts where it becomes complete; gaps that open earlier stay as recorded in every mode".into(), "onReturn is conditional on the SDK offering its resume dialog when a new run resumes a cold session of at least 200000 tokens, and on user acceptance; off also suppresses that dialog".into(), "Proactive timers live in memory and disappear on restart; configured mode alone does not prove summary generation. Final eligible periods pay for a summary with no resumed-prefix benefit".into(), "Summary output and the full resumed prefix use the existing compatible native compaction calibration; absent calibration and lifecycle evidence leave a session unpriced, and each mode is extrapolated over such sessions from the priced ones some mode could act on, assuming they resemble each other; sessions no mode acts on count exactly".into()],
                 uncertainty: instance.limitations.iter().chain(&unresolved_windows).cloned().collect(), sources: vec![crate::t3::SOURCE.into()],
                 upgrade: None,
             }, current_settings: current, after_recommendations: after,

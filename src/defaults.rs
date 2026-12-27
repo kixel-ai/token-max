@@ -969,8 +969,8 @@ mod tests {
         let server = |id: &str| codex(&["mcp_servers", id, "enabled"], ControlValue::Bool(false));
         assert!(covers(&server("docs"), &tool()));
         assert!(!covers(&server("web"), &tool()));
-        // Claude's MCP skill deny rules do not remove the skill listing, so none of them
-        // covers an MCP skill row.
+        // Claude's MCP skill deny rules have no measured effect on the skill listing, so none
+        // of them covers an MCP skill row.
         let mcp_skill = deny("Skill(docs:deploy)");
         assert!(!covers(&deny("Skill(mcp__docs__*)"), &mcp_skill));
         assert!(!covers(&deny("mcp__docs"), &mcp_skill));

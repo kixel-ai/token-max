@@ -522,8 +522,8 @@ const SYNCED_SKILLS_KEY: &str = "setting:syncClaudeAiSkills";
 /// plugin skills, and synced skills only turn off together through `syncClaudeAiSkills`.
 /// An MCP server skill is identified by the server recorded in the same session, rather
 /// than by the shape of its name, since plugin and added-directory skills may be namespaced.
-/// Claude Code's deny rules do not remove an MCP skill from its model-visible listing, so the
-/// classified row deliberately has no control or server parent until a measured switch exists.
+/// The effect of Claude Code's deny rules on an MCP skill's model-visible listing is unmeasured,
+/// so the classified row deliberately has no control or server parent until a switch is proven.
 fn skill(member: &str, servers: &[String]) -> (String, String, Option<Control>) {
     if synced_short(member).is_some() {
         return (
@@ -1181,9 +1181,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // sharing a file can still send different pieces, such as a T3-only MCP server.
     let mut latest: HashMap<(usize, usize), (Millis, Vec<usize>)> = HashMap::default();
     let mut previous: HashMap<&str, Prior<'_>> = HashMap::default();
-    // Skill rows available in each Claude session. Invocation attribution uses this when
-    // a namespaced skill has both MCP-backed and local rows across sessions.
-    let mut session_skills: HashMap<Text, HashMap<String, Vec<usize>>> = HashMap::default();
+    // Skill listing revisions available in each Claude session. Invocation attribution uses
+    // the latest listing at or before the invocation when a name has separate source rows.
+    let mut session_skills: HashMap<Text, HashMap<String, Vec<(Millis, usize)>>> =
+        HashMap::default();
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
@@ -1198,10 +1199,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // A request no selected profile owns, such as a removed T3 instance's, has no setting to change.
     ordered.retain(|(_, r)| r.profiles.iter().any(|p| files.contains_key(p.as_str())));
     // Claude's MCP skills use the server prefix in their names, but plugin and added-directory
-    // skills can use the same shape. A server is evidence only when the request carrying the
-    // listing also recorded its tools or plugin instruction block. Keeping this per request
-    // avoids duplicate rows when one session mixes MCP-backed and local namespaced skills.
-    let mut request_servers: HashMap<&str, IndexSet<String>> = HashMap::default();
+    // skills can use the same shape. A server is evidence only when the same session recorded
+    // its tools or plugin instruction block. Keep that evidence for the whole session because
+    // deferred-tool deltas can remove the server while its existing skill listing remains.
+    let mut session_servers: HashMap<Text, IndexSet<String>> = HashMap::default();
     for (exposure, r) in &ordered {
         if r.harness != Harness::Claude {
             continue;
@@ -1227,7 +1228,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 _ => None,
             };
             if let Some(server) = server {
-                request_servers.entry(&*r.id).or_default().insert(server);
+                session_servers
+                    .entry(r.session.clone())
+                    .or_default()
+                    .insert(server);
             }
         }
     }
@@ -1367,8 +1371,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 .get(id)
                 .expect("exposures reference recorded components")
         };
-        let mcp_skill_servers: Vec<String> = request_servers
-            .get(&*r.id)
+        let mcp_skill_servers: Vec<String> = session_servers
+            .get(&r.session)
             .map(|servers| servers.iter().cloned().collect())
             .unwrap_or_default();
         // Codex names its top-level tools by an opaque identity; a provided
@@ -1417,24 +1421,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                             .collect()
                     }
                 };
-                if r.harness == Harness::Claude && component.category == Category::SkillListing {
-                    for &(key, _) in &split {
-                        if interned.kinds[key].kind != ContextKind::Skill {
-                            continue;
-                        }
-                        let target = identity(&format!("skill:{}", interned.kinds[key].name));
-                        let keys = session_skills
-                            .entry(r.session.clone())
-                            .or_default()
-                            .entry(target)
-                            .or_default();
-                        // A session can repeat a listing after its MCP evidence changes.
-                        // Attribute a later invocation to the latest listing once, rather
-                        // than charging both the classified and unresolved rows.
-                        keys.clear();
-                        keys.push(key);
-                    }
-                }
                 for (key, _) in &mut split {
                     *key = mcp_detail(component, *key, &mut interned);
                 }
@@ -1453,6 +1439,22 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 interned
                     .of
                     .insert((id, owner, component_source.clone()), split);
+            }
+            if r.harness == Harness::Claude && component.category == Category::SkillListing {
+                for &(key, _) in &interned.of[&(id, owner, component_source.clone())] {
+                    if interned.kinds[key].kind != ContextKind::Skill {
+                        continue;
+                    }
+                    let target = identity(&format!("skill:{}", interned.kinds[key].name));
+                    let revisions = session_skills
+                        .entry(r.session.clone())
+                        .or_default()
+                        .entry(target)
+                        .or_default();
+                    if !revisions.contains(&(r.time, key)) {
+                        revisions.push((r.time, key));
+                    }
+                }
             }
             let prefix = index < leading;
             parts.extend(interned.of[&(id, owner, component_source)].iter().map(
@@ -2007,7 +2009,15 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         } else {
             let session_keys = session_skills
                 .get(i.session.as_str())
-                .and_then(|skills| skills.get(&i.target));
+                .and_then(|skills| skills.get(&i.target))
+                .and_then(|revisions| {
+                    revisions
+                        .iter()
+                        .filter(|(time, _)| *time <= i.time)
+                        .max_by_key(|(time, _)| *time)
+                        .or_else(|| revisions.iter().min_by_key(|(time, _)| *time))
+                        .map(|(_, key)| std::slice::from_ref(key))
+                });
             // A namespace switch also removes uses of unmeasured members.
             let keys: Vec<usize> = if i.group.as_ref() == Some(&synced_group) {
                 interned
@@ -2018,7 +2028,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     .collect()
             } else {
                 session_keys
-                    .cloned()
+                    .map(|keys| keys.to_vec())
                     .or_else(|| interned.skills.get(&i.target).cloned())
                     .unwrap_or_default()
             };
@@ -3838,9 +3848,9 @@ mod tests {
         let plugin = row(&rows, "tools:deploy");
         assert_eq!(plugin.control, None);
         assert_eq!((plugin.calls, plugin.verdict), (Some(1), None));
-        // Claude's deny rules leave MCP skills in the model-visible listing, so the measured
-        // skill row has no switch or verdict. Its classified server still receives use evidence,
-        // while the skill's cost stays standalone.
+        // Claude's MCP skill listing behavior under deny rules is unmeasured, so the skill row
+        // has no switch or verdict. Its classified server still receives use evidence, while
+        // the skill's cost stays standalone.
         let mcp = row(&rows, "docs:deploy");
         assert_eq!(mcp.control, None);
         assert_eq!(mcp.calls, Some(2));
@@ -3958,9 +3968,8 @@ mod tests {
                         .all(|detail| detail.name != "docs:deploy")
                 })
         );
-        // If one session's later listing loses the server evidence, the invocation still
-        // belongs to one row only. It follows the latest listing rather than double-counting
-        // the classified and unresolved copies.
+        // A server that disconnects after listing its skill remains classified for the whole
+        // session, so a later invocation still credits the server and its skill row.
         let mut same_scan = scan.clone();
         same_scan.invocations[0].session = "same".into();
         let mut same_first = first.clone();
@@ -3968,25 +3977,12 @@ mod tests {
         same_first.session = "same".into();
         same_second.session = "same".into();
         let same_rows = costs(&same_scan, &[same_first, same_second], 1.0);
-        let same_mcp_rows: Vec<_> = same_rows
-            .iter()
-            .filter(|cost| cost.name == "docs:deploy")
-            .collect();
+        let same_mcp = row(&same_rows, "docs:deploy");
         assert_eq!(
-            same_mcp_rows
-                .iter()
-                .filter_map(|cost| cost.calls)
-                .sum::<u64>(),
-            1
+            (same_mcp.mcp_server.as_deref(), same_mcp.calls),
+            (Some("docs"), Some(1))
         );
-        assert_eq!(
-            same_mcp_rows
-                .iter()
-                .find(|cost| cost.mcp_server.is_some())
-                .unwrap()
-                .calls,
-            Some(0)
-        );
+        assert_eq!(row(&same_rows, "docs").calls, Some(1));
     }
 
     #[test]

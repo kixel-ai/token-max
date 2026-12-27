@@ -2499,6 +2499,21 @@ pub struct Saved {
     pub verb: Known,
 }
 
+/// The MCP server whose context cost already includes this detail row.
+fn detail_parent(fix: &Fix) -> Option<&str> {
+    let Kind::Feature(kind, _) = fix.section.kind else {
+        return None;
+    };
+    match kind {
+        ContextKind::McpTool | ContextKind::McpDiscovery => {
+            let rest = fix.section.member.strip_prefix("mcp__")?;
+            Some(rest.split_once("__").map_or(rest, |(server, _)| server))
+        }
+        ContextKind::Skill => fix.section.member.split_once(':').map(|(server, _)| server),
+        _ => None,
+    }
+}
+
 /// "1 change" or "2 changes".
 fn changes(n: usize) -> String {
     plural(n, "change")
@@ -2506,10 +2521,27 @@ fn changes(n: usize) -> String {
 
 impl Total {
     /// What every change in `fixes` saves together.
-    pub(crate) fn of(fixes: &[Fix]) -> Self {
+    pub(crate) fn of<'a>(fixes: impl IntoIterator<Item = &'a Fix>) -> Self {
+        let fixes: Vec<&Fix> = fixes.into_iter().collect();
         let mut total = Total::default();
-        for fix in fixes {
+        for fix in &fixes {
             total.add(fix);
+        }
+        // A server row includes the cost of its detail rows. Keep each Fix's full saving for
+        // its own card, and remove a detail only when both that detail and its parent server
+        // change are part of this aggregate.
+        for detail in &fixes {
+            let Some(server) = detail_parent(detail) else {
+                continue;
+            };
+            if fixes.iter().any(|parent| {
+                matches!(
+                    parent.section.kind,
+                    Kind::Feature(ContextKind::McpServer, _)
+                ) && parent.section.member == server
+            }) {
+                total.subtract(detail);
+            }
         }
         total
     }
@@ -2551,6 +2583,18 @@ impl Total {
             verb: fix.verb,
         };
         self.put(&found, fix.share);
+    }
+
+    fn subtract(&mut self, fix: &Fix) {
+        let Some(usd) = fix.saving else {
+            return;
+        };
+        let sum = if fix.verb == UP_TO {
+            &mut self.up_to
+        } else {
+            &mut self.measured
+        };
+        sum.usd = (sum.usd - usd).max(0.0);
     }
 
     /// A change found while checking, before the spend its share is of is known.
@@ -3002,9 +3046,6 @@ impl Selection {
         match event {
             Event::Choose { offer: index, yes } => {
                 let offer = offers.offers.get(index).ok_or_else(missing)?;
-                if yes {
-                    self.yes.push(index);
-                }
                 let choice = if yes {
                     Choice::Accepted
                 } else {
@@ -3013,7 +3054,13 @@ impl Selection {
                 self.choices
                     .extend(offer.fix.origins.iter().map(|o| (*o, choice.clone())));
                 if yes {
-                    self.total.add(&offer.fix);
+                    self.yes.push(index);
+                    let accepted: Vec<&Fix> = self
+                        .yes
+                        .iter()
+                        .map(|index| &offers.offers[*index].fix)
+                        .collect();
+                    self.total = Total::of(accepted);
                     let How::Edit(patch) = &offer.fix.how else {
                         unreachable!("offers are edits")
                     };
@@ -3556,24 +3603,24 @@ impl Question<'_> {
     /// The members' savings summed as the running total sums them: each host's apart, then
     /// the hosts' together, whose margins combine as separate samples'.
     fn together(&self) -> Total {
-        let mut hosts: Vec<(usize, Total)> = vec![];
+        let mut hosts: Vec<(usize, Vec<&Fix>)> = vec![];
         for member in &self.members {
             match hosts.iter_mut().find(|(h, _)| *h == member.host) {
-                Some((_, total)) => total.add(&member.offer.fix),
+                Some((_, fixes)) => fixes.push(&member.offer.fix),
                 None => {
-                    let mut total = Total::default();
-                    total.add(&member.offer.fix);
-                    hosts.push((member.host, total));
+                    hosts.push((member.host, vec![&member.offer.fix]));
                 }
             }
         }
         // One host's keeps its own shares, which a merge leaves to `set_share`.
         let mut total = match hosts.len() {
-            1 => hosts.remove(0).1,
-            _ => hosts.iter().fold(Total::default(), |mut total, (_, host)| {
-                total.merge(host);
-                total
-            }),
+            1 => Total::of(hosts.remove(0).1),
+            _ => hosts
+                .iter()
+                .fold(Total::default(), |mut total, (_, fixes)| {
+                    total.merge(&Total::of(fixes.iter().copied()));
+                    total
+                }),
         };
         if let Some(monthly) = self.monthly {
             total.set_share(monthly);
@@ -6744,6 +6791,31 @@ mod tests {
             plan.total,
             "Accepted: about $10/mo, 10% of this host's spend."
         );
+    }
+
+    #[test]
+    fn total_removes_a_mcp_detail_only_with_its_server_change() {
+        let file = Path::new("/synthetic/settings.json");
+        let mut server = change("MCP server docs", file, Harness::Claude, vec![]);
+        server.saving = Some(10.0);
+        server.section = Section {
+            kind: Kind::Feature(ContextKind::McpServer, Reason::Costly),
+            label: "MCP servers over $1 per use".into(),
+            member: "docs".into(),
+            location: None,
+        };
+        let mut detail = change("MCP tool mcp__docs__read", file, Harness::Claude, vec![]);
+        detail.saving = Some(4.0);
+        detail.section = Section {
+            kind: Kind::Feature(ContextKind::McpTool, Reason::Costly),
+            label: "MCP tools over $1 per use".into(),
+            member: "mcp__docs__read".into(),
+            location: None,
+        };
+        assert_eq!(server.saving, Some(10.0));
+        assert_eq!(Total::of([&server]).usd(), Some(10.0));
+        assert_eq!(Total::of([&detail]).usd(), Some(4.0));
+        assert_eq!(Total::of([&server, &detail]).usd(), Some(10.0));
     }
 
     #[test]

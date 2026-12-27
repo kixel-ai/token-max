@@ -1043,13 +1043,13 @@ read or write, so memory with none recorded is then only worth considering
 off. A profile with memory off shows it as kept.
 Claude plugin, added-directory and MCP skills, which `skillOverrides` does not
 reach, and the system prompt, core tools such as Bash and Read, and the skill
-and subagent lists have no switch, so their lines give no verdict. A signed-in
-Claude Code 2.1.358 probe exposed an MCP prompt as `mcp__docs__deploy` in the
-model-visible slash-command listing. `Skill(docs:deploy)`,
-`Skill(mcp__docs__*)` and `mcp__docs` deny rules all left that listing entry
-present. The server rule removed the synthetic tool from the tool list but did
-not remove the skill listing, so token-max leaves Claude MCP skill rows
-standalone with an unknown verdict and saving. OpenCode's `mcp.<name>` or
+and subagent lists have no measured switch, so their lines give no verdict. A
+signed-in Claude Code 2.1.358 probe established the synthetic server's
+Skills-extension handshake, but `--print` did not load MCP skills and an
+isolated interactive profile stopped at first-run setup. The effect of
+`Skill(docs:deploy)`, `Skill(mcp__docs__*)` and `mcp__docs` on the model-visible
+skill listing remains unmeasured, so token-max leaves Claude MCP skill rows
+standalone with no control, verdict or saving. OpenCode's `mcp.<name>` or
 `mcp.servers.<name>` server switch covers a `<server>:<skill>` line in the same
 way.
 A switch is an edit such as `"enableArtifact": false` or a bare tool name added

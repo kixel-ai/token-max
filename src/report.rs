@@ -7686,26 +7686,6 @@ fn piece_saving(c: &ContextCost, spend: &Spend) -> Option<f64> {
     Some(monthly(usd, spend.since, Some(spend.until)))
 }
 
-/// The saving the interactive walk counts after detail edits have claimed their own overlap.
-/// The report line itself always shows the server's full measured saving.
-fn piece_walk_saving(c: &ContextCost, spend: &Spend) -> Option<f64> {
-    let saving = piece_saving(c, spend)?;
-    if c.kind != ContextKind::McpServer {
-        return Some(saving);
-    }
-    let overlap: f64 = c
-        .details
-        .iter()
-        .filter(|detail| matches!(detail.verdict, Some(Verdict::Off | Verdict::Consider)))
-        .filter_map(|detail| detail.estimated_usd)
-        .sum();
-    Some(monthly(
-        (c.estimated_usd? - overlap).max(0.0),
-        spend.since,
-        Some(spend.until),
-    ))
-}
-
 /// How far [`piece_saving`] may be off when extrapolated over unpriced requests.
 fn piece_margin(c: &ContextCost, spend: &Spend) -> Option<Margin> {
     c.margin
@@ -7735,7 +7715,7 @@ fn check_found(result: &CheckResult, r: &Common<'_>, lead: Option<&Profile>) -> 
 
 /// What turning a piece of context off saves, as the walk counts it.
 fn piece_found(c: &ContextCost, spend: &Spend) -> Saved {
-    let saving = piece_walk_saving(c, spend);
+    let saving = piece_saving(c, spend);
     Saved {
         saving,
         margin: piece_margin(c, spend).filter(|_| saving.is_some()),

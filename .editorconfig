@@ -1,0 +1,10 @@
+root = true
+
+[.envrc]
+indent_style = space
+indent_size = 2
+
+[assets/bench/doctor.sh]
+indent_style = space
+indent_size = 4
+switch_case_indent = true

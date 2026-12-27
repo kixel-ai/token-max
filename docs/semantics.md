@@ -852,8 +852,9 @@ must not be added together. A discovery listing and a subsequently surfaced
 schema remain distinct even when their names match. An OpenCode MCP skill detail
 is nested under its server when the source and server switch are resolved, and
 its cost and recorded calls credit that server. Claude MCP skills have no
-measured switch and remain standalone, so their costs and calls do not credit a
-Claude MCP server total.
+measured switch and remain standalone, so their costs stay out of the Claude MCP
+server total. When a request also records the matching server, the skill's
+observed calls and last use still credit that server's use count.
 One-off attachments and skill bodies are excluded because no setting removes
 them up front. Rows group by the settings files of the profiles that own each
 request, so a request native Claude Code and a T3 instance share, or that T3
@@ -901,15 +902,16 @@ reserves it, including commands unavailable in that session.
 Every replacement rebuilds those aliases. Explicit typed-name evidence stays
 separate from catalog membership. A namespaced skill can come from a plugin or
 added directory, or it can be an MCP server skill named `<server>:<skill>`.
-The signed-in Claude Code 2.1.358 probe used a synthetic stdio server named
-`docs` whose prompt `deploy` appeared as `mcp__docs__deploy` in the init event's
-model-visible slash-command listing. The listing entry remained present under
-`Skill(docs:deploy)`, `Skill(mcp__docs__*)` and `mcp__docs` deny rules. The
-`mcp__docs` rule removed the synthetic tool from the init event's tool list but
-left the skill listing. Claude MCP skills therefore keep today's unswitchable
-line with no verdict, saving or server parent. Their measured context cost stays
-visible as a standalone row. OpenCode MCP skills retain the server-switch
-behavior described below.
+The signed-in Claude Code 2.1.358 probe loaded a synthetic stdio MCP server and
+confirmed its Skills-extension handshake in a stream init event. Claude Code's
+`--print` mode does not load MCP skills, so it emitted no Skills-extension
+listing to compare under `Skill(docs:deploy)`, `Skill(mcp__docs__*)` or
+`mcp__docs`. The isolated interactive profile then stopped at first-run setup,
+so no signed-in interactive listing evidence was established. Claude MCP skills
+therefore keep today's unswitchable line with no control, verdict or saving.
+Their measured context cost stays visible as a standalone row, while classified
+skill calls still count as uses of the matching server. OpenCode MCP skills
+retain the server-switch behavior described below.
 For Codex, `mcp_servers.<id>.enabled = false`
 in `config.toml` removes a server the request's own profile declares (a request
 copied into several profiles gets one only when each declares it under the same id),

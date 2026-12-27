@@ -4551,6 +4551,9 @@ fn piece_label_with_parent(c: &ContextCost, out: &Out<'_>, parent: Option<&Conte
             Some(server) => format!("MCP server {server} output"),
             None => format!("{} output", c.name),
         },
+        ContextKind::Skill if let Some(server) = c.mcp_server.as_deref() => {
+            format!("Skill {} (from MCP server {server})", c.name)
+        }
         ContextKind::Skill if let Some(server) = parent.map(|p| p.name.as_str()) => {
             format!("Skill {} (included in MCP server {} total)", c.name, server)
         }
@@ -4636,7 +4639,10 @@ fn piece_what(c: &ContextCost) -> String {
             shipped.unwrap_or_else(|| "An MCP tool with no recorded description.".into())
         }
         ContextKind::Skill => {
-            shipped.unwrap_or_else(|| "A skill with no recorded description.".into())
+            let what = shipped.unwrap_or_else(|| "A skill with no recorded description.".into());
+            c.mcp_server.as_deref().map_or(what.clone(), |server| {
+                format!("{what} It came from MCP server {server}.")
+            })
         }
         _ => shipped.unwrap_or_else(|| "Context with no recorded description.".into()),
     }
@@ -7677,9 +7683,16 @@ fn check_margin(result: &CheckResult, r: &Common<'_>) -> Option<Margin> {
 /// catalog or expand the other descriptions.
 fn piece_saving(c: &ContextCost, spend: &Spend) -> Option<f64> {
     let usd = c.estimated_usd.filter(|_| c.skill.is_none())?;
-    // A used server can be Consider while one of its own tools or skills is Off. Its
-    // recommendation and that detail are separate edits, so the walk counts the server's
-    // saving after removing the detail's saving that is already offered on its own line.
+    Some(monthly(usd, spend.since, Some(spend.until)))
+}
+
+/// The saving the interactive walk counts after detail edits have claimed their own overlap.
+/// The report line itself always shows the server's full measured saving.
+fn piece_walk_saving(c: &ContextCost, spend: &Spend) -> Option<f64> {
+    let saving = piece_saving(c, spend)?;
+    if c.kind != ContextKind::McpServer {
+        return Some(saving);
+    }
     let overlap: f64 = c
         .details
         .iter()
@@ -7687,7 +7700,7 @@ fn piece_saving(c: &ContextCost, spend: &Spend) -> Option<f64> {
         .filter_map(|detail| detail.estimated_usd)
         .sum();
     Some(monthly(
-        (usd - overlap).max(0.0),
+        (c.estimated_usd? - overlap).max(0.0),
         spend.since,
         Some(spend.until),
     ))
@@ -7722,7 +7735,7 @@ fn check_found(result: &CheckResult, r: &Common<'_>, lead: Option<&Profile>) -> 
 
 /// What turning a piece of context off saves, as the walk counts it.
 fn piece_found(c: &ContextCost, spend: &Spend) -> Saved {
-    let saving = piece_saving(c, spend);
+    let saving = piece_walk_saving(c, spend);
     Saved {
         saving,
         margin: piece_margin(c, spend).filter(|_| saving.is_some()),
@@ -7782,6 +7795,9 @@ fn piece_setting(c: &ContextCost, out: &Out<'_>) -> String {
         (_, Some(s)) if s.path.is_none() => "no setting resolved".into(),
         (Some(control), _) => format!("{}:{}", piece_file(c, out), control.path.join(".")),
         (None, Some(_)) => format!("{}:skills.config", piece_file(c, out)),
+        (None, None) if c.kind == ContextKind::Skill && c.mcp_server.is_some() => {
+            format!("remove MCP server {}", c.mcp_server.as_deref().unwrap())
+        }
         (None, None) if c.kind == ContextKind::Skill => "its plugin, with /plugin".into(),
         (None, None) if c.kind == ContextKind::McpServer => {
             "the plugin or launcher that supplies it".into()
@@ -9894,6 +9910,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     catalog_control(c)
                 )
             }
+            ContextKind::Skill if let Some(server) = c.mcp_server.as_deref() => format!(
+                "{}. No measured Claude deny rule hides this skill from the model-visible listing, so no skill switch or saving is offered. Remove MCP server {server} from its MCP configuration only if you want to remove the server and its skills together",
+                capitalize(&uses(c))
+            ),
             ContextKind::Skill => format!(
                 "{}. No setting turns it off: {}.",
                 capitalize(&uses(c)),
@@ -10240,6 +10260,9 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
                 "Turn off: trim or scope this file".into()
             }
             None if c.skill.is_some() => catalog_control(c),
+            None if c.kind == ContextKind::Skill && let Some(server) = c.mcp_server.as_deref() => {
+                format!("No measured Claude setting hides this skill from the listing; remove MCP server {server} to remove the server and its skills together")
+            }
             None if c.kind == ContextKind::Skill => PLUGIN_SKILL.into(),
             None if c.kind == ContextKind::ToolOutput => match output_cap(report, c) {
                 Some(cap) => format!("Capped by {}", cap.text),
@@ -10612,6 +10635,7 @@ pub(crate) mod tests {
             harness: Harness::Claude,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16517,6 +16541,7 @@ pub(crate) mod tests {
             harness: Harness::Claude,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16641,6 +16666,7 @@ pub(crate) mod tests {
             harness: Harness::Claude,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,

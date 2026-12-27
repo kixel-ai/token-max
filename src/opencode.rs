@@ -773,10 +773,23 @@ fn policy_off(action: &str, resource: &str) -> Control {
 
 /// Whether a managed policy control covers a feature line by kind and name.
 pub(crate) fn policy_covers(control: &Control, kind: ContextKind, name: &str) -> bool {
-    control.path.first().is_some_and(|path| path == "policies")
-        && feature(control).is_some_and(|(switch_kind, resource)| {
-            switch_kind == kind && glob(resource, name) == Some(true)
-        })
+    if !control.path.first().is_some_and(|path| path == "policies") {
+        return false;
+    }
+    let Some((switch_kind, resource)) = feature(control) else {
+        return false;
+    };
+    if switch_kind == kind {
+        return glob(resource, name) == Some(true);
+    }
+    // OpenCode's MCP policy also gates the skills that server advertises. The skill
+    // namespace is `<server>:<skill>`, so a denied server resource covers its nested
+    // skills while preserving the policy's wildcard semantics.
+    switch_kind == ContextKind::McpServer
+        && kind == ContextKind::Skill
+        && name
+            .split_once(':')
+            .is_some_and(|(server, _)| glob(resource, server) == Some(true))
 }
 
 /// A rule of a `permissions` list that can match the `skill` action.
@@ -2512,11 +2525,17 @@ mod tests {
             .unwrap();
         assert!(policy_covers(&mcp.1, ContextKind::McpServer, "docs-search"));
         assert!(policy_covers(
+            &mcp.1,
+            ContextKind::Skill,
+            "docs-search:deploy"
+        ));
+        assert!(policy_covers(
             &skill.1,
             ContextKind::Skill,
             "internal-review"
         ));
         assert!(!policy_covers(&mcp.1, ContextKind::McpServer, "other"));
+        assert!(!policy_covers(&mcp.1, ContextKind::Skill, "other:deploy"));
     }
 
     #[test]

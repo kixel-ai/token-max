@@ -70,7 +70,6 @@
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
           };
       };
-
     in
     {
       inherit (mk) devShells formatter checks;

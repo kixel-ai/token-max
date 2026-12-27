@@ -342,6 +342,51 @@ fn claude_levels_follow_the_documented_order() {
 }
 
 #[test]
+fn claude_56_models_have_medium_defaults_and_do_not_inherit_55_levels() {
+    for (model, legacy) in [
+        ("claude-opus-5-6", "claude-opus-5-5"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-5"),
+    ] {
+        let c = resolve(
+            json!({"effortLevel": "low", "modelSettings": {legacy: {"effortLevel": "high"}}}),
+            json!({}),
+            json!({}),
+            &[],
+            Some(model),
+        )
+        .unwrap();
+        assert_eq!(
+            level(&c),
+            (
+                Some("medium"),
+                Some("medium"),
+                format!("{USER}:modelSettings.{model}.effortLevel (the model's default)")
+            )
+        );
+
+        let c = resolve(
+            json!({"modelSettings": {model: {"effortLevel": "xhigh"}}}),
+            json!({}),
+            json!({}),
+            &[],
+            Some(model),
+        )
+        .unwrap();
+        assert_eq!(level(&c).1, Some("xhigh"));
+
+        let c = resolve(
+            json!({}),
+            json!({}),
+            json!({}),
+            &[("CLAUDE_CODE_EFFORT_LEVEL", "max")],
+            Some(model),
+        )
+        .unwrap();
+        assert_eq!(level(&c).1, Some("max"));
+    }
+}
+
+#[test]
 fn claude_levels_fall_back_and_caps_lower_them() {
     // xhigh runs as high on Opus 4.6.
     let c = resolve(
@@ -567,7 +612,7 @@ fn codex_levels_come_from_config_or_the_catalog() {
 #[test]
 fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
     // On the pick's model already, nothing more is resolved.
-    let opus = Some("claude-opus-5-5");
+    let opus = Some("claude-opus-5-6");
     let c = resolve(json!({}), json!({}), json!({}), &[], opus).unwrap();
     assert_eq!(c.picked, None);
     // Off it, the pick's model takes its own entry's level, from another file, under its cap.
@@ -576,7 +621,7 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
         "modelSettings": {"claude-fable-5-2": {"effortLevel": "xhigh"}},
     });
     let project = json!({
-        "modelSettings": {"claude-opus-5-5": {"effortLevel": "high", "maxEffortLevel": "low"}},
+        "modelSettings": {"claude-opus-5-6": {"effortLevel": "high", "maxEffortLevel": "low"}},
     });
     let c = resolve(user.clone(), project, json!({}), &[], None).unwrap();
     assert_eq!(
@@ -591,12 +636,12 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
         ),
         (opus, format!("{USER}:model").as_str())
     );
-    let owner = format!("{PROJECT}:modelSettings.claude-opus-5-5.effortLevel");
+    let owner = format!("{PROJECT}:modelSettings.claude-opus-5-6.effortLevel");
     assert_eq!(level(&picked), (Some("high"), Some("low"), owner.clone()));
     assert_eq!(picked.caps.len(), 1);
     // With no setting for it, it takes its own default, which differs from Fable's level.
     let c = resolve(user, json!({}), json!({}), &[], None).unwrap();
-    let default = format!("{USER}:modelSettings.claude-opus-5-5.effortLevel (the model's default)");
+    let default = format!("{USER}:modelSettings.claude-opus-5-6.effortLevel (the model's default)");
     assert_eq!(
         level(&c.picked.unwrap()),
         (Some("medium"), Some("medium"), default)
@@ -625,7 +670,7 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
     // the same level on the current model still fails it.
     let dormant = json!({
         "model": "claude-fable-5-2",
-        "modelSettings": {"claude-opus-5-5": {"effortLevel": "max"}},
+        "modelSettings": {"claude-opus-5-6": {"effortLevel": "max"}},
     });
     let c = resolve(dormant, json!({}), json!({}), &[], None).unwrap();
     assert_eq!(c.unresolved, None);
@@ -636,15 +681,15 @@ fn the_pick_takes_its_own_models_level_from_whichever_setting_decides_it() {
             None,
             Some(
                 format!(
-                    "invalid modelSettings effortLevel in {USER}, which only claude-opus-5-5 reads"
+                    "invalid modelSettings effortLevel in {USER}, which only claude-opus-5-6 reads"
                 )
                 .as_str()
             )
         )
     );
     let live = json!({
-        "model": "claude-opus-5-5",
-        "modelSettings": {"claude-opus-5-5": {"effortLevel": "max"}},
+        "model": "claude-opus-5-6",
+        "modelSettings": {"claude-opus-5-6": {"effortLevel": "max"}},
     });
     assert!(resolve(live, json!({}), json!({}), &[], None).is_err());
 

@@ -406,7 +406,7 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
     assert!(!report.contains("WARNINGS"), "{report}");
     assert!(
         report.ends_with(
-            "\n\n  token-max vibes has 4 pieces of advice the transcripts can't price. Run token-max vibes with the same profile, host, --since and price options to see them.\n"
+            "\n\n  token-max vibes has 5 pieces of advice the transcripts can't price. Run token-max vibes with the same profile, host, --since and price options to see them.\n"
         ),
         "{report}"
     );
@@ -426,7 +426,7 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
     assert_eq!(
         cards,
         format!(
-            "token-max vibes: 4 pieces of advice the transcripts can't price.\n  None of it is measured, so none of it is a verdict. Each card names whose advice it is.\n\n  [1/6] Bash timeout cap  not measured\n        2h -> 4m\n        What    The longest Claude waits on a foreground Bash command before Claude Code moves it to the background.\n        Advice  A foreground wait at or past the 5m cache TTL, the current main-agent cache TTL setting, lets the cache expire before Claude replies, and a 4m cap leaves room under it. No foreground Bash wait outlasted the cache. What a lower cap saves is not measured, and the 4m margin is a guess. A command past the cap is not killed: it keeps running in the background, where Claude checks on it in later turns. Some commands need longer in the foreground; keep the cap if yours do. Project and local settings, which override it, are not read.\n        Source  Kixel's pick of a margin under the cache TTL. Claude Code's docs: https://code.claude.com/docs/en/env-vars https://code.claude.com/docs/en/tools-reference https://code.claude.com/docs/en/prompt-caching\n        Change  \"env\": {{\"BASH_MAX_TIMEOUT_MS\": \"240000\"}} in ~{0}.claude{0}settings.json\n\n  [2/6] Auto memory  not measured\n        What    Auto memory lets Claude write notes for itself and loads them into every session.\n        Advice  0 of 1 main session (0%) in the window ran in a repository with a CLAUDE.md or AGENTS.md, counting as without 1 session whose transcript recorded loading none and whose directory is gone or unrecorded. Outside a repository, memory may be the only place a fact is kept, so turning it off is not advised. doctor's line could not price it over the window (never read back or written).\n        Source  Kixel's pick: a lasting fact about a project belongs in its repository. How memory works: https://code.claude.com/docs/en/memory#auto-memory (2026-11-11)\n\n  [3/6] Auto-compact window (claude-opus-5-5)  not measured\n        967k -> 400k\n        What    How large a conversation grows before it is automatically summarized and continued from the summary.\n        Advice  No setting names it, so Claude Code compacts this model near 967k, its window for the model. Kixel would cap it at 400k for better output, not a smaller bill: a smaller window compacts sooner, so the model works from a shorter context. Anthropic's docs say accuracy and recall degrade as a context grows. doctor's auto-compact window line keeps it on cost. Against the 967k window, its replay of a 400k window changes no recorded request, so it costs the same at API prices. The cap is advice beside that line, not its verdict.\n        Source  Kixel's pick, for output quality rather than cost. Anthropic's docs on context rot: https://platform.claude.com/docs/en/build-with-claude/context-windows\n        Change  \"modelSettings\": {{\"claude-opus-5-5\": {{\"autoCompactWindow\": 400000}}}} in ~{0}.claude{0}settings.json\n\n  [4/6] Main-session default  not measured\n        What    The model and reasoning effort a main session starts with.\n        Advice  Defaults to claude-opus-5-5 at medium, Kixel's pick. Ran claude-opus-5-5 at an unrecorded effort 2 times, $0.01.\n        Source  Kixel's pick of a default. Anthropic's guidance: https://claude.dev/blog/which-claude-model-should-you-build-with/ https://code.claude.com/docs/en/model-config#choose-an-effort-level\n",
+            "token-max vibes: 5 pieces of advice the transcripts can't price.\n  None of it is measured, so none of it is a verdict. Each card names whose advice it is.\n\n  [1/6] Bash timeout cap  not measured\n        2h -> 4m\n        What    The longest Claude waits on a foreground Bash command before Claude Code moves it to the background.\n        Advice  A foreground wait at or past the 5m cache TTL, the current main-agent cache TTL setting, lets the cache expire before Claude replies, and a 4m cap leaves room under it. No foreground Bash wait outlasted the cache. What a lower cap saves is not measured, and the 4m margin is a guess. A command past the cap is not killed: it keeps running in the background, where Claude checks on it in later turns. Some commands need longer in the foreground; keep the cap if yours do. Project and local settings, which override it, are not read.\n        Source  Kixel's pick of a margin under the cache TTL. Claude Code's docs: https://code.claude.com/docs/en/env-vars https://code.claude.com/docs/en/tools-reference https://code.claude.com/docs/en/prompt-caching\n        Change  \"env\": {{\"BASH_MAX_TIMEOUT_MS\": \"240000\"}} in ~{0}.claude{0}settings.json\n\n  [2/6] Auto memory  not measured\n        What    Auto memory lets Claude write notes for itself and loads them into every session.\n        Advice  0 of 1 main session (0%) in the window ran in a repository with a CLAUDE.md or AGENTS.md, counting as without 1 session whose transcript recorded loading none and whose directory is gone or unrecorded. Outside a repository, memory may be the only place a fact is kept, so turning it off is not advised. doctor's line could not price it over the window (never read back or written).\n        Source  Kixel's pick: a lasting fact about a project belongs in its repository. How memory works: https://code.claude.com/docs/en/memory#auto-memory (2026-11-11)\n\n  [3/6] Auto-compact window (claude-opus-5-5)  not measured\n        967k -> 400k\n        What    How large a conversation grows before it is automatically summarized and continued from the summary.\n        Advice  No setting names it, so Claude Code compacts this model near 967k, its window for the model. Kixel would cap it at 400k for better output, not a smaller bill: a smaller window compacts sooner, so the model works from a shorter context. Anthropic's docs say accuracy and recall degrade as a context grows. doctor's auto-compact window line keeps it on cost. Against the 967k window, its replay of a 400k window changes no recorded request, so it costs the same at API prices. The cap is advice beside that line, not its verdict.\n        Source  Kixel's pick, for output quality rather than cost. Anthropic's docs on context rot: https://platform.claude.com/docs/en/build-with-claude/context-windows\n        Change  \"modelSettings\": {{\"claude-opus-5-5\": {{\"autoCompactWindow\": 400000}}}} in ~{0}.claude{0}settings.json\n\n  [4/6] Main-session default  not measured\n        claude-opus-5-5 at medium -> claude-opus-5-6 at medium\n        What    The model and reasoning effort a main session starts with.\n        Advice  Defaults to claude-opus-5-5 at medium. Kixel's pick is claude-opus-5-6 at medium, and claude-opus-5-6 at high is fine too. Opus 5.6 needs Claude Code 2.1.354 or later, but a client that pins its own Claude Code, such as an Agent SDK app, last ran 2.1.314. Ran claude-opus-5-5 at an unrecorded effort 2 times, $0.01. A different model or effort changes the output tokens, so what the pick would cost is not measured.\n        Source  Kixel's pick of a default. Anthropic's guidance: https://claude.dev/blog/which-claude-model-should-you-build-with/ https://code.claude.com/docs/en/model-config#choose-an-effort-level https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md\n        Change  by hand, since the model change must wait for a compatible client: check that every client runs Claude Code 2.1.354 or later, then in ~{0}.claude{0}settings.json, set \"model\": \"claude-opus-5-6\"\n",
             std::path::MAIN_SEPARATOR
         )
     );
@@ -461,7 +461,7 @@ fn vibes_prints_advice_with_no_verdict_or_exit_code_and_only_takes_its_options()
     // A cap already at the margin, a window at Kixel's and an advisor already set
     // keep their cards, and doctor has nothing to name.
     w.settings(
-        r#"{"promptCacheTtl":"1h","autoCompactWindow":400000,"advisorModel":"fable","cleanupPeriodDays":365,"env":{"BASH_MAX_TIMEOUT_MS":"3300000"}}"#,
+        r#"{"model":"claude-opus-5-6","promptCacheTtl":"1h","autoCompactWindow":400000,"advisorModel":"fable","cleanupPeriodDays":365,"env":{"BASH_MAX_TIMEOUT_MS":"3300000"}}"#,
     );
     // The missing skill is advice doctor names but no verdict: it leaves the exit code at 0.
     let (status, report, _) = invoke("doctor", &[]);
@@ -566,7 +566,7 @@ fn vibes_advises_memory_off_when_most_sessions_ran_in_a_repository() {
     // Memory is on by default; a 55m cap under a 1h cache, a window at Kixel's cap,
     // a year of transcripts and an advisor already set leave the other cards quiet.
     w.settings(
-        r#"{"promptCacheTtl":"1h","autoCompactWindow":400000,"advisorModel":"fable","cleanupPeriodDays":365,"env":{"BASH_MAX_TIMEOUT_MS":"3300000"}}"#,
+        r#"{"model":"claude-opus-5-6","promptCacheTtl":"1h","autoCompactWindow":400000,"advisorModel":"fable","cleanupPeriodDays":365,"env":{"BASH_MAX_TIMEOUT_MS":"3300000"}}"#,
     );
     let base = prices_args(&w);
     let invoke = |name: &str| {
@@ -2592,14 +2592,14 @@ mod unix {
         // Once the walk ends, doctor offers the advice it can't measure, from the same scan:
         // nothing is asked or scanned again.
         let offer = at(
-            "\n  token-max vibes has 3 pieces of advice the transcripts can't price. Show them?\n  [y]es, [n]o: ",
+            "\n  token-max vibes has 4 pieces of advice the transcripts can't price. Show them?\n  [y]es, [n]o: ",
         );
-        let advice = at("\ntoken-max vibes: 3 pieces of advice the transcripts can't price.\n");
+        let advice = at("\ntoken-max vibes: 4 pieces of advice the transcripts can't price.\n");
         let card = at("\n  [1/6] Bash timeout cap ");
         let window = at("\n  [3/6] Auto-compact window (claude-opus-5-5) ");
         assert_eq!(
             words(&stdout[advice..card]),
-            "token-max vibes: 3 pieces of advice the transcripts can't price. None of it is measured, so none of it is a verdict. Each card names whose advice it is. Nothing is written until you confirm the list at the end."
+            "token-max vibes: 4 pieces of advice the transcripts can't price. None of it is measured, so none of it is a verdict. Each card names whose advice it is. Nothing is written until you confirm the list at the end."
         );
         assert!(
             confirm < wrote && wrote < offer && offer < advice && advice < card && card < window
@@ -2623,7 +2623,7 @@ mod unix {
         );
         assert!(!entry.contains("Recommended") && !entry.contains("Worth considering"));
         // The window card names doctor's verdict beside its own cap, which is declined.
-        // The card on the default advises nothing, so it asks nothing before the diff.
+        // The SDK pins an older Claude Code, so the default is a manual step.
         let next = at("\n  [4/6] Main-session default ");
         let advisor = at("\n  [5/6] Advisor model ");
         // The installed token-audit skill's card advises nothing either.
@@ -2642,6 +2642,11 @@ mod unix {
         assert!(
             entry.contains("doctor's auto-compact window line keeps it on cost.")
                 && entry.ends_with(r#"Change "modelSettings": {"claude-opus-5-5": {"autoCompactWindow": 400000}} in ~/.claude/settings.json Accept? [y]es, [n]o, [q]uit:"#),
+            "{entry}"
+        );
+        let entry = words(&stdout[next..advisor]);
+        assert!(
+            entry.contains("Opus 5.6 needs Claude Code 2.1.354") && !entry.contains("Accept?"),
             "{entry}"
         );
         // The advisor card asks too, and its no writes nothing.
@@ -2883,22 +2888,29 @@ mod unix {
     #[test]
     fn vibes_ranks_the_advisor_against_a_default_accepted_in_the_same_walk() {
         let w = Workspace::new();
-        w.fixture();
-        w.settings(r#"{"model":"claude-sonnet-5-5","cleanupPeriodDays":365}"#);
+        let compatible = std::fs::read_to_string(fixture("claude.jsonl"))
+            .unwrap()
+            .replace("2.1.314", "2.1.354");
+        std::fs::write(w.transcript(), compatible).unwrap();
+        w.settings(
+            r#"{"model":"claude-sonnet-5-6","autoCompactWindow":400000,"cleanupPeriodDays":365}"#,
+        );
         let mut base = vec!["vibes".to_string()];
         base.extend(prices_args(&w));
         let base: Vec<&str> = base.iter().map(String::as_str).collect();
         // Off a terminal, the advisor card ranks against Sonnet and names what the default's
         // change would do.
         let (_, stdout, _) = run(&mut command(&w, &base));
-        let note = "Accepting the Main-session default card's change to claude-opus-5-5 suggests a Fable advisor instead.";
+        let note = "Accepting the Main-session default card's change to claude-opus-5-6 suggests a Fable advisor instead.";
         assert!(
-            stdout.contains("none -> opus") && stdout.contains(note),
+            stdout.contains("claude-sonnet-5-6 at medium -> claude-opus-5-6 at medium")
+                && stdout.contains("none -> opus")
+                && stdout.contains(note),
             "{stdout}"
         );
-        // A plan pays, no to the Bash cap and the window, yes to the Opus default, then the advisor card is rebuilt on it.
+        // A plan pays, no to the Bash cap, yes to the Opus default, then the advisor card is rebuilt on it.
         let mut c = command(&w, &[&base[..], &["--plain"]].concat());
-        let (status, stdout, stderr) = typed(&mut c, b"p\nn\nn\ny\ny\ny\n");
+        let (status, stdout, stderr) = typed(&mut c, b"p\nn\ny\ny\ny\n");
         assert_eq!(status, 0, "{stderr}");
         let advisor = &stdout[stdout
             .find("Advisor model")
@@ -2912,7 +2924,7 @@ mod unix {
                 .unwrap();
         assert_eq!(
             settings,
-            json!({"model": "claude-opus-5-5", "cleanupPeriodDays": 365, "advisorModel": "fable"})
+            json!({"model": "claude-opus-5-6", "autoCompactWindow": 400000, "cleanupPeriodDays": 365, "advisorModel": "fable"})
         );
     }
 
@@ -2929,10 +2941,10 @@ mod unix {
         let (_, stdout, _) = run(&mut command(&w, &base));
         let stdout = words(&stdout);
         assert!(
-            stdout.contains("Kixel's pick, claude-opus-5-5 at medium, is not offered: ~/.claude/settings.json:availableModels excludes it.")
+            stdout.contains("Kixel's pick, claude-opus-5-6 at medium, is not offered: ~/.claude/settings.json:availableModels excludes it.")
                 && stdout.contains("No advisor is suggested: Opus ranks one above claude-sonnet-5-5")
                 && !stdout.contains("-> opus")
-                && !stdout.contains("-> claude-opus-5-5"),
+                && !stdout.contains("-> claude-opus-5-6"),
             "{stdout}"
         );
         // A set advisor the list blocks is disabled.

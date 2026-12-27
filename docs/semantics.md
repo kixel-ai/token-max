@@ -1979,7 +1979,7 @@ family leaves it unknown too.
 
 Claude follows its
 [model configuration docs](https://code.claude.com/docs/en/model-config#adjust-effort-level),
-checked 2026-11-14, first match winning:
+checked 2026-12-25, first match winning:
 
 1. `CLAUDE_CODE_EFFORT_LEVEL`, from the shell or a settings file's `env`, the
    only source that can name `max`. `auto` or `unset` sends no level, so the
@@ -1989,13 +1989,17 @@ checked 2026-11-14, first match winning:
 3. The highest-precedence settings file (user, project, local, managed) that
    sets the model's `modelSettings.<model>.effortLevel` or a top-level
    `effortLevel` that applies to it. Within a file the model's own level wins.
-   A user-file top-level `effortLevel` is the older form, which Opus 5.5,
-   Sonnet 5.5, Haiku 5.5 and Fable 5.2 ignore. Settings accept `low` to
-   `xhigh`; any other value is an error.
-4. The model's default (`claude_model` in `src/effort.rs`): `medium` for Fable 5.2, Opus 5.5, Sonnet 5.5 and
-   Haiku 5.5, `xhigh` for Opus 4.7, `high` for the other models in the docs'
-   effort table. Older models the table lists without effort support take no
-   level; a model it does not list leaves the line unknown.
+   Opus and Sonnet 5.5 and 5.6, Haiku 5.5 and Fable 5.2 ignore the older
+   top-level `effortLevel` in the user file. Settings accept `low` through
+   `xhigh`. Any other value is an error.
+4. The model's default (`claude_model` in `src/effort.rs`) is `medium` for
+   Fable 5.2, Opus and Sonnet 5.5 and 5.6, and Haiku 5.5. It is `xhigh` for
+   Opus 4.7 and `high` for the other models in the docs' effort table.
+   Older models the table lists without effort support take no level.
+   A model it does not list leaves the line unknown.
+
+Opus 5.6 and Sonnet 5.6 require Claude Code 2.1.354. Each reads its own
+`modelSettings` entry, so a level saved for 5.5 does not carry over.
 
 The level then runs at the highest level the model supports at or below it
 (`xhigh` runs as `high` on Opus 4.6 and Sonnet 4.6), lowered to the lowest

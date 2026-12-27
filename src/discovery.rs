@@ -1100,8 +1100,19 @@ fn directory_ttls(
                 continue;
             }
         };
+        let project_plugins = profile
+            .claude_project_plugins
+            .entry(cwd.to_string())
+            .or_default();
         for config in [&project, &legacy, &local] {
-            profile.claude_plugins.extend(plugin_names(config));
+            project_plugins.extend(plugin_names(config));
+        }
+        if options.defaults {
+            for file in [&project_file, &legacy_file, &local_file] {
+                if let Ok(config) = settings(file, Harness::Claude) {
+                    project_plugins.extend(plugin_names(&config));
+                }
+            }
         }
         // Even when T3 policy or launch settings prevent resolving controls,
         // a project provider override makes the profile price unsafe to assume.
@@ -1981,8 +1992,19 @@ pub fn discover_claude_controls(
                     continue;
                 }
             };
+            let project_plugins = profile
+                .claude_project_plugins
+                .entry(cwd.to_string())
+                .or_default();
             for config in [&project, &legacy, &local] {
-                profile.claude_plugins.extend(plugin_names(config));
+                project_plugins.extend(plugin_names(config));
+            }
+            if options.defaults {
+                for file in [&project_file, &legacy_file, &local_file] {
+                    if let Ok(config) = settings(file, Harness::Claude) {
+                        project_plugins.extend(plugin_names(&config));
+                    }
+                }
             }
             for file in [&project_file, &legacy_file, &local_file] {
                 options.pretend_project_on(profile, file)?;
@@ -3644,6 +3666,7 @@ pub(crate) fn profile(
         } else {
             HashSet::default()
         },
+        claude_project_plugins: IndexMap::default(),
         compaction,
         idle,
         speed: Some(speed),

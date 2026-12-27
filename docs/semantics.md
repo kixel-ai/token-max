@@ -940,9 +940,9 @@ instruction file (see [Auto memory](#auto-memory)). Core tools, the system promp
 and the listing framing are always
 sent. Calls count `tool_use` IDs in the window once, even when copied into several
 transcript files. A copy cannot say which profile made a call, so it counts for
-every row of its tool that shares a profile with it; skill uses count only the
-model's Skill calls, since a hidden skill can still be typed, except where the
-switch removes the skill entirely, where typed requests count too. A piece still sent
+every row of its tool that shares a profile with it; a Claude MCP skill's model
+calls and typed requests both count toward its own use evidence and its server,
+while a skill controlled by `skillOverrides` still counts only model calls. A piece still sent
 today with a positive cost and no recorded use is recommended off (`Verdict::Off`,
 exit 1), whatever the amount, when the first shaped request in the
 window of one of its profiles already carried it and none of its profiles'

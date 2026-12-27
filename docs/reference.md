@@ -1017,8 +1017,11 @@ unused one stays an advisory when the window cannot rule out a use: it was first
 sent after the window began by every source of its line, an unreadable transcript line names it or may be
 a cut-off call (see [Exit codes and unreadable lines](#exit-codes-and-unreadable-lines)),
 a transcript was still being written, or, for a Codex skill, its uses are only
-partly recorded. A Claude skill's uses count only the model's own calls, because hiding it
-with `skillOverrides` set to `user-invocable-only` still lets you type `/name`.
+partly recorded. A Claude skill controlled by `skillOverrides` counts only the
+model's own calls, because `user-invocable-only` still lets you type `/name`. A
+classified Claude MCP skill counts model calls and typed requests toward its
+own use evidence and the matching server, while its listing-removal effect
+remains unmeasured.
 Skills synced from claude.ai share one line, since only `syncClaudeAiSkills`
 turns them off in settings, and that also removes typed uses, so those count.
 Codex skills have separate listing-cost lines by absolute `SKILL.md` path,

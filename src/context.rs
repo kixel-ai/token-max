@@ -1343,7 +1343,13 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                         }
                         let (server, _) = name.split_once(':')?;
                         if input.profiles.iter().any(|p| {
-                            r.profiles.contains(&p.id) && p.claude_plugins.contains(server)
+                            r.profiles.contains(&p.id)
+                                && (p.claude_plugins.contains(server)
+                                    || r.cwd.as_deref().is_some_and(|cwd| {
+                                        p.claude_project_plugins
+                                            .get(cwd)
+                                            .is_some_and(|plugins| plugins.contains(server))
+                                    }))
                         }) {
                             return None;
                         }

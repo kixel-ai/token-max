@@ -26,7 +26,12 @@ fn native_project_plugins_can_collide_with_claude_mcp_skills() {
         let mut data = discover(&o).unwrap();
         let requests = [request(claude(&data), Some(&cwd))];
         discover_claude_controls(&o, &mut data.profiles, &requests).unwrap();
-        let names = &claude(&data).claude_plugins;
+        let p = claude(&data);
+        assert!(
+            !p.claude_project_plugins.is_empty(),
+            "project plugin map is empty"
+        );
+        let names = &p.claude_project_plugins[&native_path(&cwd)];
         assert!(names.contains("docs"));
         assert!(names.contains("legacy"));
         #[cfg(unix)]

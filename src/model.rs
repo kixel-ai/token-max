@@ -1303,6 +1303,8 @@ pub struct Profile {
     pub mcp_servers: Vec<String>,
     /// Claude plugins whose names can collide with an MCP skill namespace.
     pub(crate) claude_plugins: HashSet<String>,
+    /// Project and local Claude plugin namespaces, keyed by recorded working directory.
+    pub(crate) claude_project_plugins: IndexMap<String, HashSet<String>>,
     pub compaction: CompactionControls,
     pub idle: Option<IdleControl>,
     pub speed: Option<SpeedControl>,
@@ -1441,6 +1443,7 @@ impl Profile {
             settings: Default::default(),
             mcp_servers: vec![],
             claude_plugins: HashSet::default(),
+            claude_project_plugins: IndexMap::default(),
             compaction,
             idle: None,
             speed: None,

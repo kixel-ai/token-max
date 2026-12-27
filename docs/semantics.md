@@ -852,17 +852,10 @@ must not be added together. Each report row still shows its own full measured
 saving, while aggregate totals identify a detail by its parent row and exclude
 that detail's money, share and margin when the parent is also selected. The
 detail change count stays visible. A discovery listing and a subsequently surfaced
-schema remain distinct even when their names match. An OpenCode MCP skill detail
-is nested under its server when the source and server switch are resolved, and
-its cost and recorded calls credit that server even when a later permission
-prevents a separate skill edit. Only a resolved detail inherits a server's
-switch or managed `mcp.use` policy. After a server is turned off, its switch
-still covers a skill when the request's Code Mode catalog recorded that server
-namespace. Without a matching active declaration or this evidence, a namespaced
-project skill keeps its own permission. Claude MCP skills have no
-measured switch and remain standalone, so their costs stay out of the Claude MCP
-server total. When a request also records the matching server, the skill's
-observed calls and last use still credit that server's use count.
+schema remain distinct even when their names match. Claude MCP skills have no
+measured switch and remain standalone. When a request also records the matching
+server, the skill's observed calls and last use still credit that server's use
+count.
 One-off attachments and skill bodies are excluded because no setting removes
 them up front. Rows group by the settings files of the profiles that own each
 request, so a request native Claude Code and a T3 instance share, or that T3
@@ -929,8 +922,7 @@ listing to compare under `Skill(docs:deploy)`, `Skill(mcp__docs__*)` or
 so no signed-in interactive listing evidence was established. Claude MCP skills
 therefore keep today's unswitchable line with no control, verdict or saving.
 Their measured context cost stays visible as a standalone row, while classified
-skill calls still count as uses of the matching server. OpenCode MCP skills
-retain the server-switch behavior described below.
+skill calls still count as uses of the matching server.
 For Codex, `mcp_servers.<id>.enabled = false`
 in `config.toml` removes a server the request's own profile declares (a request
 copied into several profiles gets one only when each declares it under the same id),

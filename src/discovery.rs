@@ -1981,6 +1981,9 @@ pub fn discover_claude_controls(
                     continue;
                 }
             };
+            for config in [&project, &legacy, &local] {
+                profile.claude_plugins.extend(plugin_names(config));
+            }
             for file in [&project_file, &legacy_file, &local_file] {
                 options.pretend_project_on(profile, file)?;
             }

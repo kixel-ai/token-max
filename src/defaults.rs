@@ -256,7 +256,7 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
     if same_switch(switch, control) {
         return true;
     }
-    if crate::opencode::policy_target(switch, control).is_some() {
+    if crate::opencode::policy_covers(switch, control_kind(control), control_name(control)) {
         return true;
     }
     if let (
@@ -291,10 +291,7 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
             ControlValue::Text(name),
             ["permissions", "deny"],
             ControlValue::Text(rule),
-        ) => {
-            let server = crate::mcp::tool_name(name);
-            tool_of(rule, &server)
-        }
+        ) => tool_of(rule, &crate::mcp::tool_name(name)),
         // And a rule over the server turns off what `/mcp` would.
         (
             ["permissions", "deny"],
@@ -319,15 +316,16 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
     }
 }
 
-/// A managed OpenCode policy must win precedence for the resource it matched.
-/// Other managed switches cover the same controls as their user settings.
-pub(crate) fn managed_covers(file: &str, switch: &Control, control: &Control) -> bool {
-    if switch.path.first().is_some_and(|key| key == "policies") {
-        crate::opencode::policy_target(switch, control)
-            .is_some_and(|name| crate::opencode::policy_file_covers(file, switch, name))
-    } else {
-        covers(switch, control)
-    }
+fn control_kind(control: &Control) -> crate::model::ContextKind {
+    crate::opencode::feature(control)
+        .map(|(kind, _)| kind)
+        .unwrap_or(crate::model::ContextKind::Other)
+}
+
+fn control_name(control: &Control) -> &str {
+    crate::opencode::feature(control)
+        .map(|(_, name)| name)
+        .unwrap_or("")
 }
 
 /// The server a Claude deny rule turns every tool of off: `mcp__<server>` or
@@ -459,21 +457,26 @@ pub fn switch_kind(control: &Control) -> Option<crate::model::ContextKind> {
 /// settings file set it, and no file that outranks theirs sets it too. The latest request may
 /// still carry the piece, when the change came after it.
 pub fn applied<'a>(profiles: &'a [Profile], c: &ContextCost) -> Option<&'a Control> {
-    c.controls().next()?;
+    let control = c.control.as_ref()?;
     let mut found = None;
     for p in profiles.iter().filter(|p| c.profiles.contains(&p.id)) {
-        if let Some((_, policy)) = p
-            .policy_off
-            .iter()
-            .find(|(file, k)| c.controls().any(|control| managed_covers(file, k, control)))
-        {
+        if let Some((_, policy)) = p.policy_off.iter().find(|(file, k)| {
+            covers(k, control)
+                && (p.harness != crate::model::Harness::OpenCode
+                    || k.path.first().is_none_or(|key| key != "policies")
+                    || crate::opencode::policy_file_covers(
+                        file,
+                        k,
+                        crate::opencode::feature(control).map_or(
+                            control.path.last().map(String::as_str).unwrap_or_default(),
+                            |(_, name)| name,
+                        ),
+                    ))
+        }) {
             found = Some(policy);
             continue;
         }
-        let switch = p
-            .switched_off
-            .iter()
-            .find(|k| c.controls().any(|control| covers(k, control)))?;
+        let switch = p.switched_off.iter().find(|k| covers(k, control))?;
         if crate::doctor::outranked(p, switch) {
             return None;
         }
@@ -960,18 +963,6 @@ mod tests {
                 append: true,
             },
             &mcp_skill
-        ));
-        // The namespace alone cannot establish an OpenCode skill's server.
-        assert!(!covers(
-            &codex(
-                &["mcp", "servers", "docs", "disabled"],
-                ControlValue::Bool(true)
-            ),
-            &Control {
-                path: vec!["permission".into(), "skill".into(), "docs:deploy".into()],
-                value: ControlValue::Text("deny".into()),
-                append: false,
-            }
         ));
         assert_eq!(switch_value(&overrides("off")), "off");
         assert_eq!(switch_value(&deny("Monitor")), "off");

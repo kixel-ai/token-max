@@ -4573,9 +4573,7 @@ fn t3_idle_unresolved(c: &T3IdleCheck, r: &Common<'_>) -> String {
 const PLUGIN_SKILL: &str =
     "Turn off its plugin with /plugin, or remove the skill from the added directory";
 
-/// A detail's parent is authoritative for whether its skill cost is included. Inferring that
-/// fact from a namespaced control would mislabel a standalone OpenCode project skill.
-fn piece_label_with_parent(c: &ContextCost, out: &Out<'_>, parent: Option<&ContextCost>) -> String {
+fn piece_label(c: &ContextCost, out: &Out<'_>) -> String {
     match c.kind {
         ContextKind::Tool => format!("{} tool", c.name),
         ContextKind::McpServer if c.harness == Harness::Codex && c.name == "codex_apps" => {
@@ -4592,9 +4590,6 @@ fn piece_label_with_parent(c: &ContextCost, out: &Out<'_>, parent: Option<&Conte
         ContextKind::Skill if let Some(server) = c.mcp_server.as_deref() => {
             format!("Skill {} (from MCP server {server})", c.name)
         }
-        ContextKind::Skill if let Some(server) = parent.map(|p| p.name.as_str()) => {
-            format!("Skill {} (included in MCP server {} total)", c.name, server)
-        }
         ContextKind::Skill if c.skill.as_ref().is_some_and(|s| s.path.is_some()) => format!(
             "Skill {} ({})",
             c.name,
@@ -4606,29 +4601,15 @@ fn piece_label_with_parent(c: &ContextCost, out: &Out<'_>, parent: Option<&Conte
     }
 }
 
-fn parent_server<'a>(costs: &'a [ContextCost], child: &ContextCost) -> Option<&'a ContextCost> {
-    costs.iter().find(|parent| {
-        parent.kind == ContextKind::McpServer
-            && parent
-                .details
-                .iter()
-                .any(|detail| std::ptr::eq(detail, child))
-    })
-}
-
 /// A piece's name for a report line, whose evidence says when it is part of a server's cost.
 /// A skill's file is its location, named only when two lines would otherwise read the same.
 fn short_label(c: &ContextCost, out: &Out<'_>) -> String {
-    short_label_with_parent(c, out, None)
-}
-
-fn short_label_with_parent(c: &ContextCost, out: &Out<'_>, parent: Option<&ContextCost>) -> String {
     match c.kind {
         ContextKind::McpTool => format!("MCP tool {}", c.name),
-        ContextKind::Skill if c.name != SYNCED_SKILLS && parent.is_none() => {
+        ContextKind::Skill if c.name != SYNCED_SKILLS && c.mcp_server.is_none() => {
             format!("Skill {}", c.name)
         }
-        _ => piece_label_with_parent(c, out, parent),
+        _ => piece_label(c, out),
     }
 }
 
@@ -7724,8 +7705,9 @@ fn check_margin(result: &CheckResult, r: &Common<'_>) -> Option<Margin> {
 /// A Codex catalog skill's listing cost is no such saving, since removing it can backfill the
 /// catalog or expand the other descriptions.
 fn piece_saving(c: &ContextCost, spend: &Spend) -> Option<f64> {
-    let usd = c.estimated_usd.filter(|_| c.skill.is_none())?;
-    Some(monthly(usd, spend.since, Some(spend.until)))
+    c.estimated_usd
+        .filter(|_| c.skill.is_none())
+        .map(|usd| monthly(usd, spend.since, Some(spend.until)))
 }
 
 /// How far [`piece_saving`] may be off when extrapolated over unpriced requests.
@@ -8782,8 +8764,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             Verdict::Consider => Mark::Consider,
             Verdict::Keep => Mark::Keep,
         };
-        let parent = parent_server(&report.context, c);
-        let mut row = Row::new(mark, short_label_with_parent(c, out, parent), piece_what(c));
+        let mut row = Row::new(mark, short_label(c, out), piece_what(c));
         row.origin = Some(Origin::Context(*index));
         row.profile = tag(&c.profiles, &switch, out);
         row.location = skill_location(c, out);
@@ -8843,8 +8824,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         }
         if c.kind == ContextKind::McpTool {
             text += " Included in its server's cost.";
-        } else if let Some(server) = parent.map(|p| p.name.as_str()) {
-            text += &format!(" Included in MCP server {server}'s cost.");
         }
         let control = match (&c.control, c.skill.is_some()) {
             (_, true) => catalog_control(c),
@@ -9153,12 +9132,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
             && !applied(c)
             && !matches!(c.kind, ContextKind::Memory | ContextKind::McpDiscovery)
     }) {
-        let parent = parent_server(&report.context, c);
-        let mut row = Row::new(
-            Mark::Unknown,
-            short_label_with_parent(c, out, parent),
-            piece_what(c),
-        );
+        let mut row = Row::new(Mark::Unknown, short_label(c, out), piece_what(c));
         row.profile = tag(&c.profiles, &switch, out);
         row.location = skill_location(c, out);
         let managed = managed_reason(c);
@@ -9186,8 +9160,6 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         text += &pretended_note(c);
         if c.kind == ContextKind::McpTool {
             text += " Included in its server's cost.";
-        } else if let Some(server) = parent.map(|p| p.name.as_str()) {
-            text += &format!(" Included in MCP server {server}'s cost.");
         }
         if managed.is_none() && c.skill.is_some() {
             let _ = write!(
@@ -9369,7 +9341,9 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .any(|c| {
                     c.harness == p.harness
                         && c.profiles.contains(&p.id)
-                        && c.controls().any(|k| crate::defaults::covers(control, k))
+                        && c.control
+                            .as_ref()
+                            .is_some_and(|k| crate::defaults::covers(control, k))
                         && (!project
                             || c.setting_file.as_ref().map(|f| real(&f.path)) == Some(real(file)))
                 });
@@ -10139,11 +10113,7 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
         } else {
             String::new()
         };
-        let parent = parent_server(&report.context, c);
-        let text = format!(
-            "{}{profile}: {cost}{used}",
-            piece_label_with_parent(c, out, parent)
-        );
+        let text = format!("{}{profile}: {cost}{used}", piece_label(c, out));
         let tier = match crate::defaults::applied(&report.scan.profiles, c) {
             Some(_) => PLAIN,
             None => feature_tier(c, covered),
@@ -10279,9 +10249,6 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
                 "Turn off: trim or scope this file".into()
             }
             None if c.skill.is_some() => catalog_control(c),
-            None if c.opencode_parent.is_some() => {
-                "A later permission can allow this skill again. Turning off its MCP server removes it with the server.".into()
-            }
             None if c.kind == ContextKind::Skill && let Some(server) = c.mcp_server.as_deref() => {
                 format!("No measured Claude setting hides this skill from the listing; remove MCP server {server} to remove the server and its skills together")
             }
@@ -10658,7 +10625,6 @@ pub(crate) mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
-            opencode_parent: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16615,7 +16581,6 @@ pub(crate) mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
-            opencode_parent: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16741,7 +16706,6 @@ pub(crate) mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
-            opencode_parent: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,

@@ -240,15 +240,21 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
     {
         return None;
     }
-    c.controls().next()?;
-    let covered = |switch: &Control| {
-        c.controls()
-            .any(|control| crate::defaults::covers(switch, control))
-    };
-    if mine().flat_map(|p| &p.policy_off).any(|(file, switch)| {
-        c.controls()
-            .any(|control| crate::defaults::managed_covers(file, switch, control))
-    }) {
+    let control = c.control.as_ref()?;
+    let covered = |switch: &Control| crate::defaults::covers(switch, control);
+    if mine()
+        .flat_map(|p| {
+            p.policy_off
+                .iter()
+                .map(move |(file, switch)| (p, file, switch))
+        })
+        .any(|(p, file, switch)| {
+            covered(switch)
+                && (!p.harness.eq(&Harness::OpenCode)
+                    || switch.path.first().is_none_or(|key| key != "policies")
+                    || crate::opencode::policy_file_covers(file, switch, c.name.as_str()))
+        })
+    {
         return Some(false);
     }
     // A project file's switch is lower than managed policy, so it is only a default when no
@@ -870,36 +876,12 @@ enum Rules {
     Reallowed,
 }
 
-/// A server has a switch only when all owners declare the same path. A skill can
-/// belong to that server even when a later rule could override its own permission.
-fn opencode_server<'a>(
-    name: &str,
-    profiles: impl Iterator<Item = &'a Profile>,
-    recorded: bool,
-) -> Option<Control> {
-    let mut declarations = profiles.map(|p| {
-        crate::opencode::declared(&p.mcp_servers)
-            .into_iter()
-            .find(|s| s.name == name)
-            .map(|s| crate::opencode::server_off(&s))
-            .or_else(|| {
-                recorded
-                    .then(|| crate::opencode::disabled_server(p, name))
-                    .flatten()
-            })
-    });
-    let first = declarations.next()??;
-    declarations
-        .all(|other| other.as_ref() == Some(&first))
-        .then_some(first)
-}
-
 /// Split one OpenCode context record into switchable pieces: each instruction file, each
 /// listed skill, which its `skill` permission hides, and each Code Mode namespace, which
 /// is an MCP server's when a profile's config declares it or T3 gives it.
 fn opencode_pieces(
     component: &Component,
-    server_control: impl Fn(&str) -> Option<Control>,
+    servers: &[&[String]],
     rules: Rules,
     components: &HashMap<&str, &Component>,
     interned: &mut Pieces<'_>,
@@ -927,22 +909,12 @@ fn opencode_pieces(
                     Rules::Ordered => ("rules", Some(crate::opencode::skill_off(&m.name, true))),
                     Rules::Legacy => ("legacy", Some(crate::opencode::skill_off(&m.name, false))),
                 };
-                let parent = m.name.split_once(':').and_then(|(server, _)| {
-                    let switch = server_control(server)?;
-                    Some(interned.intern(
-                        format!("opencode:mcp:{server}:{}", switch.path.join(".")),
-                        ContextKind::McpServer,
-                        server.into(),
-                        Some(switch),
-                    ))
-                });
                 let key = interned.intern(
-                    format!("opencode:skill:{shape}:{parent:?}:{}", m.name),
+                    format!("opencode:skill:{shape}:{}", m.name),
                     ContextKind::Skill,
                     m.name.clone(),
                     control,
                 );
-                interned.kinds[key].parent = parent;
                 let keys = interned
                     .skills
                     .entry(identity(&format!("opencode-skill:{}", m.name)))
@@ -962,7 +934,22 @@ fn opencode_pieces(
             return result;
         }
         Category::McpSchema => {
-            let control = server_control(name);
+            // Every profile the request belongs to must declare the server alike to share
+            // one switch.
+            let declared: Vec<Option<crate::opencode::Server>> = servers
+                .iter()
+                .map(|entries| {
+                    crate::opencode::declared(entries)
+                        .into_iter()
+                        .find(|s| s.name == name)
+                })
+                .collect();
+            let control = match declared.first() {
+                Some(Some(first)) if declared.iter().all(|d| d.as_ref() == Some(first)) => {
+                    Some(crate::opencode::server_off(first))
+                }
+                _ => None,
+            };
             if crate::opencode::BUILT_IN.contains(&name) {
                 (
                     format!("opencode:tool:{name}"),
@@ -1186,45 +1173,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     ordered.sort_by_key(|(_, r)| r.time);
     // A request no selected profile owns, such as a removed T3 instance's, has no setting to change.
     ordered.retain(|(_, r)| r.profiles.iter().any(|p| files.contains_key(p.as_str())));
-    // Resolve each request's settings owner before splitting any component.
-    let mut request_owners: HashMap<&str, usize> = HashMap::default();
-    for (_, r) in &ordered {
-        let mut source: Vec<&str> = r
-            .profiles
-            .iter()
-            .map(String::as_str)
-            .filter(|p| files.contains_key(p))
-            .collect();
-        source.sort_unstable();
-        let mut keys: Vec<_> = source.iter().map(|p| &files[p]).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let mut switches: Vec<&str> = vec![];
-        if r.harness == Harness::OpenCode {
-            let own = input
-                .profiles
-                .iter()
-                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id));
-            for p in own {
-                switches.extend(p.settings.keys().map(String::as_str));
-                switches.extend(p.mcp_servers.iter().map(String::as_str));
-            }
-            switches.sort_unstable();
-            switches.dedup();
-        }
-        let owner = match owners.get(&(keys.clone(), switches.clone())) {
-            Some(&id) => id,
-            None => {
-                let id = owner_files.len();
-                owners.insert((keys.clone(), switches), id);
-                owner_files.push(keys);
-                owner_profiles.push(IndexSet::default());
-                shaped_requests.push(0);
-                id
-            }
-        };
-        request_owners.insert(&*r.id, owner);
-    }
     // OpenCode's system prompt leads its context pieces at a length it does not record. Its
     // agent and model choose it, so the prompt and the pieces fit in the smallest window any
     // of the session's requests from that agent on that model filled, which bounds it. A
@@ -1255,7 +1203,36 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             .filter(|p| files.contains_key(p))
             .collect();
         source.sort_unstable();
-        let owner = request_owners[&*r.id];
+        let mut keys: Vec<_> = source.iter().map(|p| &files[p]).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        // OpenCode profiles sharing a settings file can still take different switches, through
+        // a file that outranks it or a project's own declarations; each such set of switches
+        // is a line of its own, so no line offers one profile another's switch.
+        let mut switches: Vec<&str> = vec![];
+        if r.harness == Harness::OpenCode {
+            let own = input
+                .profiles
+                .iter()
+                .filter(|p| p.harness == Harness::OpenCode && r.profiles.contains(&p.id));
+            for p in own {
+                switches.extend(p.settings.keys().map(String::as_str));
+                switches.extend(p.mcp_servers.iter().map(String::as_str));
+            }
+            switches.sort_unstable();
+            switches.dedup();
+        }
+        let owner = match owners.get(&(keys.clone(), switches.clone())) {
+            Some(&id) => id,
+            None => {
+                let id = owner_files.len();
+                owners.insert((keys.clone(), switches), id);
+                owner_files.push(keys);
+                owner_profiles.push(IndexSet::default());
+                shaped_requests.push(0);
+                id
+            }
+        };
         owner_profiles[owner].extend(source.iter().copied());
         let share = sources.insert_full(source).0;
         let view = &exposure.view;
@@ -1331,23 +1308,14 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         } else {
             HashSet::default()
         };
-        // A measured schema supersedes an opaque Codex identity. Only non-builtin
-        // Code Mode namespaces identify OpenCode servers that have since been turned off.
+        // Codex names its top-level tools by an opaque identity; a provided
+        // schema of the same tool already measures it.
         let measured: HashSet<&str> = shown
             .iter()
             .map(|id| component(id))
             .filter(|c| {
                 c.size.characters.is_some()
-                    && match r.harness {
-                        Harness::OpenCode => {
-                            c.category == Category::McpSchema
-                                && !crate::opencode::BUILT_IN.contains(&c.name.as_str())
-                        }
-                        Harness::Codex => {
-                            matches!(c.category, Category::ToolSchema | Category::McpSchema)
-                        }
-                        _ => false,
-                    }
+                    && matches!(c.category, Category::ToolSchema | Category::McpSchema)
             })
             .map(|c| c.name.as_str())
             .collect();
@@ -1364,56 +1332,42 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             }
             let claude_listing =
                 r.harness == Harness::Claude && component.category == Category::SkillListing;
-            let skill_servers =
-                if r.harness == Harness::OpenCode && component.category == Category::SkillListing {
-                    component
-                        .members
-                        .iter()
-                        .map(|member| {
-                            let (server, _) = components[member.as_str()].name.split_once(':')?;
-                            measured.contains(server).then_some(server)
-                        })
-                        .collect()
-                } else if claude_listing {
-                    component
-                        .members
-                        .iter()
-                        .map(|member| {
-                            let name = components[member.as_str()].name.as_str();
-                            if synced_short(name).is_some() {
-                                return None;
-                            }
-                            let (server, _) = name.split_once(':')?;
-                            if input.profiles.iter().any(|p| {
-                                r.profiles.contains(&p.id) && p.claude_plugins.contains(server)
-                            }) {
-                                return None;
-                            }
-                            let skill = (&*r.session, name);
-                            if claude_servers.contains(server) {
-                                classified.insert(skill);
-                                Some(server)
-                            } else {
-                                classified.contains(&skill).then_some(server)
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![]
-                };
+            let skill_servers = if claude_listing {
+                component
+                    .members
+                    .iter()
+                    .map(|member| {
+                        let name = components[member.as_str()].name.as_str();
+                        if synced_short(name).is_some() {
+                            return None;
+                        }
+                        let (server, _) = name.split_once(':')?;
+                        if input.profiles.iter().any(|p| {
+                            r.profiles.contains(&p.id) && p.claude_plugins.contains(server)
+                        }) {
+                            return None;
+                        }
+                        let skill = (&*r.session, name);
+                        if claude_servers.contains(server) {
+                            classified.insert(skill);
+                            Some(server)
+                        } else {
+                            classified.contains(&skill).then_some(server)
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
             let source = (id, owner, skill_servers);
             let revision = if let Some(index) = interned.of.get_index_of(&source) {
                 index
             } else {
                 let mut split = match r.harness {
                     Harness::Codex => codex_pieces(component, &servers, &components, &mut interned),
-                    Harness::OpenCode => opencode_pieces(
-                        component,
-                        |name| opencode_server(name, own(), measured.contains(name)),
-                        rules,
-                        &components,
-                        &mut interned,
-                    ),
+                    Harness::OpenCode => {
+                        opencode_pieces(component, &servers, rules, &components, &mut interned)
+                    }
                     Harness::Antigravity => unreachable!("Antigravity records no context"),
                     Harness::Claude => pieces(component, &components, &source.2, &mut interned)
                         .into_iter()
@@ -1572,13 +1526,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                                 ..Default::default()
                             }),
                         mcp_server: kind.mcp_server.clone(),
-                        opencode_parent: kind
-                            .parent
-                            .filter(|_| {
-                                r.harness == Harness::OpenCode && kind.kind == ContextKind::Skill
-                            })
-                            .and_then(|parent| interned.kinds[parent].control.clone())
-                            .map(Box::new),
                         details: vec![],
                         instruction_size: None,
                         hundred_lines: None,
@@ -2028,8 +1975,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             } else {
                 session_keys
                     .or_else(|| {
-                        // Without a listing, two Claude sources are ambiguous. OpenCode
-                        // can legitimately have a key for each settings owner.
+                        // Without a listing, two Claude sources are ambiguous.
                         interned
                             .skills
                             .get(&i.target)
@@ -2091,40 +2037,22 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         current.entry(owner).or_default().extend(keys);
     }
     let mut details: HashMap<(usize, usize), Vec<ContextCost>> = HashMap::default();
-    // OpenCode MCP skills are part of their server's switch and cost. Their calls also count as
-    // uses of that parent, so an otherwise idle server is not recommended off while one of its
-    // skills is being used. Claude MCP skills have no measured switch and remain standalone.
-    let skill_calls: HashMap<(usize, usize), u64> = rows
-        .values()
-        .filter_map(|row| {
-            (row.cost.kind == ContextKind::Skill)
-                .then(|| row.cost.calls.zip(interned.kinds[row.key].parent))
-                .flatten()
-                .map(|(calls, parent)| ((row.owner, parent), calls))
-        })
-        .fold(HashMap::default(), |mut calls, (key, n)| {
-            *calls.entry(key).or_default() += n;
-            calls
-        });
     // Claude MCP skill rows stay standalone for pricing, but their observed invocations still
     // count as uses of the classified server. Keep the last use alongside the call count.
     let mut skill_server_uses: HashMap<(usize, String), (u64, Option<Millis>)> = HashMap::default();
-    for indices in skill_families.values() {
-        for &index in indices {
-            let row = &rows[index];
-            let Some(server) = row.cost.mcp_server.as_ref() else {
-                continue;
-            };
-            let Some(calls) = row.cost.calls else {
-                continue;
-            };
-            let entry = skill_server_uses
-                .entry((row.owner, server.clone()))
-                .or_insert((0, None));
-            entry.0 += calls;
-            if let Some(last) = last.get(&index) {
-                entry.1 = Some(entry.1.unwrap_or(Millis::MIN).max(*last));
-            }
+    for (index, row) in rows.values().enumerate() {
+        let Some(server) = row.cost.mcp_server.as_ref() else {
+            continue;
+        };
+        let Some(calls) = row.cost.calls else {
+            continue;
+        };
+        let entry = skill_server_uses
+            .entry((row.owner, server.clone()))
+            .or_insert((0, None));
+        entry.0 += calls;
+        if let Some(last) = last.get(&index) {
+            entry.1 = Some(entry.1.unwrap_or(Millis::MIN).max(*last));
         }
     }
     // Native MCP completions name the raw server and tool. Model-facing names
@@ -2192,6 +2120,18 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             c.margin = estimate.and_then(|e| e.margin);
             c.last_used = last.get(&index).copied();
             c.largest_characters = largest.get(&index).copied();
+            if c.kind == ContextKind::McpServer
+                && let Some((calls, last)) = skill_server_uses.get(&(row.owner, c.name.clone()))
+            {
+                c.calls = c.calls.map(|own| own + calls).or(Some(*calls));
+                if let Some(last) = last {
+                    c.last_used = Some(c.last_used.unwrap_or(Millis::MIN).max(*last));
+                }
+                c.cost_per_use_usd = c
+                    .estimated_usd
+                    .zip(c.calls.filter(|&calls| calls > 0))
+                    .map(|(usd, calls)| usd / calls as f64);
+            }
             if c.harness == Harness::Codex
                 && c.kind == ContextKind::McpTool
                 && let Some(control) = &c.control
@@ -2213,21 +2153,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 .estimated_usd
                 .zip(c.calls.filter(|&calls| calls > 0))
                 .map(|(usd, calls)| usd / calls as f64);
-            if c.kind == ContextKind::McpServer {
-                c.calls = c.calls.map(|calls| {
-                    calls + skill_calls.get(&(row.owner, row.key)).copied().unwrap_or(0)
-                });
-                if let Some((calls, last)) = skill_server_uses.get(&(row.owner, c.name.clone())) {
-                    c.calls = c.calls.map(|own| own + calls).or(Some(*calls));
-                    if let Some(last) = last {
-                        c.last_used = Some(c.last_used.unwrap_or(Millis::MIN).max(*last));
-                    }
-                }
-                c.cost_per_use_usd = c
-                    .estimated_usd
-                    .zip(c.calls.filter(|&calls| calls > 0))
-                    .map(|(usd, calls)| usd / calls as f64);
-            }
             // Auto memory's own check judges it by its reads and writes.
             if let (Some(_), true, Some(usd), Some(calls)) =
                 (&c.control, c.current, c.estimated_usd, c.calls)
@@ -2274,9 +2199,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         c.details = details.remove(&(*owner, *key)).unwrap_or_default();
         c.details.sort_by(|a, b| a.name.cmp(&b.name));
         restore_totals(c);
-        if let Some(last) = c.details.iter().filter_map(|d| d.last_used).max() {
-            c.last_used = Some(c.last_used.unwrap_or(Millis::MIN).max(last));
-        }
         if c.verdict == Some(Verdict::Off) {
             for detail in &mut c.details {
                 detail.verdict = None;
@@ -3012,62 +2934,6 @@ mod tests {
             (discovery.kind, discovery.tokens, discovery.calls),
             (ContextKind::McpDiscovery, Some(100), None)
         );
-    }
-
-    #[test]
-    fn opencode_mcp_skills_share_their_server_switch() {
-        let member = component(
-            "skill-member",
-            Category::SkillListing,
-            "docs:deploy",
-            100,
-            &[],
-        );
-        let listing = component(
-            "listing",
-            Category::SkillListing,
-            "skills",
-            100,
-            &["skill-member"],
-        );
-        let mut components = HashMap::default();
-        components.insert(&*member.id, &member);
-        let mut profile = crate::test_support::make_profile("profile", "/synthetic");
-        profile.harness = Harness::OpenCode;
-        profile.mcp_servers.push(r#"["mcp","docs"]"#.into());
-        let servers = |name: &str| opencode_server(name, std::iter::once(&profile), false);
-        let mut interned = Pieces::default();
-        let parts = opencode_pieces(&listing, servers, Rules::Legacy, &components, &mut interned);
-        let skill = parts
-            .iter()
-            .map(|(key, _)| *key)
-            .find(|key| interned.kinds[*key].kind == ContextKind::Skill)
-            .expect("OpenCode skill");
-        let parent = interned.kinds[skill].parent.expect("server parent");
-        assert_eq!(interned.kinds[parent].kind, ContextKind::McpServer);
-        assert_eq!(interned.kinds[parent].name, "docs");
-        assert!(interned.kinds[parent].control.is_some());
-        assert!(interned.kinds[skill].control.is_some());
-
-        // A second owner with the same skill name but no matching declaration keeps its own
-        // permission control and cannot clear the first owner's server parent.
-        let mut second = Pieces::default();
-        let first = opencode_pieces(&listing, servers, Rules::Legacy, &components, &mut second);
-        let unowned = opencode_pieces(&listing, |_| None, Rules::Legacy, &components, &mut second);
-        let first_skill = first
-            .iter()
-            .find(|(key, _)| second.kinds[*key].kind == ContextKind::Skill)
-            .map(|(key, _)| *key)
-            .unwrap();
-        let unowned_skill = unowned
-            .iter()
-            .find(|(key, _)| second.kinds[*key].kind == ContextKind::Skill)
-            .map(|(key, _)| *key)
-            .unwrap();
-        assert_ne!(first_skill, unowned_skill);
-        assert!(second.kinds[first_skill].parent.is_some());
-        assert!(second.kinds[unowned_skill].parent.is_none());
-        assert!(second.kinds[unowned_skill].control.is_some());
     }
 
     #[test]
@@ -3862,6 +3728,14 @@ mod tests {
         let server = row(&rows, "docs");
         assert_eq!(server.calls, Some(2));
         assert_eq!(server.last_used, Some(9));
+        assert_eq!(server.verdict, Some(Verdict::Keep));
+        assert_eq!(
+            server.cost_per_use_usd,
+            server.estimated_usd.map(|usd| usd / 2.0)
+        );
+        assert_eq!(server.cost_usd, server.details[0].cost_usd);
+        assert!(mcp.cost_usd > Usd::ZERO);
+        assert_eq!(mcp.verdict, None);
         assert_eq!(server.details.len(), 1);
         assert_eq!(server.details[0].name, "mcp__docs__read");
         let unused = ExposureScan {
@@ -4146,7 +4020,6 @@ mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
-            opencode_parent: None,
             details,
             instruction_size: None,
             hundred_lines: None,

@@ -1049,10 +1049,7 @@ Skills-extension handshake, but `--print` did not load MCP skills and an
 isolated interactive profile stopped at first-run setup. The effect of
 `Skill(docs:deploy)`, `Skill(mcp__docs__*)` and `mcp__docs` on the model-visible
 skill listing remains unmeasured, so token-max leaves Claude MCP skill rows
-standalone with no control, verdict or saving. OpenCode's `mcp.<name>` or
-`mcp.servers.<name>` server switch covers a `<server>:<skill>` line when
-the request's profiles agree on the server declaration. An unrelated skill
-with the same prefix keeps its own permission.
+standalone with no control, verdict or saving.
 A switch is an edit such as `"enableArtifact": false` or a bare tool name added
 to `permissions.deny`, which `doctor` offers to make (see
 [Applying changes](#applying-changes)). `--details` lists every piece,
@@ -1160,8 +1157,7 @@ one that cannot be measured is counted, never priced at zero.
 A tool, skill or MCP server is off when the profile's own `settings.json`,
 `config.toml` or global OpenCode config turns it off: `"enableArtifact": false`, `"enableWorkflows":
 false` or `"syncClaudeAiSkills": false`, a bare tool or `mcp__server` name in
-`permissions.deny`, or a `skillOverrides` value
-other than `on`,
+`permissions.deny`, a `skillOverrides` value other than `on`,
 `features.apps = false`, an MCP server's `enabled = false` or a tool in its
 `disabled_tools`, a `[[skills.config]]` entry with `enabled = false`, or
 OpenCode's `permission.skill.<id> = "deny"`, a `permissions` deny rule,

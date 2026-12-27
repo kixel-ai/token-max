@@ -3548,7 +3548,16 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
             crate::opencode::project_resets(&p.real_global, &opencode_projects[cwd])
         {
             if p.policy_off.iter().any(|(policy_file, policy)| {
-                crate::defaults::managed_covers(policy_file, policy, &control)
+                if policy.path.first().is_some_and(|key| key == "policies") {
+                    crate::opencode::feature(&control).is_some_and(|(kind, name)| {
+                        crate::opencode::feature(policy).is_some_and(|(policy_kind, _)| {
+                            policy_kind == kind
+                                && crate::opencode::policy_file_covers(policy_file, policy, name)
+                        })
+                    })
+                } else {
+                    crate::defaults::covers(policy, &control)
+                }
             }) {
                 continue;
             }

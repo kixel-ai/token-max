@@ -1207,7 +1207,6 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             .components
             .iter()
             .chain(exposure.view.candidates.iter())
-            .chain(exposure.view.inherited.iter())
         {
             let component = components
                 .get(&**id)

@@ -500,12 +500,13 @@ pub(crate) const UNRECORDED_WRITES: &str = "Antigravity records no cache writes 
 /// Read a models.dev catalog, one model at a time.
 pub(crate) fn parse_catalog(reader: impl Read) -> Result<Catalog, Failure> {
     let json = serde_json::Deserializer::from_reader(BufReader::new(reader));
-    let models = catalog::parse(json)?;
+    let mut models: HashMap<String, HashMap<String, ModelPrice>> = HashMap::default();
+    catalog::parse(json, |provider, model, price| {
+        let models = models.entry(provider.to_string()).or_default();
+        models.insert(model, price);
+    })?;
     Ok(Catalog {
-        models: models
-            .into_iter()
-            .map(|(provider, models)| (provider, models.into_iter().collect()))
-            .collect(),
+        models,
         source: PRICE_URL.to_string(),
         fetched_at: None,
         bundled: false,

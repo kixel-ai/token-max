@@ -1,6 +1,7 @@
 //! Fingerprints every input of the analyzer, and embeds the git commit when the tree is exactly
 //! it, so the binary holds digests instead of their text. Encodes the bundled prices too.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,11 +35,20 @@ fn main() {
 fn write_bundled_prices(root: &Path, rules: &str) {
     let json = std::fs::read_to_string(root.join("src/prices/models.json"))
         .unwrap_or_else(|error| panic!("reading src/prices/models.json: {error}"));
-    let models = match catalog::parse(serde_json::Deserializer::from_str(&json)) {
-        Ok(models) => models,
+    // Sorted, so the encoding never depends on a hasher.
+    let mut models: BTreeMap<String, BTreeMap<String, catalog::ModelPrice>> = BTreeMap::new();
+    let parsed = catalog::parse(
+        serde_json::Deserializer::from_str(&json),
+        |provider, model, price| {
+            let models = models.entry(provider.to_string()).or_default();
+            models.insert(model, price);
+        },
+    );
+    match parsed {
+        Ok(()) => {}
         Err(catalog::Failure::Invalid(error)) => panic!("src/prices/models.json: {error}"),
         Err(catalog::Failure::Io) => unreachable!("reading a string cannot fail"),
-    };
+    }
     // Every source edit reruns this unoptimized: level 19 would take over a second of each
     // build to save 19 KB.
     let encoded = postcard::to_stdvec(&models).expect("prices serialize");

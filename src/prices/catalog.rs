@@ -4,7 +4,7 @@
 //! Shared by `build.rs`, which parses, encodes and names the bundled snapshot, so a run neither
 //! parses its JSON nor hashes its models. What it decides is part of `fingerprint::pricing_rules`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 
@@ -13,9 +13,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::json::{label, object, truthy};
-
-/// Each provider's models in name order, so an encoding of them never depends on a hasher.
-pub type Models = BTreeMap<String, BTreeMap<String, ModelPrice>>;
 
 /// Dollars per million tokens; absent rates stay unknown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -141,9 +138,9 @@ impl From<io::Error> for Failure {
     }
 }
 
-#[derive(Default)]
-struct Parsed {
-    models: Models,
+struct Parsed<'i> {
+    insert: &'i mut dyn FnMut(&str, String, ModelPrice),
+    empty: bool,
     error: Option<&'static str>,
 }
 
@@ -155,19 +152,19 @@ enum Level {
 }
 
 /// Visits the catalog one model at a time, skipping everything outside `$.*.models.*`.
-struct Walk<'s> {
-    parsed: &'s mut Parsed,
+struct Walk<'s, 'i> {
+    parsed: &'s mut Parsed<'i>,
     level: Level,
 }
 
-impl<'de> DeserializeSeed<'de> for Walk<'_> {
+impl<'de> DeserializeSeed<'de> for Walk<'_, '_> {
     type Value = ();
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Walk<'_> {
+impl<'de> Visitor<'de> for Walk<'_, '_> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -198,11 +195,8 @@ impl<'de> Visitor<'de> for Walk<'_> {
                         let value = map.next_value::<Value>()?;
                         match model_price(&value) {
                             Ok(price) => {
-                                self.parsed
-                                    .models
-                                    .entry(provider.clone())
-                                    .or_default()
-                                    .insert(model, price);
+                                self.parsed.empty = false;
+                                (self.parsed.insert)(provider, model, price);
                             }
                             Err(error) => {
                                 self.parsed.error = Some(error);
@@ -244,11 +238,17 @@ impl<'de> Visitor<'de> for Walk<'_> {
     }
 }
 
-/// Parse the public catalog one model at a time instead of buffering the whole document.
+/// Parse the public catalog, giving `insert` each provider and model as it is read instead of
+/// buffering the whole document. A name listed twice arrives twice, and its last price holds.
 pub fn parse<'de>(
     mut json: serde_json::Deserializer<impl serde_json::de::Read<'de>>,
-) -> Result<Models, Failure> {
-    let mut parsed = Parsed::default();
+    mut insert: impl FnMut(&str, String, ModelPrice),
+) -> Result<(), Failure> {
+    let mut parsed = Parsed {
+        insert: &mut insert,
+        empty: true,
+        error: None,
+    };
     let result = Walk {
         parsed: &mut parsed,
         level: Level::Root,
@@ -264,10 +264,10 @@ pub fn parse<'de>(
         Err(_) => return Err(Failure::Invalid("invalid public price catalog")),
         Ok(()) => {}
     }
-    if parsed.models.is_empty() {
+    if parsed.empty {
         return Err(Failure::Invalid("public price catalog contains no models"));
     }
-    Ok(parsed.models)
+    Ok(())
 }
 
 /// Sixteen hex digits naming `models`, which must serialize in name order, under the pricing

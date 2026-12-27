@@ -1887,8 +1887,10 @@ fn a_catalog_keeps_only_labeled_providers_with_labeled_models() {
         "bad space": {"models": {"ok": {}}},
         "alpha\u002d1": {"models": {"ok": {}}}
     }"#;
-    let Ok(models) = catalog::parse(serde_json::Deserializer::from_str(json)) else {
+    let Ok(catalog) = parse_catalog(json.as_bytes()) else {
         panic!("the catalog parses");
     };
-    assert_eq!(models.keys().collect::<Vec<_>>(), ["alpha-1", "zeta"]);
+    let mut providers: Vec<_> = catalog.models.keys().collect();
+    providers.sort();
+    assert_eq!(providers, ["alpha-1", "zeta"]);
 }

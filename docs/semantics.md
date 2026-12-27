@@ -216,15 +216,19 @@ catalog does not publish a Google cache-write rate, so no cache-write charge is 
 Claude ordinary input, reads, and writes are disjoint in the wire format; the
 reader normalizes their sum as total input. Five-minute writes use the catalog;
 one-hour writes derive the documented 2x ordinary-input rate. US inference uses
-the documented 1.1x multiplier. Supported fast Opus rates use the documented 2x
-factor across the full context window; other speed/tier combinations remain
-unknown. Absent geography and the older `not_available` sentinel use the labelled
+the documented 1.1x multiplier. Recorded fast Opus 4.8 and 5.x iterations, plus
+Fable 5.2, use the documented 2x factor across the full context window. The
+same rate applies to Claude requests on Google Cloud's Agent Platform, whose
+catalog rows may carry an `@default` or dated suffix. Opus 4.8 no longer
+activates a saved `fastMode` preference, and Fable requires an explicit `/fast`
+command, so current-setting estimates leave those requests at standard speed.
+Other speed/tier combinations remain unknown. Absent geography and the older `not_available` sentinel use the labelled
 global API-equivalent assumption, without claiming an observed region. Server web search adds its public per-search fee on the Anthropic provider; elsewhere the fee is unknown, so the request is unpriced. Web fetch has no extra
 fee. Code-execution charges remain unknown without runtime, tool version, and
 free-allowance evidence. Client-side calls add no separate server-tool charge.
 These rules and Haiku 5.5's 100,000-input threshold are from
 [Claude pricing](https://platform.claude.com/docs/en/about-claude/pricing), checked
-2026-11-07. A Claude message or compaction iteration that records no service
+2026-12-24. A Claude message or compaction iteration that records no service
 tier, as through some gateways, is priced at standard, with that assumption on
 its line, only when its request is priced as Anthropic's API (a custom
 `ANTHROPIC_BASE_URL` included) and no iteration of it records another tier;
@@ -2246,6 +2250,10 @@ and an empty name sets no advisor. What stops an advisor loading is checked in C
 tool turned off, then an unsupported provider, then a variable that turns off
 feature-flag fetching, which Claude Platform on AWS and Claude Models on
 Google Cloud (Anthropic managed) don't need. T3 instances have none.
+
+The pairing table has explicit rows for Opus 5.6 and Sonnet 5.6. Their
+accepted Opus and Sonnet advisor IDs start at 5.6, while an unlisted main or
+advisor model stays unjudged.
 
 `Profile.allowlist` is Claude Code's `availableModels`, read from the same
 scopes: the managed file's list alone when it sets one, else the user,

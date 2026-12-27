@@ -873,6 +873,37 @@ fn model_name_rules_follow_the_documented_patterns() {
 }
 
 #[test]
+fn claude_fast_rates_cover_fable_and_google_cloud_raw_ids() {
+    assert!(fast_opus("claude-fable-5-2"));
+    assert!(fast_opus("claude-fable-5-2-20261224"));
+    assert!(!fast_opus("claude-fable-5-1"));
+
+    let mut fable = make_request();
+    fable.parts[0].model = Some("claude-fable-5-2".into());
+    let standard = price_part(&prices(), &fable, &fable.parts[0]);
+    fable.parts[0].speed = Some("fast".into());
+    let fast = price_part(&prices(), &fable, &fable.parts[0]);
+    assert!(
+        (fast.total_usd.unwrap().to_f64() - standard.total_usd.unwrap().to_f64() * 2.0).abs()
+            < 1e-15
+    );
+
+    let catalog = load_prices(None).unwrap();
+    let mut cloud = make_request();
+    cloud.provider = Some("google-vertex-anthropic".into());
+    cloud.parts[0].model = Some("claude-opus-5-6".into());
+    cloud.parts[0].speed = Some("standard".into());
+    let standard = price_part(&catalog, &cloud, &cloud.parts[0]);
+    cloud.parts[0].speed = Some("fast".into());
+    let fast = price_part(&catalog, &cloud, &cloud.parts[0]);
+    assert!(standard.total_usd.is_some());
+    assert!(
+        (fast.total_usd.unwrap().to_f64() - standard.total_usd.unwrap().to_f64() * 2.0).abs()
+            < 1e-15
+    );
+}
+
+#[test]
 fn catalogs_validate_rates_and_skip_unlabelled_paths() {
     let parse = |text: &str| match parse_catalog(text.as_bytes()) {
         Ok(catalog) => Ok(catalog),

@@ -403,7 +403,25 @@ impl Catalog {
     }
 
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
-        self.models.get(provider)?.get(model)
+        let models = self.models.get(provider)?;
+        models.get(model).or_else(|| {
+            // Claude Code records the public model ID without the deployment suffix, while
+            // Google Cloud's Agent Platform catalog names the same row with `@default` or a
+            // dated deployment suffix. Prefer the default row and otherwise use the newest
+            // dated row so raw transcript IDs remain priceable without changing their identity.
+            if provider != "google-vertex-anthropic" {
+                return None;
+            }
+            let default = format!("{model}@default");
+            models.get(&default).or_else(|| {
+                let prefix = format!("{model}@");
+                models
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .max_by(|(left, _), (right, _)| left.cmp(right))
+                    .map(|(_, price)| price)
+            })
+        })
     }
 
     /// Sixteen hex digits that change with this catalog's model entries, whether it is the
@@ -1291,7 +1309,9 @@ fn fast_opus(model: &str) -> bool {
         ["5-5", "5", "4-8"]
             .iter()
             .any(|v| rest.strip_prefix(v).is_some_and(ends_or_hyphen))
-    })
+    }) || model
+        .strip_prefix("claude-fable-")
+        .is_some_and(|rest| rest.strip_prefix("5-2").is_some_and(ends_or_hyphen))
 }
 
 /// What a premium tier's multiplier depends on: the model, its input size and the request's time.
@@ -1558,7 +1578,7 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
     } else if !["standard", "default"].contains(&tier) {
         return Err(Gap(Code::UnsupportedServiceTier, UNSUPPORTED_TIER));
     }
-    if provider == "anthropic" {
+    if matches!(provider, "anthropic" | "google-vertex-anthropic") {
         match p.speed.as_deref() {
             Some("fast") => {
                 if !fast_opus(model_name) {

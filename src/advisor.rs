@@ -205,6 +205,8 @@ pub(crate) fn accepts(main: &str, advisor: &str) -> Option<bool> {
         ("opus", (4, 7) | (4, 8)) => minimum(Some((4, 7)), Some((5, 5)), None),
         ("sonnet", (5, 5)) => minimum(Some((5, 0)), Some((5, 5)), None),
         ("opus", (5, 0) | (5, 5)) => minimum(Some((5, 0)), None, None),
+        ("sonnet", (5, 6)) => minimum(Some((5, 6)), Some((5, 6)), None),
+        ("opus", (5, 6)) => minimum(Some((5, 6)), None, None),
         _ => return None,
     };
     Some(min.is_some_and(|min| at >= min))
@@ -622,9 +624,16 @@ mod tests {
             ("claude-opus-5-5", "claude-sonnet-5-5", Some(false)),
             ("claude-opus-5-5", "claude-fable-5", Some(true)),
             ("claude-opus-5-5", "claude-sonnet-5-20260101", Some(false)),
+            // The 5.6 rows accept their own generation and reject the preceding one.
+            ("claude-sonnet-5-6", "claude-opus-5-6", Some(true)),
+            ("claude-sonnet-5-6", "claude-opus-5-5", Some(false)),
+            ("claude-sonnet-5-6", "claude-sonnet-5-6", Some(true)),
+            ("claude-sonnet-5-6", "claude-sonnet-5-5", Some(false)),
+            ("claude-opus-5-6", "claude-opus-5-6", Some(true)),
+            ("claude-opus-5-6", "claude-opus-5-5", Some(false)),
             // An alias's version moves with Claude Code, and a row the table lacks is unknown.
             ("claude-opus-5-5", "sonnet", None),
-            ("claude-opus-5-6", "claude-sonnet-5-5", None),
+            ("claude-opus-5-6", "claude-sonnet-5-5", Some(false)),
             ("claude-mystery-9", "claude-opus-5-5", None),
         ] {
             assert_eq!(accepts(main, advisor), accepted, "{main} {advisor}");
@@ -638,8 +647,10 @@ mod tests {
             ("claude-haiku-5-5", Pick::Advisor("opus")),
             ("claude-sonnet-4-6", Pick::Advisor("opus")),
             ("claude-sonnet-5", Pick::Advisor("opus")),
+            ("claude-sonnet-5-6", Pick::Advisor("opus")),
             ("claude-opus-4-6", Pick::Advisor("fable")),
             ("claude-opus-5-5", Pick::Advisor("fable")),
+            ("claude-opus-5-6", Pick::Advisor("fable")),
             ("claude-fable-5-2", Pick::Top),
             ("claude-fable-6", Pick::Top),
             ("claude-sonnet-4-5", Pick::Unsupported),

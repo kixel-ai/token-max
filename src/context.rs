@@ -374,6 +374,30 @@ pub fn setting_rows(costs: &[ContextCost]) -> impl Iterator<Item = &ContextCost>
     })
 }
 
+/// The setting rows' stable report indexes, and the server row that covers a detail row.
+/// Details use the same flattened index space as [`setting_rows`], so their parent identity
+/// remains unambiguous even when two harnesses have servers with the same name.
+pub fn setting_rows_with_parent(
+    costs: &[ContextCost],
+) -> impl Iterator<Item = (usize, &ContextCost, Option<usize>)> {
+    let mut index = 0;
+    costs.iter().flat_map(move |c| {
+        let parent = index;
+        let details = c.details.iter().filter(|_| c.verdict != Some(Verdict::Off));
+        let count = c
+            .details
+            .iter()
+            .filter(|_| c.verdict != Some(Verdict::Off))
+            .count();
+        index += count + 1;
+        std::iter::once((parent, c, None)).chain(
+            details
+                .enumerate()
+                .map(move |(offset, detail)| (parent + offset + 1, detail, Some(parent))),
+        )
+    })
+}
+
 /// OpenAI's rule of thumb for English text, used where no request records the
 /// complete text to calibrate against, as with every Codex request.
 /// <https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them>
@@ -1185,6 +1209,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // the latest listing at or before the invocation when a name has separate source rows.
     let mut session_skills: HashMap<Text, HashMap<String, Vec<(Millis, usize)>>> =
         HashMap::default();
+    let mut skill_targets: HashMap<usize, String> = HashMap::default();
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
@@ -1237,7 +1262,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     }
     // Resolve each request's settings owner before splitting any component. A component id can
     // recur in several sessions, so a namespaced skill is classified from the server evidence
-    // on the request that carried its listing rather than from another request in the session.
+    // recorded in its session rather than from another session.
     let mut request_owners: HashMap<&str, usize> = HashMap::default();
     for (_, r) in &ordered {
         let mut source: Vec<&str> = r
@@ -1445,13 +1470,19 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     if interned.kinds[key].kind != ContextKind::Skill {
                         continue;
                     }
-                    let target = identity(&format!("skill:{}", interned.kinds[key].name));
+                    let target = skill_targets
+                        .entry(key)
+                        .or_insert_with(|| identity(&format!("skill:{}", interned.kinds[key].name)))
+                        .clone();
                     let revisions = session_skills
                         .entry(r.session.clone())
                         .or_default()
                         .entry(target)
                         .or_default();
-                    if !revisions.contains(&(r.time, key)) {
+                    if revisions
+                        .last()
+                        .is_none_or(|(_, previous)| *previous != key)
+                    {
                         revisions.push((r.time, key));
                     }
                 }

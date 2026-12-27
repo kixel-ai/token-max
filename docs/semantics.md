@@ -848,7 +848,10 @@ discovery text. Each schema occupies its input position once, while its charge
 also credits the server total. Parent coverage remains unpriced for a request
 with any opaque member even when some detail rows can be priced. Tool calls
 credit both their server and their own schema row. Details and server totals
-must not be added together. A discovery listing and a subsequently surfaced
+must not be added together. Each report row still shows its own full measured
+saving, while aggregate totals identify a detail by its parent row and exclude
+that detail's money, share and margin when the parent is also selected. The
+detail change count stays visible. A discovery listing and a subsequently surfaced
 schema remain distinct even when their names match. An OpenCode MCP skill detail
 is nested under its server when the source and server switch are resolved, and
 its cost and recorded calls credit that server. Claude MCP skills have no

@@ -3528,9 +3528,9 @@ pub struct ContextCost {
     /// Characters of the largest single result, for tool output.
     pub largest_characters: Option<i64>,
     pub skill: Option<CatalogSkill>,
-    /// The Claude MCP server that supplied a namespaced skill, when the same request
-    /// also recorded that server. The skill remains its own row because no measured
-    /// Claude setting hides it from the model's listing.
+    /// The Claude MCP server that supplied a namespaced skill, when the same session
+    /// recorded that server. The skill remains its own row because no measured Claude
+    /// setting hides it from the model's listing.
     pub mcp_server: Option<String>,
     /// MCP tool and discovery costs already included in this server's total.
     pub details: Vec<ContextCost>,

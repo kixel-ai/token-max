@@ -626,41 +626,36 @@ impl App {
 
     /// Total monthly USD across all measured items (under current billing mode).
     pub(crate) fn total_available_usd(&self) -> f64 {
-        self.groups
-            .iter()
-            .filter_map(|g| group_usd(g, self.billing))
-            .sum()
+        member_total(
+            self.groups.iter().flat_map(|g| g.members.iter()),
+            self.billing,
+        )
+        .priced_usd()
     }
 
     /// Monthly USD across currently checked measured items (under current billing mode).
     pub(crate) fn selected_usd(&self) -> f64 {
-        self.groups
-            .iter()
-            .flat_map(|g| &g.members)
-            .filter(|m| m.checked)
-            .filter_map(|m| effective_saving(&m.fix, self.billing))
-            .sum()
+        member_total(
+            self.groups
+                .iter()
+                .flat_map(|g| g.members.iter())
+                .filter(|m| m.checked),
+            self.billing,
+        )
+        .priced_usd()
     }
 
     /// The checked changes' savings as the walk's running total adds them, the billing toggle
     /// applied: a saving that holds only under one default stays "up to" until billing names
     /// it, apart from the measured ones.
     fn selected_total(&self) -> Total {
-        let fixes: Vec<Fix> = self
-            .groups
-            .iter()
-            .flat_map(|g| &g.members)
-            .filter(|m| m.checked)
-            .map(|m| {
-                let mut fix = m.fix.clone();
-                if is_unset_main_ttl(&fix) && self.billing != BillingMode::Auto {
-                    fix.saving = effective_saving(&fix, self.billing);
-                    fix.verb = "saves";
-                }
-                fix
-            })
-            .collect();
-        Total::of(&fixes)
+        member_total(
+            self.groups
+                .iter()
+                .flat_map(|g| g.members.iter())
+                .filter(|m| m.checked),
+            self.billing,
+        )
     }
 
     /// The checked changes' savings, such as `Save ~$40/mo ± $3, up to $90/mo by billing`;
@@ -695,15 +690,16 @@ impl App {
 
     /// Number of minor (`<$1/mo`) groups and their combined monthly saving.
     fn minor_summary(&self) -> (usize, f64) {
-        let mut count = 0;
-        let mut usd = 0.0;
-        for g in &self.groups {
-            if g.minor {
-                count += g.members.len();
-                usd += group_usd(g, self.billing).unwrap_or(0.0);
-            }
-        }
-        (count, usd)
+        let members: Vec<&MemberItem> = self
+            .groups
+            .iter()
+            .filter(|g| g.minor)
+            .flat_map(|g| g.members.iter())
+            .collect();
+        (
+            members.len(),
+            member_total(members.into_iter(), self.billing).priced_usd(),
+        )
     }
 
     /// Visible focusable rows on the current tab.
@@ -1006,14 +1002,7 @@ impl App {
                 let sel = self.selected_usd();
                 let avail = self.total_available_usd();
                 // The share is of the measured savings alone, as the walk's running total says.
-                let measured: f64 = self
-                    .groups
-                    .iter()
-                    .flat_map(|g| &g.members)
-                    .filter(|m| m.checked)
-                    .filter(|m| !is_unset_main_ttl(&m.fix) || self.billing != BillingMode::Auto)
-                    .filter_map(|m| effective_saving(&m.fix, self.billing))
-                    .sum();
+                let measured = self.selected_total().measured_usd();
                 let pct = self
                     .hero
                     .monthly_spend
@@ -3004,16 +2993,30 @@ pub(crate) fn effective_saving(fix: &Fix, billing: BillingMode) -> Option<f64> {
     fix.saving
 }
 
-fn group_usd(g: &Group, billing: BillingMode) -> Option<f64> {
-    let mut sum = 0.0;
-    let mut any = false;
-    for m in &g.members {
-        if let Some(u) = effective_saving(&m.fix, billing) {
-            sum += u;
-            any = true;
+fn member_total<'a>(members: impl Iterator<Item = &'a MemberItem>, billing: BillingMode) -> Total {
+    let mut hosts: Vec<(usize, Vec<Fix>)> = vec![];
+    for member in members {
+        let mut fix = member.fix.clone();
+        if is_unset_main_ttl(&fix) && billing != BillingMode::Auto {
+            fix.saving = effective_saving(&fix, billing);
+            fix.verb = "saves";
+        }
+        match hosts.iter_mut().find(|(host, _)| *host == member.host) {
+            Some((_, fixes)) => fixes.push(fix),
+            None => hosts.push((member.host, vec![fix])),
         }
     }
-    any.then_some(sum)
+    hosts
+        .into_iter()
+        .fold(Total::default(), |mut total, (_, fixes)| {
+            total.merge(&Total::of(&fixes));
+            total
+        })
+}
+
+fn group_usd(g: &Group, billing: BillingMode) -> Option<f64> {
+    let total = member_total(g.members.iter(), billing);
+    (total.priced_usd() > 0.0).then_some(total.priced_usd())
 }
 
 /// Window rendered item blocks so the focused block is always visible within `budget` rows,
@@ -3193,6 +3196,7 @@ mod tests {
                 }],
             }),
             origins: vec![Origin::Check(0)],
+            covered_by: None,
             section,
             profile: String::new(),
             removal: vec![],

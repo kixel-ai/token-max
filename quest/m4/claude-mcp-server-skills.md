@@ -28,6 +28,7 @@ all Claude MCP skill controls and savings remain withheld.
 
 ## Waiting
 
-- Maintainer (PC): repeat the probe in a signed-in interactive Claude Code
-  project, then implement only deny rules shown to remove the Skills-extension
-  listing.
+- [x] Maintainer (PC): the signed-in probe was attempted with Claude Code 2.1.358.
+  `--print` did not load MCP skills and the isolated interactive profile stopped
+  at first-run setup, so no deny-rule listing effect was measured. Claude MCP
+  skill controls and savings remain withheld.

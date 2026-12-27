@@ -106,7 +106,3 @@ Cache, wire, and test notes:
 ## Closes
 
 - [#511](https://github.com/kixel-ai/token-max/issues/511) - trim write-only exposure tracking and audit equivalent() checks
-
-## Related
-
-- [Audit the code](/quest/recurring/audit-code.md) - m3 code audit that filed #511

@@ -29,7 +29,7 @@ Benchmark before locking the encoding:
   1. `zstd`-compressed JSON emitted by `build.rs` (minimal `build.rs` logic and ~24x smaller `.rodata`, adding only `zstd` to `[build-dependencies]`, while keeping runtime JSON parsing and dynamic `Catalog::revision()` hashing).
   2. Pre-encoded `postcard` + `zstd` emitted by `build.rs`, paired with a build-time bundled `catalogRevision` constant (shrinks `.rodata` and removes runtime JSON parsing and `Catalog::revision()` re-serialization, at the cost of sharing catalog parsing plus `serde`/`serde_json`/`postcard`/`zstd` in `[build-dependencies]`).
   3. A pure-Rust compressed or pre-encoded format (with or without a build-time revision constant, charging shared parser + `serde`/`serde_json` build deps when pre-encoded) if native `zstd-sys` in `[build-dependencies]` creates cross-compilation, Nix, or build-time regressions that outweigh reusing the existing runtime `zstd` dependency.
-- Measure and report before/after numbers for: release and debug binary size, `.rodata` size, compressed release archive size (`.tgz`/gzip-6, matching `quest/m4/audit-cost.md:81-101,120-122`), `load_prices(None)` and `Catalog::revision()` microbenchmarks, end-to-end `doctor` and warm-cache `sessions` wall time, and cold/warm dev build time.
+- Measure and report before/after numbers for: release and debug binary size, `.rodata` size, compressed release archive size (`.tgz`/gzip-6), `load_prices(None)` and `Catalog::revision()` microbenchmarks, end-to-end `doctor` and warm-cache `sessions` wall time, and cold/warm dev build time.
 - Stop condition: if the benchmarked end-to-end wall time, binary/archive size, and `--ssh` copy savings do not justify the added `[build-dependencies]` and build complexity, retire this quest and close #513 with the measurements rather than landing a change that does not earn its weight.
 
 Verification:
@@ -40,7 +40,3 @@ Verification:
 ## Closes
 
 - [#513](https://github.com/kixel-ai/token-max/issues/513) - compress or pre-encode bundled src/prices/models.json
-
-## Related
-
-- [Audit build and CI cost](/quest/m4/audit-cost.md) - tracks the binary size, .rodata, and startup latency baseline that filed #513

@@ -1975,9 +1975,10 @@ ran with or the file that sets it, `warming` left on where an Anthropic session
 ran, whose unrecorded pings keep caches warm on a schedule timed from
 `cache.ttl`, or a latest session that ran OpenCode older than 2.2.0, which added
 the setting, leaves the line advisory. A project file that cannot be read where
-an Anthropic session ran may do either, so it does too. `OPENCODE_CONFIG_CONTENT`, which OpenCode reads after
-every file, project files included, outranks them: the lifetime and warming it
-sets are the ones every session runs with, and its lifetime is changed there.
+an Anthropic session ran may do either, so it does too. Except where a machine-managed
+OpenCode config overrides it, `OPENCODE_CONFIG_CONTENT`, which OpenCode reads after
+every other user or project file, outranks them: the lifetime and warming it sets
+are the ones every session runs with, and its lifetime is changed there.
 Requests to any other provider, including OpenCode's own
 gateways, are not replayed: their cache lifetimes and write prices are not
 documented the same way.

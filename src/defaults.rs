@@ -460,12 +460,19 @@ pub fn applied<'a>(profiles: &'a [Profile], c: &ContextCost) -> Option<&'a Contr
     let control = c.control.as_ref()?;
     let mut found = None;
     for p in profiles.iter().filter(|p| c.profiles.contains(&p.id)) {
-        if let Some(policy) = p
-            .policy_off
-            .iter()
-            .map(|(_, k)| k)
-            .find(|k| covers(k, control))
-        {
+        if let Some((_, policy)) = p.policy_off.iter().find(|(file, k)| {
+            covers(k, control)
+                && (p.harness != crate::model::Harness::OpenCode
+                    || k.path.first().is_none_or(|key| key != "policies")
+                    || crate::opencode::policy_file_covers(
+                        file,
+                        k,
+                        crate::opencode::feature(control).map_or(
+                            control.path.last().map(String::as_str).unwrap_or_default(),
+                            |(_, name)| name,
+                        ),
+                    ))
+        }) {
             found = Some(policy);
             continue;
         }

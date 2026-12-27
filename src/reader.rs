@@ -1631,6 +1631,7 @@ impl Reader {
                 .flat_map(|p| crate::opencode::declared(&p.mcp_servers))
                 .map(|s| s.name)
                 .collect();
+            let managed_servers = crate::opencode::managed_server_states(options);
             let denied: HashSet<String> = profiles
                 .iter()
                 .filter(|p| ids.contains(&p.id))
@@ -1641,21 +1642,17 @@ impl Reader {
                     })
                 })
                 .collect();
-            let policy_denied: Vec<crate::model::Control> = profiles
+            let policy_denied: Vec<(String, crate::model::Control)> = profiles
                 .iter()
                 .filter(|p| ids.contains(&p.id))
                 .flat_map(|p| p.policy_off.iter())
                 .filter(|(_, control)| control.path.first().is_some_and(|key| key == "policies"))
-                .map(|(_, control)| control.clone())
+                .map(|(file, control)| (file.clone(), control.clone()))
                 .collect();
             let denied_by_policy = |name: &str| {
-                policy_denied.iter().any(|control| {
-                    crate::opencode::policy_covers(
-                        control,
-                        crate::model::ContextKind::McpServer,
-                        name,
-                    )
-                })
+                policy_denied
+                    .iter()
+                    .any(|(file, control)| crate::opencode::policy_file_covers(file, control, name))
             };
             for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
                 if !unresolved.is_empty() {
@@ -1664,7 +1661,10 @@ impl Reader {
                     p.mcp_servers.retain(|entry| {
                         crate::opencode::declared(std::slice::from_ref(entry))
                             .iter()
-                            .all(|s| !projects.values().flatten().any(|n| n.name == s.name))
+                            .all(|s| {
+                                !projects.values().flatten().any(|n| n.name == s.name)
+                                    || managed_servers.contains_key(&s.name)
+                            })
                     });
                 }
                 // A project that changes the Anthropic cache lifetime, or the file that sets
@@ -1716,12 +1716,18 @@ impl Reader {
                         .map_or(&[], Vec::as_slice);
                     let kept = global
                         .iter()
-                        .filter(|name| own.iter().all(|o| o.name != **name))
+                        .filter(|name| {
+                            own.iter().all(|o| o.name != **name)
+                                || managed_servers.contains_key(name.as_str())
+                        })
                         .cloned();
                     let enabled = own
                         .iter()
                         .filter(|o| {
-                            o.enabled && !denied.contains(&o.name) && !denied_by_policy(&o.name)
+                            o.enabled
+                                && !managed_servers.contains_key(&o.name)
+                                && !denied.contains(&o.name)
+                                && !denied_by_policy(&o.name)
                         })
                         .map(|o| o.name.clone());
                     (s.key.clone(), kept.chain(enabled).collect())
@@ -3542,6 +3548,17 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         for (file, control) in
             crate::opencode::project_resets(&p.real_global, &opencode_projects[cwd])
         {
+            if p.policy_off.iter().any(|(policy_file, policy)| {
+                if policy.path.first().is_some_and(|key| key == "policies") {
+                    crate::opencode::feature(&control).is_some_and(|(_, name)| {
+                        crate::opencode::policy_file_covers(policy_file, policy, name)
+                    })
+                } else {
+                    crate::defaults::covers(policy, &control)
+                }
+            }) {
+                continue;
+            }
             p.project_resets.push(crate::model::ProjectReset {
                 directory: cwd.into(),
                 file,

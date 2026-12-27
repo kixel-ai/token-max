@@ -252,8 +252,17 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
     let control = c.control.as_ref()?;
     let covered = |switch: &Control| crate::defaults::covers(switch, control);
     if mine()
-        .flat_map(|p| p.policy_off.iter().map(|(_, switch)| switch))
-        .any(covered)
+        .flat_map(|p| {
+            p.policy_off
+                .iter()
+                .map(move |(file, switch)| (p, file, switch))
+        })
+        .any(|(p, file, switch)| {
+            covered(switch)
+                && (!p.harness.eq(&Harness::OpenCode)
+                    || switch.path.first().is_none_or(|key| key != "policies")
+                    || crate::opencode::policy_file_covers(file, switch, c.name.as_str()))
+        })
     {
         return Some(false);
     }

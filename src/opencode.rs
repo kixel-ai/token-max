@@ -180,37 +180,63 @@ fn managed_layers(
     options: &crate::discovery::DiscoveryOptions,
 ) -> Result<ManagedLayers, ScanError> {
     let mut layers = vec![];
+    let mut unresolved = None;
     for name in ["opencode.json", "opencode.jsonc"] {
         let file = join(&[&options.opencode_system_dir, name]);
-        if std::fs::metadata(&file).is_ok() {
-            layers.push(Layer {
-                file: file.clone(),
-                config: crate::discovery::settings(&file, Harness::OpenCode)?,
-            });
+        match std::fs::metadata(&file) {
+            Ok(_) => match crate::discovery::settings(&file, Harness::OpenCode) {
+                Ok(config) => layers.push(Layer { file, config }),
+                Err(_) => {
+                    unresolved.get_or_insert_with(|| {
+                        managed_unresolved(&file, "could not be read or parsed")
+                    });
+                }
+            },
+            Err(e) if crate::discovery::absent(e.kind()) => {}
+            Err(_) => {
+                unresolved
+                    .get_or_insert_with(|| managed_unresolved(&file, "could not be inspected"));
+            }
         }
     }
     let preference = options
         .opencode_managed_preferences
         .iter()
-        .find(|file| std::fs::metadata(file).is_ok())
-        .cloned();
+        .find_map(|file| match std::fs::metadata(file) {
+            Ok(_) => Some(Ok(file.clone())),
+            Err(e) if crate::discovery::absent(e.kind()) => None,
+            Err(_) => Some(Err(managed_unresolved(file, "could not be inspected"))),
+        });
+    let preference = match preference {
+        Some(Ok(file)) => Some(file),
+        Some(Err(reason)) => {
+            unresolved.get_or_insert(reason);
+            None
+        }
+        None => None,
+    };
     let registry = managed_registry_config_present();
     let unresolved = preference
-        .map(|file| {
-            let reason = format!(
-                "OpenCode's managed preferences {file} exist, but token-max doesn't read them, so its cache TTL, MCP and skill switches, and subagent model settings are unresolved"
-            );
-            (file, reason)
-        })
+        .map(|file| managed_unresolved(&file, "exists, but token-max doesn't read it"))
         .or_else(|| {
             registry.then(|| {
-                (
-                    "HKLM\\SOFTWARE\\Policies\\opencode\\Config".into(),
-                    "OpenCode's Group Policy HKLM\\SOFTWARE\\Policies\\opencode\\Config exists, but token-max doesn't read it, so its cache TTL, MCP and skill switches, and subagent model settings are unresolved".into(),
+                managed_unresolved(
+                    "HKLM\\SOFTWARE\\Policies\\opencode\\Config",
+                    "exists, but token-max doesn't read it",
                 )
             })
-        });
+        })
+        .or(unresolved);
     Ok((layers, unresolved))
+}
+
+fn managed_unresolved(file: &str, state: &str) -> ManagedSource {
+    (
+        file.into(),
+        format!(
+            "OpenCode's managed source {file} {state}, so its cache TTL, MCP and skill switches, and subagent model settings are unresolved"
+        ),
+    )
 }
 
 #[cfg(windows)]
@@ -227,6 +253,9 @@ fn managed_registry_config_present() -> bool {
             .join("System32")
             .join("reg.exe"),
     )
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
     .args([
         "query",
         r"HKLM\SOFTWARE\Policies\opencode",
@@ -623,8 +652,16 @@ fn managed_policy_controls(
     config: &Map<String, Value>,
 ) -> Vec<(String, Control)> {
     let mut result = vec![];
+    let mut names: IndexSet<(String, String)> = IndexSet::default();
+    for server in servers(config) {
+        names.insert(("mcp.use".into(), server.name));
+    }
     for (resource, file) in policy_denials(layers, "mcp.use") {
-        result.push((file, policy_off("mcp.use", &resource)));
+        if resource.contains(['*', '?']) {
+            result.push((file, policy_off("mcp.use", &resource)));
+        } else {
+            names.insert(("mcp.use".into(), resource));
+        }
     }
     let mut skills: IndexSet<String> = IndexSet::default();
     for control in switched_off(config) {
@@ -640,13 +677,76 @@ fn managed_policy_controls(
         }
     }
     for id in skills {
-        if let Some((effect, file)) = policy_decision(layers, "skill.use", &id)
+        names.insert(("skill.use".into(), id));
+    }
+    for (action, resource) in names {
+        if let Some((effect, file)) = policy_decision(layers, &action, &resource)
             && effect == "deny"
         {
-            result.push((file, skill_off(&id, true)));
+            result.push((file, policy_off(&action, &resource)));
         }
     }
     result
+}
+
+/// Managed switches from the effective system files, retaining the last managed file that
+/// actually declares each switch off. A later file that turns it back on therefore removes the
+/// earlier switch instead of leaving a stale policy row.
+fn managed_switches(layers: &[Layer], config: &Map<String, Value>) -> Vec<(String, Control)> {
+    switched_off(config)
+        .into_iter()
+        .filter_map(|control| {
+            layers.iter().rev().find_map(|layer| {
+                switched_off(&layer.config)
+                    .into_iter()
+                    .find(|candidate| crate::defaults::same_switch(candidate, &control))
+                    .map(|candidate| (layer.file.clone(), candidate))
+            })
+        })
+        .collect()
+}
+
+/// The effective server declarations from machine-managed files alone. Project files cannot
+/// override a declaration the machine layer makes, even when they repeat the server name.
+pub(crate) fn managed_server_states(
+    options: &crate::discovery::DiscoveryOptions,
+) -> IndexMap<String, bool> {
+    managed_layers(options)
+        .ok()
+        .map(|(layers, _)| {
+            servers(&merged(&layers))
+                .into_iter()
+                .map(|server| (server.name, server.enabled))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a policy control owned by `file` denies this concrete feature name. The owner file is
+/// enough here because policy layers are selected before user layers, and the last matching rule
+/// inside that owner is OpenCode's effective rule for the feature.
+pub(crate) fn policy_file_covers(file: &str, control: &Control, name: &str) -> bool {
+    let Some((kind, _)) = feature(control) else {
+        return false;
+    };
+    let action = match kind {
+        ContextKind::McpServer => "mcp.use",
+        ContextKind::Skill => "skill.use",
+        _ => return false,
+    };
+    crate::discovery::settings(file, Harness::OpenCode)
+        .ok()
+        .and_then(|config| {
+            config
+                .get("policies")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(policy_statement)
+                .rfind(|(a, resource, _)| *a == action && glob(resource, name) == Some(true))
+                .map(|(_, _, effect)| effect == "deny")
+        })
+        .unwrap_or(false)
 }
 
 /// A managed policy denial, kept as a switch-shaped control so reports can name its owner while
@@ -1293,13 +1393,7 @@ pub(crate) fn profile(
         .into_iter()
         .filter(|(file, _)| managed_files.contains(file.as_str()))
         .collect();
-    for layer in &managed {
-        policy_off.extend(
-            switched_off(&layer.config)
-                .into_iter()
-                .map(|control| (layer.file.clone(), control)),
-        );
-    }
+    policy_off.extend(managed_switches(&managed, &config));
     let settings_file = settings_file(&options.home, env);
     // `OPENCODE_DB` names another database, relative to the data directory; `:memory:` keeps
     // none.
@@ -1349,6 +1443,16 @@ pub(crate) fn profile(
         let real = crate::discovery::settings(&settings_file, Harness::OpenCode)?;
         pretended_on = switched_off(&real)
             .into_iter()
+            .filter(|control| {
+                !policy_off.iter().any(|(file, policy)| {
+                    if policy.path.first().is_some_and(|key| key == "policies") {
+                        feature(control)
+                            .is_some_and(|(_, name)| policy_file_covers(file, policy, name))
+                    } else {
+                        crate::defaults::covers(policy, control)
+                    }
+                })
+            })
             .map(|control| (settings_file.clone(), control))
             .collect();
     }
@@ -1419,12 +1523,8 @@ pub(crate) fn profile(
             .iter()
             .filter(|s| {
                 s.enabled
-                    && !policy_off.iter().any(|(_, control)| {
-                        policy_covers(control, ContextKind::McpServer, &s.name)
-                            || feature(control).is_some_and(|(kind, name)| {
-                                kind == ContextKind::McpServer && name == s.name
-                            })
-                    })
+                    && !policy_decision(&policy_layers, "mcp.use", &s.name)
+                        .is_some_and(|(effect, _)| effect == "deny")
             })
             .map(entry)
             .collect(),

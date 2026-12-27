@@ -904,6 +904,13 @@ unswitchable line. A classified MCP skill can be turned off with
 except `claude_ai_*` connectors. These controls block typed requests as well as
 model calls, so both uses count. Its cost is included in the server line when
 the server switch covers it, and the walk counts that saving once.
+The Claude Code 2.1.354 probe on the maintainer host reached initialization and
+confirmed that an ordinary deny rule removes a denied tool from the model-visible
+tool list. It could not authenticate an account to expose an MCP skill listing,
+so no empirical result is claimed for whether `Skill(...)`,
+`Skill(mcp__<server>__*)` or `mcp__<server>` leaves that listing entry present.
+The replay records the documented deny behavior and keeps this unavailable
+listing check as an explicit caveat.
 For Codex, `mcp_servers.<id>.enabled = false`
 in `config.toml` removes a server the request's own profile declares (a request
 copied into several profiles gets one only when each declares it under the same id),

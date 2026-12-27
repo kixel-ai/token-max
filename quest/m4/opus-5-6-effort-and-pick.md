@@ -34,9 +34,3 @@ Decided 2026-12-27 (maintainer, /quest-run): ✅ Opus 5.6 at medium, with 5.6 at
 
 - code
 
-## Waiting
-
-- Maintainer: Which Claude Code main-session default should Kixel's `vibes` card pick, now that Opus 5.6 is Claude Code's default at Opus 5.5's price?
-  - Opus 5.6 at medium, with 5.6 at high accepted (Recommended) - it costs the same per token, is the new default at that level, and an Opus 5.5 user gets a card suggesting the move
-  - Opus 5.6 at medium, with 5.6 at high and Opus 5.5 at medium or high accepted - nobody still on 5.5 is told to move, including Enterprise plans where 5.6 starts off
-  - Keep Opus 5.5 at medium - every Opus 5.6 user is advised to move back to the older model

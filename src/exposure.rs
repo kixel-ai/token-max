@@ -117,7 +117,6 @@ pub struct ExposureCollector {
     // Request shapes (system prompt and tool definitions) by hash, as sizes only.
     shapes: HashMap<String, Arc<Shape>>,
     views: HashSet<Arc<ExposureView>>,
-    synced_short_names: HashSet<String>,
 }
 
 /// One change a transcript's records make to what [`ExposureCollector`] holds, in record
@@ -149,8 +148,6 @@ pub(crate) enum Effect {
     },
     /// The first placement of a component revision in this transcript.
     Place(Box<Component>),
-    /// A name that can identify a synced skill on an unreadable line.
-    SyncedShortName(String),
     /// A component field set to a value.
     Set(Text, Field),
     Invocation {
@@ -161,18 +158,67 @@ pub(crate) enum Effect {
     /// The exposure and tool output a request record at this line saw.
     Line {
         line: u64,
-        #[serde(with = "crate::evidence::shared")]
-        view: Arc<ExposureView>,
+        observed: Observed,
         #[serde(with = "crate::evidence::shared")]
         tools: Arc<[(Text, i64, bool)]>,
     },
     /// The exposure an API request record named by this reference saw.
-    Ref(
-        String,
-        #[serde(with = "crate::evidence::shared")] Arc<ExposureView>,
-    ),
+    Ref(String, Observed),
     TurnAlias(String, String),
     Shape(String, Arc<Shape>),
+}
+
+/// Local names can differ between copies of the same wire request.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Observed {
+    #[serde(with = "crate::evidence::shared")]
+    view: Arc<ExposureView>,
+    #[serde(with = "crate::evidence::shared_option")]
+    extra: Option<Arc<IndexSet<UseName>>>,
+}
+
+/// Names an unreadable call can mention without naming the feature itself.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum UseName {
+    Synced(String),
+    Memory(String),
+}
+
+impl UseName {
+    fn for_component(category: Category, name: &str) -> impl Iterator<Item = Self> {
+        let short = synced_short(name).map(|s| Self::Synced(s.to_string()));
+        let directory = (category == Category::Memory)
+            .then(|| name.rsplit(['/', '\\']).nth(1))
+            .flatten()
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| Self::Memory(dir.to_string()));
+        short.into_iter().chain(directory)
+    }
+}
+
+/// Only the names needed outside the confirmed and candidate component lists.
+#[derive(Default)]
+struct LocalNames {
+    by_revision: HashMap<Text, Vec<UseName>>,
+    replaced: IndexSet<UseName>,
+    deferred: Option<Arc<IndexSet<UseName>>>,
+}
+
+impl LocalNames {
+    fn retire(&mut self, revision: &Text) {
+        if let Some(names) = self.by_revision.get(revision) {
+            self.replaced.extend(names.iter().cloned());
+        }
+    }
+
+    fn snapshot(&self) -> Option<Arc<IndexSet<UseName>>> {
+        let mut extra = self.deferred.clone();
+        if !self.replaced.is_empty() {
+            Arc::make_mut(extra.get_or_insert_with(Arc::default))
+                .extend(self.replaced.iter().cloned());
+        }
+        extra
+    }
 }
 
 /// A component field an [`Effect::Set`] sets.
@@ -220,10 +266,11 @@ pub struct ExposureReader {
     // Each component field this transcript set, as last set.
     fields: HashMap<(Text, std::mem::Discriminant<Field>), Field>,
     // This transcript's API request views by reference.
-    refs: HashMap<String, Arc<ExposureView>>,
+    refs: HashMap<String, Observed>,
     file: Option<File>,
     // Active revision and category by component key, in insertion order.
     active: IndexMap<Text, (Text, Category)>,
+    names: LocalNames,
     // Component keys Codex recorded under each nested map of `top_level_tools`, which a null map clears.
     schema_maps: HashMap<&'static str, HashSet<Text>>,
     session: Text,
@@ -293,8 +340,8 @@ struct MemoryRecord {
 
 #[derive(Default)]
 struct FileObservations {
-    lines: HashMap<u64, Arc<ExposureView>>,
-    refs: HashMap<String, Arc<ExposureView>>,
+    lines: HashMap<u64, Observed>,
+    refs: HashMap<String, Observed>,
     results: HashMap<u64, Arc<ResultTotals>>,
 }
 
@@ -540,6 +587,7 @@ impl ExposureReader {
             refs: HashMap::default(),
             file: None,
             active: IndexMap::default(),
+            names: LocalNames::default(),
             schema_maps: HashMap::default(),
             session: Text::from(""),
             session_cache: None,
@@ -586,6 +634,8 @@ impl ExposureReader {
     /// Invalidate context after tolerated corrupt pre-window metadata.
     pub fn invalidate(&mut self) {
         self.active.clear();
+        self.names.replaced.clear();
+        self.names.deferred = None;
         self.digests.clear();
         self.pending_tools.clear();
         self.spills.clear();
@@ -753,16 +803,18 @@ impl ExposureReader {
                 }
                 _ => None,
             };
-            let view = match wire {
-                Some(view) => view,
+            let observed = match wire {
+                Some(observed) => observed,
                 None => self.chronological(),
             };
             let tools = self.held_results();
             self.effects.push(Effect::Line {
                 line: location.line,
-                view,
+                observed,
                 tools,
             });
+            // Even a pre-window request consumes the names retired since its predecessor.
+            self.names.replaced.clear();
         }
         Ok(())
     }
@@ -1015,9 +1067,13 @@ impl ExposureReader {
             }
             // The context is the session's latest, not what a request's start had.
             for &line in lines.get(&session.key).into_iter().flatten() {
-                let view = self.chronological();
+                let observed = self.chronological();
                 let tools = self.held_results();
-                self.effects.push(Effect::Line { line, view, tools });
+                self.effects.push(Effect::Line {
+                    line,
+                    observed,
+                    tools,
+                });
             }
             for call in calls.get(&session.key).into_iter().flatten() {
                 let status = if call.failed {
@@ -1106,6 +1162,7 @@ impl ExposureReader {
         });
         self.memory_dirs.clear();
         self.active.clear();
+        self.names = LocalNames::default();
         self.schema_maps.clear();
         self.session = identity(&snapshot.file).into();
         self.session_cache = None;
@@ -1256,16 +1313,32 @@ impl ExposureReader {
                         }
                     }),
                 };
+                if !member {
+                    for name in UseName::for_component(category, new.name) {
+                        self.names
+                            .by_revision
+                            .entry(revision.clone())
+                            .or_default()
+                            .push(name);
+                    }
+                }
                 self.placed.insert(revision.clone());
                 self.effects.push(Effect::Place(Box::new(component)));
                 revision
             }
         };
         if new.role == Role::Active {
-            self.active
-                .insert(key.clone(), (revision.clone(), new.category));
+            self.activate(key.clone(), &revision, new.category);
         }
         revision
+    }
+
+    fn activate(&mut self, key: Text, revision: &Text, category: Category) {
+        if let Some((prior, _)) = self.active.insert(key, (revision.clone(), category))
+            && prior != *revision
+        {
+            self.names.retire(&prior);
+        }
     }
 
     fn place_shaped(&mut self, placed: &Placed, provenance: &'static str) -> Text {
@@ -1291,8 +1364,6 @@ impl ExposureReader {
         {
             self.synced_skills
                 .insert(short.to_string(), name.to_string());
-            self.effects
-                .push(Effect::SyncedShortName(short.to_string()));
         }
         self.known_skills.insert(key, name.to_string());
     }
@@ -1321,6 +1392,7 @@ impl ExposureReader {
         );
         let mut members = vec![];
         let entries = listing_entries(body);
+        let mut names = vec![];
         let codex = self.file.as_ref().expect("observing a file").harness == Harness::Codex;
         let paths = if codex {
             crate::skills::paths(body, &entries)
@@ -1329,6 +1401,9 @@ impl ExposureReader {
         };
         for ((name, span), path) in entries.into_iter().zip(paths) {
             self.know_skill(name);
+            if let Some(short) = synced_short(name) {
+                names.push(UseName::Synced(short.to_string()));
+            }
             let description = listed_description(name, span);
             let new = New {
                 role: Role::Member,
@@ -1357,6 +1432,9 @@ impl ExposureReader {
             self.set(member.clone(), Field::Description(description));
             members.push(member.to_string());
         }
+        if !names.is_empty() {
+            self.names.by_revision.insert(aggregate.clone(), names);
+        }
         self.set(aggregate.clone(), Field::Members(members));
         aggregate
     }
@@ -1374,13 +1452,21 @@ impl ExposureReader {
     fn clear_where(&mut self, cleared: impl Fn(&Text, Category) -> bool) {
         let provided = &self.provided;
         self.active.retain(|key, (revision, category)| {
-            !cleared(key, *category) || provided.get(key) == Some(&*revision)
+            if !cleared(key, *category) || provided.get(key) == Some(&*revision) {
+                return true;
+            }
+            self.names.retire(revision);
+            false
         });
     }
 
     fn remove(&mut self, category: Category, name: &str) {
-        self.active
-            .shift_remove(component_key(category, name).as_str());
+        if let Some((revision, _)) = self
+            .active
+            .shift_remove(component_key(category, name).as_str())
+        {
+            self.names.retire(&revision);
+        }
     }
 
     fn invoke(&mut self, name: &str, mut input: Invoke, line: &Line<'_>) -> Result<(), ScanError> {
@@ -1444,13 +1530,16 @@ impl ExposureReader {
         });
     }
 
-    fn view(&mut self, view: ExposureView) -> Arc<ExposureView> {
+    fn view(&mut self, view: ExposureView) -> Observed {
         let view = intern_view(&mut self.views, view);
         self.previous = Some(view.clone());
-        view
+        Observed {
+            view,
+            extra: self.names.snapshot(),
+        }
     }
 
-    fn chronological(&mut self) -> Arc<ExposureView> {
+    fn chronological(&mut self) -> Observed {
         let current: Vec<Text> = self.active.values().map(|(r, _)| r.clone()).collect();
         let any = !current.is_empty();
         let view = ExposureView {
@@ -1763,8 +1852,7 @@ impl ExposureReader {
                         ScanError::new("unresolved surfaced definition reference")
                     })?;
                     let key = component_key(Category::McpSchema, name);
-                    self.active
-                        .insert(key.into(), (same.clone(), Category::McpSchema));
+                    self.activate(key.into(), &same, Category::McpSchema);
                     same
                 } else {
                     let body = definition.get("definition");
@@ -1786,8 +1874,8 @@ impl ExposureReader {
                 if tool.get("defer_loading") == Some(&Value::Bool(true)) {
                     // Like any observed name, it could still match an unreadable skill call.
                     if let Some(short) = synced_short(name) {
-                        self.effects
-                            .push(Effect::SyncedShortName(short.to_string()));
+                        Arc::make_mut(self.names.deferred.get_or_insert_with(Arc::default))
+                            .insert(UseName::Synced(short.to_string()));
                     }
                     continue;
                 }
@@ -2527,7 +2615,6 @@ impl ExposureCollector {
             turn_aliases: HashMap::default(),
             shapes: HashMap::default(),
             views: HashSet::default(),
-            synced_short_names: HashSet::default(),
         }
     }
 
@@ -2617,9 +2704,6 @@ impl ExposureCollector {
                         *component
                     });
             }
-            Effect::SyncedShortName(short) => {
-                self.synced_short_names.insert(short);
-            }
             Effect::Set(id, field) => {
                 let component = &mut self.components[&*id];
                 match field {
@@ -2667,8 +2751,12 @@ impl ExposureCollector {
             Effect::ProjectFile(session, path) => {
                 self.project_files.entry(session).or_default().insert(path);
             }
-            Effect::Line { line, view, tools } => {
-                let view = share_view(&mut self.views, view);
+            Effect::Line {
+                line,
+                mut observed,
+                tools,
+            } => {
+                observed.view = share_view(&mut self.views, observed.view);
                 let held = match &self.held {
                     Some(held) if held.epoch == self.epochs && *held.tools == *tools => {
                         held.clone()
@@ -2682,14 +2770,14 @@ impl ExposureCollector {
                         held
                     }
                 };
-                let observed = self.observations.entry(file.clone()).or_default();
-                observed.lines.insert(line, view);
-                observed.results.insert(line, held);
+                let file = self.observations.entry(file.clone()).or_default();
+                file.lines.insert(line, observed);
+                file.results.insert(line, held);
             }
-            Effect::Ref(reference, view) => {
-                let view = share_view(&mut self.views, view);
-                let observed = self.observations.entry(file.clone()).or_default();
-                observed.refs.insert(reference, view);
+            Effect::Ref(reference, mut observed) => {
+                observed.view = share_view(&mut self.views, observed.view);
+                let file = self.observations.entry(file.clone()).or_default();
+                file.refs.insert(reference, observed);
             }
             Effect::TurnAlias(inferred, recorded) => {
                 self.turn_aliases.insert(inferred, recorded);
@@ -2716,11 +2804,18 @@ impl ExposureCollector {
             invocations,
             observations,
             mut views,
-            mut synced_short_names,
             turn_aliases,
             ..
         } = self;
         let mut lists = HashSet::default();
+        let mut synced_short_names = HashSet::default();
+        let mut memory_directories = HashSet::default();
+        let mut remember = |name: UseName| {
+            match name {
+                UseName::Synced(short) => synced_short_names.insert(short),
+                UseName::Memory(dir) => memory_directories.insert(dir),
+            };
+        };
         let mut exposures = Vec::with_capacity(requests.len());
         for r in requests {
             let found: Vec<&Arc<ExposureView>> = r
@@ -2729,7 +2824,11 @@ impl ExposureCollector {
                 .filter_map(|l| {
                     let file = observations.get(&*l.file)?;
                     let observed = r.reference.as_ref().and_then(|x| file.refs.get(&**x));
-                    observed.or_else(|| file.lines.get(&l.line))
+                    let observed = observed.or_else(|| file.lines.get(&l.line))?;
+                    if let Some(extra) = &observed.extra {
+                        extra.iter().cloned().for_each(&mut remember);
+                    }
+                    Some(&observed.view)
                 })
                 .collect();
             let view = match found.as_slice() {
@@ -2845,27 +2944,17 @@ impl ExposureCollector {
                 }
             }
         }
-        // An unreadable call can name a skill or memory directory even if the
-        // revision that named it was replaced before the first selected request.
-        let mut memory_directories = HashSet::default();
-        for c in components.values() {
-            if let Some(short) = synced_short(&c.name) {
-                synced_short_names.insert(short.to_string());
-            }
-            if c.category == Category::Memory
-                && let Some(dir) = c.name.rsplit(['/', '\\']).nth(1)
-                && !dir.is_empty()
-            {
-                memory_directories.insert(dir.to_string());
-            }
+        let components: Vec<_> = components
+            .into_values()
+            .zip(used)
+            .filter(|&(_, used)| used)
+            .map(|(c, _)| c)
+            .collect();
+        for c in &components {
+            UseName::for_component(c.category, &c.name).for_each(&mut remember);
         }
         ExposureScan {
-            components: components
-                .into_values()
-                .zip(used)
-                .filter(|&(_, used)| used)
-                .map(|(c, _)| c)
-                .collect(),
+            components,
             synced_short_names,
             memory_directories,
             requests: exposures,

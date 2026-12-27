@@ -753,9 +753,11 @@ The revision count in **Component coverage** includes each distinct component
 and listing member seen as confirmed or candidate context for a request in the
 selected window. A revision already active at the start counts if it reaches a
 request. A revision replaced before the first request and a tool definition
-seen only in a local deferred catalog no longer count. The scan keeps observed
-synced-skill short names and auto-memory directory names separately because
-an unreadable line can still name them.
+seen only in a local deferred catalog no longer count. An unreadable line can
+still name a synced skill or auto-memory directory. For that check the scan
+keeps names active at a selected request, including deferred aliases, and
+names replaced since the preceding request. Names retired before an intervening
+pre-window request no longer affect the recommendation.
 
 Chronological attachments and world state give candidate context. Compaction
 clears that state until new evidence arrives. Claude records wire exposure

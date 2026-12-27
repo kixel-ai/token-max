@@ -743,7 +743,7 @@ fn copies_must_agree_on_messages_but_can_have_different_local_tools() {
                 0,
                 json!({
                     "type": "deferred_tools_record",
-                    "entries": [{"name": "mcp__docs__read", "defer_loading": true}]
+                    "entries": [{"name": "anthropic-skills:slides", "defer_loading": true}]
                 }),
             ),
         );
@@ -751,6 +751,8 @@ fn copies_must_agree_on_messages_but_can_have_different_local_tools() {
         let data = scan(&w.scan_options()).unwrap();
         assert_eq!(data.requests.len(), 1);
         assert_eq!(data.requests[0].locations.len(), 2);
+        // A local alias from either copy matters even if their wire views disagree.
+        assert!(data.exposure.synced_short_names.contains("slides"));
         report(&data, 1.0)
     };
     let same = copies("one");
@@ -2520,14 +2522,23 @@ fn replaced_revisions_leave_names_for_unreadable_calls_but_do_not_count_toward_c
             }),
         )
     };
-    let records = [
+    let memory = |dir: &str| {
         attachment(
             0,
             json!({"type": "instructions", "files": [
-                {"path": "/repo/agent-notes/MEMORY.md", "type": "AutoMem", "content": "index"}
+                {"path": format!("/repo/{dir}/MEMORY.md"), "type": "AutoMem", "content": "index"}
             ]}),
-        ),
-        json!({"type": "system", "subtype": "compact_boundary", "timestamp": at(0), "sessionId": "session"}),
+        )
+    };
+    let compact = json!({"type": "system", "subtype": "compact_boundary", "timestamp": at(0), "sessionId": "session"});
+    let records = [
+        listing("retired"),
+        memory("old-notes"),
+        compact.clone(),
+        assistant(0, json!([])),
+        // Only replacements since the preceding request can still hide a use.
+        memory("agent-notes"),
+        compact,
         listing("pdf"),
         listing("xlsx"),
         attachment(
@@ -2567,11 +2578,22 @@ fn replaced_revisions_leave_names_for_unreadable_calls_but_do_not_count_toward_c
     for name in ["/pdf", "/xlsx", "/slides"] {
         assert_eq!(verdict(&skipped(name)), Some(Verdict::Consider), "{name}");
     }
+    let retired = skipped("/retired /repo/old-notes/note.md");
+    assert_eq!(verdict(&retired), Some(Verdict::Off));
+    assert_eq!(
+        memory_check(&retired, Harness::Claude).base.action,
+        crate::model::Action::Change
+    );
     let memory = skipped("/repo/agent-notes/note.md");
     assert_eq!(verdict(&memory), Some(Verdict::Off));
     let check = memory_check(&memory, Harness::Claude);
     assert!(check.use_unproven);
     assert_eq!(check.base.action, crate::model::Action::Advisory);
+
+    // With the preceding request selected too, its replacements matter again.
+    let earlier = transcript(Harness::Claude, &records, None).unwrap();
+    assert!(earlier.exposure.synced_short_names.contains("retired"));
+    assert!(earlier.exposure.memory_directories.contains("old-notes"));
 }
 
 #[test]

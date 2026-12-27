@@ -59,7 +59,7 @@ pass under `cargo clippy --locked --all-targets -- -D warnings`.
 
 - `src/prices.rs` & `src/prices/test.rs`:
   - Remove `Harness::OpenCode` from `lines 1468, 1691` (simplifying to `r.harness == Harness::Antigravity` and trimming OpenCode comments).
-  - Delete `uncached_instructions` (`src/prices.rs:1044`) and its unit test (`src/prices/test.rs:850-860`), since its only caller was `vibes::opencode_upgrade`.
+  - Delete `uncached_instructions` (`src/prices.rs:1044`) and remove only its seven `uncached_instructions` assertions (`lines 853-859`) from `model_name_rules_follow_the_documented_patterns` in `src/prices/test.rs` (keeping the surrounding `write_billing` and `threshold` assertions), since its only caller was `vibes::opencode_upgrade`.
   - **Preserve coverage** in `src/prices/test.rs:1711` (`a_charge_tells_missing_usage_from_a_missing_rate`): switch it from `Harness::OpenCode` + `"opencode"`/`"zen-plain"` to a remaining harness (e.g., `Harness::Antigravity` with a synthetic cache-rate-less model in `test/fixtures/prices.json`), and drop the unused `"opencode"` block from `test/fixtures/prices.json:147`. Update comment at `src/prices/test.rs:1194`.
   - Do **not** edit `src/prices/models.json` or `src/prices/retired.json`.
 - `src/replay.rs`, `src/scenarios.rs`, `src/cache.rs`, `src/keepalive.rs`, `src/compaction.rs`, `src/memory.rs`:

@@ -1721,8 +1721,7 @@ impl Reader {
                     let enabled = own
                         .iter()
                         .filter(|o| {
-                            o.enabled
-                                && managed_servers.get(&o.name).copied().unwrap_or(true)
+                            managed_servers.get(&o.name).copied().unwrap_or(o.enabled)
                                 && !denied.contains(&o.name)
                                 && !denied_by_policy(&o.name)
                         })

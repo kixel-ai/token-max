@@ -687,13 +687,11 @@ fn managed_policy_controls(
             result.push((file, policy_off(action, resource)));
         }
     }
-    // Once concrete names exist, emit their effective decisions instead of a wildcard control.
-    // This keeps an allow in an earlier managed layer from being mistaken for a denial from the
-    // wildcard's owner file.
+    // Keep wildcard controls even when concrete names exist. `policy_file_covers` evaluates each
+    // concrete name across both managed files, so an earlier named allow still wins while the
+    // wildcard remains available for project-declared servers and discovered skills.
     for (action, resource, file) in patterns {
-        if !names.iter().any(|(kind, _)| kind == &action) {
-            result.push((file, policy_off(&action, &resource)));
-        }
+        result.push((file, policy_off(&action, &resource)));
     }
     result
 }
@@ -2429,6 +2427,7 @@ mod tests {
             config: json!({
                 "policies": [
                     {"action": "mcp.use", "resource": "docs-*", "effect": "deny"},
+                    {"action": "mcp.use", "resource": "docs-admin", "effect": "deny"},
                     {"action": "skill.use", "resource": "internal-*", "effect": "deny"}
                 ]
             })
@@ -2447,6 +2446,12 @@ mod tests {
             .iter()
             .find(|(_, control)| feature(control) == Some((ContextKind::McpServer, "docs-search")))
             .unwrap();
+        assert!(controls.iter().any(|(_, control)| {
+            feature(control) == Some((ContextKind::McpServer, "docs-*"))
+        }));
+        assert!(controls.iter().any(|(_, control)| {
+            feature(control) == Some((ContextKind::McpServer, "docs-admin"))
+        }));
         let skill = controls
             .iter()
             .find(|(_, control)| feature(control) == Some((ContextKind::Skill, "internal-*")))

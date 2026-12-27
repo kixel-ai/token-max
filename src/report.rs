@@ -9188,7 +9188,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     crate::defaults::Saving::NotMeasured,
                     None,
                     format!(
-                        "{} The setting in {shown} may be overridden by the managed source, so its cost and effective state are unresolved.",
+                        "{}. The setting in {shown} may be overridden by the managed source, so its cost and effective state are unresolved.",
                         not_enough(reason)
                     ),
                 )

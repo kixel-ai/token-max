@@ -1,13 +1,17 @@
 //! Fingerprints every input of the analyzer, and embeds the git commit when the tree is exactly
-//! it, so the binary holds digests instead of their text.
+//! it, so the binary holds digests instead of their text. Encodes the bundled prices too.
 
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/prices/catalog.rs"]
+mod catalog;
 #[path = "src/fingerprint.rs"]
 mod fingerprint;
-#[path = "src/prices/providers.rs"]
-mod providers;
+#[path = "src/json.rs"]
+mod json;
 
 fn main() {
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
@@ -22,26 +26,55 @@ fn main() {
     println!("cargo:rustc-env=TOKEN_MAX_PRICING_RULES={rules}");
     let revision = revision(&root).unwrap_or_default();
     println!("cargo:rustc-env=TOKEN_MAX_BUILD_REVISION={revision}");
-    write_bundled_providers(&root);
+    write_bundled_prices(&root, &rules);
 }
 
-/// Emit the sorted provider names from `src/prices/models.json` as a static slice so
-/// `--prices-file` runs and `Catalog::revision` never parse the 2.3 MiB snapshot at runtime.
-fn write_bundled_providers(root: &Path) {
-    use std::fmt::Write;
+/// Encode `src/prices/models.json` as `prices::decode_bundled` reads it, with its sorted
+/// provider names and its revision under `rules` as constants, so no run parses the JSON or
+/// hashes its models.
+fn write_bundled_prices(root: &Path, rules: &str) {
     let json = std::fs::read_to_string(root.join("src/prices/models.json"))
         .unwrap_or_else(|error| panic!("reading src/prices/models.json: {error}"));
-    let providers = providers::extract(&json)
-        .unwrap_or_else(|error| panic!("parsing src/prices/models.json providers: {error}"));
-    let mut out = String::from("const BUNDLED_PROVIDERS: &[&str] = &[\n");
-    for provider in providers {
-        writeln!(out, "    {provider:?},").expect("writing to a String");
+    // Sorted, so the encoding never depends on a hasher.
+    let mut models: BTreeMap<String, BTreeMap<String, catalog::ModelPrice>> = BTreeMap::new();
+    let parsed = catalog::parse(
+        serde_json::Deserializer::from_str(&json),
+        |provider, model, price| {
+            let models = models.entry(provider.to_string()).or_default();
+            models.insert(model, price);
+        },
+    );
+    match parsed {
+        Ok(()) => {}
+        Err(catalog::Failure::Invalid(error)) => panic!("src/prices/models.json: {error}"),
+        Err(catalog::Failure::Io) => unreachable!("reading a string cannot fail"),
     }
-    out.push_str("];\n");
-    let dest = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"))
-        .join("bundled_providers.rs");
-    std::fs::write(&dest, out)
-        .unwrap_or_else(|error| panic!("writing {}: {error}", dest.display()));
+    // Every source edit reruns this unoptimized: level 19 would take over a second of each
+    // build to save 19 KB.
+    let encoded = postcard::to_stdvec(&models).expect("prices serialize");
+    let compress = || {
+        let mut encoder = zstd::Encoder::new(vec![], 9)?;
+        encoder.include_checksum(true)?;
+        encoder.write_all(&encoded)?;
+        encoder.finish()
+    };
+    let compressed: std::io::Result<Vec<u8>> = compress();
+    let providers: Vec<&String> = models.keys().collect();
+    let revision = catalog::revision(rules, None, &models);
+    let constants = format!(
+        "const BUNDLED_PROVIDERS: &[&str] = &{providers:?};\n\
+         const BUNDLED_REVISION: &str = {revision:?};\n"
+    );
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let write = |name: &str, bytes: &[u8]| {
+        std::fs::write(out.join(name), bytes)
+            .unwrap_or_else(|error| panic!("writing {name}: {error}"));
+    };
+    write(
+        "bundled_prices.zst",
+        &compressed.expect("compressing in memory"),
+    );
+    write("bundled_prices.rs", constants.as_bytes());
 }
 
 /// The commit whose files are exactly this build's inputs, or none: a modified or untracked

@@ -31,8 +31,14 @@ toml_edit = { version = "0.25.22", default-features = false, features = ["parse"
 postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 zstd = { version = "0.14.5", default-features = false }
 
+# Those `build.rs` encodes the bundled prices with match their features above, so both parse a
+# rate to the same bits and a dev build compiles each crate once.
 [build-dependencies]
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 sha2 = { version = "0.11.3", default-features = false }
+zstd = { version = "0.14.5", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"

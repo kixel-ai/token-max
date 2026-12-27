@@ -13,9 +13,11 @@ fn paired_savings<'a>(
     }
     sum.savings(unknown)
 }
+use super::catalog::model_price;
+use crate::json::label;
 use crate::model::{Text, Usage};
 use crate::test_support::{ClaudeUsage, claude_usage, make_request, prices};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn a_tierless_part_is_priced_at_standard_only_when_nothing_shows_another_tier() {
@@ -387,7 +389,7 @@ fn the_bundled_snapshot_prices_each_provider_and_names_its_fetch() {
     }
     let mut parsed_providers: Vec<&str> = catalog.models.keys().map(String::as_str).collect();
     parsed_providers.sort_unstable();
-    assert_eq!(bundled_providers(), parsed_providers.as_slice());
+    assert_eq!(BUNDLED_PROVIDERS, parsed_providers.as_slice());
     let file = crate::test_support::fixture_path("prices.json");
     let local = load_prices(Some(&file)).unwrap();
     assert!(!local.bundled);
@@ -876,8 +878,8 @@ fn model_name_rules_follow_the_documented_patterns() {
 fn catalogs_validate_rates_and_skip_unlabelled_paths() {
     let parse = |text: &str| match parse_catalog(text.as_bytes()) {
         Ok(catalog) => Ok(catalog),
-        Err(Failure::Scan(error)) => Err(error.message),
-        Err(Failure::Io) => Err("io".into()),
+        Err(Failure::Invalid(error)) => Err(error),
+        Err(Failure::Io) => Err("io"),
     };
     let catalog = parse(
         r#"{"p":{"models":{"m":{"cost":{"input":1,"tiers":[{"tier":{"type":"other","size":5}}]}},"bad key":{}}},"x y":5}"#,
@@ -1717,7 +1719,7 @@ fn catalog_revision_follows_rates_and_rules() {
     };
     assert_ne!(repriced.revision(), revision);
     assert_ne!(
-        catalog.revision_under("0000000000000000", bundled_providers()),
+        catalog.revision_under("0000000000000000", BUNDLED_PROVIDERS),
         revision
     );
     let bundled = Catalog {
@@ -1819,8 +1821,66 @@ fn file_catalog_revision_follows_the_bundled_providers() {
     );
 }
 
+/// What `build.rs` encoded is the checked-in JSON, bit for bit, and so is its revision.
 #[test]
-fn bundled_provider_extractor_matches_catalog_rules() {
+fn the_bundled_snapshot_is_the_checked_in_json() {
+    let bundled = load_prices(None).unwrap();
+    let Ok(json) = parse_catalog(include_bytes!("models.json").as_slice()) else {
+        panic!("models.json parses");
+    };
+    let json = Catalog {
+        fetched_at: Some(include_str!("fetched").trim().to_string()),
+        bundled: true,
+        ..json
+    };
+    assert_eq!(bundled.models, json.models);
+    assert_eq!(bundled.source, json.source);
+    assert_eq!(bundled.fetched_at, json.fetched_at);
+    let hashed = json.revision_under(crate::build_info::PRICING_RULES, BUNDLED_PROVIDERS);
+    assert_eq!(BUNDLED_REVISION, hashed);
+    assert_eq!(bundled.revision(), hashed);
+    assert_eq!(json.revision(), hashed);
+    // An `--ssh` destination, which prices from the catalog it receives, names it alike.
+    let sent = serde_json::to_vec(&bundled).unwrap();
+    let received: Catalog = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(received.models, bundled.models);
+    assert!(!received.snapshot);
+    assert_eq!(received.revision(), hashed);
+}
+
+/// Only the unedited snapshot takes the revision `build.rs` computed.
+#[test]
+fn an_edited_bundled_catalog_has_its_own_revision() {
+    let mut edited = load_prices(None).unwrap();
+    let file = Catalog {
+        bundled: false,
+        ..edited.clone()
+    };
+    assert_ne!(file.revision(), BUNDLED_REVISION);
+    edited.remove_model("anthropic", "claude-opus-5-5");
+    assert_ne!(edited.revision(), BUNDLED_REVISION);
+}
+
+/// Damaged embedded prices fail the run rather than pricing from part of a catalog.
+#[test]
+fn a_corrupt_bundled_snapshot_is_an_error() {
+    assert!(decode_bundled(BUNDLED).is_ok());
+    let mut flipped = BUNDLED.to_vec();
+    flipped[BUNDLED.len() / 2] ^= 1;
+    let encoded = zstd::decode_all(BUNDLED).unwrap();
+    let trailing = zstd::encode_all([&encoded[..], &[0]].concat().as_slice(), 1).unwrap();
+    let short = zstd::encode_all(&encoded[..encoded.len() - 1], 1).unwrap();
+    let truncated = &BUNDLED[..BUNDLED.len() - 1];
+    for bytes in [&[][..], b"{}", truncated, &flipped, &trailing, &short] {
+        let error = decode_bundled(bytes).unwrap_err();
+        assert_eq!(error.to_string(), "the bundled price catalog is corrupt");
+    }
+}
+
+/// A provider counts only with a model, and IDs that aren't labels are skipped, so the
+/// provider list holds exactly the catalog's keys.
+#[test]
+fn a_catalog_keeps_only_labeled_providers_with_labeled_models() {
     let json = r#"{
         "zeta": {"extra": [1, true, null, {"nested": "a\"b\\c"}], "models": {"m-1": {"cost": {"input": 1.5e-2}}}},
         "empty": {"models": {}},
@@ -1828,11 +1888,10 @@ fn bundled_provider_extractor_matches_catalog_rules() {
         "bad space": {"models": {"ok": {}}},
         "alpha\u002d1": {"models": {"ok": {}}}
     }"#;
-    assert_eq!(
-        super::providers::extract(json).unwrap(),
-        vec!["alpha-1", "zeta"]
-    );
-    assert!(super::providers::extract(r#"{"empty":{"models":{}}}"#).is_err());
-    assert!(super::providers::extract(r#"{"a":{"models":{"m":{}}}} trailing"#).is_err());
-    assert!(super::providers::extract("not json").is_err());
+    let Ok(catalog) = parse_catalog(json.as_bytes()) else {
+        panic!("the catalog parses");
+    };
+    let mut providers: Vec<_> = catalog.models.keys().collect();
+    providers.sort();
+    assert_eq!(providers, ["alpha-1", "zeta"]);
 }

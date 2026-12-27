@@ -375,7 +375,43 @@ impl Catalog {
     }
 
     fn model(&self, provider: &str, model: &str) -> Option<&ModelPrice> {
-        self.models.get(provider)?.get(model)
+        let models = self.models.get(provider)?;
+        models.get(model).or_else(|| {
+            // Claude Code records the public model ID without the deployment suffix, while
+            // Google Cloud's Agent Platform catalog names the same row with `@default` or a
+            // dated deployment suffix. Prefer the default row and otherwise use the newest
+            // dated row so raw transcript IDs remain priceable without changing their identity.
+            if provider != "google-vertex-anthropic" {
+                return None;
+            }
+            if let Some((base, date)) = dated_google_model(model) {
+                let dated = format!("{base}@{date}");
+                if let Some(price) = models.get(&dated) {
+                    return Some(price);
+                }
+                let default = format!("{base}@default");
+                return models.get(&default);
+            }
+            let default = format!("{model}@default");
+            models.get(&default).or_else(|| {
+                let prefix = format!("{model}@");
+                models
+                    .iter()
+                    .filter(|(id, _)| id.starts_with(&prefix))
+                    .max_by(|(left, _), (right, _)| left.cmp(right))
+                    .map(|(_, price)| price)
+            })
+        })
+    }
+
+    /// The model family ID used by pricing rules for a Google Agent Platform row.
+    /// Deployment suffixes identify the catalog row, but do not change its speed or region rules.
+    fn pricing_model<'a>(&self, provider: &str, model: &'a str) -> &'a str {
+        if provider != "google-vertex-anthropic" {
+            return model;
+        }
+        let model = model.split('@').next().unwrap_or(model);
+        dated_google_model(model).map_or(model, |(base, _)| base)
     }
 
     /// Sixteen hex digits that change with this catalog's model entries, whether it is the
@@ -975,6 +1011,13 @@ pub(crate) fn dated(model: &str, names: &[&str]) -> bool {
     })
 }
 
+/// Split a Google Agent Platform model ID's trailing `-YYYYMMDD` deployment date.
+fn dated_google_model(model: &str) -> Option<(&str, &str)> {
+    let (base, date) = model.rsplit_once('-')?;
+    (date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()) && !base.is_empty())
+        .then_some((base, date))
+}
+
 /// The major and minor numbers of a `gpt-<major>[.<minor>]` model name, or None.
 fn gpt_version(model: &str) -> Option<(u64, u64)> {
     let (major, rest) = digits(model.strip_prefix("gpt-")?)?;
@@ -1052,7 +1095,9 @@ fn fast_opus(model: &str) -> bool {
         ["5-5", "5", "4-8"]
             .iter()
             .any(|v| rest.strip_prefix(v).is_some_and(ends_or_hyphen))
-    })
+    }) || model
+        .strip_prefix("claude-fable-")
+        .is_some_and(|rest| rest.strip_prefix("5-2").is_some_and(ends_or_hyphen))
 }
 
 /// What a premium tier's multiplier depends on: the model, its input size and the request's time.
@@ -1194,7 +1239,7 @@ pub fn pricing_assumptions(catalog: &Catalog, r: &Request, p: &BillingPart) -> V
 }
 
 fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Selected, Gap> {
-    let (Some(provider), Some(model_name)) = (
+    let (Some(provider), Some(recorded_model)) = (
         catalog.billing_provider(r),
         p.model.as_deref().filter(|s| !s.is_empty()),
     ) else {
@@ -1203,7 +1248,8 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
             "model/provider attribution is unknown",
         ));
     };
-    let Some(model) = catalog.model(provider, model_name) else {
+    let model_name = catalog.pricing_model(provider, recorded_model);
+    let Some(model) = catalog.model(provider, recorded_model) else {
         return Err(Gap(
             Code::MissingCatalogRate,
             if r.provider.as_deref() == Some(provider) {
@@ -1319,7 +1365,7 @@ fn selected_rates(catalog: &Catalog, r: &Request, p: &BillingPart) -> Result<Sel
     } else if !["standard", "default"].contains(&tier) {
         return Err(Gap(Code::UnsupportedServiceTier, UNSUPPORTED_TIER));
     }
-    if provider == "anthropic" {
+    if matches!(provider, "anthropic" | "google-vertex-anthropic") {
         match p.speed.as_deref() {
             Some("fast") => {
                 if !fast_opus(model_name) {

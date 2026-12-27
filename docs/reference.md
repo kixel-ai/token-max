@@ -519,6 +519,18 @@ userinfo, query values and fragment of any URL in a value, show masked in the
 confirm's diff. The `sessions` export, T3's `opencode` instances and
 `--ssh` hosts read OpenCode the same way; `audit` does not.
 
+OpenCode's machine-managed `opencode.json` and `opencode.jsonc` files under
+`/etc/opencode`, `/Library/Application Support/opencode` or the Windows system
+drive's `ProgramData\opencode` outrank every user, project and inline file.
+token-max reads those files and never offers an edit that would override them.
+It notices macOS's `ai.opencode.managed.plist` and Windows Group Policy's
+`HKLM\SOFTWARE\Policies\opencode\Config`, but does not read either source, so
+the cache TTL, MCP and skill switches, and subagent model lines they could set
+remain unresolved. OpenCode Console workspace configuration is held in the
+running process below user configuration, so token-max cannot observe it. The
+experimental per-project overlay under `~/.config/opencode/project/` is disabled
+in released OpenCode versions.
+
 Every assistant step OpenCode recorded usage for is one request, priced from
 its recorded `providerID` and model ID (see [Prices](#prices)); OpenCode's own
 `cost` field is never read. A step OpenCode 2.4.4 or later may have recorded at
@@ -774,7 +786,7 @@ a [`vibes`](#vibes) card, shown when the window holds a Fable request:
 | Line | On a plan |
 | --- | --- |
 | Main-agent prompt cache TTL, while unset | Claude Code [requests 1h](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets) for the main conversation on a Claude plan within its included usage, and 5m once usage credits or an API key pay for it. When `doctor` asked how the profile pays, the line shows that default, such as `1h (default)`, and prices against it alone. Otherwise token-max can't tell which applies, so the line shows `unset` and names both. When the replay picks a winner, setting it is the cheaper choice either way, so the line recommends `unset -> 1h` (or `5m`) and `doctor` offers to set it; it shows the replay's gap as "saves up to", saved only while the other default would apply. |
-| Claude fast mode | A Claude plan [pays fast mode only from usage credits](https://code.claude.com/docs/en/fast-mode#requirements), at its API rates, even with plan usage left. |
+| Claude fast mode | A Claude plan [pays fast mode only from usage credits](https://code.claude.com/docs/en/fast-mode#requirements), at its API rates, even with plan usage left. Recorded Opus 4.8 and 5.x and Fable 5.2 fast iterations are priced at twice standard. Opus 4.8 no longer activates a saved `fastMode` preference, and Fable needs `/fast`; current-setting estimates keep those requests standard. |
 | Codex fast mode | A ChatGPT plan [counts Fast against included usage at 2x Standard on GPT-6.2 and GPT-6.3 Astra (2.5x on GPT-6 and GPT-6.1) and Ultrafast at 6x on GPT-6.2 (8x on GPT-6 and GPT-6.1; GPT-6.3 Astra has no Ultrafast)](https://learn.chatgpt.com/docs/pricing), and bills credits at 2x for Fast and, for Ultrafast, 3x through 2027-02-28 then 6x on GPT-6.2 (6x on earlier models). The API premium priced is the [documented API rate](semantics.md#speed-controls-and-premiums), which can be lower, so included usage can draw faster than it shows. |
 | Prompt suggestions | Claude Code [skips them](https://code.claude.com/docs/en/costs#background-token-usage) while a plan is near its usage limit, which the estimate, run on every eligible turn, cannot see. |
 | Fable weekly use | Anthropic [caps Fable models](https://support.claude.com/en/articles/15424964-claude-fable-models-on-your-plan) at up to half the weekly usage limit on Max, Ultra and Team and seat-based Enterprise premium seats, drawing it faster than other models, runs them on usage credits on Pro and Team and seat-based Enterprise standard seats, and bills them at API rates on usage-based Enterprise. The line shows weekly API-price spend and no share of the cap, as [Fable weekly use](#fable-weekly-use) explains. |
@@ -1174,8 +1186,8 @@ Antigravity's `config/config.json` and `settings.json`, T3 Code's
 `CLAUDE_CODE_PROMPT_CACHE_TTL`, `OPENCODE_CONFIG_CONTENT` and
 `AGY_CLI_AUTO_COMPACT_OVERRIDE`, read as unset, so each setting is at its
 documented default. Managed and system policy (`managed-settings.json`,
-`/etc/codex/config.toml`, `/etc/codex/requirements.toml`) still apply, since a
-user can't change them. For every Claude Code check, a nonempty
+`/etc/codex/config.toml`, `/etc/codex/requirements.toml` and OpenCode's machine
+managed config directory) still apply, since a user can't change them. For every Claude Code check, a nonempty
 `remote-settings.json` in the profile replaces `managed-settings.json`.
 The scan skips the replaced file, even if malformed. An unreadable or empty
 cache leaves the file in place. The cache may be stale, so settings it
@@ -1972,9 +1984,10 @@ ran with or the file that sets it, `warming` left on where an Anthropic session
 ran, whose unrecorded pings keep caches warm on a schedule timed from
 `cache.ttl`, or a latest session that ran OpenCode older than 2.2.0, which added
 the setting, leaves the line advisory. A project file that cannot be read where
-an Anthropic session ran may do either, so it does too. `OPENCODE_CONFIG_CONTENT`, which OpenCode reads after
-every file, project files included, outranks them: the lifetime and warming it
-sets are the ones every session runs with, and its lifetime is changed there.
+an Anthropic session ran may do either, so it does too. Except where a machine-managed
+OpenCode config overrides it, `OPENCODE_CONFIG_CONTENT`, which OpenCode reads after
+every other user or project file, outranks them: the lifetime and warming it sets
+are the ones every session runs with, and its lifetime is changed there.
 Requests to any other provider, including OpenCode's own
 gateways, are not replayed: their cache lifetimes and write prices are not
 documented the same way.
@@ -3100,6 +3113,10 @@ to a version that changes with Claude Code releases, so only a Fable main
 model, which takes no other family, judges one. A blocker in the settings
 read doesn't stop a session that set the advisor elsewhere, so the card names
 any advisor calls the window recorded beside it.
+The current table includes explicit Opus 5.6 and Sonnet 5.6 rows. Sonnet 5.6
+accepts Opus and Sonnet 5.6 or later, while Opus 5.6 accepts Opus 5.6 or later.
+Both accept Fable, and models outside those rows are rejected or unjudged as
+the table specifies.
 
 Claude Code disables a set `advisorModel` that the
 [`availableModels` allowlist](#model-allowlist) blocks, so the card says no

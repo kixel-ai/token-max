@@ -11,8 +11,8 @@ use crate::model::{
 use crate::prices::{Catalog, Sum, add_costs, price_components, unknown_cost, zero_cost};
 
 const SOURCES: [&str; 9] = [
-    "https://code.claude.com/docs/en/fast-mode (2026-11-07)",
-    "https://code.claude.com/docs/en/settings-reference#fastmode (2026-11-07)",
+    "https://code.claude.com/docs/en/fast-mode (2026-12-24)",
+    "https://code.claude.com/docs/en/settings-reference#fastmode (2026-12-24)",
     "https://learn.chatgpt.com/docs/agent-configuration/speed (2026-11-07)",
     "https://learn.chatgpt.com/docs/config-file/config-reference (2026-11-07)",
     "https://learn.chatgpt.com/docs/config-file/config-advanced#profiles (2026-11-07)",
@@ -225,7 +225,8 @@ fn check(
                 add(&mut estimated, zero_cost());
                 continue;
             }
-            // Claude only enables fast mode on supported Opus; other models stay standard.
+            // Claude's saved preference only enables fast mode on supported Opus; Fable's
+            // explicit `/fast` requests are historical evidence and stay out of this estimate.
             if r.harness == Harness::Claude
                 && claude_fast_support(p.model.as_deref()) == Some(false)
             {
@@ -500,6 +501,24 @@ mod tests {
         let unpriced = &checks(&s, None, 200)[0];
         assert_eq!(unpriced.observed.premium.total_usd, None);
         assert_eq!(unpriced.base.action, Action::Advisory);
+    }
+
+    #[test]
+    fn fable_fast_history_is_priced_but_saved_fast_mode_does_not_reprice_it() {
+        let mut r = make_request();
+        r.parts[0].model = Some("claude-fable-5-2".into());
+        r.parts[0].speed = Some("standard".into());
+        let result = &checks(
+            &scan(control(Some("fast"), true), vec![r.clone()]),
+            None,
+            DAY_MS,
+        )[0];
+        assert_eq!(result.current_estimate.priced_parts, 0);
+        assert_eq!(result.current_estimate.premium.total_usd, Some(Usd::ZERO));
+
+        r.parts[0].speed = Some("fast".into());
+        let result = &checks(&scan(control(Some("fast"), true), vec![r]), None, DAY_MS)[0];
+        assert!(result.observed.premium.total_usd.unwrap() > Usd::ZERO);
     }
 
     /// Codex requests at two directories whose project controls differ.

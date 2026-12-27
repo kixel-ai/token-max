@@ -28,6 +28,7 @@ mod fast;
 mod fingerprint;
 mod idle;
 mod inbound;
+mod json;
 mod keepalive;
 mod lsp;
 mod mcp;

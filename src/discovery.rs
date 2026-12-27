@@ -68,6 +68,10 @@ pub struct DiscoveryOptions {
     /// Where an MDM profile delivers Claude Code's managed settings, which token-max only
     /// checks for: macOS's managed preferences, and none elsewhere.
     pub managed_preferences: Vec<String>,
+    /// OpenCode's platform managed configuration directory.
+    pub opencode_system_dir: String,
+    /// OpenCode's macOS managed preferences, or the synthetic paths used by tests.
+    pub opencode_managed_preferences: Vec<String>,
     /// The system Codex config file.
     pub codex_system_config_file: String,
     /// The managed Codex requirements file.
@@ -109,6 +113,8 @@ impl DiscoveryOptions {
             t3_dirs: vec![],
             managed_settings_file: managed_settings_path(std::env::consts::OS).into(),
             managed_preferences: managed_preferences_paths(std::env::consts::OS),
+            opencode_system_dir: opencode_system_directory(std::env::consts::OS),
+            opencode_managed_preferences: opencode_managed_preferences_paths(std::env::consts::OS),
             codex_system_config_file: "/etc/codex/config.toml".into(),
             codex_requirements_file: "/etc/codex/requirements.toml".into(),
             skills: false,
@@ -586,6 +592,41 @@ fn managed_preferences_paths(os: &str) -> Vec<String> {
         paths.push(format!("/Library/Managed Preferences/{user}/{PLIST}"));
     }
     paths
+}
+
+/// OpenCode's platform managed configuration directory. Windows follows the drive containing
+/// the system directory, rather than the process's `ProgramData` environment override.
+fn opencode_system_directory(os: &str) -> String {
+    match os {
+        "macos" => "/Library/Application Support/opencode".into(),
+        "windows" => {
+            let drive = std::env::var_os("SystemDrive")
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "C:".into());
+            format!(r"{}\ProgramData\opencode", drive.to_string_lossy())
+        }
+        _ => "/etc/opencode".into(),
+    }
+}
+
+/// OpenCode's macOS managed preferences, most specific first. OpenCode only reads the first
+/// one that exists. Other platforms have no file-backed preference source.
+fn opencode_managed_preferences_paths(os: &str) -> Vec<String> {
+    if os != "macos" {
+        return vec![];
+    }
+    let machine = "/Library/Managed Preferences/ai.opencode.managed.plist";
+    let Some(user) = std::env::var_os("USER") else {
+        return vec![machine.into()];
+    };
+    let user = user.to_string_lossy();
+    if user.is_empty() || user == "." || user == ".." || user.contains(['/', '\\', '\0']) {
+        return vec![machine.into()];
+    }
+    vec![
+        format!("/Library/Managed Preferences/{user}/ai.opencode.managed.plist"),
+        machine.into(),
+    ]
 }
 
 /// Claude Code selects a single managed source per profile. Never open a displaced file.
@@ -4299,6 +4340,8 @@ mod tests {
             t3_dirs: vec![],
             managed_settings_file: native_path(w.managed_settings_file()),
             managed_preferences: vec![],
+            opencode_system_dir: native_path(w.home.join("opencode-system")),
+            opencode_managed_preferences: vec![],
             codex_system_config_file: native_path(w.home.join("system.toml")),
             codex_requirements_file: native_path(w.home.join("requirements.toml")),
             skills: true,

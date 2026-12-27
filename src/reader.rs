@@ -1634,6 +1634,32 @@ impl Reader {
                 .flat_map(|p| crate::opencode::declared(&p.mcp_servers))
                 .map(|s| s.name)
                 .collect();
+            let managed_servers = crate::opencode::managed_server_states(options);
+            let denied: HashSet<String> = profiles
+                .iter()
+                .filter(|p| ids.contains(&p.id))
+                .flat_map(|p| p.policy_off.iter())
+                .filter_map(|(_, control)| {
+                    crate::opencode::feature(control).and_then(|(kind, name)| {
+                        (kind == crate::model::ContextKind::McpServer).then(|| name.to_string())
+                    })
+                })
+                .collect();
+            let policy_denied: Vec<(String, crate::model::Control)> = profiles
+                .iter()
+                .filter(|p| ids.contains(&p.id))
+                .flat_map(|p| p.policy_off.iter())
+                .filter(|(_, control)| control.path.first().is_some_and(|key| key == "policies"))
+                .map(|(file, control)| (file.clone(), control.clone()))
+                .collect();
+            let denied_by_policy = |name: &str| {
+                policy_denied.iter().any(|(file, control)| {
+                    crate::opencode::feature(control).is_some_and(|(kind, _)| {
+                        kind == crate::model::ContextKind::McpServer
+                            && crate::opencode::policy_file_covers(file, control, name)
+                    })
+                })
+            };
             for p in profiles.iter_mut().filter(|p| ids.contains(&p.id)) {
                 if !unresolved.is_empty() {
                     p.mcp_servers.clear();
@@ -1695,7 +1721,14 @@ impl Reader {
                         .iter()
                         .filter(|name| own.iter().all(|o| o.name != **name))
                         .cloned();
-                    let enabled = own.iter().filter(|o| o.enabled).map(|o| o.name.clone());
+                    let enabled = own
+                        .iter()
+                        .filter(|o| {
+                            managed_servers.get(&o.name).copied().unwrap_or(o.enabled)
+                                && !denied.contains(&o.name)
+                                && !denied_by_policy(&o.name)
+                        })
+                        .map(|o| o.name.clone());
                     (s.key.clone(), kept.chain(enabled).collect())
                 })
                 .collect();
@@ -3514,6 +3547,20 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         for (file, control) in
             crate::opencode::project_resets(&p.real_global, &opencode_projects[cwd])
         {
+            if p.policy_off.iter().any(|(policy_file, policy)| {
+                if policy.path.first().is_some_and(|key| key == "policies") {
+                    crate::opencode::feature(&control).is_some_and(|(kind, name)| {
+                        crate::opencode::feature(policy).is_some_and(|(policy_kind, _)| {
+                            policy_kind == kind
+                                && crate::opencode::policy_file_covers(policy_file, policy, name)
+                        })
+                    })
+                } else {
+                    crate::defaults::covers(policy, &control)
+                }
+            }) {
+                continue;
+            }
             p.project_resets.push(crate::model::ProjectReset {
                 directory: cwd.into(),
                 file,

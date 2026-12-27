@@ -1199,7 +1199,7 @@ fn analyze_scoped<'scope, 'env>(
             .filter(|p| p.harness == Harness::Claude)
     };
     for bucket in Bucket::ALL {
-        for group in crate::rows::groups(claude(), |p| crate::rows::ttl_owner(p, bucket)) {
+        for group in crate::rows::ttl_groups(claude(), bucket) {
             let mut requests: Vec<&Request> = scan
                 .cache_context
                 .requests

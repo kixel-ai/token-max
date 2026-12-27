@@ -5,29 +5,27 @@
     # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx
     # shares build scripts, proc-macros, and the crates built on them across repositories.
     nixpkgs.follows = "quest/nixpkgs";
-    flake-utils.url = "github:numtide/flake-utils";
-    quest = {
-      url = "github:kixel-ai/quest";
-      inputs.flake-utils.follows = "flake-utils";
-    };
+    quest.url = "github:kixel-ai/quest";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      flake-utils,
       quest,
       ...
     }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
-      system:
-      let
-        pkgs = import nixpkgs { inherit system; };
-      in
-      {
-        # `nix run github:kixel-ai/token-max` builds this from source.
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+
+      # `nix run github:kixel-ai/token-max` builds this from source.
+      package =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
           pname = "token-max";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
           src = pkgs.lib.fileset.toSource {
@@ -46,7 +44,10 @@
           # feature or not, and `zstd-sys` finds libzstd through pkg-config, so the
           # build needs both libraries and pkg-config.
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.sqlite pkgs.zstd ];
+          buildInputs = [
+            pkgs.sqlite
+            pkgs.zstd
+          ];
           # The commit this build names when `--ssh` cannot run it on another platform, which
           # `build.rs` reads from git elsewhere. A dirty tree has none.
           TOKEN_MAX_REVISION = self.rev or "";
@@ -55,26 +56,29 @@
           meta.mainProgram = "token-max";
         };
 
-        devShells.default = pkgs.mkShell {
-          packages = [
-            # mkShell's darwin stdenv sets DEVELOPER_DIR to its Apple SDK, which
-            # breaks macOS's /usr/bin/git xcrun shim; the shell's own git wins on PATH.
-            pkgs.git
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.clippy
-            pkgs.rustfmt
-            pkgs.rust-analyzer
-            pkgs.just
-            pkgs.jq
-            # `just prices` fetches the public prices, and `just zero-network` builds its
-            # synthetic home with the demo's script and traces the binary on Linux.
-            pkgs.curl
-            pkgs.python3
-          ]
-          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
-          shellHook = quest.lib.mbxShellHook;
-        };
-      }
-    );
+      mk = quest.lib.mkFlake {
+        inherit self nixpkgs systems;
+        perSystem =
+          { pkgs, ... }:
+          {
+            shell.packages = [
+              # `just prices` fetches the public prices, and `just zero-network` builds its
+              # synthetic home with the demo's script and traces the binary on Linux.
+              pkgs.curl
+              pkgs.python3
+            ]
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.strace ];
+          };
+      };
+
+    in
+    {
+      inherit (mk) devShells formatter checks;
+
+      # Quest consumes this package too. Keep it independent of mkFlake and its Rust overlay.
+      # If the package needs config or overlays, switch back to an explicit nixpkgs import.
+      packages = nixpkgs.lib.genAttrs systems (system: {
+        default = package nixpkgs.legacyPackages.${system};
+      });
+    };
 }

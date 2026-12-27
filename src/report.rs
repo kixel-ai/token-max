@@ -533,10 +533,13 @@ fn sets_advisor<'a>(out: &Out<'a>, file: &str) -> Vec<&'a Profile> {
         .collect()
 }
 
+/// The first Claude Code that supports Opus 5.6 and Sonnet 5.6.
+const CLAUDE_5_6: crate::version::Needs = crate::version::Needs::claude(1, 354);
+
 /// The main-session default as `vibes` shows it: Kixel's pick beside the default
 /// the settings give, the provider's guidance past `high`, and what each recorded model and
 /// effort pair cost. None when the default is unresolved.
-fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>) -> Option<Item> {
+fn default_item(e: &EffortCheck, profile: &str, scan: &Scan, out: &Out<'_>) -> Option<Item> {
     let c = &e.control;
     // A Codex level with no model to weigh it on names no default either.
     if e.base.action != Action::Keep || c.model.is_none() {
@@ -580,7 +583,11 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
         .filter(|_| c.model.as_deref() != Some(model))
         .find_map(|p| allowlist_refusal(p, model, None));
     let quiet = crate::effort::accepted(c, e.harness) || refused.is_some();
-    let how = how.filter(|_| refused.is_none());
+    let mut how = out
+        .profiles
+        .get(e.base.profile.as_str())
+        .filter(|_| !quiet)
+        .and_then(|p| crate::doctor::default_how(c, p));
     let mut text = if current == pick {
         format!("Defaults to {current}, Kixel's pick.")
     } else if let Some(why) = &refused {
@@ -594,6 +601,36 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
         }
         text + "."
     };
+    // Check the installs of every profile that would switch models, including
+    // those that read this settings file as their project's.
+    let gate = if !quiet && e.harness == Harness::Claude && c.model.as_deref() != Some(model) {
+        let installs =
+            crate::version::installs(&members, crate::version::history(scan), &scan.sessions);
+        CLAUDE_5_6.gate(&installs)
+    } else {
+        Default::default()
+    };
+    if let Some(held) = &gate.held {
+        let _ = write!(text, " {}.", held.why("Opus 5.6"));
+        // A pinned client or unknown version rules out recommending a local upgrade.
+        let first = match gate.advice {
+            Some(upgrade) => upgrade.step(),
+            None => format!("check that every client runs {CLAUDE_5_6} or later"),
+        };
+        how = how.map(|change| {
+            let (step, reason) = match change {
+                How::Edit(patch) => (
+                    crate::doctor::steps(&patch),
+                    "the model change must wait for a compatible client".into(),
+                ),
+                How::Manual { step, reason } => (step, reason),
+            };
+            How::Manual {
+                step: format!("{first}, then {step}"),
+                reason,
+            }
+        });
+    }
     // An accepted default is fine as it is, so no caution is raised against it.
     if let Some(guidance) = c
         .effective
@@ -639,6 +676,7 @@ fn default_item(e: &EffortCheck, profile: &str, how: Option<How>, out: &Out<'_>)
         text: out.home_in(&text),
         sources: std::iter::once(lead)
             .chain(guides.iter().copied())
+            .chain(gate.held.map(|_| CLAUDE_CHANGELOG))
             .map(String::from)
             .collect(),
         how,
@@ -8983,14 +9021,8 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
         if let CheckResult::Effort(e) = result
             && e.base.action == Action::Keep
         {
-            let how = report
-                .scan
-                .profiles
-                .iter()
-                .find(|p| p.id == e.base.profile)
-                .and_then(|profile| crate::doctor::default_how(&e.control, profile));
             let profile = tag(r.profiles, &|p| setting(p, r.owner), out);
-            if let Some(item) = default_item(e, &profile, how, out) {
+            if let Some(item) = default_item(e, &profile, &report.scan, out) {
                 if let Some(How::Edit(patch)) = &item.how {
                     defaults.push((vibes.len(), item.name.clone(), r.profiles, patch.clone()));
                 }
@@ -12883,7 +12915,7 @@ pub(crate) mod tests {
             );
             assert!(none, "{level} is offered");
         }
-        let (row, warning, _) = line(Harness::Claude, control("claude-opus-5-5", "max", &owner));
+        let (row, warning, _) = line(Harness::Claude, control("claude-opus-5-6", "max", &owner));
         assert!(
             row.evidence
                 .contains("claude-opus-5-5 at an unrecorded effort 4 times"),
@@ -12896,12 +12928,12 @@ pub(crate) mod tests {
         let card = warning.expect("max is off the pick");
         assert_eq!(
             card.value,
-            "claude-opus-5-5 at max -> claude-opus-5-5 at medium"
+            "claude-opus-5-6 at max -> claude-opus-5-6 at medium"
         );
         assert!(!card.quiet);
         let warning = said(&card);
         assert!(
-            warning.starts_with("Defaults to claude-opus-5-5 at max. Kixel's pick is claude-opus-5-5 at medium, and claude-opus-5-5 at high is fine too. Anthropic's model guide says"),
+            warning.starts_with("Defaults to claude-opus-5-6 at max. Kixel's pick is claude-opus-5-6 at medium, and claude-opus-5-6 at high is fine too. Anthropic's model guide says"),
             "{warning}"
         );
         assert!(warning.contains("prone to overthinking"));
@@ -12925,7 +12957,7 @@ pub(crate) mod tests {
         let (_, warning, _) = line(Harness::Claude, control("claude-opus-5-5", "xhigh", &owner));
         assert!(said(&warning.expect("xhigh is off the pick")).contains("test the next model up"));
         // An accepted default has a quiet card naming the pick, with no change and no warning.
-        let (_, warning, _) = line(Harness::Claude, control("claude-opus-5-5", "high", &owner));
+        let (_, warning, _) = line(Harness::Claude, control("claude-opus-5-6", "high", &owner));
         let card = warning.expect("an accepted default has a card");
         assert!(card.quiet && card.value.is_empty() && card.how.is_none());
         assert!(!said(&card).contains("model guide says"), "{}", said(&card));
@@ -12935,7 +12967,7 @@ pub(crate) mod tests {
         assert!(!card.quiet && !said(&card).contains("model guide says"));
         assert_eq!(
             card.value,
-            "claude-opus-5 at low -> claude-opus-5-5 at medium"
+            "claude-opus-5 at low -> claude-opus-5-6 at medium"
         );
         // Codex cites OpenAI's guide, never Anthropic's.
         let (row, warning, _) = line(Harness::Codex, control("gpt-6.1-sol", "max", toml));
@@ -14443,6 +14475,9 @@ pub(crate) mod tests {
              other: Option<(Option<Allowlist>, SettingOwner)>,
              owners: Option<(&SettingOwner, &SettingOwner, &str, &[&str])>| {
                 let mut report = bare();
+                for r in &mut report.scan.requests {
+                    r.version = Some("2.1.354".into());
+                }
                 let p = &mut report.scan.profiles[0];
                 p.settings_file = file.clone();
                 p.allowlist = allowlist;
@@ -14521,7 +14556,7 @@ pub(crate) mod tests {
             advisor.text
         );
         assert!(
-            advisor.text.ends_with("Accepting the Main-session default card's change to claude-opus-5-5 leaves no advisor to suggest."),
+            advisor.text.ends_with("Accepting the Main-session default card's change to claude-opus-5-6 leaves no advisor to suggest."),
             "{}",
             advisor.text
         );
@@ -14612,7 +14647,7 @@ pub(crate) mod tests {
         assert!(matches!(default.how, Some(How::Edit(_))));
         assert!(
             default.text.contains(&format!(
-                "Whether availableModels permits claude-opus-5-5 is unknown: {why}."
+                "Whether availableModels permits claude-opus-5-6 is unknown: {why}."
             )),
             "{}",
             default.text
@@ -14636,6 +14671,22 @@ pub(crate) mod tests {
         let file = format!("{ROOT}/settings.json");
         let elsewhere = "/elsewhere/settings.json";
         let mut report = bare();
+        for r in &mut report.scan.requests {
+            r.version = Some("2.1.354".into());
+            r.client = Some("cli".into());
+        }
+        report.scan.requests[0].profiles = vec!["other".into()].into();
+        let recorded = |file: &str, model: &str| {
+            crate::effort::claude_effort(&crate::effort::ClaudeInput {
+                scopes: &[],
+                user_file: file,
+                env: &Default::default(),
+                recorded: Some(model),
+                lock: None,
+                allowlist: None,
+            })
+            .unwrap()
+        };
         let p = &mut report.scan.profiles[0];
         p.settings_file = file.clone();
         p.advisor = Some(AdvisorControl {
@@ -14645,26 +14696,13 @@ pub(crate) mod tests {
             gateway: None,
             unresolved: None,
         });
-        p.effort = Some(EffortControl {
-            model: Some("claude-sonnet-5-5".into()),
-            model_owner: SettingOwner::new(Site::Recorded),
-            level: Some("medium".into()),
-            owner: SettingOwner::key(&file, "env.CLAUDE_CODE_EFFORT_LEVEL"),
-            effective: Some("medium".into()),
-            lowered: None,
-            caps: vec![],
-            default: None,
-            unresolved: None,
-            picked: None,
-            provider: None,
-        });
+        p.effort = Some(recorded(&file, "claude-sonnet-5-5"));
         let mut other = p.clone();
         other.id = "other".into();
         other.settings_file = elsewhere.into();
         other.project_files = vec![file.clone()];
         other.allowlist = allowlist;
-        other.effort.as_mut().unwrap().owner = SettingOwner::key(elsewhere, "effortLevel");
-        other.effort.as_mut().unwrap().model = Some(other_main.into());
+        other.effort = Some(recorded(elsewhere, other_main));
         other.advisor.as_mut().unwrap().owner = SettingOwner::key(elsewhere, "advisorModel");
         report.scan.profiles.push(other);
         let checks = effort_checks(&EffortInput {
@@ -14728,6 +14766,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_opus_56_pick_waits_for_every_client_the_model_setting_reaches() {
+        let mut report = shared_main(None, "claude-opus-5-5");
+        let card = |report: &Report| named(report, "Main-session default").unwrap();
+        // Both clients can select Opus 5.6 on the first supported release.
+        assert!(matches!(card(&report).how, Some(How::Edit(_))));
+        // Only the other profile ran an older client, before the selected window.
+        let mut old = report.scan.requests.remove(0);
+        old.version = Some("2.1.353".into());
+        report.scan.profiles[1].updater = Some("claude update");
+        report.scan.cache_context.requests.push(old);
+        let c = card(&report);
+        assert!(
+            c.text.contains(
+                "Opus 5.6 needs Claude Code 2.1.354 or later, but its latest session ran 2.1.353"
+            ),
+            "{}",
+            c.text
+        );
+        assert!(c.sources.iter().any(|s| s == CLAUDE_CHANGELOG));
+        let Some(How::Manual { step, .. }) = c.how else {
+            panic!("no edit before upgrading: {:?}", c.how)
+        };
+        assert_eq!(
+            step,
+            format!(
+                r#"upgrade Claude Code with `claude update`, then in {ROOT}/settings.json, set "model": "claude-opus-5-6""#
+            )
+        );
+        // An SDK client pins its own version. Updating the CLI would leave it behind.
+        report.scan.cache_context.requests[0].client = Some("sdk-ts".into());
+        let c = card(&report);
+        assert!(
+            c.text.contains("a client that pins its own Claude Code"),
+            "{}",
+            c.text
+        );
+        assert!(
+            matches!(c.how, Some(How::Manual { step, .. }) if step.starts_with("check that every client runs Claude Code 2.1.354 or later, then "))
+        );
+    }
+
+    #[test]
     fn another_profiles_default_card_rebuilds_an_advisor_card_it_reaches() {
         let file = format!("{ROOT}/settings.json");
         let report = shared_main(None, "claude-sonnet-5-5");
@@ -14771,14 +14851,14 @@ pub(crate) mod tests {
         );
         assert!(
             theirs.text.contains(&format!(
-                "Accepting the Main-session default [{file}] card's change to claude-opus-5-5 suggests a Fable advisor instead, set by hand where that project reads it."
+                "Accepting the Main-session default [{file}] card's change to claude-opus-5-6 suggests a Fable advisor instead, set by hand where that project reads it."
             )),
             "{}",
             theirs.text
         );
         // One already on the pick, set nowhere, is rebuilt too: the write moves its owner
         // into the project's file, which leaves the same advisor by hand.
-        let report = shared_main(None, "claude-opus-5-5");
+        let report = shared_main(None, "claude-opus-5-6");
         let advisors = all_named(&report, "Advisor model");
         let theirs = advisor_in(&advisors, "/elsewhere/settings.json");
         assert!(matches!(&theirs.how, Some(How::Edit(_))), "{}", theirs.text);
@@ -14788,7 +14868,7 @@ pub(crate) mod tests {
         assert_eq!(after.item.how, None, "{}", after.item.text);
         assert!(
             theirs.text.ends_with(&format!(
-                "Accepting the Main-session default [{file}] card's change to claude-opus-5-5 leaves this advisor to set by hand where that project reads it."
+                "Accepting the Main-session default [{file}] card's change to claude-opus-5-6 leaves this advisor to set by hand where that project reads it."
             )),
             "{}",
             theirs.text
@@ -15373,11 +15453,12 @@ pub(crate) mod tests {
         let w = Workspace::new();
         let transcript = std::fs::read_to_string(crate::test_support::fixture_path("claude.jsonl"))
             .unwrap()
-            .replace(r#""version":"2.1.314""#, r#""version":"2.1.340""#);
+            .replace("claude-opus-5-5", "claude-opus-5-6")
+            .replace(r#""version":"2.1.314""#, r#""version":"2.1.354""#);
         std::fs::write(w.claude.join("projects/project/main.jsonl"), transcript).unwrap();
         std::fs::write(
             w.claude.join("settings.json"),
-            r#"{"modelSettings":{"claude-opus-5-5":{"effortLevel":"high"}}}"#,
+            r#"{"modelSettings":{"claude-opus-5-6":{"effortLevel":"high"}}}"#,
         )
         .unwrap();
         let managed = w.managed_settings_file();
@@ -15420,7 +15501,7 @@ pub(crate) mod tests {
         // so the switch is by hand.
         let haiku = std::fs::read_to_string(w.claude.join("projects/project/main.jsonl"))
             .unwrap()
-            .replace("claude-opus-5-5", "claude-haiku-4-5");
+            .replace("claude-opus-5-6", "claude-haiku-4-5");
         std::fs::write(w.claude.join("projects/project/main.jsonl"), haiku).unwrap();
         let card = named(&report(), "Main-session default").unwrap();
         let Some(How::Manual { step, reason }) = card.how else {

@@ -22,8 +22,8 @@ use crate::safe::ScanError;
 pub(crate) const VARIABLES: &[&str] = &["ANTHROPIC_MODEL", "CLAUDE_CODE_EFFORT_LEVEL"];
 
 const SOURCES: [&str; 5] = [
-    "https://code.claude.com/docs/en/model-config#adjust-effort-level (2026-11-14)",
-    "https://code.claude.com/docs/en/settings-reference#modelsettings (2026-11-14)",
+    "https://code.claude.com/docs/en/model-config#adjust-effort-level (2026-12-25)",
+    "https://code.claude.com/docs/en/settings-reference#modelsettings (2026-12-25)",
     "https://claude.dev/blog/which-claude-model-should-you-build-with/ (2026-11-14)",
     "https://developers.openai.com/api/docs/guides/reasoning (2026-11-14)",
     "https://learn.chatgpt.com/docs/config-file/config-reference (2026-11-14)",
@@ -37,8 +37,8 @@ pub type Pair = (&'static str, &'static str);
 const PICKS: [(Harness, Pair, &[Pair]); 2] = [
     (
         Harness::Claude,
-        ("claude-opus-5-5", "medium"),
-        &[("claude-opus-5-5", "high")],
+        ("claude-opus-5-6", "medium"),
+        &[("claude-opus-5-6", "high")],
     ),
     (
         Harness::Codex,
@@ -102,9 +102,8 @@ fn claude_model(model: &str) -> Option<Option<ClaudeModel>> {
         }))
     };
     match model {
-        "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" => {
-            takes(true, "medium", false)
-        }
+        "claude-fable-5-2" | "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5"
+        | "claude-opus-5-6" | "claude-sonnet-5-6" => takes(true, "medium", false),
         "claude-opus-4-7" => takes(true, "xhigh", true),
         "claude-fable-5" | "claude-fable-5-1" | "claude-opus-5" | "claude-sonnet-5"
         | "claude-opus-4-8" => takes(true, "high", true),

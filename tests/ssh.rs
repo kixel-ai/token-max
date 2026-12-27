@@ -1912,7 +1912,7 @@ fn the_walk_offers_every_hosts_changes_and_writes_each_on_its_host() {
     let hosts = Hosts::new();
     let mut terminal = hosts.walk();
     // Asked in the order the hosts were given.
-    terminal.wait("token-max vibes: 3 pieces of advice the transcripts can't price.");
+    terminal.wait("token-max vibes: 6 pieces of advice the transcripts can't price.");
     terminal.wait("Host    this host");
     terminal.answer("Accept? [y]es, [n]o, [q]uit:", "y");
     terminal.wait("Host    devbox");
@@ -1960,9 +1960,9 @@ fn doctor_hands_every_host_to_vibes_from_the_same_scan() {
     terminal.wait("Compared with defaults, ");
     // Nothing measured to change, so doctor's walk ends with one report for every host.
     terminal.wait("Nothing to change on these hosts.");
-    terminal.wait("token-max vibes has 3 pieces of advice the transcripts can't price. Show them?");
+    terminal.wait("token-max vibes has 6 pieces of advice the transcripts can't price. Show them?");
     terminal.answer("[y]es, [n]o:", "y");
-    terminal.wait("token-max vibes: 3 pieces of advice the transcripts can't price.");
+    terminal.wait("token-max vibes: 6 pieces of advice the transcripts can't price.");
     terminal.wait("Host    this host");
     terminal.answer("Accept? [y]es, [n]o, [q]uit:", "n");
     terminal.wait("Host    devbox");
@@ -2022,7 +2022,10 @@ fn one_hosts_walk_opens_with_its_credit() {
     // Nothing to change, yet the header is followed by the credit before the report.
     terminal.wait("token-max  2 requests in 1 session");
     terminal.wait("at API prices\n  Compared with defaults, your settings save <$0.01/mo");
-    terminal.answer("can't price. Show it?", "n");
+    terminal.answer(
+        "token-max vibes has 2 pieces of advice the transcripts can't price. Show them?",
+        "n",
+    );
     let (code, output, stderr) = terminal.finish();
     assert_eq!((code, stderr.as_str()), (0, ""), "{output}");
     // The report after the walk keeps its own line.

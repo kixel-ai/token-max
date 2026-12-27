@@ -1537,8 +1537,9 @@ fn catalog(value: &Value) -> Option<Vec<(String, String)>> {
             let server = match tag {
                 // A namespace always names its owning server by its first path segment.
                 "namespace" => path.first().copied(),
-                // Only nested tools are server tools. Top-level tools are OpenCode's own.
-                "tool" if path.len() > 1 => path.first().copied(),
+                // Any nested block belongs to the server named by its first path segment.
+                // Top-level tools and unlisted tools are OpenCode's own.
+                _ if path.len() > 1 => path.first().copied(),
                 _ => None,
             };
             if let Some(server) = server {
@@ -2096,6 +2097,7 @@ mod tests {
             "blocks": [
                 {"_tag": "tool", "path": ["github-enterprise"], "text": "top-level"},
                 {"_tag": "unlisted", "path": ["standalone"], "text": "unlisted"},
+                {"_tag": "unlisted", "path": ["github-enterprise", "search"], "text": "nested-unlisted"},
                 {"_tag": "other", "text": "other"},
                 {"_tag": "more", "text": "more"},
                 {"_tag": "namespace", "path": ["github-enterprise", "issues"], "text": "namespace"},
@@ -2106,7 +2108,7 @@ mod tests {
             super::catalog(&catalog),
             Some(vec![(
                 "github-enterprise".into(),
-                "namespace\nnested".into()
+                "nested-unlisted\nnamespace\nnested".into()
             )])
         );
     }

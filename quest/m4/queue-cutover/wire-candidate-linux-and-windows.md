@@ -6,7 +6,7 @@ Update `.github/workflows/check.yml` so `quest-queue/main/candidate` pushes call
 
 ## Plan
 
-This completes [kixel-ai/token-max#516](https://github.com/kixel-ai/token-max/issues/516) once `.github/workflows/queue-build.yml` is on `main` and admitted to the `kixel-ai` `public` runner group.
+This completes [kixel-ai/token-max#516](https://github.com/kixel-ai/token-max/issues/516) once `.github/workflows/queue-build.yml`, already on `main`, is admitted to the `kixel-ai` `public` runner group.
 
 Changes to `.github/workflows/check.yml`:
 
@@ -31,10 +31,6 @@ Validation:
 ## Waiting
 
 - kixel-ai/dotfiles: admit `token-max/.github/workflows/queue-build.yml@refs/heads/main` to `public.kixel-ai` in `nixos/modules/ci-public-workflows.nix` and deploy the runner allowlist; verify `nixos/modules/ci-public-workflows.nix` on `kixel-ai/dotfiles` `main` lists `token-max/.github/workflows/queue-build.yml@refs/heads/main` under `public.kixel-ai` and confirm live runner-group deployment via `repo-settings check` (or `gh api orgs/kixel-ai/actions/runner-groups` with `admin:org`) / rollout confirmation on [#516](https://github.com/kixel-ai/token-max/issues/516)
-
-## Required
-
-- [Add main-pinned reusable Linux workflow for queue candidates](/quest/m4/queue-cutover/reusable-linux-candidate-workflow.md) - must exist on `main` before runner-group admission and caller wiring
 
 ## Closes
 

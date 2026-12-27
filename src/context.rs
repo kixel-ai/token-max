@@ -374,6 +374,30 @@ pub fn setting_rows(costs: &[ContextCost]) -> impl Iterator<Item = &ContextCost>
     })
 }
 
+/// The setting rows' stable report indexes, and the server row that covers a detail row.
+/// Details use the same flattened index space as [`setting_rows`], so their parent identity
+/// remains unambiguous even when two harnesses have servers with the same name.
+pub fn setting_rows_with_parent(
+    costs: &[ContextCost],
+) -> impl Iterator<Item = (usize, &ContextCost, Option<usize>)> {
+    let mut index = 0;
+    costs.iter().flat_map(move |c| {
+        let parent = index;
+        let details = c.details.iter().filter(|_| c.verdict != Some(Verdict::Off));
+        let count = c
+            .details
+            .iter()
+            .filter(|_| c.verdict != Some(Verdict::Off))
+            .count();
+        index += count + 1;
+        std::iter::once((parent, c, None)).chain(
+            details
+                .enumerate()
+                .map(move |(offset, detail)| (parent + offset + 1, detail, Some(parent))),
+        )
+    })
+}
+
 /// OpenAI's rule of thumb for English text, used where no request records the
 /// complete text to calibrate against, as with every Codex request.
 /// <https://help.openai.com/en/articles/4936856-what-are-tokens-and-how-to-count-them>
@@ -385,6 +409,7 @@ struct Kind {
     name: String,
     control: Option<Control>,
     parent: Option<usize>,
+    mcp_server: Option<String>,
 }
 
 /// Where a piece's history says it sits in the request.
@@ -414,6 +439,15 @@ struct Placed<'a> {
     output: bool,
 }
 
+/// Component, settings owner, and the server evidence for each listing member.
+/// The same listing can appear both before and after its source becomes known.
+type PieceSource<'a> = (&'a str, usize, Vec<Option<&'a str>>);
+
+struct ComponentPieces {
+    split: Vec<Split>,
+    described: Vec<Described>,
+}
+
 /// Pieces by key, interned so each request compares indices rather than strings.
 #[derive(Default)]
 struct Pieces<'a> {
@@ -421,16 +455,13 @@ struct Pieces<'a> {
     kinds: Vec<Kind>,
     /// By component and owning profile set, since a Codex server's switch
     /// depends on the profiles that declare it.
-    of: HashMap<(&'a str, usize), Vec<Split>>,
+    of: IndexMap<PieceSource<'a>, ComponentPieces>,
     /// The rows a skill invocation counts for, by hashed `skill:<name>` target: one, or for an
     /// OpenCode skill one per switch its profiles take. The scan already resolved a short
     /// name to the synced skill it reached.
     skills: HashMap<String, Vec<usize>>,
     /// Codex members are keyed by path, with name-only members left unswitchable.
     catalog: HashMap<usize, Option<String>>,
-    /// The descriptions a component ships, by component and owning profile set, for the
-    /// pieces it describes.
-    described: HashMap<(&'a str, usize), Vec<Described>>,
     /// Descriptions found while splitting the component being interned.
     pending: Vec<Described>,
 }
@@ -473,6 +504,7 @@ impl Pieces<'_> {
                 name,
                 control,
                 parent: None,
+                mcp_server: None,
             });
             next
         })
@@ -515,10 +547,27 @@ pub const SYNCED_SKILLS: &str = "claude.ai synced skills";
 const SYNCED_NAMESPACE: &str = "anthropic-skills";
 const SYNCED_SKILLS_KEY: &str = "setting:syncClaudeAiSkills";
 
+/// Only tools and mapped server instructions on this request establish a skill's source.
+fn claude_server(component: &Component) -> Option<String> {
+    match component.category {
+        Category::ToolSchema | Category::McpSchema | Category::McpDiscovery
+            if component.name.starts_with("mcp__") =>
+        {
+            Some(mcp_server(&component.name).to_string())
+        }
+        Category::PluginInstructions if &*component.provenance != UNMAPPED_DELTA => {
+            Some(crate::mcp::tool_name(&component.name))
+        }
+        _ => None,
+    }
+}
+
 /// The row and setting for one skill listing entry. `skillOverrides` hides a local or
 /// bundled skill from the model and keeps `/name` working, but it does not apply to
 /// plugin skills, and synced skills only turn off together through `syncClaudeAiSkills`.
-fn skill(member: &str) -> (String, String, Option<Control>) {
+/// The effect of Claude Code's deny rules on an MCP skill's model-visible listing is unmeasured,
+/// so the classified row deliberately has no control or server parent until a switch is proven.
+fn skill(member: &str, server: Option<&str>) -> (String, String, Option<Control>) {
     if synced_short(member).is_some() {
         return (
             SYNCED_SKILLS_KEY.into(),
@@ -526,18 +575,20 @@ fn skill(member: &str) -> (String, String, Option<Control>) {
             disable(&["syncClaudeAiSkills"]),
         );
     }
-    let key = format!("skill:{member}");
-    // A plugin's skill, or an added directory's same-named one: no settings key turns
-    // off just that skill.
+    if let Some(server) = server {
+        return (format!("skill:mcp:{server}:{member}"), member.into(), None);
+    }
     if member.contains(':') {
-        return (key, member.into(), None);
+        // Keep a namespaced plugin or added-directory skill separate from an MCP skill with
+        // the same display name in another session or settings owner.
+        return (format!("skill:unresolved:{member}"), member.into(), None);
     }
     let control = Control {
         path: vec!["skillOverrides".into(), member.into()],
         value: ControlValue::Text("user-invocable-only".into()),
         append: false,
     };
-    (key, member.into(), Some(control))
+    (format!("skill:{member}"), member.into(), Some(control))
 }
 
 /// The short name of a skill synced from claude.ai, such as `pdf` for `anthropic-skills:pdf`.
@@ -635,6 +686,7 @@ fn codex_tool(name: &str, servers: &[&[String]]) -> (String, ContextKind, String
 fn pieces(
     component: &Component,
     components: &HashMap<&str, &Component>,
+    skill_servers: &[Option<&str>],
     interned: &mut Pieces<'_>,
 ) -> Vec<(usize, i64)> {
     let Some(characters) = component.size.characters else {
@@ -660,37 +712,30 @@ fn pieces(
             one(key, kind, name, control)
         }
         Category::SkillListing => {
-            let members: Vec<(&Component, i64)> = component
-                .members
-                .iter()
-                .filter_map(|id| {
-                    let m = components
-                        .get(id.as_str())
-                        .expect("listing members are recorded components");
-                    Some((*m, m.size.characters?))
-                })
-                .collect();
-            let listed: i64 = members.iter().map(|(_, n)| n).sum();
-            let mut result: Vec<(usize, i64)> = members
-                .into_iter()
-                .map(|(m, n)| {
-                    let member = m.name.as_str();
-                    let (key, name, control) = skill(member);
-                    let id = interned.intern(key, ContextKind::Skill, name, control);
-                    // Synced skills share one line, which no one skill's description fits.
-                    if synced_short(member).is_none() {
-                        interned.describe(id, m);
-                    }
-                    let keys = interned
-                        .skills
-                        .entry(identity(&format!("skill:{member}")))
-                        .or_default();
-                    if !keys.contains(&id) {
-                        keys.push(id);
-                    }
-                    (id, n)
-                })
-                .collect();
+            let mut result = vec![];
+            let mut listed = 0;
+            for (index, member_id) in component.members.iter().enumerate() {
+                let m = components[member_id.as_str()];
+                let Some(n) = m.size.characters else { continue };
+                let member = m.name.as_str();
+                let server = skill_servers[index];
+                let (key, name, control) = skill(member, server);
+                let id = interned.intern(key, ContextKind::Skill, name, control);
+                // Synced skills share one line, which no one skill's description fits.
+                if synced_short(member).is_none() {
+                    interned.kinds[id].mcp_server = server.map(str::to_owned);
+                    interned.describe(id, m);
+                }
+                let keys = interned
+                    .skills
+                    .entry(identity(&format!("skill:{member}")))
+                    .or_default();
+                if !keys.contains(&id) {
+                    keys.push(id);
+                }
+                listed += n;
+                result.push((id, n));
+            }
             let framing = interned.intern(
                 "other:skill-list".into(),
                 ContextKind::Other,
@@ -1033,7 +1078,8 @@ struct Prior<'a> {
     reply: i64,
     /// Reply tokens a same-turn tool result follows (`Usage::same_turn_reply`).
     same_turn: i64,
-    keys: HashSet<(&'a str, usize)>,
+    /// A component's bytes are carried even if its attribution changes.
+    revisions: HashSet<&'a str>,
     /// The tokenizer and the leading tools and system prompt by revision.
     prefix: (String, Vec<&'a Text>),
     results: Option<&'a ResultTotals>,
@@ -1109,6 +1155,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
     // sharing a file can still send different pieces, such as a T3-only MCP server.
     let mut latest: HashMap<(usize, usize), (Millis, Vec<usize>)> = HashMap::default();
     let mut previous: HashMap<&str, Prior<'_>> = HashMap::default();
+    // Skill listing revisions available in each Claude session. Invocation attribution uses
+    // the latest listing at or before the invocation when a name has separate source rows.
+    let mut session_skills: HashMap<Text, HashMap<String, Vec<(Millis, usize)>>> =
+        HashMap::default();
+    let mut skill_targets: HashMap<usize, String> = HashMap::default();
     let mut first_shaped: HashMap<(usize, usize), &str> = HashMap::default();
     // Each line's requests whose context was recorded, which a restored piece is scaled to.
     let mut shaped_requests: Vec<u64> = vec![];
@@ -1141,6 +1192,9 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             *n = (*n).min(input);
         }
     }
+    // A deferred-tool delta can remove a server while its skill remains listed.
+    // Only carry forward names that appeared alongside their server in this session.
+    let mut classified: HashSet<(&str, &str)> = HashSet::default();
     for (exposure, r) in ordered {
         let mut source: Vec<&str> = r
             .profiles
@@ -1246,6 +1300,14 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 .get(id)
                 .expect("exposures reference recorded components")
         };
+        let claude_servers: HashSet<_> = if r.harness == Harness::Claude {
+            shown
+                .iter()
+                .filter_map(|id| claude_server(component(id)))
+                .collect()
+        } else {
+            HashSet::default()
+        };
         // Codex names its top-level tools by an opaque identity; a provided
         // schema of the same tool already measures it.
         let measured: HashSet<&str> = shown
@@ -1258,6 +1320,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             .map(|c| c.name.as_str())
             .collect();
         let mut parts: Vec<Placed<'_>> = vec![];
+        let mut component_revisions = Vec::with_capacity(shown.len());
         for (index, id) in shown.iter().enumerate() {
             let id: &str = id;
             let component = component(id);
@@ -1267,14 +1330,52 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             {
                 continue;
             }
-            if !interned.of.contains_key(&(id, owner)) {
+            let claude_listing =
+                r.harness == Harness::Claude && component.category == Category::SkillListing;
+            let skill_servers = if claude_listing {
+                component
+                    .members
+                    .iter()
+                    .map(|member| {
+                        let name = components[member.as_str()].name.as_str();
+                        if synced_short(name).is_some() {
+                            return None;
+                        }
+                        let (server, _) = name.split_once(':')?;
+                        if input.profiles.iter().any(|p| {
+                            r.profiles.contains(&p.id)
+                                && (p.claude_plugins.contains(server)
+                                    || r.cwd.as_deref().is_some_and(|cwd| {
+                                        p.claude_project_plugins
+                                            .get(cwd)
+                                            .is_some_and(|plugins| plugins.contains(server))
+                                    }))
+                        }) {
+                            return None;
+                        }
+                        let skill = (&*r.session, name);
+                        if claude_servers.contains(server) {
+                            classified.insert(skill);
+                            Some(server)
+                        } else {
+                            classified.contains(&skill).then_some(server)
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            let source = (id, owner, skill_servers);
+            let revision = if let Some(index) = interned.of.get_index_of(&source) {
+                index
+            } else {
                 let mut split = match r.harness {
                     Harness::Codex => codex_pieces(component, &servers, &components, &mut interned),
                     Harness::OpenCode => {
                         opencode_pieces(component, &servers, rules, &components, &mut interned)
                     }
                     Harness::Antigravity => unreachable!("Antigravity records no context"),
-                    Harness::Claude => pieces(component, &components, &mut interned)
+                    Harness::Claude => pieces(component, &components, &source.2, &mut interned)
                         .into_iter()
                         .map(|(key, characters)| (key, Some(characters)))
                         .collect(),
@@ -1291,11 +1392,37 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     interned.describe(key, component);
                 }
                 let described = std::mem::take(&mut interned.pending);
-                interned.described.insert((id, owner), described);
-                interned.of.insert((id, owner), split);
+                interned
+                    .of
+                    .insert_full(source, ComponentPieces { split, described })
+                    .0
+            };
+            component_revisions.push(revision);
+            let split = &interned.of[revision].split;
+            if claude_listing {
+                for &(key, _) in split {
+                    if interned.kinds[key].kind != ContextKind::Skill {
+                        continue;
+                    }
+                    let target = skill_targets
+                        .entry(key)
+                        .or_insert_with(|| identity(&format!("skill:{}", interned.kinds[key].name)))
+                        .clone();
+                    let revisions = session_skills
+                        .entry(r.session.clone())
+                        .or_default()
+                        .entry(target)
+                        .or_default();
+                    if revisions
+                        .last()
+                        .is_none_or(|(_, previous)| *previous != key)
+                    {
+                        revisions.push((r.time, key));
+                    }
+                }
             }
             let prefix = index < leading;
-            parts.extend(interned.of[&(id, owner)].iter().map(|&(key, characters)| {
+            parts.extend(split.iter().map(|&(key, characters)| {
                 Placed {
                     key,
                     characters: characters.unwrap_or(0),
@@ -1404,6 +1531,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                                 duplicate_entries: 1,
                                 ..Default::default()
                             }),
+                        mcp_server: kind.mcp_server.clone(),
                         details: vec![],
                         instruction_size: None,
                         hundred_lines: None,
@@ -1453,9 +1581,8 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         // Each request's records describe this owner's lines, so the latest request decides:
         // a description any of its records ships, else none.
         let mut described: IndexMap<usize, Option<&String>> = IndexMap::default();
-        for id in &shown {
-            let records = interned.described.get(&(&***id, owner));
-            for (key, description) in records.into_iter().flatten() {
+        for revision in component_revisions {
+            for (key, description) in &interned.of[revision].described {
                 let latest = described.entry(*key).or_default();
                 *latest = description.as_ref().or(*latest);
             }
@@ -1484,10 +1611,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 content_end,
                 reply: u.map_or(0, Usage::retained_reply),
                 same_turn: u.map_or(0, Usage::same_turn_reply),
-                keys: parts
+                revisions: parts
                     .iter()
                     .filter_map(|x| match x.history {
-                        History::Revision(revision) if !x.prefix => Some((revision, x.key)),
+                        History::Revision(revision) if !x.prefix => Some(revision),
                         _ => None,
                     })
                     .collect(),
@@ -1569,7 +1696,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     continue;
                 }
                 let carried = known.filter(|(_, prior)| match piece.history {
-                    History::Revision(revision) => prior.keys.contains(&(revision, piece.key)),
+                    History::Revision(revision) => prior.revisions.contains(revision),
                     History::Carried => true,
                     History::New => false,
                 });
@@ -1833,16 +1960,35 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         let indices = if i.harness == Harness::Codex {
             targets.get(&i.target)
         } else {
+            let session_keys = session_skills
+                .get(i.session.as_str())
+                .and_then(|skills| skills.get(&i.target))
+                .and_then(|revisions| {
+                    revisions
+                        .iter()
+                        .filter(|(time, _)| *time <= i.time)
+                        .max_by_key(|(time, _)| *time)
+                        .or_else(|| revisions.iter().min_by_key(|(time, _)| *time))
+                        .map(|(_, key)| std::slice::from_ref(key))
+                });
             // A namespace switch also removes uses of unmeasured members.
-            let keys: Vec<usize> = if i.group.as_ref() == Some(&synced_group) {
+            let keys: &[usize] = if i.group.as_ref() == Some(&synced_group) {
                 interned
                     .ids
                     .get(SYNCED_SKILLS_KEY)
-                    .into_iter()
-                    .copied()
-                    .collect()
+                    .map(std::slice::from_ref)
+                    .unwrap_or_default()
             } else {
-                interned.skills.get(&i.target).cloned().unwrap_or_default()
+                session_keys
+                    .or_else(|| {
+                        // Without a listing, two Claude sources are ambiguous.
+                        interned
+                            .skills
+                            .get(&i.target)
+                            .filter(|keys| i.harness != Harness::Claude || keys.len() == 1)
+                            .map(Vec::as_slice)
+                    })
+                    .unwrap_or_default()
             };
             // Typed requests still work when only the model listing is hidden.
             let counts = |key: &usize| match i.kind {
@@ -1897,6 +2043,24 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
         current.entry(owner).or_default().extend(keys);
     }
     let mut details: HashMap<(usize, usize), Vec<ContextCost>> = HashMap::default();
+    // Claude MCP skill rows stay standalone for pricing, but their observed invocations still
+    // count as uses of the classified server. Keep the last use alongside the call count.
+    let mut skill_server_uses: HashMap<(usize, String), (u64, Option<Millis>)> = HashMap::default();
+    for (index, row) in rows.values().enumerate() {
+        let Some(server) = row.cost.mcp_server.as_ref() else {
+            continue;
+        };
+        let Some(calls) = row.cost.calls else {
+            continue;
+        };
+        let entry = skill_server_uses
+            .entry((row.owner, server.clone()))
+            .or_insert((0, None));
+        entry.0 += calls;
+        if let Some(last) = last.get(&index) {
+            entry.1 = Some(entry.1.unwrap_or(Millis::MIN).max(*last));
+        }
+    }
     // Native MCP completions name the raw server and tool. Model-facing names
     // can be sanitized or shortened and cannot safely supply a deny-list entry.
     let raw_tools: HashSet<(&str, &str)> = scan
@@ -1962,6 +2126,18 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             c.margin = estimate.and_then(|e| e.margin);
             c.last_used = last.get(&index).copied();
             c.largest_characters = largest.get(&index).copied();
+            if c.kind == ContextKind::McpServer
+                && let Some((calls, last)) = skill_server_uses.get(&(row.owner, c.name.clone()))
+            {
+                c.calls = c.calls.map(|own| own + calls).or(Some(*calls));
+                if let Some(last) = last {
+                    c.last_used = Some(c.last_used.unwrap_or(Millis::MIN).max(*last));
+                }
+                c.cost_per_use_usd = c
+                    .estimated_usd
+                    .zip(c.calls.filter(|&calls| calls > 0))
+                    .map(|(usd, calls)| usd / calls as f64);
+            }
             if c.harness == Harness::Codex
                 && c.kind == ContextKind::McpTool
                 && let Some(control) = &c.control
@@ -2048,7 +2224,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
             if c.category != Category::SkillListing {
                 continue;
             }
-            for (member, (key, _)) in c.members.iter().zip(&interned.of[&(&**id, owner)]) {
+            for (member, (key, _)) in c
+                .members
+                .iter()
+                .zip(&interned.of[&(&**id, owner, vec![])].split)
+            {
                 duplicates
                     .entry(&components[member.as_str()].name)
                     .or_default()
@@ -2107,7 +2287,7 @@ mod tests {
         values.iter().map(|v| Text::from(*v)).collect()
     }
 
-    fn component(
+    pub(super) fn component(
         id: &str,
         category: Category,
         name: &str,
@@ -2139,7 +2319,12 @@ mod tests {
     }
 
     /// A wire exposure whose complete text has `characters` characters.
-    fn exposure(request: &str, components: &[&str], prefix: usize, characters: i64) -> Exposure {
+    pub(super) fn exposure(
+        request: &str,
+        components: &[&str],
+        prefix: usize,
+        characters: i64,
+    ) -> Exposure {
         Exposure {
             request: request.into(),
             view: Arc::new(ExposureView {
@@ -2157,7 +2342,13 @@ mod tests {
     }
 
     /// A Claude Opus request with 1h writes and `ordinary` uncached input tokens.
-    fn request(id: &str, time: Millis, read: i64, write1h: i64, ordinary: i64) -> Request {
+    pub(super) fn request(
+        id: &str,
+        time: Millis,
+        read: i64,
+        write1h: i64,
+        ordinary: i64,
+    ) -> Request {
         let mut r = make_request();
         r.id = id.into();
         r.time = time;
@@ -2173,7 +2364,7 @@ mod tests {
     }
 
     /// The context rows of `requests`, each of whose profiles is a synthetic one.
-    fn costs(scan: &ExposureScan, requests: &[Request], limit: f64) -> Vec<ContextCost> {
+    pub(super) fn costs(scan: &ExposureScan, requests: &[Request], limit: f64) -> Vec<ContextCost> {
         let ids: HashSet<&str> = requests
             .iter()
             .flat_map(|r| r.profiles.iter().map(String::as_str))
@@ -2185,7 +2376,7 @@ mod tests {
         costs_of(scan, requests, &profiles, limit)
     }
 
-    fn costs_of(
+    pub(super) fn costs_of(
         scan: &ExposureScan,
         requests: &[Request],
         profiles: &[Profile],
@@ -2202,7 +2393,7 @@ mod tests {
         })
     }
 
-    fn row<'a>(rows: &'a [ContextCost], name: &str) -> &'a ContextCost {
+    pub(super) fn row<'a>(rows: &'a [ContextCost], name: &str) -> &'a ContextCost {
         rows.iter().find(|c| c.name == name).expect(name)
     }
 
@@ -3444,7 +3635,7 @@ mod tests {
         assert_eq!((agents.requests, agents.priced), (1, 0));
     }
 
-    fn skill_use(kind: InvocationKind, target: &str, time: Millis) -> Invocation {
+    pub(super) fn skill_use(kind: InvocationKind, target: &str, time: Millis) -> Invocation {
         Invocation {
             id: format!("i{time}"),
             target: identity(&format!("skill:{target}")),
@@ -3474,11 +3665,19 @@ mod tests {
             "anthropic-skills:pdf",
             "anthropic-skills:xlsx",
             "tools:deploy",
+            "docs:deploy",
         ];
         let mut components: Vec<Component> = members
             .iter()
             .map(|m| component(m, Category::SkillListing, m, 100, &[]))
             .collect();
+        components.push(component(
+            "docs-server",
+            Category::McpSchema,
+            "mcp__docs__read",
+            100,
+            &[],
+        ));
         components.push(component(
             "listing",
             Category::SkillListing,
@@ -3489,7 +3688,7 @@ mod tests {
         let scan = ExposureScan {
             components,
             synced_short_names: HashSet::from_iter(["pdf".into(), "xlsx".into()]),
-            requests: vec![exposure("r1", &["listing"], 0, 500)],
+            requests: vec![exposure("r1", &["listing", "docs-server"], 0, 700)],
             invocations: vec![
                 // The scan resolved this short name to the local skill that owns it.
                 skill_use(InvocationKind::SkillRequest, "pdf", 1),
@@ -3500,10 +3699,12 @@ mod tests {
                 skill_use(InvocationKind::SkillCall, "anthropic-skills:slides", 5),
                 skill_use(InvocationKind::SkillRequest, "anthropic-skills:slides", 6),
                 skill_use(InvocationKind::SkillReference, "anthropic-skills:other", 7),
+                skill_use(InvocationKind::SkillRequest, "docs:deploy", 8),
+                skill_use(InvocationKind::SkillCall, "docs:deploy", 9),
             ],
             ..ExposureScan::default()
         };
-        let rows = costs(&scan, &[request("r1", 1, 0, 0, 500)], 1.0);
+        let rows = costs(&scan, &[request("r1", 1, 0, 0, 700)], 1.0);
         // Typing /pdf still works when the model cannot see it, so it is no model use.
         let pdf = row(&rows, "pdf");
         assert_eq!(
@@ -3523,6 +3724,34 @@ mod tests {
         let plugin = row(&rows, "tools:deploy");
         assert_eq!(plugin.control, None);
         assert_eq!((plugin.calls, plugin.verdict), (Some(1), None));
+        // Claude's MCP skill listing behavior under deny rules is unmeasured, so the skill row
+        // has no switch or verdict. Its classified server still receives use evidence, while
+        // the skill's cost stays standalone.
+        let mcp = row(&rows, "docs:deploy");
+        assert_eq!(mcp.control, None);
+        assert_eq!(mcp.calls, Some(2));
+        assert_eq!(mcp.mcp_server.as_deref(), Some("docs"));
+        let server = row(&rows, "docs");
+        assert_eq!(server.calls, Some(2));
+        assert_eq!(server.last_used, Some(9));
+        assert_eq!(server.verdict, Some(Verdict::Keep));
+        assert_eq!(
+            server.cost_per_use_usd,
+            server.estimated_usd.map(|usd| usd / 2.0)
+        );
+        assert_eq!(server.cost_usd, server.details[0].cost_usd);
+        assert!(mcp.cost_usd > Usd::ZERO);
+        assert_eq!(mcp.verdict, None);
+        assert_eq!(server.details.len(), 1);
+        assert_eq!(server.details[0].name, "mcp__docs__read");
+        let unused = ExposureScan {
+            invocations: vec![],
+            ..scan.clone()
+        };
+        let off_rows = costs(&unused, &[request("r1", 1, 0, 0, 700)], 1.0);
+        let off = row(&off_rows, "docs");
+        assert_eq!(off.verdict, Some(Verdict::Off));
+        assert!(off.details.iter().all(|detail| detail.verdict.is_none()));
         // An unreadable line names the group by its namespace or a member's short name,
         // never by the row's label.
         let hidden =
@@ -3533,6 +3762,111 @@ mod tests {
         );
         assert_eq!(hidden(r#"{"text":"/xlsx"}"#), Some(Hidden::Named));
         assert_eq!(hidden(r#"{"skill":"review"}"#), None);
+    }
+
+    #[test]
+    fn claude_skill_listing_uses_the_servers_in_its_own_session() {
+        let member = component(
+            "docs-deploy",
+            Category::SkillListing,
+            "docs:deploy",
+            50,
+            &[],
+        );
+        let listing = component(
+            "listing",
+            Category::SkillListing,
+            "skills",
+            100,
+            &["docs-deploy"],
+        );
+        let server = component(
+            "docs-tool",
+            Category::McpSchema,
+            "mcp__docs__read",
+            100,
+            &[],
+        );
+        let scan = ExposureScan {
+            components: vec![member, listing, server],
+            requests: vec![
+                exposure("r1", &["docs-tool", "listing"], 0, 200),
+                exposure("r2", &["listing"], 0, 100),
+            ],
+            invocations: vec![Invocation {
+                id: "invoke-without-mcp".into(),
+                target: identity("skill:docs:deploy"),
+                group: Some(identity("plugin:docs")),
+                kind: InvocationKind::SkillCall,
+                status: InvocationStatus::Called,
+                via: Via::Tool,
+                session: "without-mcp".into(),
+                turn: None,
+                harness: Harness::Claude,
+                time: 3,
+                profiles: vec!["profile".into()],
+            }],
+            ..ExposureScan::default()
+        };
+        let mut first = request("r1", 1, 0, 0, 200);
+        let mut second = request("r2", 2, 0, 0, 100);
+        first.session = "with-mcp".into();
+        second.session = "without-mcp".into();
+        let rows = costs(&scan, &[first.clone(), second.clone()], 1.0);
+
+        let mcp_rows: Vec<_> = rows
+            .iter()
+            .filter(|cost| cost.name == "docs:deploy")
+            .collect();
+        assert_eq!(mcp_rows.len(), 2);
+        let classified = mcp_rows
+            .iter()
+            .find(|cost| cost.mcp_server.as_deref() == Some("docs"))
+            .unwrap();
+        assert_eq!(
+            (
+                classified.control.is_none(),
+                classified.verdict,
+                classified.calls
+            ),
+            (true, None, Some(0))
+        );
+        let unresolved = mcp_rows
+            .iter()
+            .find(|cost| cost.mcp_server.is_none())
+            .unwrap();
+        assert_eq!(
+            (
+                unresolved.control.is_none(),
+                unresolved.verdict,
+                unresolved.calls
+            ),
+            (true, None, Some(1))
+        );
+        assert!(
+            rows.iter()
+                .find(|cost| cost.name == "docs")
+                .is_some_and(|cost| {
+                    cost.details
+                        .iter()
+                        .all(|detail| detail.name != "docs:deploy")
+                })
+        );
+        // A server that disconnects after listing its skill remains classified for the whole
+        // session, so a later invocation still credits the server and its skill row.
+        let mut same_scan = scan.clone();
+        same_scan.invocations[0].session = "same".into();
+        let mut same_first = first.clone();
+        let mut same_second = second.clone();
+        same_first.session = "same".into();
+        same_second.session = "same".into();
+        let same_rows = costs(&same_scan, &[same_first, same_second], 1.0);
+        let same_mcp = row(&same_rows, "docs:deploy");
+        assert_eq!(
+            (same_mcp.mcp_server.as_deref(), same_mcp.calls),
+            (Some("docs"), Some(1))
+        );
+        assert_eq!(row(&same_rows, "docs").calls, Some(1));
     }
 
     #[test]
@@ -3691,6 +4025,7 @@ mod tests {
             verdict: None,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details,
             instruction_size: None,
             hundred_lines: None,

@@ -4587,6 +4587,9 @@ fn piece_label(c: &ContextCost, out: &Out<'_>) -> String {
             Some(server) => format!("MCP server {server} output"),
             None => format!("{} output", c.name),
         },
+        ContextKind::Skill if let Some(server) = c.mcp_server.as_deref() => {
+            format!("Skill {} (from MCP server {server})", c.name)
+        }
         ContextKind::Skill if c.skill.as_ref().is_some_and(|s| s.path.is_some()) => format!(
             "Skill {} ({})",
             c.name,
@@ -4603,7 +4606,9 @@ fn piece_label(c: &ContextCost, out: &Out<'_>) -> String {
 fn short_label(c: &ContextCost, out: &Out<'_>) -> String {
     match c.kind {
         ContextKind::McpTool => format!("MCP tool {}", c.name),
-        ContextKind::Skill if c.name != SYNCED_SKILLS => format!("Skill {}", c.name),
+        ContextKind::Skill if c.name != SYNCED_SKILLS && c.mcp_server.is_none() => {
+            format!("Skill {}", c.name)
+        }
         _ => piece_label(c, out),
     }
 }
@@ -4653,7 +4658,10 @@ fn piece_what(c: &ContextCost) -> String {
             shipped.unwrap_or_else(|| "An MCP tool with no recorded description.".into())
         }
         ContextKind::Skill => {
-            shipped.unwrap_or_else(|| "A skill with no recorded description.".into())
+            let what = shipped.unwrap_or_else(|| "A skill with no recorded description.".into());
+            c.mcp_server.as_deref().map_or(what.clone(), |server| {
+                format!("{what} It came from MCP server {server}.")
+            })
         }
         _ => shipped.unwrap_or_else(|| "Context with no recorded description.".into()),
     }
@@ -7479,6 +7487,8 @@ pub(crate) struct Recommendation<'a> {
     pub share: Option<Portion>,
     pub source: Source<'a>,
     pub origin: Origin,
+    /// A detail row whose measured cost is already included in this parent row.
+    pub covered_by: Option<Origin>,
 }
 
 /// What a recommendation's line reports on.
@@ -7500,7 +7510,7 @@ fn check_target(result: &CheckResult, r: &Common<'_>, mark: Mark) -> String {
 }
 
 /// Which line of a report a change comes from, so the list can name the edit offered for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Origin {
     /// A check, by its index in the report's checks.
     Check(usize),
@@ -7562,9 +7572,10 @@ pub(crate) fn recommendations(report: &Report, unicode: bool) -> Vec<Recommendat
             share: saving.and_then(|usd| out.spend.of_month(usd)),
             source: Source::Check(result),
             origin: Origin::Check(index),
+            covered_by: None,
         });
     }
-    for (index, c) in setting_rows(&report.context).enumerate() {
+    for (index, c, parent) in crate::context::setting_rows_with_parent(&report.context) {
         // A switch the file already sets is a change made before any request showed it.
         let Some(mark) = piece_mark(c, &report.scan.profiles) else {
             continue;
@@ -7590,6 +7601,7 @@ pub(crate) fn recommendations(report: &Report, unicode: bool) -> Vec<Recommendat
             share: saving.and_then(|usd| out.spend.of_month(usd)),
             source: Source::Piece(c),
             origin: Origin::Context(index),
+            covered_by: parent.map(Origin::Context),
         });
     }
     // A stable sort keeps the report's order among equal savings.
@@ -7762,11 +7774,16 @@ pub(crate) fn context_tally(context: &[ContextCost], scan: &Scan, now: Millis) -
         until: now,
         ..Spend::default()
     };
-    setting_rows(context)
-        .filter(|c| piece_mark(c, &scan.profiles).is_some())
-        .map(|c| {
+    crate::context::setting_rows_with_parent(context)
+        .filter(|(_, c, _)| piece_mark(c, &scan.profiles).is_some())
+        .map(|(index, c, parent)| {
             let how = crate::doctor::how(&scan.profiles, &Source::Piece(c), scan.defaults);
-            Finding::new(piece_found(c, &spend), how)
+            Finding::with_origin(
+                piece_found(c, &spend),
+                how,
+                Some(Origin::Context(index)),
+                parent.map(Origin::Context),
+            )
         })
         .collect()
 }
@@ -7787,6 +7804,9 @@ fn piece_setting(c: &ContextCost, out: &Out<'_>) -> String {
         (_, Some(s)) if s.path.is_none() => "no setting resolved".into(),
         (Some(control), _) => format!("{}:{}", piece_file(c, out), control.path.join(".")),
         (None, Some(_)) => format!("{}:skills.config", piece_file(c, out)),
+        (None, None) if c.kind == ContextKind::Skill && c.mcp_server.is_some() => {
+            format!("remove MCP server {}", c.mcp_server.as_deref().unwrap())
+        }
         (None, None) if c.kind == ContextKind::Skill => "its plugin, with /plugin".into(),
         (None, None) if c.kind == ContextKind::McpServer => {
             "the plugin or launcher that supplies it".into()
@@ -9883,6 +9903,10 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                     catalog_control(c)
                 )
             }
+            ContextKind::Skill if let Some(server) = c.mcp_server.as_deref() => format!(
+                "{}. No measured Claude deny rule hides this skill from the model-visible listing, so no skill switch or saving is offered. Remove MCP server {server} from its MCP configuration only if you want to remove the server and its skills together",
+                capitalize(&uses(c))
+            ),
             ContextKind::Skill => format!(
                 "{}. No setting turns it off: {}.",
                 capitalize(&uses(c)),
@@ -10225,6 +10249,9 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
                 "Turn off: trim or scope this file".into()
             }
             None if c.skill.is_some() => catalog_control(c),
+            None if c.kind == ContextKind::Skill && let Some(server) = c.mcp_server.as_deref() => {
+                format!("No measured Claude setting hides this skill from the listing; remove MCP server {server} to remove the server and its skills together")
+            }
             None if c.kind == ContextKind::Skill => PLUGIN_SKILL.into(),
             None if c.kind == ContextKind::ToolOutput => match output_cap(report, c) {
                 Some(cap) => format!("Capped by {}", cap.text),
@@ -10597,6 +10624,7 @@ pub(crate) mod tests {
             harness: Harness::Claude,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -15018,6 +15046,7 @@ pub(crate) mod tests {
             what: String::new(),
             evidence: String::new(),
             origins: vec![super::Origin::Check(7)],
+            covered_by: None,
             section: crate::doctor::Section {
                 kind: crate::doctor::Kind::Setting,
                 label: "LSP".into(),
@@ -16551,6 +16580,7 @@ pub(crate) mod tests {
             harness: Harness::Claude,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16675,6 +16705,7 @@ pub(crate) mod tests {
             harness: Harness::Claude,
             largest_characters: None,
             skill: None,
+            mcp_server: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,

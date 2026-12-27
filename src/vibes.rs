@@ -308,6 +308,7 @@ fn fix(item: &Item, origin: Origin) -> Option<Fix> {
         evidence: String::new(),
         how: item.how.clone()?,
         origins: vec![origin],
+        covered_by: None,
         // Each item names its own setting and profile, so none shares a question.
         section: Section {
             kind: Kind::Setting,

@@ -248,6 +248,8 @@ impl Workspace {
                 t3_dirs: vec![],
                 managed_settings_file: text(self.managed_settings_file()),
                 managed_preferences: vec![],
+                opencode_system_dir: text(self.home.join("opencode-system")),
+                opencode_managed_preferences: vec![],
                 codex_system_config_file: text(self.home.join("system.toml")),
                 codex_requirements_file: text(self.home.join("requirements.toml")),
                 skills: true,

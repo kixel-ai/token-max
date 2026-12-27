@@ -9337,9 +9337,7 @@ fn summary(report: &Report, fixes: &[crate::doctor::Fix], out: &mut Out<'_>) -> 
                 .any(|c| {
                     c.harness == p.harness
                         && c.profiles.contains(&p.id)
-                        && c.control
-                            .as_ref()
-                            .is_some_and(|k| crate::defaults::covers(control, k))
+                        && c.controls().any(|k| crate::defaults::covers(control, k))
                         && (!project
                             || c.setting_file.as_ref().map(|f| real(&f.path)) == Some(real(file)))
                 });
@@ -10249,6 +10247,9 @@ fn context_section(report: &Report, out: &mut Out<'_>) {
                 "Turn off: trim or scope this file".into()
             }
             None if c.skill.is_some() => catalog_control(c),
+            None if c.opencode_parent.is_some() => {
+                "A later permission can allow this skill again. Turning off its MCP server removes it with the server.".into()
+            }
             None if c.kind == ContextKind::Skill && let Some(server) = c.mcp_server.as_deref() => {
                 format!("No measured Claude setting hides this skill from the listing; remove MCP server {server} to remove the server and its skills together")
             }
@@ -10625,6 +10626,7 @@ pub(crate) mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
+            opencode_parent: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16532,6 +16534,7 @@ pub(crate) mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
+            opencode_parent: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,
@@ -16657,6 +16660,7 @@ pub(crate) mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
+            opencode_parent: None,
             details: vec![],
             instruction_size: None,
             hundred_lines: None,

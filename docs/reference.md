@@ -1050,8 +1050,9 @@ isolated interactive profile stopped at first-run setup. The effect of
 `Skill(docs:deploy)`, `Skill(mcp__docs__*)` and `mcp__docs` on the model-visible
 skill listing remains unmeasured, so token-max leaves Claude MCP skill rows
 standalone with no control, verdict or saving. OpenCode's `mcp.<name>` or
-`mcp.servers.<name>` server switch covers a `<server>:<skill>` line in the same
-way.
+`mcp.servers.<name>` server switch covers a `<server>:<skill>` line when
+the request's profiles agree on the server declaration. An unrelated skill
+with the same prefix keeps its own permission.
 A switch is an edit such as `"enableArtifact": false` or a bare tool name added
 to `permissions.deny`, which `doctor` offers to make (see
 [Applying changes](#applying-changes)). `--details` lists every piece,

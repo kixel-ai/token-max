@@ -305,25 +305,6 @@ pub(crate) fn covers(switch: &Control, control: &Control) -> bool {
             let server = format!("mcp__{}", crate::mcp::tool_name(name));
             *rule == server || *rule == format!("{server}__*")
         }
-        // OpenCode's server switch also removes its namespaced MCP skills.
-        (["mcp", id, "enabled" | "disabled"], _, ["permission", "skill", skill], _)
-        | (["mcp", "servers", id, "enabled" | "disabled"], _, ["permission", "skill", skill], _)
-            if skill.starts_with(&format!("{id}:")) =>
-        {
-            true
-        }
-        (
-            ["mcp", id, "enabled" | "disabled"],
-            _,
-            ["permissions"],
-            ControlValue::Rule { resource, .. },
-        )
-        | (
-            ["mcp", "servers", id, "enabled" | "disabled"],
-            _,
-            ["permissions"],
-            ControlValue::Rule { resource, .. },
-        ) if resource.starts_with(&format!("{id}:")) => true,
         (["mcp_servers", id, "enabled"], _, ["mcp_servers", tool_id, "disabled_tools"], _) => {
             id == tool_id
         }
@@ -478,18 +459,21 @@ pub fn switch_kind(control: &Control) -> Option<crate::model::ContextKind> {
 /// settings file set it, and no file that outranks theirs sets it too. The latest request may
 /// still carry the piece, when the change came after it.
 pub fn applied<'a>(profiles: &'a [Profile], c: &ContextCost) -> Option<&'a Control> {
-    let control = c.control.as_ref()?;
+    c.controls().next()?;
     let mut found = None;
     for p in profiles.iter().filter(|p| c.profiles.contains(&p.id)) {
         if let Some((_, policy)) = p
             .policy_off
             .iter()
-            .find(|(file, k)| managed_covers(file, k, control))
+            .find(|(file, k)| c.controls().any(|control| managed_covers(file, k, control)))
         {
             found = Some(policy);
             continue;
         }
-        let switch = p.switched_off.iter().find(|k| covers(k, control))?;
+        let switch = p
+            .switched_off
+            .iter()
+            .find(|k| c.controls().any(|control| covers(k, control)))?;
         if crate::doctor::outranked(p, switch) {
             return None;
         }
@@ -977,7 +961,8 @@ mod tests {
             },
             &mcp_skill
         ));
-        assert!(covers(
+        // The namespace alone cannot establish an OpenCode skill's server.
+        assert!(!covers(
             &codex(
                 &["mcp", "servers", "docs", "disabled"],
                 ControlValue::Bool(true)

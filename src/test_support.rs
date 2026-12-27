@@ -393,6 +393,7 @@ pub fn make_profile(id: &str, root: &str) -> Profile {
         billing: None,
         settings: IndexMap::default(),
         mcp_servers: vec![],
+        claude_plugins: Default::default(),
         compaction: CompactionControls {
             default: WindowControl {
                 value: None,

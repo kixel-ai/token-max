@@ -240,12 +240,15 @@ fn default_state(c: &ContextCost, profiles: &[Profile]) -> Option<bool> {
     {
         return None;
     }
-    let control = c.control.as_ref()?;
-    let covered = |switch: &Control| crate::defaults::covers(switch, control);
-    if mine()
-        .flat_map(|p| &p.policy_off)
-        .any(|(file, switch)| crate::defaults::managed_covers(file, switch, control))
-    {
+    c.controls().next()?;
+    let covered = |switch: &Control| {
+        c.controls()
+            .any(|control| crate::defaults::covers(switch, control))
+    };
+    if mine().flat_map(|p| &p.policy_off).any(|(file, switch)| {
+        c.controls()
+            .any(|control| crate::defaults::managed_covers(file, switch, control))
+    }) {
         return Some(false);
     }
     // A project file's switch is lower than managed policy, so it is only a default when no
@@ -867,6 +870,20 @@ enum Rules {
     Reallowed,
 }
 
+/// A server has a switch only when all owners declare the same path. A skill can
+/// belong to that server even when a later rule could override its own permission.
+fn opencode_server(name: &str, servers: &[&[String]]) -> Option<Control> {
+    let mut declarations = servers.iter().map(|entries| {
+        crate::opencode::declared(entries)
+            .into_iter()
+            .find(|s| s.name == name)
+    });
+    let first = declarations.next()??;
+    declarations
+        .all(|other| other.as_ref() == Some(&first))
+        .then(|| crate::opencode::server_off(&first))
+}
+
 /// Split one OpenCode context record into switchable pieces: each instruction file, each
 /// listed skill, which its `skill` permission hides, and each Code Mode namespace, which
 /// is an MCP server's when a profile's config declares it or T3 gives it.
@@ -900,65 +917,22 @@ fn opencode_pieces(
                     Rules::Ordered => ("rules", Some(crate::opencode::skill_off(&m.name, true))),
                     Rules::Legacy => ("legacy", Some(crate::opencode::skill_off(&m.name, false))),
                 };
-                let parent = control
-                    .as_ref()
-                    .and_then(|_| m.name.split_once(':'))
-                    .and_then(|(server, _)| {
-                        let declared: Vec<Option<crate::opencode::Server>> = servers
-                            .iter()
-                            .map(|entries| {
-                                crate::opencode::declared(entries)
-                                    .into_iter()
-                                    .find(|s| s.name == server)
-                            })
-                            .collect();
-                        match declared.first() {
-                            Some(Some(first))
-                                if declared.iter().all(|s| s.as_ref() == Some(first)) =>
-                            {
-                                let server_control = crate::opencode::server_off(first);
-                                let shape = server_control.path.join(".");
-                                Some(interned.intern(
-                                    format!("opencode:mcp:{server}:{shape}"),
-                                    ContextKind::McpServer,
-                                    server.into(),
-                                    Some(server_control),
-                                ))
-                            }
-                            _ => None,
-                        }
-                    });
-                let expected_control = control.clone();
-                let parent_shape = parent.map_or_else(String::new, |parent| {
-                    format!(
-                        ":parent:{}:{}",
-                        interned.kinds[parent].name,
-                        interned.kinds[parent]
-                            .control
-                            .as_ref()
-                            .map_or_else(String::new, |control| control.path.join("."))
-                    )
+                let parent = m.name.split_once(':').and_then(|(server, _)| {
+                    let switch = opencode_server(server, servers)?;
+                    Some(interned.intern(
+                        format!("opencode:mcp:{server}:{}", switch.path.join(".")),
+                        ContextKind::McpServer,
+                        server.into(),
+                        Some(switch),
+                    ))
                 });
                 let key = interned.intern(
-                    format!("opencode:skill:{shape}{parent_shape}:{}", m.name),
+                    format!("opencode:skill:{shape}:{parent:?}:{}", m.name),
                     ContextKind::Skill,
                     m.name.clone(),
                     control,
                 );
-                if let Some(parent) = parent {
-                    if interned.kinds[key].parent.is_none()
-                        && interned.kinds[key].control == expected_control
-                    {
-                        interned.kinds[key].parent = Some(parent);
-                    } else if interned.kinds[key].parent != Some(parent)
-                        || interned.kinds[key].control != expected_control
-                    {
-                        interned.kinds[key].parent = None;
-                        interned.kinds[key].control = None;
-                    }
-                } else if interned.kinds[key].parent.is_some() {
-                    interned.kinds[key].parent = None;
-                }
+                interned.kinds[key].parent = parent;
                 let keys = interned
                     .skills
                     .entry(identity(&format!("opencode-skill:{}", m.name)))
@@ -978,22 +952,7 @@ fn opencode_pieces(
             return result;
         }
         Category::McpSchema => {
-            // Every profile the request belongs to must declare the server alike to share
-            // one switch.
-            let declared: Vec<Option<crate::opencode::Server>> = servers
-                .iter()
-                .map(|entries| {
-                    crate::opencode::declared(entries)
-                        .into_iter()
-                        .find(|s| s.name == name)
-                })
-                .collect();
-            let control = match declared.first() {
-                Some(Some(first)) if declared.iter().all(|d| d.as_ref() == Some(first)) => {
-                    Some(crate::opencode::server_off(first))
-                }
-                _ => None,
-            };
+            let control = opencode_server(name, servers);
             if crate::opencode::BUILT_IN.contains(&name) {
                 (
                     format!("opencode:tool:{name}"),
@@ -1122,7 +1081,8 @@ struct Prior<'a> {
     reply: i64,
     /// Reply tokens a same-turn tool result follows (`Usage::same_turn_reply`).
     same_turn: i64,
-    keys: HashSet<(&'a str, usize)>,
+    /// A component's bytes are carried even if its attribution changes.
+    revisions: HashSet<&'a str>,
     /// The tokenizer and the leading tools and system prompt by revision.
     prefix: (String, Vec<&'a Text>),
     results: Option<&'a ResultTotals>,
@@ -1395,6 +1355,11 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                             return None;
                         }
                         let (server, _) = name.split_once(':')?;
+                        if input.profiles.iter().any(|p| {
+                            r.profiles.contains(&p.id) && p.claude_plugins.contains(server)
+                        }) {
+                            return None;
+                        }
                         let skill = (&*r.session, name);
                         if claude_servers.contains(server) {
                             classified.insert(skill);
@@ -1574,6 +1539,13 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                                 ..Default::default()
                             }),
                         mcp_server: kind.mcp_server.clone(),
+                        opencode_parent: kind
+                            .parent
+                            .filter(|_| {
+                                r.harness == Harness::OpenCode && kind.kind == ContextKind::Skill
+                            })
+                            .and_then(|parent| interned.kinds[parent].control.clone())
+                            .map(Box::new),
                         details: vec![],
                         instruction_size: None,
                         hundred_lines: None,
@@ -1653,10 +1625,10 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                 content_end,
                 reply: u.map_or(0, Usage::retained_reply),
                 same_turn: u.map_or(0, Usage::same_turn_reply),
-                keys: parts
+                revisions: parts
                     .iter()
                     .filter_map(|x| match x.history {
-                        History::Revision(revision) if !x.prefix => Some((revision, x.key)),
+                        History::Revision(revision) if !x.prefix => Some(revision),
                         _ => None,
                     })
                     .collect(),
@@ -1738,7 +1710,7 @@ pub fn context_costs(input: &ContextInput<'_>) -> Vec<ContextCost> {
                     continue;
                 }
                 let carried = known.filter(|(_, prior)| match piece.history {
-                    History::Revision(revision) => prior.keys.contains(&(revision, piece.key)),
+                    History::Revision(revision) => prior.revisions.contains(revision),
                     History::Carried => true,
                     History::New => false,
                 });
@@ -3045,10 +3017,8 @@ mod tests {
         let parent = interned.kinds[skill].parent.expect("server parent");
         assert_eq!(interned.kinds[parent].kind, ContextKind::McpServer);
         assert_eq!(interned.kinds[parent].name, "docs");
-        assert!(crate::defaults::covers(
-            interned.kinds[parent].control.as_ref().unwrap(),
-            interned.kinds[skill].control.as_ref().unwrap()
-        ));
+        assert!(interned.kinds[parent].control.is_some());
+        assert!(interned.kinds[skill].control.is_some());
 
         // A second owner with the same skill name but no matching declaration keeps its own
         // permission control and cannot clear the first owner's server parent.
@@ -4154,6 +4124,7 @@ mod tests {
             largest_characters: None,
             skill: None,
             mcp_server: None,
+            opencode_parent: None,
             details,
             instruction_size: None,
             hundred_lines: None,

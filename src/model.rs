@@ -1301,6 +1301,8 @@ pub struct Profile {
     /// MCP server ids the settings file declares, which its own switches can turn off; for
     /// OpenCode, each switched-on server's key path as a JSON list.
     pub mcp_servers: Vec<String>,
+    /// Claude plugins whose names can collide with an MCP skill namespace.
+    pub(crate) claude_plugins: HashSet<String>,
     pub compaction: CompactionControls,
     pub idle: Option<IdleControl>,
     pub speed: Option<SpeedControl>,
@@ -1438,6 +1440,7 @@ impl Profile {
             billing: None,
             settings: Default::default(),
             mcp_servers: vec![],
+            claude_plugins: HashSet::default(),
             compaction,
             idle: None,
             speed: None,
@@ -3532,6 +3535,8 @@ pub struct ContextCost {
     /// recorded that server. The skill remains its own row because no measured Claude
     /// setting hides it from the model's listing.
     pub mcp_server: Option<String>,
+    /// A resolved OpenCode skill's server switch, even when the skill itself has no switch.
+    pub(crate) opencode_parent: Option<Box<Control>>,
     /// MCP tool and discovery costs already included in this server's total.
     pub details: Vec<ContextCost>,
     /// Size of the most recent recorded instruction revision.
@@ -3573,6 +3578,11 @@ pub struct ProfileShare {
 }
 
 impl ContextCost {
+    /// Only a resolved OpenCode detail inherits the parent server's switches and policy.
+    pub(crate) fn controls(&self) -> impl Iterator<Item = &Control> {
+        self.control.iter().chain(self.opencode_parent.as_deref())
+    }
+
     /// What it cost over the window with its margin; None when no request was priced.
     pub fn estimate(&self) -> Option<Estimate> {
         self.estimated_usd.map(|usd| Estimate {

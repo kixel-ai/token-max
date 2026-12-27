@@ -159,7 +159,11 @@ impl DiscoveryOptions {
         let harness = profile.harness;
         let config = settings(file, harness)?;
         let found = match harness {
-            Harness::Claude => switched_off(harness, &config),
+            Harness::Claude => {
+                // Defaults reset settings, but attribution still describes the recorded skills.
+                profile.claude_plugins.extend(plugin_names(&config));
+                switched_off(harness, &config)
+            }
             Harness::Codex => {
                 let mut found = switched_off(harness, &config);
                 found.extend(allowlists(&config));
@@ -1096,6 +1100,9 @@ fn directory_ttls(
                 continue;
             }
         };
+        for config in [&project, &legacy, &local] {
+            profile.claude_plugins.extend(plugin_names(config));
+        }
         // Even when T3 policy or launch settings prevent resolving controls,
         // a project provider override makes the profile price unsafe to assume.
         let Some(env) = env else {
@@ -3336,6 +3343,16 @@ fn add_root(
     );
 }
 
+/// A plugin's namespace is the name before its marketplace suffix. Even a plugin now
+/// disabled could have provided a skill in the recorded history.
+fn plugin_names(config: &Map<String, Value>) -> impl Iterator<Item = String> + '_ {
+    members(config.get("enabledPlugins")).keys().map(|id| {
+        id.split_once('@')
+            .map_or(id.as_str(), |(name, _)| name)
+            .to_owned()
+    })
+}
+
 /// Resolve one canonical root's current settings into a profile, without walking its histories.
 pub(crate) fn profile(
     options: &DiscoveryOptions,
@@ -3619,6 +3636,11 @@ pub(crate) fn profile(
         billing,
         settings,
         mcp_servers,
+        claude_plugins: if claude {
+            plugin_names(&user).chain(plugin_names(managed)).collect()
+        } else {
+            HashSet::default()
+        },
         compaction,
         idle,
         speed: Some(speed),
@@ -3715,6 +3737,7 @@ pub(crate) fn profile(
             }
         }
         if let Ok(remote) = &policy.remote {
+            profile.claude_plugins.extend(plugin_names(remote));
             if let Some(why) = policy.sets(&["skillOverrides"], &[]) {
                 for skill in members(remote.get("skillOverrides")).keys() {
                     profile

@@ -771,20 +771,15 @@ fn policy_off(action: &str, resource: &str) -> Control {
     }
 }
 
-/// The concrete resource a managed denial matches. For a nested skill,
-/// `mcp.use` addresses the server while `skill.use` addresses the full name.
+/// The concrete resource a managed denial matches. A nested skill supplies two
+/// controls, so `mcp.use` checks the resolved server and `skill.use` the full name.
 pub(crate) fn policy_target<'a>(policy: &Control, control: &'a Control) -> Option<&'a str> {
     if policy.path.first()?.as_str() != "policies" {
         return None;
     }
     let (policy_kind, pattern) = feature(policy)?;
     let (kind, name) = feature(control)?;
-    let target = match (policy_kind, kind) {
-        (ContextKind::McpServer, ContextKind::Skill) => name.split_once(':')?.0,
-        _ if policy_kind == kind => name,
-        _ => return None,
-    };
-    (glob(pattern, target) == Some(true)).then_some(target)
+    (policy_kind == kind && glob(pattern, name) == Some(true)).then_some(name)
 }
 
 /// A rule of a `permissions` list that can match the `skill` action.
@@ -2454,20 +2449,32 @@ mod tests {
             reading: None,
         })
         .unwrap();
-        for (name, denied) in [("docs:deploy", false), ("other:deploy", true)] {
+        for name in ["docs:deploy", "other:deploy"] {
             let cost = report
                 .context
                 .iter()
                 .flat_map(|c| std::iter::once(c).chain(&c.details))
                 .find(|c| c.name == name)
                 .unwrap();
-            assert_eq!(cost.current, !denied, "{name}");
-            assert_eq!(
-                crate::defaults::applied(&report.scan.profiles, cost).is_some(),
-                denied,
+            // Only docs has a declared parent. An unowned skill also stays
+            // visible under a wildcard server denial.
+            assert_eq!(cost.opencode_parent.is_some(), name == "docs:deploy");
+            assert!(cost.current, "{name}");
+            assert!(
+                crate::defaults::applied(&report.scan.profiles, cost).is_none(),
                 "{name}"
             );
         }
+        // Recheck the same recorded parent after the earlier allow is removed.
+        std::fs::write(managed.join("opencode.json"), "{}").unwrap();
+        let docs = report.context.iter().find(|c| c.name == "docs").unwrap();
+        let deploy = docs
+            .details
+            .iter()
+            .find(|c| c.name == "docs:deploy")
+            .unwrap();
+        let denial = crate::defaults::applied(&report.scan.profiles, deploy).unwrap();
+        assert_eq!(feature(denial), Some((ContextKind::McpServer, "*")));
     }
 
     #[test]
@@ -2552,7 +2559,7 @@ mod tests {
         );
         assert_eq!(
             policy_target(&mcp.1, &skill_off("docs-search:deploy", false)),
-            Some("docs-search")
+            None
         );
         assert_eq!(
             policy_target(&skill.1, &skill_off("internal-review", true)),

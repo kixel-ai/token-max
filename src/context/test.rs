@@ -165,6 +165,73 @@ fn docs_listing() -> ExposureScan {
 }
 
 #[test]
+fn recognizing_a_claude_server_does_not_rewrite_a_cached_listing() {
+    let mut scan = docs_listing();
+    scan.components.push(component(
+        "instructions",
+        Category::PluginInstructions,
+        "docs",
+        100,
+        &[],
+    ));
+    scan.requests = vec![
+        exposure("first", &["listing"], 0, 100),
+        exposure("next", &["listing", "instructions"], 0, 200),
+    ];
+    // One token per character. The 100 carried tokens are reads and only the
+    // new instructions are 1h writes. Both skill rows refer to the same bytes.
+    let rows = costs(
+        &scan,
+        &[
+            request("first", 1, 0, 100, 0),
+            request("next", 2, 100, 100, 0),
+        ],
+        1.0,
+    );
+    let skill = rows
+        .iter()
+        .find(|c| c.mcp_server.as_deref() == Some("docs"))
+        .unwrap();
+    assert_eq!(skill.cost_usd, Usd::from_f64(50.0 * 0.2e-6));
+}
+
+#[test]
+fn claude_plugin_and_server_sharing_a_namespace_leave_the_skill_unresolved() {
+    let w = crate::test_support::Workspace::new();
+    std::fs::write(
+        w.claude.join("settings.json"),
+        r#"{"enabledPlugins":{"docs@market":true}}"#,
+    )
+    .unwrap();
+    let root = w.claude.to_string_lossy().to_string();
+    for defaults in [false, true] {
+        let mut options = w.scan_options().discovery;
+        options.defaults = defaults;
+        let p = crate::discovery::profile(
+            &options,
+            Harness::Claude,
+            root.clone(),
+            root.clone(),
+            "plugin",
+        )
+        .unwrap();
+        let mut scan = docs_listing();
+        scan.requests
+            .push(exposure("r", &["server", "listing"], 1, 200));
+        let mut r = request("r", 1, 0, 0, 200);
+        r.profiles = vec![p.id.clone()].into();
+        scan.invocations.push(Invocation {
+            profiles: vec![p.id.clone()],
+            ..skill_use(InvocationKind::SkillCall, "docs:deploy", 2)
+        });
+        let rows = costs_of(&scan, &[r], &[p], 1.0);
+        let skill = row(&rows, "docs:deploy");
+        assert_eq!((skill.mcp_server.as_deref(), skill.calls), (None, Some(1)));
+        assert_eq!(row(&rows, "docs").verdict, Some(Verdict::Off));
+    }
+}
+
+#[test]
 fn claude_mcp_evidence_applies_from_the_first_joint_listing_and_only_to_that_skill() {
     let mut scan = docs_listing();
     scan.components.extend([
@@ -286,4 +353,53 @@ fn opencode_calls_still_reach_skill_switches_across_owners() {
             .iter()
             .all(|c| c.calls == Some(1) && c.last_used == Some(2))
     );
+}
+
+#[test]
+fn a_reallowed_skill_still_counts_toward_its_opencode_server() {
+    let mut scan = docs_listing();
+    let mut p = holder("profile", &[]);
+    p.settings.insert(
+        crate::opencode::REALLOWED.into(),
+        crate::model::Scalar::Bool(true),
+    );
+    p.mcp_servers.push(r#"["mcp","servers","docs"]"#.into());
+    let mut r = request("r", 1, 0, 0, 100);
+    r.harness = Harness::OpenCode;
+    let mut shown = exposure("r", &[], 0, 100);
+    let view = std::sync::Arc::make_mut(&mut shown.view);
+    view.linkage = Linkage::Chronological;
+    view.candidates = vec![Text::from("listing")].into();
+    scan.requests.push(shown);
+    scan.invocations.push(Invocation {
+        harness: Harness::OpenCode,
+        target: identity("opencode-skill:docs:deploy"),
+        group: None,
+        ..skill_use(InvocationKind::SkillCall, "docs:deploy", 2)
+    });
+    let rows = costs_of(&scan, &[r], std::slice::from_ref(&p), 1.0);
+    let server = row(&rows, "docs");
+    let skill = row(&server.details, "docs:deploy");
+    assert!(skill.control.is_none());
+    assert_eq!(skill.opencode_parent.as_deref(), server.control.as_ref());
+    assert_eq!(
+        (server.calls, server.last_used, server.verdict),
+        (Some(1), Some(2), Some(Verdict::Keep))
+    );
+    assert_eq!(server.cost_usd, skill.cost_usd);
+    p.switched_off.push(server.control.clone().unwrap());
+    assert_eq!(
+        crate::defaults::applied(std::slice::from_ref(&p), skill),
+        server.control.as_ref()
+    );
+    // A local skill can have the same name without belonging to this server.
+    let mut local = context_piece(
+        ContextKind::Skill,
+        "docs:deploy",
+        Some(crate::opencode::skill_off("docs:deploy", false)),
+        Some(1.0),
+        Some(0),
+    );
+    local.harness = Harness::OpenCode;
+    assert!(crate::defaults::applied(&[p], &local).is_none());
 }

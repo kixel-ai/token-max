@@ -30,10 +30,6 @@ for private repository or project names before committing.
 
 - Maintainer (PC): run `assets/demo/site.py` after `cargo build --release --locked` on the maintainer's host with its `--ssh` destinations (see the script's docstring) and review `site/public/index.html` for private names; then retake `site/public/og.png` as `docs/releasing.md` describes and commit `site/public/`. Check that `rg -i opencode site/public/` returns no matches.
 
-## Required
-
-- [Remove OpenCode from docs, demo recording, site copy and quest tracking](/quest/m4/remove-opencode/docs-and-demo.md) - OpenCode code removal and static site hero copy must both land before capturing the new transcript and `og.png`
-
 ## Role
 
 - code

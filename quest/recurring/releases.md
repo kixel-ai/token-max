@@ -2,7 +2,7 @@
 
 ## Goal
 
-Every two weeks, read the Claude Code, Codex, OpenCode and Antigravity CLI
+Every two weeks, read the Claude Code, Codex and Antigravity CLI
 (`agy`) release notes since the versions the last run checked, and open a PR
 that plans what they mean for
 token-max: a quest for each new or changed setting `doctor` can measure, a
@@ -25,9 +25,7 @@ Each run:
   ([anthropics/claude-code](https://github.com/anthropics/claude-code)
   `CHANGELOG.md`) and settings and environment variable references;
   Codex's releases ([openai/codex](https://github.com/openai/codex)), config
-  reference and `codex features list`; OpenCode's releases
-  ([anomalyco/opencode](https://github.com/anomalyco/opencode)) and
-  [config docs](https://opencode.ai/docs/config); and `agy changelog`,
+  reference and `codex features list`; and `agy changelog`,
   which prints notes for releases newer than the installed `agy`, with
   `agy --help`.
 - Runs `just prices` and commits the refreshed price snapshot
@@ -53,9 +51,8 @@ Each run:
 
 The recurrence ends when the maintainer drops this quest.
 
-Baseline checked 2026-12-26: Claude Code 2.1.358, codex-cli 0.180.0,
-OpenCode 2.6.7 and agy 1.6.4. Read stable notes since 2.1.340, 0.175.0, 2.4.6
-and 1.5.27 respectively. `agy changelog` on 1.6.1 included 1.6.4.
+Baseline checked 2026-12-26: Claude Code 2.1.358, codex-cli 0.180.0 and
+agy 1.6.4. Read stable notes since 2.1.340, 0.175.0 and 1.5.27 respectively. `agy changelog` on 1.6.1 included 1.6.4.
 `code.claude.com` was unreachable from the host, so the Claude Code references
 came from web archive captures: settings and model configuration from
 2026-12-25, and environment variables, fast mode and MCP from 2026-12-24, all
@@ -69,23 +66,19 @@ small`, Codex `goals.max_goal_token_budget`), telemetry opt-outs (privacy, not c
 `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` tuning (decided 2026-11-17, rejected
 replaying modeled thresholds; in `quest/m0/README.md` git history).
 
-OpenCode and agy coverage, decided 2026-11-29 (maintainer, `/quest-plan`
-asking which Antigravity and Gemini settings token-max misses):
-✅ track both from now, without waiting for the OpenCode/Antigravity harness
-epic to finish (rejected: agy only). Keep the earlier rejections unless changed: agy's `showThinking`,
-`agentMode`, `trustedWorkspaces`, themes and
-telemetry (not cost or capability); the Antigravity IDE and desktop app
-(`~/.gemini/antigravity`, out of the epic's scope); a `Main-session default`
-card for agy, since Kixel has no agy pick yet.
+agy coverage, decided 2026-11-29 (maintainer, `/quest-plan`
+asking which Antigravity and Gemini settings token-max misses): track agy from
+now. Keep the earlier rejections unless changed: agy's `showThinking`,
+`agentMode`, `trustedWorkspaces`, themes and telemetry (not cost or capability);
+the Antigravity IDE and desktop app (`~/.gemini/antigravity`, out of the epic's
+scope); and a `Main-session default` card for agy, since Kixel has no agy pick
+yet.
 
-Survey, 2026-12-26. Five quests proposed in
+Survey, 2026-12-26. Three quests proposed in
 [token-max#546](https://github.com/kixel-ai/token-max/pull/546), where the
 maintainer picks which to keep: Opus 5.6 and Sonnet 5.6 effort with Kixel's
-pick, current Claude models in the fast mode and advisor checks, skills from
-Claude Code MCP servers, OpenCode's managed config, and the new form OpenCode
-2.6.0 stores its Code Mode catalog in, which hides MCP servers from `doctor`.
-OpenCode 2.6.0's context caps went into the
-parked OpenCode replays.
+pick, current Claude models in the fast mode and advisor checks, and skills
+from Claude Code MCP servers.
 
 Watch:
 
@@ -126,16 +119,12 @@ Rejected, unless a later release changes them:
   turns it off pays for them on each skill's own line.
 - Codex: persistent effort on GPT-6.3 Astra (no guidance or price), per-run
   `codex exec` flags, and features that are off or under development.
-- OpenCode: a subagent depth of 2 by default (capability, no cost advice),
-  middle truncation of tool output, `idle_compaction` (added in 2.6.0, gone by
-  2.6.7), and the Console workspace config, which is held only in memory.
 - agy: subagent nesting down to 5, reads without line numbers, subagents on any
   Gemini model, and display or shared server settings.
 - Claude Code: up to 64 subagents at once, and `/usage` display changes.
 - From the 2026-12-08 survey: prices for gateways, the invalid-thinking probe and
   the short system prompt for custom IDs (Claude Code); the reasoning summary
-  picker, deferred MCP startup and legacy Vertex tool updates (Codex); the title
-  model and `compatibility.requireSignature` (OpenCode); eager ACP MCP tools
+  picker, deferred MCP startup and legacy Vertex tool updates (Codex); eager ACP MCP tools
   (agy).
 
 Unchanged:

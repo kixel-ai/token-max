@@ -9,10 +9,6 @@ accurate after OpenCode support is removed.
 ## Plan
 
 - Edit `AGENTS.md:3` to drop `OpenCode` from the opening summary sentence.
-- Kept separate from [Remove OpenCode from docs, demo recording, site copy and quest tracking](/quest/m4/remove-opencode/docs-and-demo.md)
-  because changing `AGENTS.md` modifies repository instructions and requires
-  maintainer confirmation (`ask_human` at merge), so the rest of the docs/demo
-  cleanup can land unblocked.
 - Run `just check` and verify `rg -i opencode AGENTS.md` returns no matches.
 
 ## Role

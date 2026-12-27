@@ -7,7 +7,7 @@ check:
     cargo clippy --locked --all-targets -- -D warnings
     just prices-test
     just test
-    if [ "$(uname)" = Linux ] && sudo -n true 2>/dev/null; then just zero-network; else echo "zero-network: skipped, it needs Linux and passwordless sudo"; fi
+    if [ "$(uname)" = Linux ]; then just zero-network; else echo "zero-network: skipped, it needs Linux"; fi
 
 [positional-arguments]
 test *args:
@@ -34,7 +34,8 @@ lockfile:
 
 # Run doctor, vibes, sessions and audit on a synthetic home in an empty network namespace,
 # tracing them and every child process, and fail on any IPv4 or IPv6 socket, even one that
-# could not connect. Linux only, with sudo for the namespace; the commands run as this user.
+# could not connect. Linux only, with sudo where the system refuses this user a namespace;
+# the commands run as this user either way.
 zero-network:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -46,12 +47,19 @@ zero-network:
     dir="$(mktemp -d "$PWD/.tmp/zero-network.XXXXXX")"
     trap 'rm -rf "$dir"' EXIT
     python3 assets/demo/home.py "$dir/home"
-    # Root makes the namespace, then the command runs as this user, so owner checks on the
-    # synthetic home take the path a person's run takes.
+    # Both ways run the command as this user, so owner checks on the synthetic home take the
+    # path a person's run takes. Ubuntu's AppArmor policy refuses the unprivileged one.
+    if unshare --user --map-current-user --net true 2> /dev/null; then
+        namespace=(unshare --user --map-current-user --net)
+    elif sudo true; then
+        namespace=(sudo -E "$(command -v unshare)" --net
+            "$(command -v setpriv)" --reuid="$(id -u)" --regid="$(id -g)" --init-groups)
+    else
+        echo "zero-network: needs unprivileged user namespaces or sudo" >&2
+        exit 1
+    fi
     isolated() {
-        sudo -E "$(command -v unshare)" -n \
-            "$(command -v setpriv)" --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
-            env -i HOME="$dir/home" PATH="$PATH" \
+        "${namespace[@]}" env -i HOME="$dir/home" PATH="$PATH" \
             "$(command -v strace)" -f -qq -e trace=%network -o "$dir/$1.trace" "${@:2}"
     }
     # The trace must catch an attempt that fails for want of a network, or it proves nothing.

@@ -13,8 +13,7 @@ Settled decisions (from [kixel-ai/token-max#445](https://github.com/kixel-ai/tok
 - Keep pull-request and `merge_group` validation on GitHub-hosted runners until live `moq-bot[bot]` docs-only and code candidates pass and `Quest land` replaces GitHub's merge queue on `main`.
 - Keep `workflow_call` in `.github/workflows/check.yml` for `.github/workflows/release.yml`'s `validate` job (`workflow_dispatch` on `main`), whose cross-platform release checks stay on hosted runners.
 
-The work splits into three sequential quests because GitHub's runner-group allowlist requires the reusable Linux workflow to land on `main` and be admitted in `kixel-ai/dotfiles` before `check.yml` can call it, and `check.yml` cannot drop `pull_request` and `merge_group` until `Quest land` replaces GitHub's merge queue on `main`:
+The reusable Linux workflow, `.github/workflows/queue-build.yml`, is on `main`. The rest splits into two sequential quests because GitHub's runner-group allowlist must admit that workflow in `kixel-ai/dotfiles` before `check.yml` can call it, and `check.yml` cannot drop `pull_request` and `merge_group` until `Quest land` replaces GitHub's merge queue on `main`:
 
-1. [Add main-pinned reusable Linux workflow for queue candidates](/quest/m4/queue-cutover/reusable-linux-candidate-workflow.md)
-2. [Wire candidate Linux and mandatory Windows checks in check.yml](/quest/m4/queue-cutover/wire-candidate-linux-and-windows.md)
-3. [Drop pull_request and merge_group triggers from check.yml](/quest/m4/queue-cutover/drop-pr-and-merge-group-triggers.md)
+1. [Wire candidate Linux and mandatory Windows checks in check.yml](/quest/m4/queue-cutover/wire-candidate-linux-and-windows.md)
+2. [Drop pull_request and merge_group triggers from check.yml](/quest/m4/queue-cutover/drop-pr-and-merge-group-triggers.md)

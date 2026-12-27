@@ -1,0 +1,3 @@
+# The self-hosted labels actionlint cannot know.
+self-hosted-runner:
+  labels: [public, public-windows]

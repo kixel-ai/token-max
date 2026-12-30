@@ -5367,6 +5367,56 @@ mod tests {
     }
 
     #[test]
+    fn only_claude_history_keeps_guards_for_a_gap_crossing_since() {
+        use crate::reader::Reach;
+
+        for (harness, driver) in [(Harness::Claude, "claudeAgent"), (Harness::Codex, "codex")] {
+            let w = Workspace::new();
+            let root = state(&w, json!({}));
+            let mut database = db(&root);
+            seed(&database, driver, driver);
+            database
+                .execute(
+                    "INSERT INTO orchestration_events VALUES
+                     (2,'thread',2,'thread','run.updated','2026-01-01T00:00:10Z',?1)",
+                    [json!({"id":"run","status":"completed"}).to_string()],
+                )
+                .unwrap();
+            let tx = database.transaction().unwrap();
+            let request = NativeRequest {
+                id: "request",
+                root: "opaque-session",
+                native_session: "native-session",
+                native_turns: vec!["native-turn"],
+                harness,
+                agent: Agent::Main,
+                time: parse_instant("2026-01-01T00:00:05Z").unwrap(),
+                end_time: parse_instant("2026-01-01T00:00:10Z").unwrap(),
+                model: Some("gpt-6.1-sol"),
+                profiles: &[],
+            };
+            // The request ended before the cutoff, but its idle gap is still open.
+            let since = parse_instant("2026-01-01T00:00:15Z").unwrap();
+            for reach in [Reach::History, Reach::Window, Reach::Replay] {
+                let data = metadata_with_reach(
+                    &tx,
+                    &[&request],
+                    "2026-01-01T00:00:20Z",
+                    Some(since),
+                    reach,
+                )
+                .unwrap();
+                let joined = data.turns["request"].joined.as_ref().unwrap();
+                assert_eq!(
+                    joined.evidence.guards.is_some(),
+                    harness == Harness::Claude && reach == Reach::History,
+                    "{harness:?} {reach:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn legacy_fixture_executes_without_post_pin_tables() {
         let w = Workspace::new();
         let root = state(&w, json!({}));

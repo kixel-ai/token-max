@@ -642,7 +642,9 @@ fn text_generation(
     } else {
         (
             selection,
-            format!("{origin}, but no enabled instance can generate text"),
+            format!(
+                "{origin}, but no enabled instance can generate text, assuming {AUDITED_TEXT_DEFAULTS}"
+            ),
         )
     };
     let mut overrides = IndexMap::default();
@@ -4943,6 +4945,10 @@ mod tests {
             "codex":{"driver":"codex","enabled":false},"claudeAgent":{"driver":"claudeAgent","enabled":false}}}));
         assert_eq!(pick(&g), pair("codex", "gpt-6-luna"));
         assert!(g.resolution.contains("no enabled instance"));
+        assert!(
+            g.resolution
+                .contains("2cc6823dbc0ed54dc85d467a1e456e24517fda64")
+        );
 
         // A text generator takes precedence over an instance id; a disabled one falls back.
         let g = resolve(json!({

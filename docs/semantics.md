@@ -44,6 +44,9 @@ snapshot. A Codex rollout archived mid-scan is the one move followed: discovery
 takes the rollout of the same name from that home's `archived_sessions`, and the
 reader, which keeps naming it by the path discovery found, only the same file by
 device and inode, no shorter than its snapshot. One found at both paths counts once.
+After a separate `audit` discovery, `audit slice` follows the same-home move from
+`sessions` to `archived_sessions/<basename>` when that unique archived snapshot
+is still present. The `Pointer` path remains the original `sessions` path.
 A line longer than 256 MiB is never held whole: it is skipped as unreadable,
 and since it could have named any feature, no feature counts as unused on that
 file's evidence. It could also have changed the model, so the requests after it

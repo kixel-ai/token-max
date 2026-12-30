@@ -3747,6 +3747,62 @@ fn audit_slice_reads_only_transcripts_discovery_found() {
 }
 
 #[test]
+fn audit_slice_follows_an_archived_codex_rollout_locally_and_as_ssh_destination() {
+    let w = Workspace::new();
+    let date = w.codex.join("sessions/2026/12/30");
+    std::fs::create_dir_all(&date).unwrap();
+    let path = date.join("rollout-archived.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let path = native_path(&path);
+    let codex = native_path(&w.codex);
+    let args = [path.as_str(), "--lines", "1", "--codex-dir", codex.as_str()];
+    let (status, before, stderr) = slice(&w, &args);
+    assert_eq!((status, &*stderr), (0, ""));
+
+    let archive = w.codex.join("archived_sessions");
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::rename(&path, archive.join("rollout-archived.jsonl")).unwrap();
+    let (status, after, stderr) = slice(&w, &args);
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(after, before);
+
+    // The destination performs the same fresh discovery and must resolve the old Pointer path.
+    let mut destination = command(&w, &["audit", "slice", "--ssh-scan"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"file": path, "lines": [{"first": 1, "last": 1}]});
+    std::io::Write::write_all(
+        &mut destination.stdin.take().unwrap(),
+        format!("{request}\n").as_bytes(),
+    )
+    .unwrap();
+    let out = destination.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let destination_text = String::from_utf8(out.stdout).unwrap();
+    let destination_line = destination_text
+        .lines()
+        .find_map(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .filter(|value| value.get("slice").is_some())
+        })
+        .unwrap();
+    assert_eq!(destination_line["slice"]["lines"][0], after[0]);
+
+    // A pruned date tree still resolves through the lexical Codex sessions root.
+    std::fs::remove_dir_all(w.codex.join("sessions")).unwrap();
+    let (status, pruned, stderr) = slice(&w, &args);
+    assert_eq!((status, &*stderr), (0, ""));
+    assert_eq!(pruned, before);
+}
+
+#[test]
 fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     let w = Workspace::new();
     let stub = std::fs::read_to_string(

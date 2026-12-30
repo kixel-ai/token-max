@@ -10,12 +10,13 @@
 //! a redacted record as it is, so a destination's reply can show no more than a transcript.
 
 use std::io::{BufReader, ErrorKind};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::discovery::{Discovery, basename, dirname, join, realpath};
+use crate::discovery::{CODEX_ARCHIVE, Discovery, basename, dirname, join, realpath};
+use crate::model::Harness;
 use crate::reader::OpenError;
 use crate::safe::{FailureKind, ScanError, display};
 
@@ -117,11 +118,49 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         Ok(canonical) => canonical,
         // One archived since discovery is still known by the path discovery found it at.
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let parent = realpath(dirname(&request.file)).map_err(|_| refused())?;
-            join(&[&parent, basename(&request.file)])
+            if Path::new(&request.file)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(refused());
+            }
+            let parent = realpath(dirname(&request.file));
+            let moved = parent
+                .ok()
+                .map(|parent| join(&[&parent, basename(&request.file)]));
+            let direct = moved.as_deref().and_then(|canonical| {
+                discovery
+                    .snapshots
+                    .iter()
+                    .find(|s| s.file == canonical)
+                    .filter(|_| {
+                        discovery
+                            .profiles
+                            .iter()
+                            .flat_map(|p| &p.histories)
+                            .any(|history| Path::new(canonical).starts_with(history))
+                    })
+            });
+            if let Some(snapshot) = direct {
+                return read_snapshot(request, snapshot, &shown);
+            }
+            let snapshot = archived_snapshot(discovery, &request.file).ok_or_else(refused)?;
+            return read_snapshot(request, snapshot, &shown);
         }
         Err(_) => return Err(refused()),
     };
+    if Path::new(&request.file)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        && discovery.profiles.iter().any(|p| {
+            p.harness == Harness::Codex
+                && p.histories
+                    .iter()
+                    .any(|h| Path::new(&canonical).starts_with(h))
+        })
+    {
+        return Err(refused());
+    }
     let inside = discovery
         .profiles
         .iter()
@@ -133,6 +172,84 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         .find(|s| s.file == canonical)
         .filter(|_| inside)
         .ok_or_else(refused)?;
+    read_snapshot(request, snapshot, &shown)
+}
+
+fn archived_snapshot<'a>(
+    discovery: &'a Discovery,
+    file: &str,
+) -> Option<&'a crate::model::Snapshot> {
+    let path = Path::new(file);
+    if file.ends_with('/')
+        || file.ends_with('\\')
+        || !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".jsonl"))
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let mut current = PathBuf::from(file);
+    let mut tail = Vec::new();
+    let canonical = loop {
+        match current.to_str().and_then(|p| realpath(p).ok()) {
+            Some(existing) => {
+                tail.reverse();
+                break join(
+                    &std::iter::once(existing.as_str())
+                        .chain(tail.iter().map(String::as_str))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            None => {
+                tail.push(current.file_name()?.to_str()?.to_owned());
+                if !current.pop() {
+                    return None;
+                }
+            }
+        }
+    };
+    let mut found = Vec::new();
+    for profile in discovery
+        .profiles
+        .iter()
+        .filter(|p| p.harness == Harness::Codex)
+    {
+        let sessions = realpath(&join(&[&profile.root, "sessions"]))
+            .unwrap_or_else(|_| join(&[&profile.root, "sessions"]));
+        if Path::new(&canonical) == Path::new(&sessions)
+            || !Path::new(&canonical).starts_with(&sessions)
+        {
+            continue;
+        }
+        let archive_lexical = join(&[&profile.root, CODEX_ARCHIVE]);
+        let Some(archive) = profile.histories.iter().find(|h| *h == &archive_lexical) else {
+            continue;
+        };
+        let expected = join(&[archive, basename(file)]);
+        for snapshot in &discovery.snapshots {
+            if snapshot.harness == Harness::Codex
+                && snapshot.file == expected
+                && Path::new(&snapshot.file).starts_with(archive)
+            {
+                found.push((profile.id.as_str(), snapshot));
+            }
+        }
+    }
+    found.sort_by_key(|(_, s)| s.file.as_str());
+    found.dedup_by(|(ap, a), (bp, b)| ap == bp && a.file == b.file);
+    if found.len() != 1 || found.windows(2).any(|w| w[0].0 != w[1].0) {
+        return None;
+    }
+    found.into_iter().next().map(|(_, s)| s)
+}
+
+fn read_snapshot(
+    request: &Request,
+    snapshot: &crate::model::Snapshot,
+    shown: &str,
+) -> Result<Vec<Line>, ScanError> {
     let unreadable = || {
         ScanError::new(format!("cannot read {shown}")).with_kind(FailureKind::UnreadableTranscript)
     };

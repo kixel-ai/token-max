@@ -2617,6 +2617,29 @@ fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
     }
 }
 
+#[test]
+fn a_slice_follows_an_archived_codex_rollout_on_the_destination() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let sessions = home.join(".codex/sessions/2026/12/30");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join("rollout-archived.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    let args = ["audit", "slice", &path, "--lines", "1", "--ssh", "devbox"];
+    let (status, before, stderr) = run(&mut hosts.bare(&args));
+    assert_eq!((status, &*stderr), (0, ""), "{before}");
+    std::fs::create_dir_all(home.join(".codex/archived_sessions")).unwrap();
+    std::fs::rename(
+        &path,
+        home.join(".codex/archived_sessions/rollout-archived.jsonl"),
+    )
+    .unwrap();
+    let (status, after, stderr) = run(&mut hosts.bare(&args));
+    assert_eq!((status, &*stderr), (0, ""), "{after}");
+    assert_eq!(after, before);
+}
+
 /// `--harness` reaches each destination before it scans, so neither host opens an
 /// unselected harness's history, even one that would fail the scan.
 #[test]

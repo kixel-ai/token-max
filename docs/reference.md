@@ -1740,7 +1740,12 @@ every link and `..`, before the check, so neither a path nor a link planted in a
 history directory reads any other file, and the file opened must be the one
 discovery found. A transcript in a project directory that links outside its
 history directory is refused for the same reason, though `audit` reads it; the
-skill hands such a finding to the person instead. The directory flags select profiles as `audit`'s do. With
+skill hands such a finding to the person instead. If a Codex `sessions/.../*.jsonl`
+path is missing because the rollout was archived after `audit`, `audit slice`
+uses the unique discovered rollout with the same filename in that profile's
+`archived_sessions/`. Deleted rollouts, non-Codex or outside-`sessions` paths,
+`..` or symlink escapes, and ambiguous matches across profiles are refused.
+The directory flags select profiles as `audit`'s do. With
 `--ssh`, the destination checks the file against its own discovery and sends
 the lines redacted, so no raw line leaves it, and this host checks each is
 one it asked for and redacts it again, which leaves a redacted record as it

@@ -111,6 +111,19 @@ fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
         .iter()
         .flat_map(|p| &p.histories)
         .any(|history| Path::new(&canonical).starts_with(history));
+    if Path::new(file)
+        .components()
+        .any(|c| c == Component::ParentDir)
+        && discovery.profiles.iter().any(|profile| {
+            profile.harness == Harness::Codex
+                && profile
+                    .histories
+                    .iter()
+                    .any(|history| Path::new(&canonical).starts_with(history))
+        })
+    {
+        return None;
+    }
     if inside && let Some(snapshot) = discovery.snapshots.iter().find(|s| s.file == canonical) {
         return Some(snapshot);
     }
@@ -120,14 +133,22 @@ fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
 
     // Several profiles can share sessions. Count each archive path only once.
     let parent = Path::new(&canonical).parent()?;
-    let mut found: Option<&Snapshot> = None;
+    let mut found: Option<(&str, &Snapshot)> = None;
     for profile in discovery
         .profiles
         .iter()
         .filter(|p| p.harness == Harness::Codex)
     {
-        let archive = join(&[&profile.root, CODEX_ARCHIVE]);
-        if !profile.histories.contains(&archive) {
+        let lexical_archive = join(&[&profile.root, CODEX_ARCHIVE]);
+        let Some(archive) = profile.histories.iter().find(|history| {
+            Path::new(history)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some(CODEX_ARCHIVE)
+        }) else {
+            continue;
+        };
+        if !Path::new(archive).starts_with(&lexical_archive) {
             continue;
         }
         let sessions = join(&[&profile.root, "sessions"]);
@@ -140,19 +161,19 @@ fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
             continue;
         }
         // A link out of the archive has a different canonical name.
-        let expected = join(&[&archive, basename(file)]);
+        let expected = join(&[archive, basename(file)]);
         if let Some(snapshot) = discovery.snapshots.iter().find(|s| {
             s.file == expected
-                && Path::new(&s.file).starts_with(&archive)
+                && Path::new(&s.file).starts_with(archive)
                 && s.profiles.contains(&profile.id)
         }) {
-            if found.is_some_and(|previous| previous.file != snapshot.file) {
+            if found.is_some_and(|(previous_profile, _)| previous_profile != profile.id.as_str()) {
                 return None;
             }
-            found = Some(snapshot);
+            found = Some((profile.id.as_str(), snapshot));
         }
     }
-    found
+    found.map(|(_, snapshot)| snapshot)
 }
 
 /// Reattach only absent components to the deepest directory still present.

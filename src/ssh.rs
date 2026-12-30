@@ -1895,6 +1895,8 @@ fn ssh_error(kind: FailureKind) -> ScanError {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::ffi::OsStr;
+    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1945,6 +1947,30 @@ mod tests {
         );
     }
 
+    /// Wrappers like an `rm` guard can need the rest of PATH. Keep the first script
+    /// for tools like macOS's Perl `shasum` that have no binary on PATH.
+    fn find_tool(path: &OsStr, tool: &str) -> Option<PathBuf> {
+        let mut script = None;
+        for dir in std::env::split_paths(path) {
+            let file = dir.join(tool);
+            let Ok(meta) = file.metadata() else { continue };
+            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            let mut prefix = [0; 2];
+            if let Err(err) = std::fs::File::open(&file).and_then(|mut f| f.read_exact(&mut prefix))
+                && err.kind() != ErrorKind::UnexpectedEof
+            {
+                continue;
+            }
+            if prefix != *b"#!" {
+                return Some(file);
+            }
+            script.get_or_insert(file);
+        }
+        script
+    }
+
     /// A `PATH` holding only the commands the scripts run, linked from this one wherever they
     /// are, such as NixOS's store, so an installed `token-max` can't stand in for a test's. Its
     /// leading empty entry and its relative `bin` are the current directory's.
@@ -1959,10 +1985,7 @@ mod tests {
                 "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "find", "touch",
             ];
             for tool in required.into_iter().chain(sums) {
-                let Some(found) = std::env::split_paths(&path)
-                    .map(|dir| dir.join(tool))
-                    .find(|file| file.is_file())
-                else {
+                let Some(found) = find_tool(&path, tool) else {
                     assert!(sums.contains(&tool), "{tool} is not on PATH");
                     continue;
                 };
@@ -2010,6 +2033,32 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn tools_skip_an_rm_wrapper_without_running_it() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        tools(home);
+        let wrapper = home.join("wrapper");
+        script(&wrapper.join("rm"), r#": > "$0.ran"; exit 127"#);
+        let real = home.join("tools");
+        let path = std::env::join_paths([&wrapper, &real]).unwrap();
+        assert_eq!(find_tool(&path, "rm"), Some(real.join("rm")));
+        assert!(!wrapper.join("rm.ran").exists());
+    }
+
+    #[test]
+    fn tools_fall_back_to_the_first_executable_script() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        std::fs::write(home.join("shasum"), "not executable").unwrap();
+        let first = home.join("first");
+        let second = home.join("second");
+        script(&first.join("shasum"), "exit 0");
+        script(&second.join("shasum"), "exit 0");
+        let path = std::env::join_paths([home, &first, &second]).unwrap();
+        assert_eq!(find_tool(&path, "shasum"), Some(first.join("shasum")));
     }
 
     #[test]

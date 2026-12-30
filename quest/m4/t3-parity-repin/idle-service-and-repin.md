@@ -54,8 +54,7 @@ Steps:
    - Use the target `pingdotgg/t3code` commit SHA and marker matrix recorded in
      the non-idle audit section of `docs/t3.md`, and verify
      `test/fixtures/t3-schema.sql`'s header SHA matches that same target commit
-     (if advancing to a newer SHA or reconciling a concurrent update from
-     `/quest/m4/t3-guards-rebuild-io.md`, re-verify all 14 non-idle modules and
+     (if advancing to a newer SHA, re-verify all 14 non-idle modules and
      `test/fixtures/t3-schema.sql` so the entire adapter pins cleanly to one
      audited commit).
    - Audit `apps/server/src/orchestration-v2/IdleCompaction.ts` from `c4ce7b0`
@@ -80,8 +79,7 @@ Steps:
    - Audit `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts`
      (`docs/t3.md:222, 302`) for `promptCacheExpiresAt` dating, `resume_return`
      behavior, and `/compact` message/run attribution (`IDLE_RUNS`, `TURN`).
-   - Coordinate with `/quest/m4/t3-guards-rebuild-io.md` on `src/t3/guards.rs`
-     so `Reader::rebuild` stays bounded and index-backed under
+   - Keep `Reader::rebuild` in `src/t3/guards.rs` bounded and index-backed under
      `projection_queries_follow_t3_indexes`.
 2. **Implement schema-marker probes and apply the older-T3 compatibility policy:**
    - Implement the read-only SQLite schema/migration marker probe helpers from

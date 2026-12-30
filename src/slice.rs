@@ -10,13 +10,13 @@
 //! a redacted record as it is, so a destination's reply can show no more than a transcript.
 
 use std::io::{BufReader, ErrorKind};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::discovery::{CODEX_ARCHIVE, Discovery, basename, dirname, join, realpath};
-use crate::model::Harness;
+use crate::discovery::{CODEX_ARCHIVE, Discovery, basename, join, realpath};
+use crate::model::{Harness, Snapshot};
 use crate::reader::OpenError;
 use crate::safe::{FailureKind, ScanError, display};
 
@@ -99,6 +99,91 @@ fn well_formed(ranges: &[Range]) -> bool {
             .all(|w| w[1].first > w[0].last.saturating_add(1))
 }
 
+/// Prefer an exact snapshot, including one archived since this discovery.
+fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
+    let (canonical, missing) = match realpath(file) {
+        Ok(path) => (path, false),
+        Err(e) if e.kind() == ErrorKind::NotFound => (missing_path(file)?, true),
+        Err(_) => return None,
+    };
+    let inside = discovery
+        .profiles
+        .iter()
+        .flat_map(|p| &p.histories)
+        .any(|history| Path::new(&canonical).starts_with(history));
+    if inside && let Some(snapshot) = discovery.snapshots.iter().find(|s| s.file == canonical) {
+        return Some(snapshot);
+    }
+    if !missing {
+        return None;
+    }
+
+    // Several profiles can share sessions. Count each archive path only once.
+    let parent = Path::new(&canonical).parent()?;
+    let mut found: Option<&Snapshot> = None;
+    for profile in discovery
+        .profiles
+        .iter()
+        .filter(|p| p.harness == Harness::Codex)
+    {
+        let archive = join(&[&profile.root, CODEX_ARCHIVE]);
+        if !profile.histories.contains(&archive) {
+            continue;
+        }
+        let sessions = join(&[&profile.root, "sessions"]);
+        let sessions = match realpath(&sessions) {
+            Ok(path) if profile.histories.contains(&path) => path,
+            Err(e) if e.kind() == ErrorKind::NotFound => sessions,
+            _ => continue,
+        };
+        if !parent.starts_with(&sessions) {
+            continue;
+        }
+        // A link out of the archive has a different canonical name.
+        let expected = join(&[&archive, basename(file)]);
+        if let Some(snapshot) = discovery.snapshots.iter().find(|s| {
+            s.file == expected
+                && Path::new(&s.file).starts_with(&archive)
+                && s.profiles.contains(&profile.id)
+        }) {
+            if found.is_some_and(|previous| previous.file != snapshot.file) {
+                return None;
+            }
+            found = Some(snapshot);
+        }
+    }
+    found
+}
+
+/// Reattach only absent components to the deepest directory still present.
+/// A dangling link has a directory entry, so it must resolve too.
+fn missing_path(file: &str) -> Option<String> {
+    let path = Path::new(file);
+    if !file.ends_with(".jsonl") || path.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    for ancestor in path.ancestors() {
+        let existing = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match std::fs::symlink_metadata(existing) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return None,
+            Ok(_) => {
+                let root = realpath(existing.to_str()?).ok()?;
+                let tail = path.strip_prefix(ancestor).ok()?;
+                if tail.file_name().is_none() || !Path::new(&root).is_dir() {
+                    return None;
+                }
+                return Some(join(&[&root, tail.to_str()?]));
+            }
+        }
+    }
+    None
+}
+
 /// Read and redact `request`'s lines from a transcript `discovery` found, refusing any other
 /// file.
 pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanError> {
@@ -113,143 +198,7 @@ pub fn read(discovery: &Discovery, request: &Request) -> Result<Vec<Line>, ScanE
         ))
         .with_kind(FailureKind::NotTranscript)
     };
-    // Every link and `..` resolved before the check, so the path read is the one checked.
-    let canonical = match realpath(&request.file) {
-        Ok(canonical) => canonical,
-        // One archived since discovery is still known by the path discovery found it at.
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            if Path::new(&request.file)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
-            {
-                return Err(refused());
-            }
-            let parent = realpath(dirname(&request.file));
-            let moved = parent
-                .ok()
-                .map(|parent| join(&[&parent, basename(&request.file)]));
-            let direct = moved.as_deref().and_then(|canonical| {
-                discovery
-                    .snapshots
-                    .iter()
-                    .find(|s| s.file == canonical)
-                    .filter(|_| {
-                        discovery
-                            .profiles
-                            .iter()
-                            .flat_map(|p| &p.histories)
-                            .any(|history| Path::new(canonical).starts_with(history))
-                    })
-            });
-            if let Some(snapshot) = direct {
-                return read_snapshot(request, snapshot, &shown);
-            }
-            let snapshot = archived_snapshot(discovery, &request.file).ok_or_else(refused)?;
-            return read_snapshot(request, snapshot, &shown);
-        }
-        Err(_) => return Err(refused()),
-    };
-    if Path::new(&request.file)
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-        && discovery.profiles.iter().any(|p| {
-            p.harness == Harness::Codex
-                && p.histories
-                    .iter()
-                    .any(|h| Path::new(&canonical).starts_with(h))
-        })
-    {
-        return Err(refused());
-    }
-    let inside = discovery
-        .profiles
-        .iter()
-        .flat_map(|p| &p.histories)
-        .any(|history| Path::new(&canonical).starts_with(history));
-    let snapshot = discovery
-        .snapshots
-        .iter()
-        .find(|s| s.file == canonical)
-        .filter(|_| inside)
-        .ok_or_else(refused)?;
-    read_snapshot(request, snapshot, &shown)
-}
-
-fn archived_snapshot<'a>(
-    discovery: &'a Discovery,
-    file: &str,
-) -> Option<&'a crate::model::Snapshot> {
-    let path = Path::new(file);
-    if file.ends_with('/')
-        || file.ends_with('\\')
-        || !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".jsonl"))
-        || path.components().any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    let mut current = PathBuf::from(file);
-    let mut tail = Vec::new();
-    let canonical = loop {
-        match current.to_str().and_then(|p| realpath(p).ok()) {
-            Some(existing) => {
-                tail.reverse();
-                break join(
-                    &std::iter::once(existing.as_str())
-                        .chain(tail.iter().map(String::as_str))
-                        .collect::<Vec<_>>(),
-                );
-            }
-            None => {
-                tail.push(current.file_name()?.to_str()?.to_owned());
-                if !current.pop() {
-                    return None;
-                }
-            }
-        }
-    };
-    let mut found = Vec::new();
-    for profile in discovery
-        .profiles
-        .iter()
-        .filter(|p| p.harness == Harness::Codex)
-    {
-        let sessions = realpath(&join(&[&profile.root, "sessions"]))
-            .unwrap_or_else(|_| join(&[&profile.root, "sessions"]));
-        if Path::new(&canonical) == Path::new(&sessions)
-            || !Path::new(&canonical).starts_with(&sessions)
-        {
-            continue;
-        }
-        let archive_lexical = join(&[&profile.root, CODEX_ARCHIVE]);
-        let Some(archive) = profile.histories.iter().find(|h| *h == &archive_lexical) else {
-            continue;
-        };
-        let expected = join(&[archive, basename(file)]);
-        for snapshot in &discovery.snapshots {
-            if snapshot.harness == Harness::Codex
-                && snapshot.file == expected
-                && Path::new(&snapshot.file).starts_with(archive)
-            {
-                found.push((profile.id.as_str(), snapshot));
-            }
-        }
-    }
-    found.sort_by_key(|(_, s)| s.file.as_str());
-    found.dedup_by(|(ap, a), (bp, b)| ap == bp && a.file == b.file);
-    if found.len() != 1 || found.windows(2).any(|w| w[0].0 != w[1].0) {
-        return None;
-    }
-    found.into_iter().next().map(|(_, s)| s)
-}
-
-fn read_snapshot(
-    request: &Request,
-    snapshot: &crate::model::Snapshot,
-    shown: &str,
-) -> Result<Vec<Line>, ScanError> {
+    let snapshot = resolve(discovery, &request.file).ok_or_else(refused)?;
     let unreadable = || {
         ScanError::new(format!("cannot read {shown}")).with_kind(FailureKind::UnreadableTranscript)
     };

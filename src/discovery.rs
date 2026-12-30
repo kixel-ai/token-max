@@ -3106,7 +3106,7 @@ fn file_key(info: &fs::Metadata, canonical: &str) -> std::io::Result<(FileKey, u
 }
 
 /// Where a Codex home keeps the rollouts it archives, which it moves out of `sessions`.
-const CODEX_ARCHIVE: &str = "archived_sessions";
+pub(crate) const CODEX_ARCHIVE: &str = "archived_sessions";
 
 /// The canonical directory at `path` that holds transcripts; None when it does not exist.
 fn history_directory(path: &str) -> Result<Option<String>, ScanError> {

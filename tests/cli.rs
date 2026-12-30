@@ -3747,6 +3747,115 @@ fn audit_slice_reads_only_transcripts_discovery_found() {
 }
 
 #[test]
+fn audit_slice_follows_a_codex_pointer_after_archival_and_pruning() {
+    let w = Workspace::new();
+    let sessions = w.codex.join("sessions");
+    let date = sessions.join("2026/11/01");
+    std::fs::create_dir_all(&date).unwrap();
+    let path = date.join("rollout.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "audit",
+            "--all",
+            "--since",
+            "2026-11-01",
+            "--prices-file",
+            &native_path(fixture("prices.json")),
+        ],
+    ));
+    assert_eq!((status, &*stderr), (0, ""));
+    let audit: Value = serde_json::from_str(&stdout).unwrap();
+    let file = audit["sessions"]["list"][0]["at"]["file"].as_str().unwrap();
+    assert_eq!(file, native_path(&path));
+    let read = || slice(&w, &[file, "--lines", "1-8"]);
+    let before = read();
+    assert_eq!((before.0, before.1.len(), &*before.2), (0, 8, ""));
+    let archive = w.codex.join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    std::fs::rename(&path, archive.join("rollout.jsonl")).unwrap();
+    assert_eq!(read(), before);
+    std::fs::remove_dir(date).unwrap();
+    assert_eq!(read(), before);
+    std::fs::remove_dir_all(sessions).unwrap();
+    assert_eq!(read(), before);
+}
+
+#[test]
+fn audit_slice_refuses_deleted_and_escaped_archived_rollouts() {
+    let w = Workspace::new();
+    let sessions = w.codex.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join("rollout.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let archive = w.codex.join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    let missing = native_path(&path);
+    std::fs::rename(&path, archive.join("rollout.jsonl")).unwrap();
+    let refused = |file: &str| {
+        let (status, lines, stderr) = slice(&w, &[file, "--lines", "1"]);
+        assert_eq!((status, lines.len()), (2, 0));
+        assert!(stderr.contains("is not a Claude Code or Codex transcript"));
+    };
+    refused(&native_path(
+        w.codex
+            .join("sessions/2026/11/01/../archived_sessions/rollout.jsonl"),
+    ));
+    std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
+    refused(&missing);
+    let outside = w.home.join("outside.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &outside).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, archive.join("rollout.jsonl")).unwrap();
+        refused(&missing);
+        std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_slice_refuses_ambiguous_archived_profiles_but_accepts_one() {
+    use std::os::unix::fs::symlink;
+    let w = Workspace::new();
+    let other = w.home.join("other-codex");
+    std::fs::create_dir_all(w.codex.join("archived_sessions")).unwrap();
+    std::fs::create_dir_all(other.join("archived_sessions")).unwrap();
+    symlink(w.codex.join("sessions"), other.join("sessions")).unwrap();
+    let date = w.codex.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&date).unwrap();
+    let path = date.join("shared.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    std::fs::copy(&path, w.codex.join("archived_sessions/shared.jsonl")).unwrap();
+    std::fs::copy(&path, other.join("archived_sessions/shared.jsonl")).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let path = native_path(&path);
+    let first = native_path(&w.codex);
+    let second = native_path(&other);
+    let both = [
+        path.as_str(),
+        "--lines",
+        "1",
+        "--codex-dir",
+        first.as_str(),
+        "--codex-dir",
+        second.as_str(),
+    ];
+    let (status, lines, stderr) = slice(&w, &both);
+    assert_eq!((status, lines.len()), (2, 0), "{stderr}");
+    let one = [
+        path.as_str(),
+        "--lines",
+        "1",
+        "--codex-dir",
+        second.as_str(),
+    ];
+    let (status, lines, stderr) = slice(&w, &one);
+    assert_eq!((status, lines.len(), &*stderr), (0, 1, ""));
+}
+
+#[test]
 fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     let w = Workspace::new();
     let stub = std::fs::read_to_string(

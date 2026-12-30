@@ -159,6 +159,39 @@ fn each_known_ancestor_resolves_only_its_own_changes() {
 }
 
 #[test]
+fn a_retained_cancellation_dates_the_loss_even_when_the_projection_includes_it() {
+    let mut f = Fixture::new();
+    f.migrate(190, 0).complete();
+    let work = json!([{"kind":"shell","awaited":true,"label":"PRIVATE"}]);
+    let row = run(
+        "run1",
+        1,
+        json!({"status":"completed","startedAt":iso(3),
+        "completedAt":iso(10),"restartCancelledBackgroundWork":work}),
+    );
+    f.db.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('run1','th',1,'completed',?1)",
+        [row.to_string()],
+    )
+    .unwrap();
+    assert!(
+        f.run1().arms[0]
+            .1
+            .unwrap_err()
+            .contains("cancellation time")
+    );
+    f.event(
+        600,
+        "run.background-work-cancelled",
+        json!({"runId":"run1","restartCancelledBackgroundWork":work}),
+    );
+    assert_eq!(
+        f.run1(),
+        expect(&[(10, Ok(true))], &[(10, Ok(true)), (600, Ok(false))])
+    );
+}
+
+#[test]
 fn scheduled_arms_preserve_own_and_competing_deadlines_across_revisions() {
     for (migration, possible, certain) in [
         (0, 600, None),

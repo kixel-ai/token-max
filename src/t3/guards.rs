@@ -686,6 +686,13 @@ fn changed(hold: bool, proven: bool) -> Tri {
 
 static ABSENT: State = State::Absent;
 
+/// How far we can date the projection's cumulative restart-loss record.
+enum Loss {
+    Oversized,
+    ProjectionOnly,
+    Retained,
+}
+
 /// One thread's guard entities as a sweep over its events reaches each time.
 struct Log<'a> {
     thread: &'a str,
@@ -700,7 +707,7 @@ struct Log<'a> {
     /// Runs whose awaited background work a restart cancelled at some time, or why that is
     /// unknown. T3 only ever adds to that record, and copies it to later snapshots of the run
     /// itself, so its projection row holds it even once the events are pruned.
-    lost: HashMap<String, &'static str>,
+    lost: HashMap<String, Loss>,
     /// Kinds an unreadable event may have changed, so any of their entities may be wrong.
     poisoned: HashMap<Kind, &'static str>,
     /// An event this adapter cannot apply, which may have changed anything after it.
@@ -773,9 +780,9 @@ impl<'a> Log<'a> {
             }
             if kind == Kind::Run {
                 match &snapshot {
-                    Some(s) if s.lost => _ = self.lost.insert(id.clone(), DRIFTED),
+                    Some(s) if s.lost => _ = self.lost.insert(id.clone(), Loss::ProjectionOnly),
                     Some(_) => {}
-                    None => _ = self.lost.insert(id.clone(), OVERSIZED),
+                    None => _ = self.lost.insert(id.clone(), Loss::Oversized),
                 }
             }
             rows.push(((kind, id), snapshot));
@@ -802,6 +809,14 @@ impl<'a> Log<'a> {
             let (Some(Some(kind)), Some(s)) = (e.kind, &e.snapshot) else {
                 continue;
             };
+            if kind == Kind::Cancellation
+                && s.lost
+                && e.at.is_some()
+                && let Some(run) = &s.run
+                && let Some(loss @ Loss::ProjectionOnly) = self.lost.get_mut(run)
+            {
+                *loss = Loss::Retained;
+            }
             if kind == Kind::Thread && thread_created.is_none() {
                 thread_created = s.created;
             }
@@ -1036,16 +1051,17 @@ impl<'a> Log<'a> {
         let lost = run.lost || self.cancelled.contains(c.run);
         let restart = if lost {
             changed(true, rev >= Revision::Reuse)
-        } else if let Some(&reason) = self.lost.get(c.run) {
-            // A projection-only loss cannot date the restart. A later
-            // cancellation must not suppress a timer that already fired.
-            if rev >= Revision::Reuse && reason == DRIFTED {
-                Err("T3 recorded lost background work without its cancellation time")
-            } else {
-                Err(reason)
-            }
         } else {
-            self.poison(Kind::Cancellation)
+            match self.lost.get(c.run) {
+                Some(Loss::Oversized) => Err(OVERSIZED),
+                Some(_) if rev < Revision::Reuse => Err(DRIFTED),
+                Some(Loss::ProjectionOnly) => {
+                    Err("T3 recorded lost background work without its cancellation time")
+                }
+                // A retained cancellation takes effect only as the sweep
+                // reaches it. The projection also includes later events.
+                Some(Loss::Retained) | None => self.poison(Kind::Cancellation),
+            }
         };
         out = or(out, restart);
         if let Some(thread) = thread {

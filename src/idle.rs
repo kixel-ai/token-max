@@ -2520,7 +2520,11 @@ fn t3_fire(
             |i| guards.spans[i].1,
         )
     };
-    let arms = guards.arms.iter().filter(|(a, _)| *a < until);
+    let rearm = checkpoint_rearm(guards, until);
+    let arms = guards
+        .arms
+        .iter()
+        .filter(|(a, _)| *a < until && rearm.is_none_or(|t| *a >= t));
     if let Some((_, armed)) = arms.clone().rfind(|(a, _)| *a < start)
         && start < until
     {
@@ -2557,6 +2561,14 @@ enum OnReturn {
 
 type Fire = Result<Option<Millis>, &'static str>;
 
+/// The checkpoint commit emits another completed run. That arm replaces
+/// the one that could not dispatch during capture. Never move a send to a
+/// time without a real arm, or past the return or cache expiry.
+fn checkpoint_rearm(g: &crate::model::T3Guards, until: Millis) -> Option<Millis> {
+    g.checkpoint_at
+        .filter(|t| *t < until && g.arms.iter().any(|(a, _)| a == t))
+}
+
 /// A checkpoint re-arm is evidence that capture may still have been in
 /// progress at the first dispatch. With no such evidence this is one of
 /// the explicit in-memory assumptions, not a reason to lose every gap.
@@ -2568,10 +2580,19 @@ fn dispatch(g: &crate::model::T3Guards, at: Millis) -> Fire {
     }
 }
 
-fn scheduled_fire(g: &crate::model::T3Guards, expires: Millis, until: Millis) -> Fire {
+fn scheduled_fire(
+    g: &crate::model::T3Guards,
+    expires: Millis,
+    until: Millis,
+    proactive: bool,
+) -> Fire {
+    let rearm = checkpoint_rearm(g, until);
     for &(at, schedule) in &g.scheduled {
-        if at >= until {
+        if at >= until || (proactive && at >= expires - T3_LEAD) {
             break;
+        }
+        if rearm.is_some_and(|t| at < t) {
+            continue;
         }
         let schedule = schedule?;
         if schedule.certain_before.is_some_and(|next| expires < next) {
@@ -2601,16 +2622,9 @@ fn service_fire(
     let until = expires.min(end);
     let lead = expires - T3_LEAD;
     if meta.scheduled.is_none() {
-        if g.arms
-            .iter()
-            .filter(|(at, _)| *at < until)
-            .all(|(_, guard)| *guard == Ok(false))
-        {
-            return Ok(None);
-        }
         return Err("T3 did not retain the message that identifies a scheduled run");
     }
-    let immediate = scheduled_fire(g, expires, if proactive { until.min(lead) } else { until })?;
+    let immediate = scheduled_fire(g, expires, until, proactive)?;
     if !proactive || immediate.is_some() {
         return Ok(immediate);
     }
@@ -2739,13 +2753,20 @@ fn t3_comparison(
     let mut outside: Vec<(&str, Millis, Millis)> = Vec::new();
     for group in groups.values_mut() {
         group.sort_by_key(|r| r.time);
+        // A native request without a join between two requests of the
+        // same run is still inside it. Neither adjacent gap can arm.
+        let same_run = |a: &Request, b: &Request| {
+            a.t3.as_ref()
+                .zip(b.t3.as_ref())
+                .is_some_and(|(a, b)| a.run == b.run)
+        };
         for (i, &r) in group.iter().enumerate() {
             let next = group.get(i + 1).copied();
             // Only the last native request of a run can arm T3's completion timer.
             if next.is_some_and(|n| {
-                r.t3.as_ref()
-                    .zip(n.t3.as_ref())
-                    .is_some_and(|(a, b)| a.run == b.run)
+                same_run(r, n)
+                    || (n.t3.is_none() && group.get(i + 2).is_some_and(|after| same_run(r, after)))
+                    || (r.t3.is_none() && i > 0 && same_run(group[i - 1], n))
             }) {
                 continue;
             }
@@ -2793,16 +2814,17 @@ fn t3_comparison(
                 .filter(|t| completed < *t)
                 .map(|t| (t - T3_LEAD).max(completed));
             // When the timer would send `/compact`, from the guards rebuilt for this run.
+            let small = tokens.is_some_and(|n| n < T3_MIN_TOKENS);
             let service = |proactive: bool| {
+                if small {
+                    return Ok(None);
+                }
                 let Some(meta) = meta else {
                     return Err(
                         "no unique T3 turn joins this native request, so a scheduled completion cannot be ruled out",
                     );
                 };
-                if meta.status != "completed"
-                    || tokens.is_some_and(|n| n < T3_MIN_TOKENS)
-                    || (!proactive && meta.scheduled == Some(false))
-                {
+                if meta.status != "completed" || (!proactive && meta.scheduled == Some(false)) {
                     return Ok(None);
                 }
                 let Some(expires) = expires else {
@@ -2845,15 +2867,15 @@ fn t3_comparison(
                     PeriodStatus::Eligible,
                     "explicit idle run identity and native applied compaction boundary",
                 )
+            } else if small {
+                (
+                    PeriodStatus::Ineligible,
+                    "T3 context is below 200000 tokens",
+                )
             } else if meta.is_none() {
                 (
                     PeriodStatus::Unknown,
                     "no unique T3 turn joins this native request, so its run, completion and cache expiry are unknown",
-                )
-            } else if tokens.is_some_and(|n| n < T3_MIN_TOKENS) {
-                (
-                    PeriodStatus::Ineligible,
-                    "T3 context is below 200000 tokens",
                 )
             } else if let Err(reason) = interrupted(T3IdleMode::BeforeCacheExpires) {
                 (PeriodStatus::Unknown, reason)
@@ -2920,6 +2942,7 @@ fn t3_comparison(
             // if the return falls after expiry or is never observed.
             let on_return = match (recorded, interrupted(T3IdleMode::OnReturn), service(false)) {
                 (Some(T3IdleMode::OnReturn), _, _) => OnReturn::Generate(boundary.unwrap().time),
+                _ if small => OnReturn::Skip,
                 (_, Err(reason), _) | (_, _, Err(reason)) => OnReturn::Unknown(reason),
                 (_, _, Ok(Some(at))) => OnReturn::Generate(at),
                 _ => match next {
@@ -2948,7 +2971,6 @@ fn t3_comparison(
                                 None => OnReturn::Unknown(
                                     "the context size of the run's last request is unrecorded",
                                 ),
-                                Some(n) if n < T3_MIN_TOKENS => OnReturn::Skip,
                                 Some(_) => return_dispatch(prior, &next_run.run, end, life),
                             },
                         },
@@ -5528,6 +5550,93 @@ mod tests {
         let s = &check.current_settings.scenarios;
         assert_eq!((s[1].summaries, s[2].summaries), (1, 0));
         assert!(s.iter().all(|s| s.cost.total_usd.is_some()));
+    }
+
+    #[test]
+    fn t3_small_and_mid_run_requests_need_no_join_to_rule_out_compaction() {
+        use crate::model::T3IdleMode::Off;
+        for size in [20_000, 300_000] {
+            let mut scan = t3_data(
+                vec![
+                    request("a", 0.0, size),
+                    request("missing", 1.0, size),
+                    request("b", 2.0, size),
+                ],
+                Ttl::FiveMinutes,
+                Off,
+            );
+            scan.requests
+                .iter_mut()
+                .find(|r| &*r.id == "missing")
+                .unwrap()
+                .t3 = None;
+            if size == 300_000 {
+                t3_meta(&mut scan, "b").run = "a".into();
+            }
+            let check = t3_check(&scan, 2.0);
+            let comparison = &check.current_settings;
+            assert_eq!(comparison.periods.with_status(PeriodStatus::Unknown), 0);
+            if size == 20_000 {
+                assert!(comparison.periods.with_status(PeriodStatus::Ineligible) >= 2);
+            }
+            for mode in &comparison.scenarios {
+                assert_eq!((mode.cost.total_usd, mode.summaries), (Some(Usd::ZERO), 0));
+            }
+        }
+    }
+
+    #[test]
+    fn t3_missing_message_cannot_establish_an_unscheduled_run() {
+        let mut scan = t3_data(
+            vec![request("a", 0.0, 300_000)],
+            Ttl::FiveMinutes,
+            crate::model::T3IdleMode::Off,
+        );
+        let meta = t3_meta(&mut scan, "a");
+        meta.scheduled = None;
+        meta.guards = Some(guards(&[0], &[(0, Ok(false))]));
+        let check = t3_check(&scan, 1.0);
+        assert_eq!(
+            check
+                .current_settings
+                .periods
+                .with_status(PeriodStatus::Unknown),
+            1
+        );
+        for mode in &check.current_settings.scenarios[1..] {
+            assert_eq!(mode.cost.total_usd, None);
+            assert!(
+                mode.cost
+                    .unknown
+                    .iter()
+                    .any(|r| r.reason().contains("message"))
+            );
+        }
+    }
+
+    #[test]
+    fn t3_the_checkpoint_rearm_rechecks_scheduled_and_lead_sends() {
+        use crate::model::{T3IdleMode::Off, T3Schedule};
+        let mut scan = t3_data(vec![request("a", 0.0, 300_000)], Ttl::FiveMinutes, Off);
+        let meta = t3_meta(&mut scan, "a");
+        meta.scheduled = Some(true);
+        let send = Ok(T3Schedule {
+            possible_before: 10 * MINUTE,
+            certain_before: Some(10 * MINUTE),
+        });
+        for checkpoint in [12_000, 4 * MINUTE] {
+            meta.guards = Some(guards(&[10_000, checkpoint], &[(10_000, Ok(true))]));
+            let g = std::sync::Arc::make_mut(meta.guards.as_mut().unwrap());
+            g.scheduled = vec![(10_000, send), (checkpoint, send)];
+            g.checkpoint_at = Some(checkpoint);
+            for proactive in [false, true] {
+                assert_eq!(
+                    service_fire(meta, 5 * MINUTE, 6 * MINUTE, proactive),
+                    Ok(Some(checkpoint))
+                );
+                assert!(service_fire(meta, 5 * MINUTE, 11_000, proactive).is_err());
+            }
+        }
     }
 
     #[test]

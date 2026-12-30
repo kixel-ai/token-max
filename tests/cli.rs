@@ -3123,6 +3123,9 @@ fn t3_cli_keeps_native_usage_and_reports_optional_and_auxiliary_gaps() {
     assert!(stderr.is_empty());
     assert!(
         details.contains("t3-idle-compaction")
+            && details.contains("scheduled run")
+            && details.contains("background wake")
+            && details.contains("2cc6823dbc0ed54dc85d467a1e456e24517fda64")
             && details
                 .contains("T3 text generation: codex gpt-6-luna (T3 default). Cost unmeasured")
             && details.contains("unavailable")

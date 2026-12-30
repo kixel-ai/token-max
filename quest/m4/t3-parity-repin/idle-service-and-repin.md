@@ -123,7 +123,7 @@ Steps:
        a settled/archived/deleted thread or pending runtime request) stays
        known alongside any `DRIFTED` state.
 3. **Model observable `IdleCompactionService.ts` rules and separate conditional assumptions from unknown guards:**
-     - Model every `IdleCompactionService.ts` rule observable from
+   - Model every `IdleCompactionService.ts` rule observable from
      `statev2.sqlite` (using the scheduled-task tables and columns in
      `test/fixtures/t3-schema.sql`, kept
      optional on `c4ce7b0` databases): scheduled-task warm-cache compaction in

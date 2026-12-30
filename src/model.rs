@@ -1607,8 +1607,10 @@ pub struct T3Request {
     pub used_tokens: Option<i64>,
     pub cache_expires_at: Option<Millis>,
     pub idle_mode: Option<T3IdleMode>,
-    /// The idle-timer guards after this turn's run, rebuilt from T3's event log; None when
-    /// T3 pruned the run's completion. They are not proof that a lost in-memory timer fired.
+    /// The idle-timer guards after this turn's run, rebuilt from T3's event log when a history
+    /// scan can use them; None when the reach does not consume guards, the request cannot enter
+    /// the idle comparison, or T3 pruned the run's completion. They are not proof that a lost
+    /// in-memory timer fired.
     pub guards: Option<std::sync::Arc<T3Guards>>,
 }
 

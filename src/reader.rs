@@ -3285,8 +3285,11 @@ fn scan_with_limit(options: &ScanOptions, limit: u64) -> Result<Scan, ScanError>
         &mut requests,
         &mut events,
         &native_ids,
-        &snapshot_finished_at,
-        since,
+        crate::t3::EnrichOptions {
+            bound: &snapshot_finished_at,
+            since,
+            reach: options.reach,
+        },
     );
     // Resolve the catalog only after T3 has narrowed the possible owners.
     for r in &mut requests {

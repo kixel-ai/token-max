@@ -3,10 +3,11 @@
 
 mod support;
 
-use support::{fixture, run};
+use support::{find_tool, fixture, link_tools, run};
 
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,11 @@ struct Hosts {
 
 impl Hosts {
     fn new() -> Self {
+        let path = std::env::var_os("PATH").unwrap();
+        Self::with_path(&path)
+    }
+
+    fn with_path(path: &OsStr) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "ssh test-{}-{}",
@@ -41,24 +47,13 @@ impl Hosts {
         // installed can't stand in for the one under test.
         let tools = root.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
-        let path = std::env::var_os("PATH").unwrap();
         // Linux ships sha256sum and macOS shasum; either checks a copy.
         let optional = ["sha256sum", "shasum", "gzip"];
         let required = [
             "sh", "uname", "sleep", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "tar", "find",
             "touch", "tee",
         ];
-        for tool in required.into_iter().chain(optional) {
-            let Some(found) = std::env::split_paths(&path)
-                .map(|dir| dir.join(tool))
-                .find(|file| file.is_file())
-            else {
-                assert!(optional.contains(&tool), "{tool} is not on PATH");
-                continue;
-            };
-            let found = std::env::current_dir().unwrap().join(found);
-            symlink(found, tools.join(tool)).unwrap();
-        }
+        link_tools(&tools, path, &required, &optional);
         script(
             &root.join("bin/ssh"),
             r#"echo "$*" >> "$TEST_ROOT/ssh.args"
@@ -741,6 +736,48 @@ fn the_coordinator_copies_itself_once_and_prunes_only_old_builds() {
     ] {
         assert!(args.contains(option), "{option}: {args}");
     }
+}
+
+#[test]
+fn the_coordinator_skips_rm_wrappers_when_linking_test_tools() {
+    let ambient = std::env::var_os("PATH").unwrap();
+    let workspace = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ssh tool resolver-{}", std::process::id()));
+    std::fs::create_dir_all(&workspace).unwrap();
+    let non_executable = workspace.join("non-executable");
+    let guard = workspace.join("guard");
+    std::fs::create_dir_all(&non_executable).unwrap();
+    std::fs::create_dir_all(&guard).unwrap();
+    std::fs::write(non_executable.join("rm"), "not executable").unwrap();
+    let marker = guard.join("ran");
+    script(
+        &guard.join("rm"),
+        &format!(r#": > "{}"; exit 127"#, marker.display()),
+    );
+    let mut path = std::env::join_paths([non_executable.as_os_str(), guard.as_os_str()]).unwrap();
+    path.push(":");
+    path.push(ambient);
+    let hosts = Hosts::with_path(&path);
+    let expected = find_tool(&path, "rm").unwrap().canonicalize().unwrap();
+    assert_eq!(
+        hosts.root.join("tools/rm").canonicalize().unwrap(),
+        expected
+    );
+    hosts.host("devbox");
+    let cache = hosts.cache("devbox");
+    std::fs::create_dir_all(&cache).unwrap();
+    let expired = cache.join("token-max-1111111111111111");
+    script(&expired, "exit 2");
+    std::fs::File::open(&expired)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    hosts.replace("devbox", "token-max", "exit 2");
+
+    let (status, _stdout, stderr) = hosts.run(&["--ssh", "devbox"]);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(!expired.exists());
+    assert!(!marker.exists());
 }
 
 /// This build's analyzer fingerprint, which a destination's binary must report to stand in.

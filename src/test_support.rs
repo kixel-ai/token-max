@@ -15,6 +15,11 @@ use crate::reader::ScanOptions;
 mod paths;
 pub use paths::native_path;
 
+#[cfg(unix)]
+mod tools;
+#[cfg(unix)]
+pub use tools::{find_tool, link_tools};
+
 /// Adjustable synthetic Claude usage; defaults to a 1000-token 5m write and 10 output tokens.
 #[derive(Clone, Copy, Debug)]
 pub struct ClaudeUsage {

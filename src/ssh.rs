@@ -1895,8 +1895,6 @@ fn ssh_error(kind: FailureKind) -> ScanError {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::ffi::OsStr;
-    use std::io::{ErrorKind, Read};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1904,7 +1902,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{COPY, CRABX, PLATFORM, RUN, SUM, copy_command, remote};
-    use crate::test_support::Workspace;
+    use crate::test_support::{Workspace, find_tool, link_tools};
 
     fn script(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1947,30 +1945,6 @@ mod tests {
         );
     }
 
-    /// Wrappers like an `rm` guard can need the rest of PATH. Keep the first script
-    /// for tools like macOS's Perl `shasum` that have no binary on PATH.
-    fn find_tool(path: &OsStr, tool: &str) -> Option<PathBuf> {
-        let mut script = None;
-        for dir in std::env::split_paths(path) {
-            let file = dir.join(tool);
-            let Ok(meta) = file.metadata() else { continue };
-            if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-                continue;
-            }
-            let mut prefix = [0; 2];
-            if let Err(err) = std::fs::File::open(&file).and_then(|mut f| f.read_exact(&mut prefix))
-                && err.kind() != ErrorKind::UnexpectedEof
-            {
-                continue;
-            }
-            if prefix != *b"#!" {
-                return Some(file);
-            }
-            script.get_or_insert(file);
-        }
-        script
-    }
-
     /// A `PATH` holding only the commands the scripts run, linked from this one wherever they
     /// are, such as NixOS's store, so an installed `token-max` can't stand in for a test's. Its
     /// leading empty entry and its relative `bin` are the current directory's.
@@ -1984,14 +1958,7 @@ mod tests {
             let required = [
                 "sh", "uname", "cat", "mkdir", "mktemp", "chmod", "mv", "rm", "find", "touch",
             ];
-            for tool in required.into_iter().chain(sums) {
-                let Some(found) = find_tool(&path, tool) else {
-                    assert!(sums.contains(&tool), "{tool} is not on PATH");
-                    continue;
-                };
-                let found = std::env::current_dir().unwrap().join(found);
-                std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
-            }
+            link_tools(&tools, &path, &required, &sums);
         }
         format!(":bin:{}", tools.display())
     }
@@ -2059,6 +2026,17 @@ mod tests {
         script(&second.join("shasum"), "exit 0");
         let path = std::env::join_paths([home, &first, &second]).unwrap();
         assert_eq!(find_tool(&path, "shasum"), Some(first.join("shasum")));
+    }
+
+    #[test]
+    fn tools_return_none_without_an_executable_candidate() {
+        let workspace = Workspace::new();
+        let home = &workspace.home;
+        let first = home.join("first");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("rm"), "not executable").unwrap();
+        let path = std::env::join_paths([&first]).unwrap();
+        assert_eq!(find_tool(&path, "rm"), None);
     }
 
     #[test]

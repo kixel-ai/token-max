@@ -9,6 +9,12 @@ use std::process::{Command, ExitStatus, Output};
 mod paths;
 pub use paths::native_path;
 
+#[cfg(unix)]
+#[path = "../../src/test_support/tools.rs"]
+mod tools;
+#[cfg(unix)]
+pub use tools::{find_tool, link_tools};
+
 /// Resolve symlinks and spell the path as `discovery::realpath` does.
 pub fn realpath(path: &Path) -> PathBuf {
     let canonical = path.canonicalize().unwrap();

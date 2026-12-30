@@ -473,7 +473,9 @@ impl Store {
             if let Ok(mut bytes) = postcard::to_extend(&header, MAGIC.to_vec()) {
                 let sum = crate::evidence::checksum(&bytes);
                 bytes.extend_from_slice(&sum.to_le_bytes());
-                crate::evidence::replace(&self.dir, &Self::file(), &bytes);
+                if crate::evidence::replace(&self.dir, &Self::file(), &bytes) {
+                    self.changed = false;
+                }
             }
         }
         if !prune {

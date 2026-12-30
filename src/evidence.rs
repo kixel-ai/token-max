@@ -824,8 +824,9 @@ impl Writer {
 }
 
 /// Write `bytes` as the entry `name` in `dir`, replacing any entry of that name whole so no
-/// reader sees part of it. A failure leaves any earlier entry as it was.
-pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) {
+/// reader sees part of it. A failure leaves any earlier entry as it was. Returns whether the
+/// replacement succeeded.
+pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) -> bool {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = dir.join(format!("{name}.{}.{n}.tmp", std::process::id()));
@@ -836,6 +837,7 @@ pub(crate) fn replace(dir: &std::path::Path, name: &str, bytes: &[u8]) {
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
+    written.is_ok()
 }
 
 /// Whether `entry`, named `name`, is a temporary file [`replace`] left for an entry named as

@@ -90,6 +90,13 @@ Steps:
      within the existing read-only snapshot transaction, respecting
      `VALUE_BOUND`, and keeping any post-`c4ce7b0` table optional so `c4ce7b0`
      DBs never fail with `Unavailable::Schema`).
+   - Apply the marker matrix's ancestry rule per gap. A server-clocked arm with
+     `occurredAt > effect_sql_migrations.created_at` was evaluated by at least
+     that migration revision and its ancestors. Keep same-second ties,
+     downgrade spans, and gaps observed while an older server process still runs
+     conservatively. Codex's held-turn path copies the provider-supplied
+     `payload.turn.completedAt` without a server-clock comparison, so those gaps
+     need an independent timestamp bound before using the rule.
    - Update the 4 currently `DRIFTED` guards (`workflow_step`,
      `lost` / `restartCancelledBackgroundWork`, `modelSelection`, and
      `Tasks::Some` / `self.live` background tasks and session crons vs

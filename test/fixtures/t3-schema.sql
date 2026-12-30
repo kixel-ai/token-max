@@ -3,6 +3,11 @@
 -- migrated statev2.sqlite. T3 drops and replaces indexes between migrations, so this list is
 -- refreshed from the migrated database rather than assembled from individual migration statements.
 -- The c4ce7b0 compatibility copy is test/fixtures/t3-schema-c4ce7b0.sql.
+CREATE TABLE effect_sql_migrations(
+      migration_id INTEGER PRIMARY KEY NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      name VARCHAR(255) NOT NULL
+    );
 CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,aggregate_kind TEXT,application_event_version INTEGER,stream_id TEXT,event_type TEXT,occurred_at TEXT,payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY,thread_id TEXT,driver TEXT,provider_instance_id TEXT,updated_at TEXT,payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT PRIMARY KEY,thread_id TEXT,provider_thread_id TEXT,run_attempt_id TEXT,status TEXT,started_at TEXT,completed_at TEXT,payload_json TEXT,ordinal INTEGER NOT NULL);
@@ -243,7 +248,8 @@ CREATE INDEX orchestration_v2_provider_turns_codex_native_id_idx
     )
     WHERE json_extract(payload_json, '$.nativeTurnRef.driver') = 'codex';
 
--- Optional post-c4ce7b0 storage. Its absence is valid for legacy databases.
+-- Scheduled-task storage exists before c4ce7b0. This target fixture includes its migration-178
+-- created_from_json column. The adapter does not require this table.
 CREATE TABLE scheduled_tasks (
       task_id TEXT PRIMARY KEY,
       title TEXT NOT NULL,
@@ -271,6 +277,7 @@ CREATE INDEX idx_scheduled_tasks_due
     WHERE enabled = 1 AND next_run_at IS NOT NULL;
 CREATE INDEX idx_scheduled_tasks_project
     ON scheduled_tasks(project_id, updated_at);
+-- launch_notices is migration 190 storage and remains optional to the adapter.
 CREATE TABLE launch_notices (
       notice_key TEXT PRIMARY KEY,
       caller_thread_id TEXT NOT NULL,

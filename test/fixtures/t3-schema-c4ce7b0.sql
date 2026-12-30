@@ -3,6 +3,11 @@
 -- columns, copied verbatim, so query plans match a real database. T3 drops and adds indexes
 -- between revisions, so a new pin re-copies them from a migrated database, not from the
 -- migrations that create them.
+CREATE TABLE effect_sql_migrations(
+      migration_id INTEGER PRIMARY KEY NOT NULL,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      name VARCHAR(255) NOT NULL
+    );
 CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,aggregate_kind TEXT,application_event_version INTEGER,stream_id TEXT,event_type TEXT,occurred_at TEXT,payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY,thread_id TEXT,driver TEXT,provider_instance_id TEXT,updated_at TEXT,payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT PRIMARY KEY,thread_id TEXT,provider_thread_id TEXT,run_attempt_id TEXT,status TEXT,started_at TEXT,completed_at TEXT,payload_json TEXT,ordinal INTEGER NOT NULL);
@@ -62,3 +67,42 @@ CREATE INDEX orchestration_v2_projection_turn_items_thread_type_idx ON orchestra
 CREATE INDEX orchestration_v2_projection_turn_items_usage_limit_idx ON orchestration_v2_projection_turn_items(thread_id) WHERE type = 'error' AND status = 'failed' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END;
 CREATE INDEX orchestration_v2_projection_turn_items_user_message_idx ON orchestration_v2_projection_turn_items(thread_id, ordinal, turn_item_id) WHERE type = 'user_message';
 CREATE INDEX orchestration_v2_projection_turn_items_waiting_link_idx ON orchestration_v2_projection_turn_items(thread_id, updated_at DESC, turn_item_id DESC) WHERE type = 'link_request' AND status = 'waiting';
+
+-- Scheduled-task storage predates c4ce7b0. The legacy shape stops at migration 146,
+-- before migration 178 added created_from_json.
+CREATE TABLE scheduled_tasks (
+      task_id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      prompt TEXT NOT NULL,
+      enabled INTEGER NOT NULL,
+      schedule_json TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      thread_id TEXT,
+      workspace_strategy_json TEXT NOT NULL,
+      model_selection_json TEXT NOT NULL,
+      runtime_mode TEXT NOT NULL,
+      interaction_mode TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      creation_source TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      next_run_at TEXT,
+      last_run_at TEXT,
+      last_run_status TEXT NOT NULL,
+      last_run_error TEXT,
+      run_count INTEGER NOT NULL,
+      webhook_token TEXT,
+      webhook_secret TEXT,
+      last_run_webhook_delivery_id TEXT,
+      thread_mode TEXT NOT NULL DEFAULT 'new_thread',
+      pending_outcome_thread_id TEXT,
+      pending_outcome_message_id TEXT,
+      gate_script TEXT,
+      send_mode TEXT NOT NULL DEFAULT 'queue',
+      last_run_queued INTEGER NOT NULL DEFAULT 0
+    );
+CREATE INDEX idx_scheduled_tasks_due
+    ON scheduled_tasks(enabled, next_run_at)
+    WHERE enabled = 1 AND next_run_at IS NOT NULL;
+CREATE INDEX idx_scheduled_tasks_project
+    ON scheduled_tasks(project_id, updated_at);

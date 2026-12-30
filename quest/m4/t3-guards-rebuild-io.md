@@ -40,9 +40,9 @@ Verified code paths:
   (`idle_mode`), never `r.t3.guards`.
 - `src/t3.rs:4508-4545` (`a_window_follows_a_nested_subagent_through_its_earlier_parent_to_the_root_owner`
   asserts `window.requests == history.requests` on a Codex fixture) and
-  `src/t3.rs:5156-5198` + `test/fixtures/t3-schema.sql:1-64`
-  (`projection_queries_follow_t3_indexes`, pinned to T3 `649aa65`, migration
-  146).
+  `src/t3.rs:5156-5198` + `test/fixtures/t3-schema.sql`
+  (`projection_queries_follow_t3_indexes`, refreshed against the non-idle audit
+  target SHA and migration 191, with a preserved c4ce7b0 fixture).
 
 Steps:
 
@@ -55,7 +55,7 @@ Steps:
      `projection_query`, `IDLE_RUNS`, and `SELECTIONS` (plus `PROVIDER_THREADS`
      and turn-item lookups if material).
    - Compare live `statev2.sqlite` indexes against
-     `test/fixtures/t3-schema.sql:1-64` (`649aa65`) to check for upstream T3
+     `test/fixtures/t3-schema.sql` (target SHA in `docs/t3.md`) to check for upstream T3
      migration index drift.
 2. **Skip dead `Reader::rebuild` work (preserving library contracts):**
    - Pass `options.reach` into `crate::t3::enrich` (`src/reader.rs:3282-3290`)
@@ -84,7 +84,7 @@ Steps:
      `payload_json` overflow-page reread bottleneck inside `Reader::rebuild`
      (`events_query`, `projection_query`, `IDLE_RUNS`) so `doctor` stays
      bounded on multi-GiB `statev2.sqlite` + WAL databases.
-   - If upstream T3 migrations drifted past `649aa65`, re-copy the migrated
+   - If upstream T3 migrations drifted past the target SHA, re-copy the migrated
      indexes verbatim into `test/fixtures/t3-schema.sql` and keep
      `projection_queries_follow_t3_indexes` (`src/t3.rs:5156-5198`) enforcing
      indexed plans.

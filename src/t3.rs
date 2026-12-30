@@ -22,6 +22,8 @@ mod guards;
 pub const SOURCE: &str = "https://github.com/pingdotgg/t3code/tree/c4ce7b0fd74f6beb37ed6034f5c8416e5aa7e165 (2026-11-08)";
 /// T3's default text-generation model on its default Codex instance.
 const DEFAULT_TEXT_MODEL: &str = "gpt-6-luna";
+const AUDITED_TEXT_DEFAULTS: &str =
+    "T3 Code 2cc6823dbc0ed54dc85d467a1e456e24517fda64 (2026-12-30) defaults";
 /// Default instances T3 tries, in order, when the text-generation selection is disabled.
 const TEXT_FALLBACK: &[&str] = &[
     "codex",
@@ -372,7 +374,7 @@ struct Config {
 
 /// The flags in T3's launch arguments, tokenized and parsed as T3's `parseCliArgs` does:
 /// arguments after `--` and single-dash options are operands, not flags.
-fn launch_flags(args: &str) -> HashSet<String> {
+fn launch_flags_with_values(args: &str, value_flags: &[&str]) -> HashSet<String> {
     // T3's tokenizer uses the explicit CLI whitespace set, which excludes NEL and BOM.
     let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0c}' | '\u{0b}');
     let mut tokens = Vec::new();
@@ -414,9 +416,6 @@ fn launch_flags(args: &str) -> HashSet<String> {
         tokens.push(current);
     }
     let mut flags = HashSet::default();
-    // Claude's CLI consumes the next token for this option even when it starts with `--`.
-    // T3's parser passes the same value-flag option to every launch-argument consumer.
-    const VALUE_FLAGS: &[&str] = &["append-system-prompt"];
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
         if token == "--" {
@@ -430,12 +429,17 @@ fn launch_flags(args: &str) -> HashSet<String> {
                 flags.insert(name.to_string());
             }
             None => {
-                tokens.next_if(|next| VALUE_FLAGS.contains(&rest) || !next.starts_with("--"));
+                tokens.next_if(|next| value_flags.contains(&rest) || !next.starts_with("--"));
                 flags.insert(rest.to_string());
             }
         }
     }
     flags
+}
+
+fn launch_flags(args: &str) -> HashSet<String> {
+    // Claude's CLI consumes the next token for this option even when it starts with `--`.
+    launch_flags_with_values(args, &["append-system-prompt"])
 }
 
 /// An Antigravity instance's `AGY_CLI_AUTO_COMPACT_OVERRIDE` entries, read leniently: a
@@ -631,7 +635,7 @@ fn text_generation(
                 model,
             },
             format!(
-                "{origin} {} cannot generate text, so T3 falls back to instance {id}",
+                "{origin} {} cannot generate text, so T3 falls back to instance {id}, assuming {AUDITED_TEXT_DEFAULTS}",
                 selection.instance
             ),
         )
@@ -1008,7 +1012,13 @@ pub(crate) fn discover_with_policy(
             // arguments can override any config key and are not inspected.
             let launch_unresolved = if harness == Harness::Claude {
                 let flags = launch_flags(&config.launch_args);
-                flags.contains("settings") || flags.contains("setting-sources")
+                // Older c4ce7b0 T3 did not have the current value-flag option. Keep ownership
+                // unresolved when either parser sees a settings override.
+                let legacy_flags = launch_flags_with_values(&config.launch_args, &[]);
+                flags.contains("settings")
+                    || flags.contains("setting-sources")
+                    || legacy_flags.contains("settings")
+                    || legacy_flags.contains("setting-sources")
             } else {
                 !config.launch_args.trim().is_empty()
             };
@@ -1553,10 +1563,10 @@ fn native_request<'a>(r: &'a Request, ids: &'a NativeIds) -> Option<NativeReques
     })
 }
 
-// T3 indexes no Claude native identity (its one native index covers Codex turns), so one
-// pass over provider threads maps the selected native sessions to T3 threads. Every
-// later lookup follows T3's indexes from those threads, so cost tracks the selected
-// history, not the database. No Usage totals, messages, prompts, credentials, or
+// Legacy T3 databases lack the later native-thread index, so one compatible pass over
+// provider threads maps selected native sessions to T3 threads. Current databases can use
+// that index, while every later lookup follows T3's indexes from those threads. Cost tracks
+// selected history, not the database. No Usage totals, messages, prompts, credentials, or
 // arbitrary JSON objects leave SQLite.
 const PROVIDER_THREADS: &str = "SELECT provider_thread_id, driver,
  json_extract(payload_json,'$.nativeThreadRef.nativeId'), provider_instance_id, updated_at<=?1
@@ -4119,6 +4129,9 @@ mod tests {
             flags.sort();
             assert_eq!(parsed, flags, "{args}");
         }
+        assert!(
+            launch_flags_with_values("--append-system-prompt --settings", &[]).contains("settings")
+        );
     }
 
     #[test]
@@ -4922,6 +4935,10 @@ mod tests {
             "claudeAgent":{"driver":"claudeAgent","enabled":false},
             "copilot":{"driver":"githubCopilot","enabled":true}}}));
         assert_eq!(pick(&g), pair("copilot", "auto"));
+        assert!(
+            g.resolution
+                .contains("2cc6823dbc0ed54dc85d467a1e456e24517fda64")
+        );
         let g = resolve(json!({"providerInstances":{
             "codex":{"driver":"codex","enabled":false},"claudeAgent":{"driver":"claudeAgent","enabled":false}}}));
         assert_eq!(pick(&g), pair("codex", "gpt-6-luna"));
@@ -5264,21 +5281,55 @@ mod tests {
             include_str!("../test/fixtures/t3-schema-c4ce7b0.sql"),
         );
         let tx = database.transaction().unwrap();
-        assert!(!crate::sqlite::has_table(&tx, "scheduled_tasks").unwrap());
+        assert!(crate::sqlite::has_table(&tx, "scheduled_tasks").unwrap());
         assert!(!crate::sqlite::has_table(&tx, "launch_notices").unwrap());
+        let created_from: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('scheduled_tasks') WHERE name='created_from_json'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(created_from, 0);
         let projection = metadata(&tx, &[], "2026-01-01T00:00:00Z", None).unwrap();
         assert!(projection.turns.is_empty());
     }
 
     #[test]
-    fn refreshed_fixture_marks_post_pin_tables_optional() {
-        let w = Workspace::new();
-        let root = state(&w, json!({}));
-        let mut database = db(&root);
-        let tx = database.transaction().unwrap();
-        assert!(crate::sqlite::has_table(&tx, "scheduled_tasks").unwrap());
-        assert!(crate::sqlite::has_table(&tx, "launch_notices").unwrap());
-        assert!(crate::sqlite::has_table(&tx, "orchestration_v2_projection_metadata").unwrap());
+    fn fixture_markers_and_scheduled_storage_match_revision() {
+        for (fixture, created_from, launch_notices) in [
+            (
+                include_str!("../test/fixtures/t3-schema-c4ce7b0.sql"),
+                false,
+                false,
+            ),
+            (include_str!("../test/fixtures/t3-schema.sql"), true, true),
+        ] {
+            let w = Workspace::new();
+            let root = state(&w, json!({}));
+            let mut database = db_with_fixture(&root, fixture);
+            let tx = database.transaction().unwrap();
+            let migration_sql: String = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE name='effect_sql_migrations'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(migration_sql.contains("created_at"));
+            let has_created_from: i64 = tx
+                .query_row(
+                    "SELECT count(*) FROM pragma_table_info('scheduled_tasks') WHERE name='created_from_json'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(has_created_from == 1, created_from);
+            assert_eq!(
+                crate::sqlite::has_table(&tx, "launch_notices").unwrap(),
+                launch_notices
+            );
+        }
     }
 
     #[test]

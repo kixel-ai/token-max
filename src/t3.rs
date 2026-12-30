@@ -1555,7 +1555,9 @@ struct NativeRequest<'a> {
     native_session: &'a str,
     native_turns: Vec<&'a str>,
     harness: Harness,
+    agent: Agent,
     time: Millis,
+    end_time: Millis,
     model: Option<&'a str>,
     profiles: &'a [String],
 }
@@ -1584,7 +1586,9 @@ fn native_request<'a>(r: &'a Request, ids: &'a NativeIds) -> Option<NativeReques
                 .collect()
         },
         harness: r.harness,
+        agent: r.agent,
         time: r.time,
+        end_time: r.end_time,
         model: r.model.as_deref(),
         profiles: &r.profiles,
     })
@@ -1986,11 +1990,12 @@ fn mode(s: Option<String>) -> Option<T3IdleMode> {
     }
 }
 
-fn metadata(
+fn metadata_with_reach(
     tx: &Transaction<'_>,
     requests: &[&NativeRequest<'_>],
     bound: &str,
     since: Option<Millis>,
+    reach: crate::reader::Reach,
 ) -> Result<Projection, Unavailable> {
     // Reject views and unknown/missing schemas before issuing any projection queries.
     for table in [
@@ -2200,6 +2205,7 @@ fn metadata(
 
     let mut turn_query = tx.prepare(TURN)?;
     let mut matched = Vec::new();
+    let mut guard_turns = HashSet::default();
     let mut result = Projection {
         items_since,
         retained_since: boundary.since,
@@ -2261,6 +2267,15 @@ fn metadata(
                 turn: match turns[..] {
                     [turn] => {
                         matched.push(*r);
+                        // Only the prune boundary excludes a response by end time.
+                        // Its idle gap can cross --since, even on a final turn.
+                        if reach == crate::reader::Reach::History
+                            && r.harness == Harness::Claude
+                            && r.agent == Agent::Main
+                            && boundary.since.is_none_or(|s| r.end_time >= s)
+                        {
+                            guard_turns.insert(turn.as_str());
+                        }
                         Some(turn.clone())
                     }
                     _ => None,
@@ -2269,8 +2284,10 @@ fn metadata(
         );
     }
 
-    // Read each thread's selections and guards back to back. They walk the same event
-    // pages, but selections also need events before the guard log's prune boundary.
+    // Read each thread's selections and, for a history scan, its guards back to back. They
+    // walk the same event pages, but selections also need events before the guard log's prune
+    // boundary. Window and replay scans never consume guards, so do not prepare or rebuild
+    // them at all. Their turn joins, requested speeds and ownership remain unchanged.
     struct Attempt<'a> {
         turn: &'a str,
         run: Option<String>,
@@ -2295,7 +2312,11 @@ fn metadata(
                 });
         }
     }
-    let mut guards = guards::Reader::new(tx, boundary, bound_ms)?;
+    let mut guards = if guard_turns.is_empty() {
+        None
+    } else {
+        Some(guards::Reader::new(tx, boundary, bound_ms)?)
+    };
     let mut turn_rows = HashMap::default();
     for (thread, attempts) in by_thread {
         let mut selections = None;
@@ -2315,6 +2336,11 @@ fn metadata(
         let candidates = rows
             .iter()
             .filter_map(|(turn, row)| {
+                // Return dispatches and interrupted idle runs need guards even
+                // when a fully cached request has no observed expiry.
+                if !guard_turns.contains(turn) || row.evidence.as_ref()?.idle_mode.is_some() {
+                    return None;
+                }
                 Some((
                     *turn,
                     guards::Candidate {
@@ -2327,7 +2353,11 @@ fn metadata(
                 ))
             })
             .collect();
-        let rebuilt = guards.rebuild(&candidates)?;
+        let rebuilt = guards
+            .as_mut()
+            .map(|guards| guards.rebuild(&candidates))
+            .transpose()?
+            .unwrap_or_default();
         for (turn, mut row) in rows {
             if let (Some(guards), Some(evidence)) = (rebuilt.get(turn), &mut row.evidence) {
                 std::sync::Arc::make_mut(evidence).guards = Some(guards.clone());
@@ -2419,6 +2449,12 @@ pub(crate) struct Unplaced {
     pub removed: u64,
 }
 
+pub(crate) struct EnrichOptions<'a> {
+    pub bound: &'a str,
+    pub since: Option<Millis>,
+    pub reach: crate::reader::Reach,
+}
+
 /// Freeze optional projection metadata in one read-only WAL transaction, then close it before
 /// analysis. Returns the selected requests it could not place in any current profile.
 pub(crate) fn enrich(
@@ -2427,8 +2463,7 @@ pub(crate) fn enrich(
     requests: &mut [Request],
     events: &mut [StructuralEvent],
     ids: &NativeIds,
-    bound: &str,
-    since: Option<Millis>,
+    options: EnrichOptions<'_>,
 ) -> Unplaced {
     let mut unplaced = Unplaced::default();
     let mut projections: Vec<NativeRequest<'_>> = requests
@@ -2450,7 +2485,9 @@ pub(crate) fn enrich(
                 native_session: session,
                 native_turns: vec![&ids.events[&e.id]],
                 harness: e.harness,
+                agent: Agent::Unknown,
                 time: e.time,
+                end_time: e.time,
                 model: e.model.as_deref(),
                 profiles: &e.profiles,
             });
@@ -2490,7 +2527,7 @@ pub(crate) fn enrich(
                         })
                     })
                     .collect();
-                metadata(tx, &relevant, bound, since)
+                metadata_with_reach(tx, &relevant, options.bound, options.since, options.reach)
             });
         state.snapshot_finished_at = Some(iso(crate::reader::now()));
         let data = match data {
@@ -2630,7 +2667,7 @@ pub(crate) fn enrich(
                     && !p.is_empty()
                     && (r.profiles.contains(p) || removed_owners.is_some_and(|o| o.contains(p)))
             });
-        let selected = since.is_none_or(|s| r.time >= s);
+        let selected = options.since.is_none_or(|s| r.time >= s);
         let root_resolution = if subagent {
             resolution(&roots, &root)
         } else {
@@ -4425,7 +4462,9 @@ mod tests {
             native_session: "native-session",
             native_turns: vec!["missing", "native-turn", "native-turn"],
             harness: Harness::Codex,
+            agent: Agent::Main,
             time: 1_767_225_605_000,
+            end_time: 1_767_225_605_000,
             model: Some("gpt-6.1-sol"),
             profiles: &[],
         };
@@ -4435,7 +4474,14 @@ mod tests {
             ..valid
         };
         let tx = database.transaction().unwrap();
-        let data = metadata(&tx, &[&valid, &orphan], "2026-01-01T00:00:20Z", None).unwrap();
+        let data = metadata_with_reach(
+            &tx,
+            &[&valid, &orphan],
+            "2026-01-01T00:00:20Z",
+            None,
+            crate::reader::Reach::History,
+        )
+        .unwrap();
         assert_eq!(
             data.owners[&(Harness::Codex, "opaque-session".into())].len(),
             2
@@ -4701,11 +4747,14 @@ mod tests {
         };
         let history = scan(&options(crate::reader::Reach::History)).unwrap();
         let window = scan(&options(crate::reader::Reach::Window)).unwrap();
+        let replay = scan(&options(crate::reader::Reach::Replay)).unwrap();
         let owner = &history.profiles.iter().find(|p| p.t3.is_some()).unwrap().id;
         assert_eq!(history.requests.len(), 1);
         assert_eq!(history.requests[0].profiles[..], [owner.as_str()]);
         assert_eq!(window.requests, history.requests);
+        assert_eq!(replay.requests, history.requests);
         assert_eq!(window.t3[0].unresolved, history.t3[0].unresolved);
+        assert_eq!(replay.t3[0].unresolved, history.t3[0].unresolved);
         assert_eq!(window.snapshots.len(), 2);
     }
 
@@ -5141,17 +5190,33 @@ mod tests {
             native_session: "native-session",
             native_turns: vec![],
             harness: Harness::Codex,
+            agent: Agent::Main,
             time: 1_767_225_605_000,
+            end_time: 1_767_225_605_000,
             model: None,
             profiles: &[],
         };
         let tx = database.transaction().unwrap();
-        let data = metadata(&tx, &[&request], "2026-01-01T00:00:20Z", None).unwrap();
+        let data = metadata_with_reach(
+            &tx,
+            &[&request],
+            "2026-01-01T00:00:20Z",
+            None,
+            crate::reader::Reach::History,
+        )
+        .unwrap();
         assert!(data.owners[&(Harness::Codex, "opaque-session".into())].is_empty());
         tx.rollback().unwrap();
         database.execute("INSERT INTO orchestration_events VALUES(2,'thread',2,'thread','provider-thread.updated','2026-01-01T00:00:01Z',?1)",[json!({"id":"pt","providerInstanceId":"codex","nativeThreadRef":{"driver":"codex","nativeId":"native-session"},"private":"PRIVATE_HISTORY"}).to_string()]).unwrap();
         let tx = database.transaction().unwrap();
-        let data = metadata(&tx, &[&request], "2026-01-01T00:00:20Z", None).unwrap();
+        let data = metadata_with_reach(
+            &tx,
+            &[&request],
+            "2026-01-01T00:00:20Z",
+            None,
+            crate::reader::Reach::History,
+        )
+        .unwrap();
         assert_eq!(
             data.owners[&(Harness::Codex, "opaque-session".into())],
             vec!["codex"]
@@ -5200,7 +5265,9 @@ mod tests {
             native_session: "native-session",
             native_turns: vec!["assistant-uuid"],
             harness: Harness::Claude,
+            agent: Agent::Main,
             time: 1_767_225_605_000,
+            end_time: 1_767_225_605_000,
             model: None,
             profiles: &[],
         };
@@ -5248,7 +5315,7 @@ mod tests {
             .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1_048_576)
             .unwrap();
         let tx = database.transaction().unwrap();
-        let data = metadata(
+        let data = metadata_with_reach(
             &tx,
             &[
                 &request,
@@ -5262,6 +5329,7 @@ mod tests {
             ],
             "2026-01-01T00:00:20Z",
             None,
+            crate::reader::Reach::History,
         )
         .unwrap();
         for id in ["assistant", "tool", "thinking"] {
@@ -5284,9 +5352,15 @@ mod tests {
             )
             .unwrap();
         let tx = database.transaction().unwrap();
-        let error = metadata(&tx, &[&request], "2026-01-01T00:00:20Z", None)
-            .err()
-            .unwrap();
+        let error = metadata_with_reach(
+            &tx,
+            &[&request],
+            "2026-01-01T00:00:20Z",
+            None,
+            crate::reader::Reach::History,
+        )
+        .err()
+        .unwrap();
         assert!(error.to_string().contains("1 MiB resource bound"));
     }
 
@@ -5399,6 +5473,81 @@ mod tests {
     }
 
     #[test]
+    fn only_claude_history_keeps_guards_for_a_gap_crossing_since() {
+        use crate::reader::Reach;
+
+        for (harness, driver) in [(Harness::Claude, "claudeAgent"), (Harness::Codex, "codex")] {
+            let w = Workspace::new();
+            let root = state(&w, json!({}));
+            let mut database = db(&root);
+            seed(&database, driver, driver);
+            database
+                .execute(
+                    "INSERT INTO orchestration_events VALUES
+                     (2,'thread',2,'thread','run.updated','2026-01-01T00:00:10Z',?1)",
+                    [json!({"id":"run","status":"completed"}).to_string()],
+                )
+                .unwrap();
+            let tx = database.transaction().unwrap();
+            let request = NativeRequest {
+                id: "request",
+                root: "opaque-session",
+                native_session: "native-session",
+                native_turns: vec!["native-turn"],
+                harness,
+                agent: Agent::Main,
+                time: parse_instant("2026-01-01T00:00:05Z").unwrap(),
+                end_time: parse_instant("2026-01-01T00:00:10Z").unwrap(),
+                model: Some("gpt-6.1-sol"),
+                profiles: &[],
+            };
+            // The request ended before the cutoff, but its idle gap is still open.
+            let since = parse_instant("2026-01-01T00:00:15Z").unwrap();
+            for reach in [Reach::History, Reach::Window, Reach::Replay] {
+                let data = metadata_with_reach(
+                    &tx,
+                    &[&request],
+                    "2026-01-01T00:00:20Z",
+                    Some(since),
+                    reach,
+                )
+                .unwrap();
+                let joined = data.turns["request"].joined.as_ref().unwrap();
+                assert_eq!(
+                    joined.evidence.guards.is_some(),
+                    harness == Harness::Claude && reach == Reach::History,
+                    "{harness:?} {reach:?}"
+                );
+            }
+            if harness == Harness::Claude {
+                // A fully cached request arms no expiry timer, but a later dispatch
+                // still uses the run's guards to check for a stale client.
+                tx.execute_batch(
+                    "UPDATE orchestration_v2_projection_provider_turns
+                     SET payload_json=json_remove(payload_json,'$.tokenUsage.promptCacheExpiresAt');
+                     UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.ordinal',1);
+                     INSERT INTO orchestration_events VALUES
+                     (3,'thread',2,'thread','run.created','2026-01-01T01:00:00Z',
+                      json_object('id','next','ordinal',2,'status','queued'));",
+                )
+                .unwrap();
+                let data = metadata_with_reach(
+                    &tx,
+                    &[&request],
+                    "2026-01-01T01:00:01Z",
+                    Some(since),
+                    Reach::History,
+                )
+                .unwrap();
+                let evidence = &data.turns["request"].joined.as_ref().unwrap().evidence;
+                assert_eq!(evidence.cache_expires_at, None);
+                let returning = evidence.guards.as_ref().and_then(|g| g.returning.as_ref());
+                assert_eq!(returning.map(|r| &r.run), Some(&digest("next")));
+            }
+        }
+    }
+
+    #[test]
     fn legacy_fixture_executes_without_post_pin_tables() {
         let w = Workspace::new();
         let root = state(&w, json!({}));
@@ -5417,7 +5566,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(created_from, 0);
-        let projection = metadata(&tx, &[], "2026-01-01T00:00:00Z", None).unwrap();
+        let projection = metadata_with_reach(
+            &tx,
+            &[],
+            "2026-01-01T00:00:00Z",
+            None,
+            crate::reader::Reach::History,
+        )
+        .unwrap();
         assert!(projection.turns.is_empty());
     }
 
@@ -5541,11 +5697,12 @@ mod tests {
         )
         .unwrap();
         let tx = db.transaction().unwrap();
-        let data = metadata(
+        let data = metadata_with_reach(
             &tx,
             &[&native_request(&request, &ids).unwrap()],
             "2026-01-01T00:00:06Z",
             None,
+            crate::reader::Reach::History,
         )
         .unwrap();
         assert!(data.turns[&*request.id].joined.is_none());

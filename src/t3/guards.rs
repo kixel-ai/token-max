@@ -6,10 +6,11 @@
 //! or has none at all, when its projection row still holds. An entity created after the
 //! boundary did not exist before its first event.
 //!
-//! T3 records no version, so nothing says which revision of its idle predicate checked a gap.
-//! The guards mirror the pinned one (`super::SOURCE`) and are known only where a later one,
-//! pingdotgg/t3code@3dbb3cfe75b4db425b8bbc4723cf7199cf8c05d0, agrees. Each difference is judged
-//! alone, since a revision between them may have only some of them.
+//! The guards mirror `super::SOURCE` where a named migration predates a server-clocked
+//! completion. Otherwise each predicate must agree across all possible revisions.
+
+pub(super) mod service;
+use service::{Markers, Revision, Roster};
 
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use rusqlite::types::ValueRef;
 
 use super::{Unavailable, VALUE_BOUND, instant, integer_column, text_column};
 use crate::collections::{HashMap, HashSet};
-use crate::model::{Millis, T3Guard, T3Guards};
+use crate::model::{Millis, T3Guard, T3Guards, T3IdleMode, T3Interruption, T3Return, T3Schedule};
 
 /// T3 keeps at least this much of its event log (`RETAINED_EVENT_HISTORY`).
 const RETAINED: Millis = 24 * 60 * 60_000;
@@ -32,11 +33,12 @@ const STALE_USAGE: &str =
 const REORDERED: &str =
     "T3 dated an event before an earlier one, so their order around this gap's guards is unknown";
 
-const DRIFTED: &str = "T3 revisions disagree on whether this gap's state holds the idle timer, and T3 records no version";
+pub(crate) const DRIFTED: &str =
+    "T3 revisions disagree and no migration proves which idle rule applied to this gap";
+const MISSING: &str = "T3 is missing a record required to reconstruct this idle gap";
+const COLLISION: &str = "T3 background items may share a task id with a tool";
 
-/// Event types whose payload is a whole thread. Two are newer than the pinned revision:
-/// `thread.issue-synced` (pingdotgg/t3code@0597b9edcdbcd08c63a6085a7cbdb8cb7fc43387) and
-/// `thread.tool-overrides-updated` (pingdotgg/t3code@5f6bbfe579ba52d90e189a71be03928c951f2633).
+/// Event types whose payload is a whole thread.
 const THREAD: [&str; 25] = [
     "thread.created",
     "thread.archived",
@@ -65,9 +67,10 @@ const THREAD: [&str; 25] = [
     "thread.guest-share-updated",
 ];
 /// Event types whose payload is a whole guard entity other than the thread.
-const ENTITIES: [(&str, Kind); 8] = [
+const ENTITIES: [(&str, Kind); 9] = [
     ("run.created", Kind::Run),
     ("run.updated", Kind::Run),
+    ("run.background-work-cancelled", Kind::Cancellation),
     ("provider-thread.updated", Kind::ProviderThread),
     ("provider-turn.updated", Kind::Turn),
     ("runtime-request.updated", Kind::Request),
@@ -76,15 +79,10 @@ const ENTITIES: [(&str, Kind); 8] = [
     ("turn-item.updated", Kind::Item),
 ];
 /// The other supported event types, none of which changes a field the guards read from events.
-/// Two are newer than the pinned revision, and each updates part of an entity:
-/// `thread.visit-recorded` its read state (pingdotgg/t3code@d19467a59e028f700f360f5f7210dc9b893dff88)
-/// and `run.output-submitted` its output (pingdotgg/t3code@2770bf3c61c4d6b7bb1f5d3df74aacf54ac7a159).
-/// `run.background-work-cancelled` is read from the run's projection row (see `Log::lost`).
-const IGNORED: [&str; 17] = [
+const IGNORED: [&str; 16] = [
     "thread.visit-recorded",
     "run.output-submitted",
     "thread.pull-request-link-updated",
-    "run.background-work-cancelled",
     "run-attempt.created",
     "run-attempt.updated",
     "node.updated",
@@ -108,7 +106,8 @@ const KEYS: &str = "('id','status','type','ordinal','createdAt','requestedAt','s
  'appThreadId','deletedAt','archivedAt','settledAt','settledOverride','snoozedUntil','lineage',
  'activeProviderThreadId','tokenUsage','input','firstRunOrdinal','nativeThreadRef',
  'providerSessionId','pendingBackgroundTasks','runAttemptId','modelSelection',
- 'restartCancelledBackgroundWork')";
+ 'restartCancelledBackgroundWork','origin','freshContext','restartContinuationOfRunId',
+ 'checkpointId','delegatedCompletion')";
 /// Each key's value as an identifier, status, time, count or flag; nested values are reduced
 /// in SQLite, so no text, tool input or task description leaves it.
 ///
@@ -117,6 +116,10 @@ const KEYS: &str = "('id','status','type','ordinal','createdAt','requestedAt','s
 /// every revision, else 1 when one holds it in some. `restartCancelledBackgroundWork` is
 /// whether the agent awaited any of it.
 const VALUE: &str = "CASE j.key
+ WHEN 'origin' THEN j.atom='app_owned'
+ WHEN 'checkpointId' THEN j.type='text' AND length(j.atom)>0
+ WHEN 'delegatedCompletion' THEN CASE WHEN j.type='object' THEN
+   json_extract(j.value,'$.disposition')='open' AND json_type(j.value,'$.delivery')='object' END
  WHEN 'lineage' THEN CASE WHEN j.type='object' THEN
    CASE WHEN COALESCE(json_extract(j.value,'$.relationshipToParent'),'')='subagent'
      OR COALESCE(json_type(j.value,'$.sideChat'),'')='true' THEN 0
@@ -257,9 +260,11 @@ pub(super) fn boundary(tx: &Transaction<'_>) -> Result<Boundary, Unavailable> {
 }
 
 /// One thread's recorded idle-compaction runs, the same `/compact` runs the turn query marks
-/// with an idle mode, and their attempts. Only an oversized message goes unread, and it is
-/// never an idle compaction.
-pub(super) const IDLE_RUNS: &str = "SELECT r.run_id, a.attempt_id
+/// with an idle mode, and their attempts. Neither join reads an oversized message.
+pub(super) const IDLE_RUNS: &str = concat!(
+    "SELECT r.run_id, a.attempt_id, ",
+    idle_mode!(),
+    "
  FROM orchestration_v2_projection_runs r
  JOIN orchestration_v2_projection_messages msg
    ON msg.message_id=CASE WHEN octet_length(r.payload_json)<=?2
@@ -268,11 +273,10 @@ pub(super) const IDLE_RUNS: &str = "SELECT r.run_id, a.attempt_id
  LEFT JOIN orchestration_v2_projection_run_attempts a
    ON a.thread_id=r.thread_id AND a.run_id=r.run_id
  WHERE r.thread_id=?1 AND octet_length(msg.payload_json)<=?2
-   AND lower(trim(json_extract(msg.payload_json,'$.text')))='/compact'
-   AND COALESCE(json_extract(msg.payload_json,'$.idleCompaction'),
-     CASE WHEN json_extract(msg.payload_json,'$.createdBy')='agent'
-       AND json_extract(msg.payload_json,'$.creationSource')='server'
-     THEN 'beforeCacheExpires' END) IN ('beforeCacheExpires','onReturn')";
+   AND ",
+    idle_mode!(),
+    " IN ('beforeCacheExpires','onReturn')"
+);
 
 /// A joined provider turn whose run may arm T3's idle timer.
 pub(super) struct Candidate<'a> {
@@ -281,7 +285,8 @@ pub(super) struct Candidate<'a> {
     /// When T3 last recorded the turn's usage, which must stay its provider thread's latest.
     pub(super) usage_at: Option<Millis>,
     /// Whether the run's user message exists and is not `/compact`.
-    pub(super) compactable: bool,
+    pub(super) compactable: Option<bool>,
+    pub(super) scheduled_task: Option<&'a str>,
 }
 
 /// Statements shared by all threads in this snapshot.
@@ -289,6 +294,8 @@ pub(super) struct Reader<'a> {
     events: rusqlite::Statement<'a>,
     projection: rusqlite::Statement<'a>,
     idle: rusqlite::Statement<'a>,
+    tasks: Option<rusqlite::Statement<'a>>,
+    markers: Markers,
     boundary: Boundary,
     bound: Millis,
 }
@@ -303,6 +310,8 @@ impl<'a> Reader<'a> {
             events: tx.prepare(&events_query())?,
             projection: tx.prepare(&projection_query())?,
             idle: tx.prepare(IDLE_RUNS)?,
+            tasks: service::tasks(tx)?,
+            markers: Markers::read(tx)?,
             boundary,
             bound,
         })
@@ -321,7 +330,13 @@ impl<'a> Reader<'a> {
         }
         let mut out = HashMap::default();
         for (thread, list) in threads {
-            let mut log = Log::new(thread, boundary);
+            let mut log = Log::new(thread, boundary, &self.markers);
+            for task in list.iter().filter_map(|(_, c)| c.scheduled_task) {
+                if !log.rosters.contains_key(task) {
+                    log.rosters
+                        .insert(task, Roster::read(self.tasks.as_mut(), task, thread)?);
+                }
+            }
             let mut rows =
                 self.events
                     .query(rusqlite::params![thread, boundary.sequence, VALUE_BOUND])?;
@@ -333,7 +348,11 @@ impl<'a> Reader<'a> {
                     last = Some(sequence);
                     let event_type = text_column(row, 2).unwrap_or_default();
                     read.push(Event {
-                        at: instant(text_column(row, 1)),
+                        at: text_column(row, 1)
+                            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                            .map(|t| t.as_millisecond()),
+                        updated: event_type == "run.updated",
+                        idle: None,
                         kind: classify(&event_type),
                         snapshot: (integer_column(row, 3) == Some(1)).then(Snapshot::default),
                     });
@@ -372,14 +391,18 @@ impl<'a> Reader<'a> {
             }
             // Every scenario removes T3's recorded idle compactions, so their runs and turns
             // neither hold nor re-arm the timer the scenarios replay.
-            let (mut runs, mut attempts) = (HashSet::default(), HashSet::default());
+            let (mut runs, mut attempts) = (HashMap::default(), HashSet::default());
             let mut rows = self.idle.query(rusqlite::params![thread, VALUE_BOUND])?;
             while let Some(row) = rows.next()? {
-                runs.extend(text_column(row, 0));
+                if let (Some(run), Some(mode)) =
+                    (text_column(row, 0), super::mode(text_column(row, 2)))
+                {
+                    runs.insert(run, mode);
+                }
                 attempts.extend(text_column(row, 1));
             }
             let removed = |kind: Kind, s: &Snapshot| match kind {
-                Kind::Run => s.id.as_ref().is_some_and(|id| runs.contains(id)),
+                Kind::Run => s.id.as_ref().is_some_and(|id| runs.contains_key(id)),
                 Kind::Turn => s.attempt.as_ref().is_some_and(|a| attempts.contains(a)),
                 _ => false,
             };
@@ -387,10 +410,16 @@ impl<'a> Reader<'a> {
                 if let (Some(Some(kind)), Some(s)) = (e.kind, &e.snapshot)
                     && removed(kind, s)
                 {
+                    if kind == Kind::Run {
+                        e.idle = s.id.as_ref().and_then(|id| runs.get(id)).copied();
+                    }
                     e.kind = Some(None);
                 }
             }
-            current.retain(|(kind, _, s)| !s.as_ref().is_some_and(|s| removed(*kind, s)));
+            current.retain(|(kind, id, s)| match kind {
+                Kind::Run => !runs.contains_key(id),
+                _ => !s.as_ref().is_some_and(|s| removed(*kind, s)),
+            });
             log.load(&read, current);
             out.extend(log.sweep(&read, &list, bound));
         }
@@ -411,6 +440,8 @@ enum Kind {
     Item,
     /// The thread's active provider thread, which thread and provider-thread events both set.
     Active,
+    /// A delta adding lost work to a run, not a whole run snapshot.
+    Cancellation,
 }
 
 impl Kind {
@@ -444,7 +475,7 @@ fn classify(event_type: &str) -> Option<Option<Kind>> {
 fn completed_run(e: &Event) -> Option<&str> {
     e.snapshot
         .as_ref()
-        .filter(|_| e.kind == Some(Some(Kind::Run)))
+        .filter(|_| e.updated && e.kind == Some(Some(Kind::Run)))
         .filter(|s| s.status.as_deref() == Some("completed"))
         .and_then(|s| s.id.as_deref())
 }
@@ -452,6 +483,8 @@ fn completed_run(e: &Event) -> Option<&str> {
 /// One retained event.
 struct Event {
     at: Option<Millis>,
+    updated: bool,
+    idle: Option<T3IdleMode>,
     kind: Option<Option<Kind>>,
     /// Its fields, or None when the payload exceeds the value bound or no guard reads it.
     snapshot: Option<Snapshot>,
@@ -480,6 +513,7 @@ struct Snapshot {
     started: bool,
     started_at: Option<Millis>,
     completed: bool,
+    completed_at: Option<Millis>,
     provider_thread: Option<String>,
     instance: Option<String>,
     driver: Option<String>,
@@ -500,6 +534,11 @@ struct Snapshot {
     active_provider_thread: Option<String>,
     usage_at: Option<Millis>,
     persistent: bool,
+    app_owned: bool,
+    fresh: bool,
+    checkpoint: bool,
+    delivery: bool,
+    retry_of: Option<String>,
     tasks: Tasks,
     /// A run's background work that a restart cancelled while the agent awaited it.
     lost: bool,
@@ -529,7 +568,7 @@ impl Snapshot {
             "createdAt" => self.created = time(),
             "requestedAt" => self.requested = time(),
             "startedAt" => (self.started, self.started_at) = (!null, time()),
-            "completedAt" => self.completed = !null,
+            "completedAt" => (self.completed, self.completed_at) = (!null, time()),
             "providerThreadId" => self.provider_thread = text(),
             "providerInstanceId" => self.instance = text(),
             "driver" => self.driver = text(),
@@ -549,6 +588,11 @@ impl Snapshot {
             "activeProviderThreadId" => self.active_provider_thread = text(),
             "tokenUsage" => self.usage_at = time(),
             "input" => self.persistent = flag,
+            "origin" => self.app_owned = flag,
+            "freshContext" => self.fresh = flag,
+            "checkpointId" => self.checkpoint = flag,
+            "delegatedCompletion" => self.delivery = flag,
+            "restartContinuationOfRunId" => self.retry_of = text(),
             "firstRunOrdinal" => self.first_run_null = null,
             "nativeThreadRef" => self.native_null = flag,
             "providerSessionId" => self.session_null = null,
@@ -631,9 +675,13 @@ fn and(a: Tri, b: Tri) -> Tri {
     }
 }
 
-/// A guard every T3 revision reads as clear, or one that some read as holding the timer.
-fn agreed(clear: bool) -> Tri {
-    if clear { Ok(false) } else { Err(DRIFTED) }
+/// A new hold is decisive only once its introducing revision is proven.
+fn changed(hold: bool, proven: bool) -> Tri {
+    if hold && !proven {
+        Err(DRIFTED)
+    } else {
+        Ok(hold)
+    }
 }
 
 static ABSENT: State = State::Absent;
@@ -642,6 +690,9 @@ static ABSENT: State = State::Absent;
 struct Log<'a> {
     thread: &'a str,
     boundary: Boundary,
+    markers: &'a Markers,
+    rosters: HashMap<&'a str, Roster>,
+    cancelled: HashSet<String>,
     /// Each kind's entities by id.
     entities: HashMap<Kind, HashMap<String, Entity>>,
     /// Background items that are pending or unknown, the only ones that can block.
@@ -657,10 +708,13 @@ struct Log<'a> {
 }
 
 impl<'a> Log<'a> {
-    fn new(thread: &'a str, boundary: Boundary) -> Self {
+    fn new(thread: &'a str, boundary: Boundary, markers: &'a Markers) -> Self {
         Self {
             thread,
             boundary,
+            markers,
+            rosters: HashMap::default(),
+            cancelled: HashSet::default(),
             entities: HashMap::default(),
             live: HashSet::default(),
             lost: HashMap::default(),
@@ -673,6 +727,7 @@ impl<'a> Log<'a> {
     fn targets(&self, kind: Kind, s: &Snapshot) -> Vec<(Kind, String)> {
         let thread = || self.thread.to_string();
         match kind {
+            Kind::Cancellation => vec![],
             Kind::Thread => vec![(Kind::Thread, thread()), (Kind::Active, thread())],
             Kind::Item if !BACKGROUND.contains(&s.kind.as_deref().unwrap_or_default()) => vec![],
             Kind::Transfer
@@ -866,6 +921,9 @@ impl<'a> Log<'a> {
             }
             return;
         };
+        if kind == Kind::Cancellation && s.lost {
+            self.cancelled.extend(s.run.iter().cloned());
+        }
         for (target, id) in self.targets(kind, s) {
             let Some(entity) = self.entities.get_mut(&target).and_then(|m| m.get_mut(&id)) else {
                 continue;
@@ -927,23 +985,37 @@ impl<'a> Log<'a> {
         }
     }
 
-    /// Mirror T3's `idleCompactionWindow` at `at` for the gap after `c`'s run, short of the
-    /// cache expiry and context size, which the idle check takes from the native requests.
-    /// Whatever holds the timer in only some T3 revisions leaves the guard unknown.
-    fn guard(&self, c: &Candidate<'_>, at: Millis) -> T3Guard {
-        self.blocked(c, at).map(|blocked| !blocked)
+    /// Only a Claude completion has a server clock we can use here. In particular
+    /// a Codex turn held behind another write can supply a future completedAt.
+    fn revision(&self, arm: &Snapshot, at: Millis) -> Revision {
+        if let Some(pt) = &arm.provider_thread
+            && matches!(self.state(Kind::ProviderThread, pt), State::Known(p)
+                if p.driver.as_deref() == Some("claudeAgent"))
+        {
+            return self.markers.at(at, arm.started_at);
+        }
+        Revision::Legacy
     }
 
-    fn blocked(&self, c: &Candidate<'_>, at: Millis) -> Tri {
-        let mut out = or(self.poison(Kind::Thread), Ok(!c.compactable));
+    /// Mirror idleCompactionWindow and the dispatch guards. The replay supplies
+    /// the context size and expiry separately for each TTL. Scheduled sends
+    /// require *all* native background work to have settled.
+    fn blocked(&self, c: &Candidate<'_>, at: Millis, rev: Revision, immediate: bool) -> Tri {
+        if self.unsupported {
+            return Err(UNSUPPORTED);
+        }
+        let mut out = or(
+            self.poison(Kind::Thread),
+            c.compactable.map(|v| !v).ok_or(MISSING),
+        );
         let thread = match self.state(Kind::Thread, self.thread) {
             State::Known(s) => {
                 let snoozed = s.snoozed_until.is_some_and(|u| u > at);
                 out = or(out, Ok(s.closed || !s.listed || snoozed));
-                out = or(out, agreed(!s.workflow_step));
+                out = or(out, changed(s.workflow_step, rev >= Revision::Scheduled));
                 Some(s)
             }
-            State::Absent => return Ok(true),
+            State::Absent => return or(out, Err(MISSING)),
             State::Unknown(r) => {
                 out = or(out, Err(r));
                 None
@@ -961,15 +1033,38 @@ impl<'a> Log<'a> {
         out = or(out, self.poison(Kind::Run));
         // Newer revisions leave a run that lost awaited work to its restart continuation, and
         // never compact on a newly selected model.
-        out = or(out, self.lost.get(c.run).map_or(Ok(false), |r| Err(*r)));
+        let lost = run.lost || self.cancelled.contains(c.run);
+        let restart = if lost {
+            changed(true, rev >= Revision::Reuse)
+        } else if let Some(&reason) = self.lost.get(c.run) {
+            // A projection-only loss cannot date the restart. A later
+            // cancellation must not suppress a timer that already fired.
+            if rev >= Revision::Reuse && reason == DRIFTED {
+                Err("T3 recorded lost background work without its cancellation time")
+            } else {
+                Err(reason)
+            }
+        } else {
+            self.poison(Kind::Cancellation)
+        };
+        out = or(out, restart);
         if let Some(thread) = thread {
             out = or(
                 out,
-                agreed(run.model.is_some() && run.model == thread.model),
+                match (&run.model, &thread.model) {
+                    (Some(a), Some(b)) => changed(a != b, rev >= Revision::Model),
+                    _ => Err(MISSING),
+                },
             );
         }
         let mut running = self.poison(Kind::Run);
         for (id, e) in self.of(Kind::Run) {
+            if matches!(&e.state, State::Known(s) if s.delivery) {
+                out = or(
+                    out,
+                    Err("T3 recorded an open delegated delivery whose arrival is unresolved"),
+                );
+            }
             if id == c.run {
                 continue;
             }
@@ -984,6 +1079,14 @@ impl<'a> Log<'a> {
                         return Ok(true);
                     }
                     running = or(running, Ok(s.running()));
+                    out = or(
+                        out,
+                        changed(
+                            s.running()
+                                || matches!(s.status.as_deref(), Some("queued" | "waiting")),
+                            rev >= Revision::Model,
+                        ),
+                    );
                 }
                 State::Absent => {}
                 State::Unknown(r) => {
@@ -1021,7 +1124,7 @@ impl<'a> Log<'a> {
         // The Claude session T3 would compact must still be this run's.
         let active = match self.state(Kind::Active, self.thread) {
             State::Known(s) => s.active_provider_thread.as_deref(),
-            State::Absent => return Ok(true),
+            State::Absent => return or(out, Err(MISSING)),
             State::Unknown(r) => return or(out, Err(r)),
         };
         let Some(active) = active.filter(|a| Some(*a) == run.provider_thread.as_deref()) else {
@@ -1041,7 +1144,7 @@ impl<'a> Log<'a> {
                 }
                 p.tasks
             }
-            State::Absent => return Ok(true),
+            State::Absent => return or(out, Err(MISSING)),
             State::Unknown(r) => {
                 unsure = Some(*r);
                 Tasks::None
@@ -1054,16 +1157,21 @@ impl<'a> Log<'a> {
         // timer in every revision only when nothing else is pending.
         unsure = unsure
             .or(self.poison(Kind::ProviderThread).err())
-            .or(self.poison(Kind::Item).err())
-            .or((tasks == Tasks::Some).then_some(DRIFTED));
+            .or(self.poison(Kind::Item).err());
+        let mut native = tasks == Tasks::Some;
         let mut tool = false;
         for id in &self.live {
             match self.state(Kind::Item, id) {
                 State::Known(s) => match s.run.as_deref().map(|r| self.state(Kind::Run, r)) {
                     Some(State::Known(r)) if r.status.as_deref() == Some("rolled_back") => {}
                     Some(State::Unknown(r)) => unsure = unsure.or(Some(*r)),
+                    _ if s.kind.as_deref() == Some("subagent") && s.app_owned => {
+                        if rev < Revision::Scheduled {
+                            unsure = unsure.or(Some(DRIFTED));
+                        }
+                    }
                     _ if s.kind.as_deref() == Some("dynamic_tool") => tool = true,
-                    _ => unsure = unsure.or(Some(DRIFTED)),
+                    _ => native = true,
                 },
                 State::Unknown(r) => unsure = unsure.or(Some(*r)),
                 State::Absent => {}
@@ -1071,7 +1179,10 @@ impl<'a> Log<'a> {
         }
         let work = match unsure {
             _ if tasks == Tasks::Every => Ok(true),
+            _ if immediate && (native || tool) => Ok(true),
             Some(r) => Err(r),
+            None if native && rev < Revision::Reuse => Err(DRIFTED),
+            None if native && tool => Err(COLLISION),
             None => Ok(tool),
         };
         out = or(out, and(running.map(|r| !r), work));
@@ -1096,13 +1207,100 @@ impl<'a> Log<'a> {
                 match (newest, unknown) {
                     (Some(n), _) if n > usage => Ok(true),
                     (_, Some(r)) => Err(r),
-                    (None, None) => Ok(true),
+                    (None, None) => Err(MISSING),
                     (Some(n), None) if n < usage => Err(STALE_USAGE),
                     _ => Ok(false),
                 },
             );
         }
         out
+    }
+
+    fn schedule(
+        &self,
+        c: &Candidate<'_>,
+        at: Millis,
+        rev: Revision,
+    ) -> Result<Option<T3Schedule>, &'static str> {
+        let Some(id) = c.scheduled_task else {
+            return Ok(None);
+        };
+        let blocked = self.blocked(c, at, rev, true);
+        if blocked == Ok(true) {
+            return Ok(None);
+        }
+        let State::Known(run) = self.state(Kind::Run, c.run) else {
+            return Err(MISSING);
+        };
+        let schedule = self
+            .rosters
+            .get(id)
+            .ok_or(service::MISSING)?
+            .schedule(at, rev, run.fresh)?;
+        if schedule.is_some() {
+            blocked?;
+        }
+        Ok(schedule)
+    }
+
+    fn busy(&self, queued_only: bool) -> Tri {
+        self.of(Kind::Run)
+            .fold(self.poison(Kind::Run), |busy, (_, e)| {
+                or(
+                    busy,
+                    match &e.state {
+                        State::Known(s) => Ok(s.status.as_deref() == Some("queued")
+                            || (!queued_only
+                                && (s.running() || s.status.as_deref() == Some("waiting")))),
+                        State::Unknown(reason) => Err(reason),
+                        State::Absent => Ok(false),
+                    },
+                )
+            })
+    }
+
+    /// isStaleReturnCompaction looks only at usage from the last started
+    /// run's attempts on the active provider thread. The candidate turn has
+    /// already joined one such attempt. A rewind invalidates that usage.
+    fn returning(
+        &self,
+        next: &str,
+        turn: &str,
+        c: &Candidate<'_>,
+        at: Millis,
+        revision: Revision,
+    ) -> T3Return {
+        let latest_usage = match (
+            self.state(Kind::Run, c.run),
+            self.state(Kind::Active, self.thread),
+            self.state(Kind::Turn, turn),
+        ) {
+            (State::Known(run), State::Known(active), State::Known(turn)) => {
+                // runRanAfter compares end times before ordinals. A late
+                // completion from an earlier run can change which usage wins.
+                let order = |r: &Snapshot| (r.completed_at.unwrap_or(Millis::MAX), r.ordinal);
+                let newer = self.of(Kind::Run).any(|(_,e)| matches!(&e.state, State::Known(r) if r.started && order(r)>order(run)));
+                if newer {
+                    Err(STALE_USAGE)
+                } else if run.status.as_deref() == Some("rolled_back")
+                    || turn.provider_thread != active.active_provider_thread
+                {
+                    Ok(false)
+                } else if self.poison(Kind::Turn).is_err() || turn.usage_at != c.usage_at {
+                    Err(STALE_USAGE)
+                } else {
+                    Ok(turn.usage_at.is_some())
+                }
+            }
+            _ => Err(MISSING),
+        };
+        T3Return {
+            run: crate::safe::digest(next),
+            at,
+            busy: self.busy(false),
+            latest_usage,
+            checks_staleness: revision >= Revision::Retry,
+        }
     }
 
     /// Sweep the events in order, recording each candidate's guards from its run's
@@ -1168,6 +1366,9 @@ impl<'a> Log<'a> {
                     if run.is_some() && arms.last() != Some(&(from, Err(UNSUPPORTED))) {
                         arms.push((from, Err(UNSUPPORTED)));
                     }
+                    if candidates[t].1.scheduled_task.is_some() {
+                        trackers[t].uncertain_schedule(from, UNSUPPORTED);
+                    }
                     trackers[t].span(from, Err(UNSUPPORTED));
                     // A snooze may end before or after the undated event, so its end is
                     // unknown too, until the next dated event.
@@ -1193,13 +1394,45 @@ impl<'a> Log<'a> {
             placed.push(at);
             last = Some(at);
             // Events committed together are read together.
-            let mut armed = false;
+            let mut armed = None;
             let mut completed = Vec::new();
             while let Some(e) = events[..end].get(i).filter(|e| e.at == Some(dated)) {
                 if let Some(run) = completed_run(e) {
-                    armed = true;
+                    armed = e.snapshot.as_ref();
                     if !self.completed(run) {
                         completed.push(run);
+                    }
+                }
+                if let Some(s) = &e.snapshot {
+                    for &t in &live {
+                        let (turn, c) = candidates[t];
+                        let tracker = &mut trackers[t];
+                        if let Some(mode) = e.idle {
+                            if s.status.as_deref() == Some("interrupted") {
+                                tracker.interrupted_run = s.id.clone();
+                                tracker.guards.interrupted = Some(T3Interruption {
+                                    at,
+                                    mode,
+                                    queued: self.busy(true),
+                                    checks_retry: tracker.revision >= Revision::Retry,
+                                    retried: false,
+                                });
+                            } else if s.retry_of.is_some()
+                                && s.retry_of == tracker.interrupted_run
+                                && let Some(retry) = &mut tracker.guards.interrupted
+                            {
+                                retry.retried = true;
+                            }
+                        } else if e.kind == Some(Some(Kind::Run))
+                            && !e.updated
+                            && let Some(next) = &s.id
+                            && s.ordinal
+                                .zip(self.get(Kind::Run, c.run).and_then(|r| r.first.ordinal))
+                                .is_some_and(|(new, old)| new > old)
+                        {
+                            tracker.guards.returning =
+                                Some(self.returning(next, turn, c, at, tracker.revision));
+                        }
                     }
                 }
                 self.apply(e);
@@ -1232,13 +1465,29 @@ impl<'a> Log<'a> {
             }
             live.retain(|&t| {
                 let (_, c) = candidates[t];
-                let guard = trackers[t].record(self, c, at);
-                if armed {
+                let tracker = &mut trackers[t];
+                if let Some(arm) = armed {
+                    tracker.revision = self.revision(arm, dated);
+                    if arm.checkpoint && arm.id.as_deref() == Some(c.run) {
+                        tracker.guards.checkpoint_at.get_or_insert(at);
+                    }
+                }
+                let guard = tracker.record(self, c, at);
+                if armed.is_some() {
                     // The arm itself falls somewhere in a disputed span.
                     let arm = disputed.map_or((at, guard), |from| (from, Err(REORDERED)));
-                    let arms = &mut trackers[t].guards.arms;
+                    let arms = &mut tracker.guards.arms;
                     if arms.last() != Some(&arm) {
                         arms.push(arm);
+                    }
+                    if c.scheduled_task.is_some() {
+                        if let Some(from) = disputed {
+                            tracker.uncertain_schedule(from, REORDERED);
+                        } else if let Some(schedule) =
+                            self.schedule(c, at, tracker.revision).transpose()
+                        {
+                            tracker.guards.scheduled.push((at, schedule));
+                        }
                     }
                 }
                 if self.superseded(c.run) {
@@ -1270,33 +1519,30 @@ impl<'a> Log<'a> {
 }
 
 /// One candidate's guards as the sweep records them.
+#[derive(Default)]
 struct Tracker {
     started: bool,
+    revision: Revision,
+    interrupted_run: Option<String>,
     guards: T3Guards,
     /// When a snooze ends before the next event.
     wake: Option<Millis>,
 }
 
-impl Default for Tracker {
-    fn default() -> Self {
-        Self {
-            started: false,
-            guards: T3Guards {
-                arms: vec![],
-                spans: vec![],
-            },
-            wake: None,
-        }
-    }
-}
-
 impl Tracker {
     /// Evaluate the guards at `at`, and note when a snooze in effect then ends.
     fn record(&mut self, log: &Log<'_>, c: &Candidate<'_>, at: Millis) -> T3Guard {
-        let guard = log.guard(c, at);
+        let guard = log
+            .blocked(c, at, self.revision, false)
+            .map(|blocked| !blocked);
         self.span(at, guard);
         self.wake = log.wake(at);
         guard
+    }
+
+    fn uncertain_schedule(&mut self, from: Millis, reason: &'static str) {
+        self.guards.scheduled.retain(|(t, _)| *t < from);
+        self.guards.scheduled.push((from, Err(reason)));
     }
 
     /// Leave the guards from `from`, the last undisputed batch, until `to` unknown, and
@@ -1308,6 +1554,19 @@ impl Tracker {
         if k < arms.len() {
             arms.truncate(k);
             arms.push((from, Err(REORDERED)));
+        }
+        if self
+            .guards
+            .scheduled
+            .last()
+            .is_some_and(|(t, _)| *t >= from)
+        {
+            self.uncertain_schedule(from, REORDERED);
+        }
+        if let Some(ret) = &mut self.guards.returning
+            && ret.at >= from
+        {
+            ret.busy = Err(REORDERED);
         }
         let spans = &mut self.guards.spans;
         spans.truncate(spans.partition_point(|(t, _)| *t < from));
@@ -1327,6 +1586,8 @@ impl Tracker {
 
 #[cfg(test)]
 mod tests {
+    mod parity;
+
     use super::*;
     use rusqlite::Connection;
     use serde_json::{Value, json};
@@ -1400,6 +1661,7 @@ mod tests {
     /// yet completed; nothing was pruned.
     struct Fixture {
         db: Connection,
+        scheduled: bool,
         sequence: i64,
         /// When the projection last recorded the turn's usage, in seconds.
         usage: i64,
@@ -1407,11 +1669,15 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::schema(include_str!("../../test/fixtures/t3-schema.sql"))
+        }
+
+        fn schema(schema: &str) -> Self {
             let db = Connection::open_in_memory().unwrap();
-            db.execute_batch(include_str!("../../test/fixtures/t3-schema.sql"))
-                .unwrap();
+            db.execute_batch(schema).unwrap();
             let mut f = Self {
                 db,
+                scheduled: false,
                 sequence: 0,
                 usage: 4,
             };
@@ -1504,7 +1770,8 @@ mod tests {
                         thread: "th",
                         run,
                         usage_at: Some(at(self.usage)),
-                        compactable: true,
+                        compactable: Some(true),
+                        scheduled_task: self.scheduled.then_some("sender"),
                     };
                     (*turn, c)
                 })
@@ -1531,6 +1798,7 @@ mod tests {
         T3Guards {
             arms: arms.iter().map(|(t, g)| (at(*t), *g)).collect(),
             spans: spans.iter().map(|(t, g)| (at(*t), *g)).collect(),
+            ..Default::default()
         }
     }
 
@@ -1702,7 +1970,7 @@ mod tests {
         );
     }
 
-    /// T3 types added since the pinned revision, with what each stores.
+    /// T3 types added after c4ce7b0, with what each stores.
     fn newer_events() -> [(&'static str, Value); 4] {
         [
             (
@@ -1725,7 +1993,7 @@ mod tests {
     }
 
     #[test]
-    fn event_types_newer_than_the_pin_keep_the_guards_known() {
+    fn audited_event_types_keep_the_guards_known() {
         for (event_type, payload) in newer_events() {
             let mut f = Fixture::new();
             f.event(5, event_type, payload.clone())
@@ -2022,6 +2290,16 @@ mod tests {
             );
         let mut guards = f.guards(&[("turn1", "run1"), ("turn2", "run2")], 3600);
         assert_eq!(
+            guards.get_mut("turn1").unwrap().returning.take(),
+            Some(T3Return {
+                run: crate::safe::digest("run3"),
+                at: at(40),
+                busy: Ok(false),
+                latest_usage: Ok(true),
+                checks_staleness: false
+            })
+        );
+        assert_eq!(
             guards.remove("turn1").unwrap(),
             expect(
                 &[(10, Ok(true))],
@@ -2041,7 +2319,7 @@ mod tests {
     fn recorded_idle_compactions_leave_the_replayed_timeline() {
         let mut f = Fixture::new();
         let message = |id: &str, created_by: &str| {
-            json!({"text":" /COMPACT ","createdBy":created_by,"creationSource":"server",
+            json!({"role":"user","text":" /COMPACT ","createdBy":created_by,"creationSource":"server",
                 "runId":id})
         };
         let record = |f: &mut Fixture, id: &str, ordinal: i64, created_by: &str| {

@@ -16,10 +16,35 @@ use crate::discovery::DiscoveryOptions;
 use crate::model::*;
 use crate::safe::{ScanError, digest, identity, iso, parse_instant};
 
+// T3's isCompactionCommandMessage and idleCompactionOf. Keep the text comparison
+// in SQLite, including the ECMAScript trim set. Both joins must attribute the
+// same runs, including retry messages after a restart.
+macro_rules! compact_text {
+    () => {
+        "lower(trim(json_extract(msg.payload_json,'$.text'),
+          char(9,10,11,12,13,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,
+               8200,8201,8202,8232,8233,8239,8287,12288,65279)))='/compact'"
+    };
+}
+macro_rules! idle_mode {
+    () => {
+        concat!(
+            "CASE WHEN json_extract(msg.payload_json,'$.role')='user'
+             AND COALESCE(json_array_length(msg.payload_json,'$.attachments'),0)=0 AND ",
+            compact_text!(),
+            " THEN COALESCE(json_extract(msg.payload_json,'$.idleCompaction'),
+              CASE WHEN json_extract(msg.payload_json,'$.createdBy')='agent'
+                AND json_extract(msg.payload_json,'$.creationSource')='server'
+              THEN 'beforeCacheExpires' END) END"
+        )
+    };
+}
+
 mod guards;
+pub(crate) use guards::DRIFTED;
 
 /// The upstream implementation whose settings and projections this adapter supports.
-pub const SOURCE: &str = "https://github.com/pingdotgg/t3code/tree/c4ce7b0fd74f6beb37ed6034f5c8416e5aa7e165 (2026-11-08)";
+pub const SOURCE: &str = "https://github.com/pingdotgg/t3code/tree/2cc6823dbc0ed54dc85d467a1e456e24517fda64 (2026-12-30)";
 /// T3's default text-generation model on its default Codex instance.
 const DEFAULT_TEXT_MODEL: &str = "gpt-6-luna";
 const AUDITED_TEXT_DEFAULTS: &str =
@@ -1676,16 +1701,23 @@ const TURN: &str = concat!(
    WHERE json_extract(o.value,'$.id')='serviceTier'),
  (SELECT count(*) FROM json_each(e.payload_json,'$.modelSelection.options') o
    WHERE json_extract(o.value,'$.id')='fastMode'),
- e.occurred_at,
- CASE WHEN lower(trim(json_extract(msg.payload_json,'$.text')))='/compact'
-   THEN COALESCE(json_extract(msg.payload_json,'$.idleCompaction'),
-     CASE WHEN json_extract(msg.payload_json,'$.createdBy')='agent'
-       AND json_extract(msg.payload_json,'$.creationSource')='server' THEN 'beforeCacheExpires' END) END,
- msg.message_id IS NOT NULL AND COALESCE(lower(trim(json_extract(msg.payload_json,'$.text'))),'') != '/compact'
+ e.occurred_at, ",
+    idle_mode!(),
+    ", CASE WHEN json_type(msg.payload_json,'$.text')='text'
+          AND (json_type(msg.payload_json,'$.scheduledTaskId') IS NULL
+               OR json_type(msg.payload_json,'$.scheduledTaskId')='text')
+        THEN NOT (",
+    compact_text!(),
+    ") END,
+ CASE WHEN json_type(msg.payload_json,'$.scheduledTaskId')='text'
+      THEN json_extract(msg.payload_json,'$.scheduledTaskId') END,
+ json_extract(m.payload_json,'$.tokenUsage.promptCacheTtlMs')
  FROM matched m
  LEFT JOIN orchestration_events e ON e.sequence=?2
  LEFT JOIN orchestration_v2_projection_runs r ON r.run_id=m.run_id AND r.thread_id=m.thread_id
- LEFT JOIN orchestration_v2_projection_messages msg ON msg.message_id=json_extract(r.payload_json,'$.userMessageId') AND msg.thread_id=m.thread_id",
+ LEFT JOIN orchestration_v2_projection_messages msg ON msg.message_id=CASE WHEN octet_length(r.payload_json)<=?3
+    THEN json_extract(r.payload_json,'$.userMessageId') END AND msg.thread_id=m.thread_id
+    AND octet_length(msg.payload_json)<=?3",
 );
 
 /// The longest SQLite value the adapter reads, bounding what a T3 database can make it hold.
@@ -1780,7 +1812,8 @@ struct TurnRow {
     thread: Option<String>,
     run: Option<String>,
     /// Whether the run's user message exists and is not `/compact`, so it can arm the timer.
-    compactable: bool,
+    compactable: Option<bool>,
+    scheduled_task: Option<String>,
     /// What the turn records for every request it joins, read once; None when incomplete.
     evidence: Option<std::sync::Arc<T3Request>>,
 }
@@ -1788,6 +1821,8 @@ impl TurnRow {
     fn read(row: &rusqlite::Row<'_>, bound_ms: Millis) -> Self {
         let completed_at = instant(text_column(row, 8));
         let usage_updated_at = instant(text_column(row, 9));
+        let compactable = bool_column(row, 19);
+        let scheduled_task = text_column(row, 20);
         let evidence = (|| {
             // A row missing its thread, attempt or provider turn is incomplete evidence,
             // though only the run is kept.
@@ -1806,6 +1841,8 @@ impl TurnRow {
                 },
                 completed_at,
                 usage_updated_at,
+                cache_ttl_ms: integer_column(row, 21).filter(|t| matches!(t, 300_000 | 3_600_000)),
+                scheduled: compactable.map(|_| scheduled_task.is_some()),
                 used_tokens: integer_column(row, 10).filter(|n| {
                     (0..=crate::safe::MAX_SAFE_INTEGER).contains(n)
                         && usage_updated_at.is_some_and(|t| t <= bound_ms)
@@ -1831,7 +1868,8 @@ impl TurnRow {
             event_time: instant(text_column(row, 17)),
             thread: text_column(row, 2),
             run: text_column(row, 3),
-            compactable: bool_column(row, 19) == Some(true),
+            compactable,
+            scheduled_task,
             evidence: evidence.map(std::sync::Arc::new),
         }
     }
@@ -2269,7 +2307,7 @@ fn metadata(
                     .first(&run, &attempt)?,
                 _ => None,
             };
-            let mut query = turn_query.query(rusqlite::params![turn, selection])?;
+            let mut query = turn_query.query(rusqlite::params![turn, selection, VALUE_BOUND])?;
             if let Some(row) = query.next()? {
                 rows.push((turn, TurnRow::read(row, bound_ms)));
             }
@@ -2284,6 +2322,7 @@ fn metadata(
                         run: row.run.as_deref()?,
                         usage_at: row.usage_updated_at.filter(|t| *t <= bound_ms),
                         compactable: row.compactable,
+                        scheduled_task: row.scheduled_task.as_deref(),
                     },
                 ))
             })
@@ -3980,6 +4019,82 @@ mod tests {
         );
     }
     #[test]
+    fn idle_joins_agree_on_commands_and_keep_scheduled_content_inside_sqlite() {
+        for schema in [
+            include_str!("../test/fixtures/t3-schema-c4ce7b0.sql"),
+            include_str!("../test/fixtures/t3-schema.sql"),
+        ] {
+            let w = Workspace::new();
+            let root = state(&w, json!({}));
+            let database = db_with_fixture(&root, schema);
+            seed(&database, "claudeAgent", "claudeAgent");
+            for (message, expected, scheduled) in [
+                (
+                    json!({"role":"user","text":"PRIVATE_PROMPT","scheduledTaskId":"PRIVATE_TASK"}),
+                    None,
+                    Some(true),
+                ),
+                (
+                    json!({"role":"user","text":"\u{a0}/COMPACT\n","idleCompaction":"onReturn"}),
+                    Some(T3IdleMode::OnReturn),
+                    Some(false),
+                ),
+                (
+                    json!({"role":"user","text":"/compact","createdBy":"agent","creationSource":"server"}),
+                    Some(T3IdleMode::BeforeCacheExpires),
+                    Some(false),
+                ),
+                (
+                    json!({"role":"assistant","text":"/compact","idleCompaction":"onReturn"}),
+                    None,
+                    Some(false),
+                ),
+                (
+                    json!({"role":"user","text":"/compact","attachments":[{"type":"file"}],"idleCompaction":"onReturn"}),
+                    None,
+                    Some(false),
+                ),
+                (
+                    json!({"role":"user","text":"PRIVATE_PROMPT","scheduledTaskId":{}}),
+                    None,
+                    None,
+                ),
+                (
+                    json!({"role":"user","text":"PRIVATE".repeat(160_000)}),
+                    None,
+                    None,
+                ),
+            ] {
+                database
+                    .execute(
+                        "UPDATE orchestration_v2_projection_messages SET payload_json=?1",
+                        [message.to_string()],
+                    )
+                    .unwrap();
+                let turn = database
+                    .query_row(TURN, params!["turn", 1, VALUE_BOUND], |row| {
+                        Ok(TurnRow::read(row, Millis::MAX))
+                    })
+                    .unwrap();
+                let evidence = turn.evidence.unwrap();
+                assert!(!format!("{evidence:?}").contains("PRIVATE"));
+                assert_eq!(
+                    (evidence.idle_mode, evidence.scheduled),
+                    (expected, scheduled)
+                );
+                let idle =
+                    database.query_row(guards::IDLE_RUNS, params!["thread", VALUE_BOUND], |r| {
+                        Ok(mode(text_column(r, 2)))
+                    });
+                match expected {
+                    Some(_) => assert_eq!(idle.unwrap(), expected),
+                    None => assert!(matches!(idle, Err(rusqlite::Error::QueryReturnedNoRows))),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn claude_exact_sdk_items_link_idle_runs_without_exporting_text() {
         let w = Workspace::new();
         let root = state(
@@ -3992,7 +4107,10 @@ mod tests {
         database
             .execute(
                 "UPDATE orchestration_v2_projection_messages SET payload_json=?1",
-                [json!({"text":"/compact","idleCompaction":"beforeCacheExpires"}).to_string()],
+                [
+                    json!({"role":"user","text":"/compact","idleCompaction":"beforeCacheExpires"})
+                        .to_string(),
+                ],
             )
             .unwrap();
         database.execute("UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.modelSelection.model','claude-opus-5-5','$.modelSelection.options',json('[{\"id\":\"fastMode\",\"value\":false}]'))",[]).unwrap();
@@ -5240,6 +5358,8 @@ mod tests {
                 (FIRST_ITEM.to_string(), 0, false),
                 (guards::BOUNDARY.to_string(), 0, false),
                 (guards::IDLE_RUNS.to_string(), 0, false),
+                (guards::service::MIGRATIONS.to_string(), 0, false),
+                (guards::service::TASKS.to_string(), 0, false),
                 (guards::events_query(), 0, false),
                 (guards::projection_query(), 0, false),
             ] {

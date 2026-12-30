@@ -4025,7 +4025,7 @@ fn reason(result: &CheckResult, r: &Common<'_>) -> String {
             }
             .into();
         }
-        CheckResult::T3Idle(_) => return "Lowest estimated changed cost among off, conditional on-return acceptance and conditional proactive server liveness; sessions without lifecycle or summary evidence are extrapolated from the priced ones.".into(),
+        CheckResult::T3Idle(_) => return "Lowest estimated changed cost assuming return offers are accepted and the server stays live with no outstanding checkpoint, background copy or wake. Either enabled mode can compact after a scheduled run. Sessions missing evidence are extrapolated from priced sessions.".into(),
         CheckResult::Idle(_) => {
             return if r.recommended.is_none() {
                 "Idle prerequisites are inapplicable or required cost/eligibility inputs remain unpriced."

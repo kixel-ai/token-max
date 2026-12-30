@@ -2485,10 +2485,17 @@ pub fn t3_idle_checks(options: &IdleOptions<'_>) -> Vec<crate::model::T3IdleChec
                 } else {
                     "captured native requests plus a separately bounded T3 SQLite snapshot"
                 }.into(),
-                baseline: format!("{}; onReturn assumes accepting the offered summary, beforeCacheExpires assumes the server remains running until its observed-expiry timer fires",instance.idle_mode.as_str()),
+                baseline: format!("{}. Both enabled modes assume a live server, settled checkpoint and background copy, and no owed background wake. onReturn assumes accepting an offered summary.",instance.idle_mode.as_str()),
                 requests: requests.iter().filter(|r|since.is_none_or(|s|r.time>=s)).count() as u64, coverage: best.map(|s| s.coverage),
                 savings_usd: savings.filter(|_|applicable), margin, monthly_savings_usd: savings.filter(|_|applicable).zip(since).filter(|(_,s)| options.now>*s).map(|(v,s)| monthly(v, Some(s), Some(options.now))), break_even: None,
-                assumptions: vec!["T3 beforeCacheExpires uses observed promptCacheExpiresAt minus two minutes, at least 200000 tokens, a completed listed main thread, no pending/background work, and the active Claude session, rebuilt from T3's event log at each completed-run event and when the timer fires; state that holds the timer in only some T3 revisions, such as a running subagent or command, is unknown; 5m and 1h caches both apply".into(), "T3 keeps about one day of its event log, so the window starts where it becomes complete; gaps that open earlier stay as recorded in every mode".into(), "onReturn is conditional on the SDK offering its resume dialog when a new run resumes a cold session of at least 200000 tokens, and on user acceptance; off also suppresses that dialog".into(), "Proactive timers live in memory and disappear on restart; configured mode alone does not prove summary generation. Final eligible periods pay for a summary with no resumed-prefix benefit".into(), "Summary output and the full resumed prefix use the existing compatible native compaction calibration; absent calibration and lifecycle evidence leave a session unpriced, and each mode is extrapolated over such sessions from the priced ones some mode could act on, assuming they resemble each other; sessions no mode acts on count exactly".into()],
+                assumptions: vec![
+                    "beforeCacheExpires checks the active Claude session at each completion and two minutes before observed expiry (5m or 1h). Both enabled modes can compact immediately after a scheduled run of at least 200000 tokens if all continuing tasks miss expiry and no native work remains.".into(),
+                    "The server stays alive, checkpoint capture and background compaction preparation settle in time, and the live session owes no background wake. These in-memory waits are unobservable unless a related event survives. Final summaries pay without a return benefit.".into(),
+                    "Migration bounds assume one server upgrading in order. Databases newer than the audited T3 source are assumed to follow its pinned predicate. Conflicting revisions, changed task records and unknown events can leave gaps unpriced.".into(),
+                    "T3 retains at least a day of events. Gaps before the retained window stay as recorded. Scheduled replay assumes no unrecorded removal of a competing task and the same enabled provider instance.".into(),
+                    "onReturn assumes a cold session of at least 200000 tokens gets a return offer and the user accepts. The server can skip a stale client command. off also suppresses the SDK resume dialog.".into(),
+                    "Summary output and resumed prefixes use compatible native compactions. Missing calibration or lifecycle evidence leaves a session unpriced. Estimates assume these sessions resemble priced sessions a mode could change. Unaffected sessions count exactly.".into(),
+                ],
                 uncertainty: instance.limitations.iter().chain(&unresolved_windows).cloned().collect(), sources: vec![crate::t3::SOURCE.into()],
                 upgrade: None,
             }, current_settings: current, after_recommendations: after,
@@ -2535,8 +2542,6 @@ fn t3_fire(
 
 /// T3 starts its proactive summary this long before the observed cache expiry.
 const T3_LEAD: Millis = 2 * 60_000;
-/// The shortest cache lifetime, 5m, minus the lead: no proactive timer fires sooner.
-const T3_EARLIEST: Millis = 3 * 60_000;
 /// No cache goes cold sooner than the 5m lifetime, so no earlier return is offered a summary.
 const T3_COLDEST: Millis = 5 * 60_000;
 /// T3 and the SDK leave smaller contexts alone.
@@ -2546,8 +2551,137 @@ const T3_MIN_TOKENS: i64 = 200_000;
 #[derive(Clone, Copy, PartialEq)]
 enum OnReturn {
     Skip,
-    Generate,
+    Generate(Millis),
     Unknown(&'static str),
+}
+
+type Fire = Result<Option<Millis>, &'static str>;
+
+/// A checkpoint re-arm is evidence that capture may still have been in
+/// progress at the first dispatch. With no such evidence this is one of
+/// the explicit in-memory assumptions, not a reason to lose every gap.
+fn dispatch(g: &crate::model::T3Guards, at: Millis) -> Fire {
+    if g.checkpoint_at.is_some_and(|t| at < t) {
+        Err("T3 recorded the turn-end checkpoint after this possible dispatch")
+    } else {
+        Ok(Some(at))
+    }
+}
+
+fn scheduled_fire(g: &crate::model::T3Guards, expires: Millis, until: Millis) -> Fire {
+    for &(at, schedule) in &g.scheduled {
+        if at >= until {
+            break;
+        }
+        let schedule = schedule?;
+        if schedule.certain_before.is_some_and(|next| expires < next) {
+            return dispatch(g, at);
+        }
+        if expires < schedule.possible_before {
+            return Err(crate::t3::DRIFTED);
+        }
+    }
+    Ok(None)
+}
+
+/// Both modes try the scheduled path. Only beforeCacheExpires retains a
+/// lead timer. Once inside the lead the ordinary dispatch is already due.
+fn service_fire(
+    meta: &crate::model::T3Request,
+    expires: Millis,
+    end: Millis,
+    proactive: bool,
+) -> Fire {
+    if !proactive && meta.scheduled == Some(false) {
+        return Ok(None);
+    }
+    let g = meta.guards.as_deref().ok_or(
+        "T3 pruned the completion of this gap's run, so its lifecycle guards cannot be rebuilt",
+    )?;
+    let until = expires.min(end);
+    let lead = expires - T3_LEAD;
+    if meta.scheduled.is_none() {
+        if g.arms
+            .iter()
+            .filter(|(at, _)| *at < until)
+            .all(|(_, guard)| *guard == Ok(false))
+        {
+            return Ok(None);
+        }
+        return Err("T3 did not retain the message that identifies a scheduled run");
+    }
+    let immediate = scheduled_fire(g, expires, if proactive { until.min(lead) } else { until })?;
+    if !proactive || immediate.is_some() {
+        return Ok(immediate);
+    }
+    match t3_fire(g, lead, until)? {
+        Some(at) => {
+            // findSettled precedes even the ordinary lead dispatch. An
+            // unsettled sender at that completion could have delayed both.
+            if let Some((_, Err(reason))) = g.scheduled.iter().find(|(arm, _)| *arm == at) {
+                return Err(reason);
+            }
+            dispatch(g, at)
+        }
+        None => Ok(None),
+    }
+}
+
+/// A restarted /compact bypasses the ordinary dispatch predicates. The
+/// restart service checks warmth only for proactive sends without queued
+/// input. The set of *unheld* queued runs and actual restart time are lost.
+fn retry(
+    g: &crate::model::T3Guards,
+    mode: crate::model::T3IdleMode,
+    expires: Option<Millis>,
+) -> Fire {
+    let Some(interrupted) = g.interrupted.filter(|i| i.mode == mode) else {
+        return Ok(None);
+    };
+    if !interrupted.checks_retry {
+        return Err(crate::t3::DRIFTED);
+    }
+    if interrupted.retried {
+        return Err("T3 retried an interrupted idle compaction without a linked applied boundary");
+    }
+    if mode == crate::model::T3IdleMode::BeforeCacheExpires
+        && expires.is_some_and(|end| end <= interrupted.at)
+        && !interrupted.queued?
+    {
+        return Ok(None);
+    }
+    Err("T3 interrupted an idle compaction and its restart or queued-message retry is unresolved")
+}
+
+/// A stale T3 client dispatch is different from the SDK's resume dialog.
+/// Check the former where the next dispatch is recorded. A retry already
+/// passed that check. A fully cached request has no observed TTL, so T3's
+/// client uses its 70 minute fallback (resumeCompactionAvailableAtMs).
+fn return_dispatch(
+    meta: &crate::model::T3Request,
+    next: &Id,
+    end: Millis,
+    lifetime: Millis,
+) -> OnReturn {
+    let Some(ret) = meta.guards.as_ref().and_then(|g| g.returning.as_ref()) else {
+        return OnReturn::Generate(end);
+    };
+    if &ret.run != next || ret.at > end {
+        return OnReturn::Unknown("T3's next dispatch could not be matched to this return");
+    }
+    let stale = (|| {
+        if ret.busy? {
+            return Ok(true);
+        }
+        let ttl = meta.cache_ttl_ms.map_or(70 * 60_000, |_| lifetime);
+        Ok(ret.latest_usage? && meta.usage_updated_at.is_some_and(|t| ret.at < t + ttl))
+    })();
+    match stale {
+        Ok(false) => OnReturn::Generate(end),
+        Ok(true) if ret.checks_staleness => OnReturn::Skip,
+        Ok(true) => OnReturn::Unknown(crate::t3::DRIFTED),
+        Err(reason) => OnReturn::Unknown(reason),
+    }
 }
 
 struct T3Gap<'a> {
@@ -2659,13 +2793,35 @@ fn t3_comparison(
                 .filter(|t| completed < *t)
                 .map(|t| (t - T3_LEAD).max(completed));
             // When the timer would send `/compact`, from the guards rebuilt for this run.
-            let fired = expires.map(|expires| {
-                let guards = meta
-                    .and_then(|t| t.guards.as_deref())
-                    .ok_or("T3 pruned the completion of this gap's run, so its lifecycle guards cannot be rebuilt")?;
-                t3_fire(guards, expires - T3_LEAD, expires.min(end))
-            });
-            let trigger = fired.and_then(|f| f.ok().flatten());
+            let service = |proactive: bool| {
+                let Some(meta) = meta else {
+                    return Err(
+                        "no unique T3 turn joins this native request, so a scheduled completion cannot be ruled out",
+                    );
+                };
+                if meta.status != "completed"
+                    || tokens.is_some_and(|n| n < T3_MIN_TOKENS)
+                    || (!proactive && meta.scheduled == Some(false))
+                {
+                    return Ok(None);
+                }
+                let Some(expires) = expires else {
+                    return if meta.usage_updated_at.is_some() && meta.cache_expires_at.is_none() {
+                        Ok(None)
+                    } else {
+                        Err("T3 recorded no usable expiry for the run's last request")
+                    };
+                };
+                if completed >= expires || completed >= end {
+                    return Ok(None);
+                }
+                if tokens.is_none() {
+                    return Err("the context size of the run's last request is unrecorded");
+                }
+                service_fire(meta, expires, end, proactive)
+            };
+            let fired = service(true);
+            let trigger = fired.ok().flatten();
             let boundary = boundaries.get(&*r.session).and_then(|b| {
                 b.iter()
                     .copied()
@@ -2676,15 +2832,18 @@ fn t3_comparison(
                 .and_then(|t| t.idle_mode);
             // A recorded compaction shows when T3 fired under the current TTL; another TTL
             // moves the timer, so that gap is judged like any other.
-            let (status, reason) = if observed.is_some() && ttl == profile.ttl.main.one().value {
+            let recorded = observed.filter(|_| ttl == profile.ttl.main.one().value);
+            let interrupted = |mode| {
+                if recorded == Some(mode) {
+                    return Ok(None);
+                }
+                meta.and_then(|t| t.guards.as_ref())
+                    .map_or(Ok(None), |g| retry(g, mode, expires))
+            };
+            let (status, reason) = if recorded == Some(T3IdleMode::BeforeCacheExpires) {
                 (
                     PeriodStatus::Eligible,
                     "explicit idle run identity and native applied compaction boundary",
-                )
-            } else if next.is_some() && start_floor.is_some_and(|f| end < f + T3_EARLIEST) {
-                (
-                    PeriodStatus::Censored,
-                    "return precedes the earliest timer a 5m cache allows",
                 )
             } else if meta.is_none() {
                 (
@@ -2696,7 +2855,9 @@ fn t3_comparison(
                     PeriodStatus::Ineligible,
                     "T3 context is below 200000 tokens",
                 )
-            } else if earliest.is_some_and(|t| end < t) {
+            } else if let Err(reason) = interrupted(T3IdleMode::BeforeCacheExpires) {
+                (PeriodStatus::Unknown, reason)
+            } else if earliest.is_some_and(|t| end < t) && fired == Ok(None) {
                 (
                     PeriodStatus::Censored,
                     "return or final snapshot precedes the observed-expiry timer",
@@ -2730,8 +2891,8 @@ fn t3_comparison(
                 )
             } else {
                 match fired {
-                    Some(Err(reason)) => (PeriodStatus::Unknown, reason),
-                    Some(Ok(None))
+                    Err(reason) => (PeriodStatus::Unknown, reason),
+                    Ok(None)
                         if meta
                             .and_then(|t| t.guards.as_ref())
                             .is_some_and(|g| g.arms.is_empty()) =>
@@ -2741,52 +2902,60 @@ fn t3_comparison(
                             "T3's run never completed, so it armed no timer",
                         )
                     }
-                    Some(Ok(None)) => (
+                    Ok(None) => (
                         PeriodStatus::Ineligible,
                         "T3's lifecycle guards held its timer until the user returned or the cache expired",
                     ),
-                    _ => (
+                    Ok(Some(at)) if earliest.is_some_and(|t| at < t) => (
+                        PeriodStatus::Eligible,
+                        "scheduled continuation misses expiry and no other task reuses the warm cache",
+                    ),
+                    Ok(Some(_)) => (
                         PeriodStatus::Eligible,
                         "completed main-thread run with observed expiry and lifecycle guards rebuilt from T3's event log; generation remains conditional on server liveness",
                     ),
                 }
             };
-            // The SDK offers its resume dialog when a new run resumes a cold session, which
-            // needs no T3 lifecycle guard or recorded expiry.
-            let on_return = match next {
-                None => OnReturn::Skip,
-                Some(_) if observed == Some(crate::model::T3IdleMode::OnReturn) => {
-                    OnReturn::Generate
-                }
-                Some(_) if start_floor.is_some_and(|f| end < f + T3_COLDEST) => OnReturn::Skip,
-                Some(n) => match (meta, n.t3.as_ref()) {
-                    (Some(a), Some(b)) if a.run == b.run => OnReturn::Skip,
-                    (Some(_), Some(_)) => match ttl.map(ttl_milliseconds) {
-                        None => OnReturn::Unknown("the effective main cache TTL is unknown"),
-                        // T3's recorded expiry is exact; otherwise the start lies between its
-                        // floor and `r.time`.
-                        Some(_) if expires.is_some_and(|e| end < e) => OnReturn::Skip,
-                        Some(life)
-                            if expires.is_none()
-                                && end < r.time + life
-                                && start_floor.is_none_or(|f| end >= f + life) =>
-                        {
-                            OnReturn::Unknown(
-                                "the request start is unrecorded, so whether the cache was cold at return is unknown",
-                            )
-                        }
-                        Some(life) if expires.is_none() && end < r.time + life => OnReturn::Skip,
-                        Some(_) => match tokens {
-                            None => OnReturn::Unknown(
-                                "the context size of the run's last request is unrecorded",
-                            ),
-                            Some(n) if n < T3_MIN_TOKENS => OnReturn::Skip,
-                            Some(_) => OnReturn::Generate,
+            // A warm scheduled summary replaces the later return summary, even
+            // if the return falls after expiry or is never observed.
+            let on_return = match (recorded, interrupted(T3IdleMode::OnReturn), service(false)) {
+                (Some(T3IdleMode::OnReturn), _, _) => OnReturn::Generate(boundary.unwrap().time),
+                (_, Err(reason), _) | (_, _, Err(reason)) => OnReturn::Unknown(reason),
+                (_, _, Ok(Some(at))) => OnReturn::Generate(at),
+                _ => match next {
+                    None => OnReturn::Skip,
+                    Some(_) if start_floor.is_some_and(|f| end < f + T3_COLDEST) => OnReturn::Skip,
+                    Some(n) => match (meta, n.t3.as_ref()) {
+                        (Some(a), Some(b)) if a.run == b.run => OnReturn::Skip,
+                        (Some(prior), Some(next_run)) => match ttl.map(ttl_milliseconds) {
+                            None => OnReturn::Unknown("the effective main cache TTL is unknown"),
+                            // T3's recorded expiry is exact; otherwise the start lies between its
+                            // floor and `r.time`.
+                            Some(_) if expires.is_some_and(|e| end < e) => OnReturn::Skip,
+                            Some(life)
+                                if expires.is_none()
+                                    && end < r.time + life
+                                    && start_floor.is_none_or(|f| end >= f + life) =>
+                            {
+                                OnReturn::Unknown(
+                                    "the request start is unrecorded, so whether the cache was cold at return is unknown",
+                                )
+                            }
+                            Some(life) if expires.is_none() && end < r.time + life => {
+                                OnReturn::Skip
+                            }
+                            Some(life) => match tokens {
+                                None => OnReturn::Unknown(
+                                    "the context size of the run's last request is unrecorded",
+                                ),
+                                Some(n) if n < T3_MIN_TOKENS => OnReturn::Skip,
+                                Some(_) => return_dispatch(prior, &next_run.run, end, life),
+                            },
                         },
+                        _ => OnReturn::Unknown(
+                            "no unique T3 turn joins a request around this gap, so whether a new run resumed it is unknown",
+                        ),
                     },
-                    _ => OnReturn::Unknown(
-                        "no unique T3 turn joins a request around this gap, so whether a new run resumed it is unknown",
-                    ),
                 },
             };
             let kind = PeriodKind {
@@ -2862,7 +3031,7 @@ fn t3_comparison(
         .iter()
         .filter(|g| {
             matches!(g.status, PeriodStatus::Eligible | PeriodStatus::Unknown)
-                || matches!(g.on_return, OnReturn::Generate | OnReturn::Unknown(_))
+                || matches!(g.on_return, OnReturn::Generate(_) | OnReturn::Unknown(_))
                 || g.boundary.is_some()
         })
         .map(|g| &*g.previous.session)
@@ -3075,9 +3244,9 @@ fn t3_replay(
     if mode != T3IdleMode::Off {
         for (i, gap) in gaps.iter().enumerate() {
             let at = if mode == T3IdleMode::OnReturn {
-                match (gap.on_return, gap.next) {
-                    (OnReturn::Generate, Some(next)) => next.time,
-                    (OnReturn::Unknown(reason), _) => {
+                match gap.on_return {
+                    OnReturn::Generate(at) => at,
+                    OnReturn::Unknown(reason) => {
                         ledger.charge(&gap.previous.session, unknown_cost(reason));
                         continue;
                     }
@@ -4815,6 +4984,8 @@ mod tests {
                     status: "completed",
                     completed_at: Some(r.end_time),
                     usage_updated_at: Some(r.end_time),
+                    cache_ttl_ms: Some(ttl_milliseconds(ttl)),
+                    scheduled: Some(false),
                     used_tokens: r.parts[0].usage.input,
                     cache_expires_at: Some(r.end_time + ttl_milliseconds(ttl)),
                     idle_mode: None,
@@ -4834,6 +5005,7 @@ mod tests {
         std::sync::Arc::new(crate::model::T3Guards {
             arms: arms.iter().map(|a| (*a, at(*a))).collect(),
             spans: spans.to_vec(),
+            ..Default::default()
         })
     }
 
@@ -5259,7 +5431,7 @@ mod tests {
     }
 
     #[test]
-    fn t3_on_return_needs_no_lifecycle_guard_and_the_report_names_what_proactive_lacks() {
+    fn t3_unscheduled_sdk_return_survives_a_pruned_timer_guard_and_the_report_says_why() {
         use crate::model::T3IdleMode::*;
         let mut scan = t3_data(
             vec![request("a", 0.0, 300_000), request("b", 10.0, 320_000)],
@@ -5309,20 +5481,15 @@ mod tests {
             Ttl::FiveMinutes,
             Off,
         );
-        // No 5m-cache timer can fire within three minutes of the request start, joined to
-        // T3 or not. Without a linked start, the previous request's end bounds it.
+        // The ordinary timer cannot fire yet. Without a join we cannot
+        // exclude a scheduled send immediately on completion in either mode.
         scan.requests.iter_mut().find(|r| &*r.id == "a").unwrap().t3 = None;
         let check = t3_check(&scan, 2.5);
         let counts = &check.current_settings.periods;
-        let early = |k: &PeriodKind| {
-            k.status == PeriodStatus::Censored && k.reason.contains("earliest timer a 5m cache")
-        };
-        assert_eq!(periods(counts, early), 1, "{counts:#?}");
-        let proactive = &check.current_settings.scenarios[2];
-        assert_eq!(
-            (proactive.cost.total_usd, proactive.summaries),
-            (Some(Usd::ZERO), 0)
-        );
+        assert_eq!(counts.with_status(PeriodStatus::Unknown), 1, "{counts:#?}");
+        for mode in &check.current_settings.scenarios[1..] {
+            assert_eq!((mode.cost.total_usd, mode.summaries), (None, 0));
+        }
         // With no earlier request, `a` may have started long before its first record.
         scan.requests.retain(|r| &*r.id != "p");
         let counts = &t3_check(&scan, 2.5).current_settings.periods;
@@ -5361,6 +5528,153 @@ mod tests {
         let s = &check.current_settings.scenarios;
         assert_eq!((s[1].summaries, s[2].summaries), (1, 0));
         assert!(s.iter().all(|s| s.cost.total_usd.is_some()));
+    }
+
+    #[test]
+    fn t3_scheduled_compaction_is_warm_once_even_without_a_return() {
+        use crate::model::{T3IdleMode::*, T3Schedule};
+        for returns in [false, true] {
+            let mut requests = vec![request("a", 0.0, 300_000)];
+            if returns {
+                requests.push(request("b", 10.0, 320_000));
+            }
+            let mut scan = t3_data(requests, Ttl::FiveMinutes, Off);
+            let meta = t3_meta(&mut scan, "a");
+            meta.scheduled = Some(true);
+            let g = std::sync::Arc::make_mut(meta.guards.as_mut().unwrap());
+            let schedule = T3Schedule {
+                possible_before: 15 * MINUTE,
+                certain_before: Some(15 * MINUTE),
+            };
+            g.scheduled = vec![(1, Ok(schedule)), (2, Ok(schedule))];
+            let hour = make_ttl_check("profile", Bucket::Main, Action::Change, Ttl::OneHour);
+            let check = t3_check_with(&scan, if returns { 10.0 } else { 1.0 }, &[&hour]);
+            let s = &check.current_settings.scenarios;
+            assert_eq!(s[0].summaries, 0);
+            for mode in &s[1..] {
+                assert_eq!(mode.summaries, 1);
+                assert_eq!(mode.final_summaries, u64::from(!returns));
+                assert!(mode.cost.total_usd.is_some());
+            }
+            assert_eq!(s[1].cost.total_usd, s[2].cost.total_usd);
+            assert!(
+                check
+                    .after_recommendations
+                    .scenarios
+                    .iter()
+                    .all(|s| s.summaries == 0)
+            );
+            assert!(
+                check
+                    .base
+                    .assumptions
+                    .iter()
+                    .any(|a| a.contains("background wake"))
+            );
+            assert!(
+                check
+                    .base
+                    .assumptions
+                    .iter()
+                    .any(|a| a.contains("pinned predicate"))
+            );
+        }
+    }
+
+    #[test]
+    fn t3_scheduled_reuse_ties_and_observed_waits() {
+        use crate::model::{T3IdleMode::*, T3Schedule};
+        let mut scan = t3_data(vec![request("a", 0.0, 300_000)], Ttl::FiveMinutes, Off);
+        let meta = t3_meta(&mut scan, "a");
+        meta.scheduled = Some(true);
+        let g = std::sync::Arc::make_mut(meta.guards.as_mut().unwrap());
+        g.scheduled = vec![(
+            1,
+            Ok(T3Schedule {
+                possible_before: 5 * MINUTE,
+                certain_before: Some(5 * MINUTE),
+            }),
+        )];
+        let check = t3_check(&scan, 10.0);
+        let s = &check.current_settings.scenarios;
+        assert_eq!((s[1].summaries, s[2].summaries), (0, 1));
+        let g = std::sync::Arc::make_mut(t3_meta(&mut scan, "a").guards.as_mut().unwrap());
+        g.scheduled[0].1 = Ok(T3Schedule {
+            possible_before: 6 * MINUTE,
+            certain_before: Some(5 * MINUTE),
+        });
+        let check = t3_check(&scan, 1.0);
+        assert_eq!(
+            check
+                .current_settings
+                .periods
+                .with_status(PeriodStatus::Unknown),
+            1
+        );
+        for mode in &check.current_settings.scenarios[1..] {
+            assert!(mode.cost.unknown.iter().any(|r| r == crate::t3::DRIFTED));
+        }
+        let g = std::sync::Arc::make_mut(t3_meta(&mut scan, "a").guards.as_mut().unwrap());
+        g.scheduled[0].1 = Ok(T3Schedule {
+            possible_before: 6 * MINUTE,
+            certain_before: Some(6 * MINUTE),
+        });
+        g.checkpoint_at = Some(2);
+        let check = t3_check(&scan, 1.0);
+        for mode in &check.current_settings.scenarios[1..] {
+            assert!(
+                mode.cost
+                    .unknown
+                    .iter()
+                    .any(|r| r.reason().contains("checkpoint"))
+            );
+        }
+    }
+
+    #[test]
+    fn t3_return_checks_dispatch_time_and_retry_checks_warmth_and_queue() {
+        use crate::model::{T3IdleMode::*, T3Interruption, T3Return};
+        let mut scan = t3_data(
+            vec![request("a", 0.0, 300_000), request("b", 10.0, 320_000)],
+            Ttl::FiveMinutes,
+            Off,
+        );
+        for (at, busy, checked, expected) in [
+            (4, false, true, Some(0)),
+            (5, false, true, Some(1)),
+            (6, true, true, Some(0)),
+            (6, true, false, None),
+        ] {
+            let g = std::sync::Arc::make_mut(t3_meta(&mut scan, "a").guards.as_mut().unwrap());
+            g.returning = Some(T3Return {
+                run: "b".into(),
+                at: at * MINUTE,
+                busy: Ok(busy),
+                latest_usage: Ok(true),
+                checks_staleness: checked,
+            });
+            let s = &t3_check(&scan, 10.0).current_settings.scenarios[1];
+            assert_eq!(s.cost.total_usd.map(|_| s.summaries), expected);
+        }
+        let g = std::sync::Arc::make_mut(t3_meta(&mut scan, "a").guards.as_mut().unwrap());
+        for (at, queued, checked, unresolved) in [
+            (4, false, true, true),
+            (5, false, true, false),
+            (6, true, true, true),
+            (6, false, false, true),
+        ] {
+            g.interrupted = Some(T3Interruption {
+                at: at * MINUTE,
+                mode: BeforeCacheExpires,
+                queued: Ok(queued),
+                checks_retry: checked,
+                retried: false,
+            });
+            assert_eq!(
+                retry(g, BeforeCacheExpires, Some(5 * MINUTE)).is_err(),
+                unresolved
+            );
+        }
     }
 
     #[test]

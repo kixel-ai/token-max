@@ -2874,15 +2874,19 @@ mod unix {
     /// A price read held pending by a pipe that never sends a catalog.
     #[test]
     fn sigint_and_sigterm_cancel_a_pending_price_read() {
+        use std::os::unix::fs::OpenOptionsExt;
+
         let w = Workspace::new();
         w.fixture();
         let claude = native_path(&w.claude);
-        let pipe = w.home.join("prices.json");
-        let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
-        // SAFETY: mkfifo creates a named pipe at a path this test owns.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let prices = native_path(&pipe);
         for sig in [libc::SIGINT, libc::SIGTERM] {
+            // A sibling test's child can inherit the previous writer until exec.
+            // Give this reader its own FIFO so that writer can't cause an early EOF.
+            let pipe = w.home.join(format!("prices-{sig}.json"));
+            let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+            // SAFETY: mkfifo creates a named pipe at a path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            let prices = native_path(&pipe);
             let args = ["doctor", "--claude-dir", &claude, "--prices-file", &prices];
             let mut c = command(&w, &args);
             c.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2890,42 +2894,49 @@ mod unix {
             // Each wait is bounded, so a child that exits before reading its prices, or
             // ignores the signal, fails the test instead of hanging it.
             let deadline = Instant::now() + Duration::from_secs(60);
-            let past = |child: &mut std::process::Child, what: &str| {
-                if Instant::now() > deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("{what}");
-                }
-                std::thread::sleep(Duration::from_millis(10));
+            let timeout = |child: &mut std::process::Child, what: &str| -> ! {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{what}");
             };
+            let poll = Duration::from_millis(10);
             // The read is pending once a blocking open to write returns. Polling a
             // nonblocking open until it stops failing with ENXIO instead sometimes let the
             // child's read end on macOS with no catalog, before any writer opened.
-            let (opened, open) = std::sync::mpsc::channel();
             let at = pipe.clone();
-            std::thread::spawn(move || opened.send(std::fs::File::options().write(true).open(at)));
-            let writer = loop {
-                match open.try_recv() {
-                    Ok(writer) => break writer.unwrap(),
-                    Err(_) => {
-                        if let Some(status) = child.try_wait().unwrap() {
-                            let mut stderr = String::new();
-                            child
-                                .stderr
-                                .take()
-                                .unwrap()
-                                .read_to_string(&mut stderr)
-                                .unwrap();
-                            panic!("exited {status} before reading its prices: {stderr}");
-                        }
-                        past(&mut child, "never read its prices");
+            let opener = std::thread::spawn(move || std::fs::File::options().write(true).open(at));
+            while !opener.is_finished() {
+                let status = child.try_wait().unwrap();
+                if status.is_some() || Instant::now() > deadline {
+                    // Supply the missing reader so the blocking open can finish even on failure.
+                    let _reader = std::fs::File::options()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(&pipe)
+                        .unwrap();
+                    opener.join().unwrap().unwrap();
+                    if let Some(status) = status {
+                        let mut stderr = String::new();
+                        child
+                            .stderr
+                            .take()
+                            .unwrap()
+                            .read_to_string(&mut stderr)
+                            .unwrap();
+                        panic!("exited {status} before reading its prices: {stderr}");
                     }
+                    timeout(&mut child, "never read its prices");
                 }
-            };
+                std::thread::sleep(poll);
+            }
+            let writer = opener.join().unwrap().unwrap();
             signal(child.id(), sig);
             // The writer stays open, so only cancellation can end the pending read.
             while child.try_wait().unwrap().is_none() {
-                past(&mut child, "did not exit after the signal");
+                if Instant::now() > deadline {
+                    timeout(&mut child, "did not exit after the signal");
+                }
+                std::thread::sleep(poll);
             }
             let output = child.wait_with_output().unwrap();
             drop(writer);

@@ -3798,6 +3798,10 @@ fn audit_slice_refuses_deleted_and_escaped_archived_rollouts() {
         assert_eq!((status, lines.len()), (2, 0));
         assert!(stderr.contains("is not a Claude Code or Codex transcript"));
     };
+    refused(&native_path(
+        w.codex
+            .join("sessions/2026/11/01/../archived_sessions/rollout.jsonl"),
+    ));
     std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
     refused(&missing);
     let outside = w.home.join("outside.jsonl");
@@ -3808,10 +3812,47 @@ fn audit_slice_refuses_deleted_and_escaped_archived_rollouts() {
         refused(&missing);
         std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
     }
-    refused(&native_path(
-        w.codex
-            .join("sessions/2026/11/01/../archived_sessions/rollout.jsonl"),
-    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_slice_refuses_ambiguous_archived_profiles_but_accepts_one() {
+    use std::os::unix::fs::symlink;
+    let w = Workspace::new();
+    let other = w.home.join("other-codex");
+    std::fs::create_dir_all(w.codex.join("archived_sessions")).unwrap();
+    std::fs::create_dir_all(other.join("archived_sessions")).unwrap();
+    symlink(w.codex.join("sessions"), other.join("sessions")).unwrap();
+    let date = w.codex.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&date).unwrap();
+    let path = date.join("shared.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    std::fs::copy(&path, w.codex.join("archived_sessions/shared.jsonl")).unwrap();
+    std::fs::copy(&path, other.join("archived_sessions/shared.jsonl")).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let path = native_path(&path);
+    let first = native_path(&w.codex);
+    let second = native_path(&other);
+    let both = [
+        path.as_str(),
+        "--lines",
+        "1",
+        "--codex-dir",
+        first.as_str(),
+        "--codex-dir",
+        second.as_str(),
+    ];
+    let (status, lines, stderr) = slice(&w, &both);
+    assert_eq!((status, lines.len()), (2, 0), "{stderr}");
+    let one = [
+        path.as_str(),
+        "--lines",
+        "1",
+        "--codex-dir",
+        second.as_str(),
+    ];
+    let (status, lines, stderr) = slice(&w, &one);
+    assert_eq!((status, lines.len(), &*stderr), (0, 1, ""));
 }
 
 #[test]

@@ -44,7 +44,7 @@ Work splits into two sequential `[M]` quests so non-idle parity, the refreshed
 and preserved legacy schema fixtures, and the proven schema-marker matrix land
 before `IdleCompactionService.ts` modeling and the `t3::SOURCE` re-pin:
 
-1. [Audit non-idle T3 modules, refresh schema fixture, and prove schema markers](/quest/m4/t3-parity-repin/audit-non-idle-and-schema.md)
+1. Audit non-idle T3 modules, refresh schema fixture, and prove schema markers (completed in its implementation PR)
 2. [Audit T3 idle compaction, apply schema-gated compatibility, and re-pin SOURCE](/quest/m4/t3-parity-repin/idle-service-and-repin.md)
 
 ## Related

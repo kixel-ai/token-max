@@ -27,16 +27,16 @@ const TEXT_FALLBACK: &[&str] = &[
     "codex",
     "claudeAgent",
     "cursor",
-    "grok",
     "muse",
     "pi",
     "opencode",
+    "githubCopilot",
     "antigravity",
 ];
 /// Drivers whose instances are disabled unless enabled explicitly.
 const DEFAULT_DISABLED_DRIVERS: &[&str] = &[
     "cursor",
-    "grok",
+    "githubCopilot",
     "fx",
     "kiro",
     "muse",
@@ -233,6 +233,9 @@ struct Instance {
 impl Instance {
     /// T3's `resolveProviderInstanceEnabled`: either flag disables, else the driver's default.
     fn resolved_enabled(&self) -> bool {
+        if self.driver == "grok" {
+            return false;
+        }
         if self.enabled == Some(false) || self.config_enabled == Some(false) {
             return false;
         }
@@ -370,8 +373,8 @@ struct Config {
 /// The flags in T3's launch arguments, tokenized and parsed as T3's `parseCliArgs` does:
 /// arguments after `--` and single-dash options are operands, not flags.
 fn launch_flags(args: &str) -> HashSet<String> {
-    // JavaScript's `\s` matches the byte order mark but not NEL.
-    let space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    // T3's tokenizer uses the explicit CLI whitespace set, which excludes NEL and BOM.
+    let space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0c}' | '\u{0b}');
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -411,6 +414,9 @@ fn launch_flags(args: &str) -> HashSet<String> {
         tokens.push(current);
     }
     let mut flags = HashSet::default();
+    // Claude's CLI consumes the next token for this option even when it starts with `--`.
+    // T3's parser passes the same value-flag option to every launch-argument consumer.
+    const VALUE_FLAGS: &[&str] = &["append-system-prompt"];
     let mut tokens = tokens.into_iter().peekable();
     while let Some(token) = tokens.next() {
         if token == "--" {
@@ -424,7 +430,7 @@ fn launch_flags(args: &str) -> HashSet<String> {
                 flags.insert(name.to_string());
             }
             None => {
-                tokens.next_if(|next| !next.starts_with("--"));
+                tokens.next_if(|next| VALUE_FLAGS.contains(&rest) || !next.starts_with("--"));
                 flags.insert(rest.to_string());
             }
         }
@@ -582,17 +588,36 @@ fn text_generation(
             .is_none_or(|i| i.driver != "acpRegistry");
     let (selection, resolution) = if usable {
         (selection, origin.to_string())
-    } else if let Some(&id) = TEXT_FALLBACK.iter().find(|&&id| instance(id)) {
+    } else if let Some((id, driver)) = TEXT_FALLBACK
+        .iter()
+        .copied()
+        .map(|id| (id, id))
+        .chain(
+            instances
+                .iter()
+                .filter(|(_, i)| TEXT_FALLBACK.contains(&i.driver.as_str()))
+                .map(|(id, i)| (id.as_str(), i.driver.as_str())),
+        )
+        .find(|(id, expected_driver)| {
+            instances
+                .get(*id)
+                .is_none_or(|i| i.driver == *expected_driver)
+                && instance(id)
+        })
+    {
         let model = match &settings.default_model_selection {
             Some(Selection(d))
-                if d.instance == id && instances[id].custom_models.contains(&d.model) =>
+                if d.instance == id
+                    && instances
+                        .get(id)
+                        .is_some_and(|i| i.custom_models.contains(&d.model)) =>
             {
                 d.model.clone()
             }
-            _ => match id {
+            _ => match driver {
                 "claudeAgent" => "claude-haiku-5-5",
-                "cursor" => "composer-2",
-                "grok" => "grok-build",
+                "cursor" => "composer-2.5",
+                "githubCopilot" => "auto",
                 "muse" | "pi" => "default",
                 "opencode" => "opencode/big-pickle",
                 "antigravity" => "antigravity-default",
@@ -3069,11 +3094,13 @@ mod tests {
         write(root.join("settings.json"), settings.to_string());
         root
     }
-    fn db(root: &Path) -> Connection {
+    fn db_with_fixture(root: &Path, fixture: &str) -> Connection {
         let db = crate::test_support::sqlite_writer(root.join("statev2.sqlite"));
-        db.execute_batch(include_str!("../test/fixtures/t3-schema.sql"))
-            .unwrap();
+        db.execute_batch(fixture).unwrap();
         db
+    }
+    fn db(root: &Path) -> Connection {
+        db_with_fixture(root, include_str!("../test/fixtures/t3-schema.sql"))
     }
     fn seed(db: &Connection, driver: &str, instance: &str) {
         let native = "native-session";
@@ -4079,7 +4106,12 @@ mod tests {
             // An unterminated quote runs to the end, as in T3.
             ("--add-dir 'a --settings", &["add-dir"]),
             ("--chrome\u{85}--settings", &["chrome\u{85}--settings"]),
-            ("--chrome\u{feff}--settings", &["chrome", "settings"]),
+            ("--chrome\u{feff}--settings", &["chrome\u{feff}--settings"]),
+            // Claude consumes a value for this option even when it looks like a flag.
+            (
+                "--append-system-prompt --settings",
+                &["append-system-prompt"],
+            ),
         ] {
             let mut parsed: Vec<String> = launch_flags(args).into_iter().collect();
             parsed.sort();
@@ -4884,7 +4916,12 @@ mod tests {
         let g = resolve(json!({"providerInstances":{
             "codex":{"driver":"codex","enabled":false},"claudeAgent":{"driver":"claudeAgent","enabled":false},
             "cursor":{"driver":"cursor"},"grok":{"driver":"grok","enabled":true}}}));
-        assert_eq!(pick(&g), pair("grok", "grok-build"));
+        assert_eq!(pick(&g), pair("codex", "gpt-6-luna"));
+        let g = resolve(json!({"providerInstances":{
+            "codex":{"driver":"codex","enabled":false},
+            "claudeAgent":{"driver":"claudeAgent","enabled":false},
+            "copilot":{"driver":"githubCopilot","enabled":true}}}));
+        assert_eq!(pick(&g), pair("copilot", "auto"));
         let g = resolve(json!({"providerInstances":{
             "codex":{"driver":"codex","enabled":false},"claudeAgent":{"driver":"claudeAgent","enabled":false}}}));
         assert_eq!(pick(&g), pair("codex", "gpt-6-luna"));
@@ -5154,53 +5191,94 @@ mod tests {
 
     #[test]
     fn projection_queries_follow_t3_indexes() {
-        let w = Workspace::new();
-        let root = state(&w, json!({}));
-        let database = db(&root);
-        // Listing a thread's items reads an index alone, since an item row holds its tool output.
-        for (query, scans, covering) in [
-            (PROVIDER_THREADS.to_string(), 1, false),
-            (OWNER_EVENT.to_string(), 0, false),
-            (PROVIDER_TURNS.to_string(), 0, false),
-            (TURN_THREADS.to_string(), 0, false),
-            (TURN_REF.to_string(), 0, false),
-            (THREAD_ITEM_IDS.to_string(), 0, true),
-            (ITEM_TURN.to_string(), 0, false),
-            (ATTEMPT.to_string(), 0, false),
-            (SELECTIONS.to_string(), 0, false),
-            (TURN.to_string(), 0, false),
-            (ITEM_THREAD.to_string(), 0, false),
-            (FIRST_ITEM.to_string(), 0, false),
-            (guards::BOUNDARY.to_string(), 0, false),
-            (guards::IDLE_RUNS.to_string(), 0, false),
-            (guards::events_query(), 0, false),
-            (guards::projection_query(), 0, false),
+        for (fixture_name, fixture) in [
+            ("current", include_str!("../test/fixtures/t3-schema.sql")),
+            (
+                "c4ce7b0",
+                include_str!("../test/fixtures/t3-schema-c4ce7b0.sql"),
+            ),
         ] {
-            let mut plan = database
-                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
-                .unwrap();
-            let unbound = vec![rusqlite::types::Null; plan.parameter_count()];
-            let details: Vec<String> = plan
-                .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
-            let full = details
-                .iter()
-                .filter(|d| {
-                    d.starts_with("SCAN")
-                        && !d.contains("VIRTUAL TABLE")
-                        && *d != "SCAN CONSTANT ROW"
-                })
-                .count();
-            assert_eq!(full, scans, "{details:#?}");
-            if covering {
-                assert!(
-                    details.iter().all(|d| d.contains("COVERING INDEX")),
-                    "{details:#?}"
-                );
+            let w = Workspace::new();
+            let root = state(&w, json!({}));
+            let database = db_with_fixture(&root, fixture);
+            // Listing a thread's items reads an index alone, since an item row holds its tool output.
+            for (query, scans, covering) in [
+                (PROVIDER_THREADS.to_string(), 1, false),
+                (OWNER_EVENT.to_string(), 0, false),
+                (PROVIDER_TURNS.to_string(), 0, false),
+                (TURN_THREADS.to_string(), 0, false),
+                (TURN_REF.to_string(), 0, false),
+                (THREAD_ITEM_IDS.to_string(), 0, true),
+                (ITEM_TURN.to_string(), 0, false),
+                (ATTEMPT.to_string(), 0, false),
+                (SELECTIONS.to_string(), 0, false),
+                (TURN.to_string(), 0, false),
+                (ITEM_THREAD.to_string(), 0, false),
+                (FIRST_ITEM.to_string(), 0, false),
+                (guards::BOUNDARY.to_string(), 0, false),
+                (guards::IDLE_RUNS.to_string(), 0, false),
+                (guards::events_query(), 0, false),
+                (guards::projection_query(), 0, false),
+            ] {
+                let mut plan = database
+                    .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+                    .unwrap();
+                let unbound = vec![rusqlite::types::Null; plan.parameter_count()];
+                let details: Vec<String> = plan
+                    .query_map(rusqlite::params_from_iter(unbound), |r| r.get(3))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                let full = details
+                    .iter()
+                    .filter(|d| {
+                        d.starts_with("SCAN")
+                            && !d.contains("VIRTUAL TABLE")
+                            && *d != "SCAN CONSTANT ROW"
+                    })
+                    .count();
+                assert_eq!(full, scans, "{fixture_name} {details:#?}");
+                if covering {
+                    assert!(
+                        details.iter().all(|d| d.contains("COVERING INDEX")),
+                        "{fixture_name} {details:#?}"
+                    );
+                }
+                let mut statement = database.prepare(&query).unwrap();
+                let unbound = vec![rusqlite::types::Null; statement.parameter_count()];
+                statement
+                    .query_map(rusqlite::params_from_iter(unbound), |_| Ok(()))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn legacy_fixture_executes_without_post_pin_tables() {
+        let w = Workspace::new();
+        let root = state(&w, json!({}));
+        let mut database = db_with_fixture(
+            &root,
+            include_str!("../test/fixtures/t3-schema-c4ce7b0.sql"),
+        );
+        let tx = database.transaction().unwrap();
+        assert!(!crate::sqlite::has_table(&tx, "scheduled_tasks").unwrap());
+        assert!(!crate::sqlite::has_table(&tx, "launch_notices").unwrap());
+        let projection = metadata(&tx, &[], "2026-01-01T00:00:00Z", None).unwrap();
+        assert!(projection.turns.is_empty());
+    }
+
+    #[test]
+    fn refreshed_fixture_marks_post_pin_tables_optional() {
+        let w = Workspace::new();
+        let root = state(&w, json!({}));
+        let mut database = db(&root);
+        let tx = database.transaction().unwrap();
+        assert!(crate::sqlite::has_table(&tx, "scheduled_tasks").unwrap());
+        assert!(crate::sqlite::has_table(&tx, "launch_notices").unwrap());
+        assert!(crate::sqlite::has_table(&tx, "orchestration_v2_projection_metadata").unwrap());
     }
 
     #[test]

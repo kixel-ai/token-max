@@ -177,10 +177,6 @@ Steps:
        descriptions leave SQLite) and `projection_queries_follow_t3_indexes`.
    - Run `just check`.
 
-## Required
-
-- [Audit non-idle T3 modules, refresh schema fixture, and prove schema markers](/quest/m4/t3-parity-repin/audit-non-idle-and-schema.md) - non-idle modules, refreshed schema fixture, and provable schema-marker boundaries must land before re-pinning `t3::SOURCE`
-
 ## Closes
 
 - [#548](https://github.com/kixel-ai/token-max/issues/548) - Audit T3 idle-compaction parity and re-pin SOURCE past c4ce7b0

@@ -30,8 +30,13 @@ use crate::safe::{ScanError, timestamp};
 /// The most threads that summarize transcripts at once.
 const THREADS: usize = 8;
 
-/// Persist this many summaries at a time so an interrupted cold scan keeps its progress.
-const BATCH: usize = 4096;
+/// Persist at most this many summaries at a time so an interrupted cold scan keeps its
+/// progress even when transcripts are tiny.
+const BATCH_FILES: usize = 4096;
+
+/// Keep one persisted batch bounded when a few transcripts are very large. A single transcript
+/// larger than this is still summarized so every input has a path to completion.
+const BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Hashes identifiers the same way in every run of one build, so a cached summary's joins
 /// match a freshly read one's. A cached summary is kept only for the build that wrote it,
@@ -94,8 +99,10 @@ fn select(
     let mut loose = vec![];
     let mut held = Vec::with_capacity(snapshots.len());
     let mut dirty = false;
-    for batch in snapshots.chunks(BATCH) {
-        let summarized = summarize(batch, store.as_ref())?;
+    let mut start = 0;
+    while start < snapshots.len() {
+        let end = batch_end(snapshots, start);
+        let summarized = summarize(&snapshots[start..end], store.as_ref())?;
         hits += summarized
             .iter()
             .filter(|s| matches!(s, Summarized::Cached(_)))
@@ -118,13 +125,14 @@ fn select(
             (Summarized::Cached(_), None) => unreachable!("only a cache has cached summaries"),
         }));
         if dirty && let Some(store) = &mut store {
-            store.save();
+            store.save(false);
             dirty = false;
         }
+        start = end;
     }
     if let Some(store) = &mut store {
         // Prune unused entries and stale build files once the selection is complete.
-        store.save();
+        store.save(true);
     }
     let summaries: Vec<&Summary> = held
         .iter()
@@ -147,6 +155,22 @@ fn select(
         ),
     };
     Ok((close(&summaries, read, joined), hits))
+}
+
+/// End of the next summary batch, bounded by both file count and input bytes.
+fn batch_end(snapshots: &[Snapshot], start: usize) -> usize {
+    let mut end = start;
+    let mut bytes: u64 = 0;
+    while end < snapshots.len() && end - start < BATCH_FILES {
+        let next = snapshots[end].bytes;
+        if end > start && bytes.saturating_add(next) > BATCH_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(next);
+        end += 1;
+    }
+    // A single transcript may exceed the byte budget, but it must still be summarized.
+    end.max(start + 1)
 }
 
 /// `read`, grown by every transcript sharing an identifier with `joined` or with one read.
@@ -429,15 +453,21 @@ impl Store {
         self.changed = true;
     }
 
-    /// Drop the entries no scan used for [`UNUSED`], replace the file when it differs, and
-    /// remove other builds' files no scan wrote for [`UNUSED`]. A failure leaves the old
-    /// file or none.
-    fn save(&mut self) {
+    /// Persist the current entries, optionally dropping entries no scan used for [`UNUSED`]
+    /// and other builds' files no scan wrote for [`UNUSED`]. A failure leaves the old file or
+    /// none. Intermediate saves omit pruning so a later batch cannot remove work not visited
+    /// by this scan yet.
+    fn save(&mut self, prune: bool) {
         let now = self.now();
-        let held = self.entries.len();
-        self.entries
-            .retain(|_, entry| now.saturating_sub(entry.used) <= UNUSED.as_secs());
-        if self.changed || self.entries.len() != held {
+        let removed = if prune {
+            let held = self.entries.len();
+            self.entries
+                .retain(|_, entry| now.saturating_sub(entry.used) <= UNUSED.as_secs());
+            self.entries.len() != held
+        } else {
+            false
+        };
+        if self.changed || removed {
             let entries: Vec<(&Name, &Entry)> = self.entries.iter().collect();
             let header = (crate::build_info::ANALYZER, HASHER.hash_one(PROBE), entries);
             if let Ok(mut bytes) = postcard::to_extend(&header, MAGIC.to_vec()) {
@@ -445,6 +475,9 @@ impl Store {
                 bytes.extend_from_slice(&sum.to_le_bytes());
                 crate::evidence::replace(&self.dir, &Self::file(), &bytes);
             }
+        }
+        if !prune {
+            return;
         }
         let Ok(files) = std::fs::read_dir(&self.dir) else {
             return;
@@ -477,7 +510,8 @@ struct Found {
     time: Option<Millis>,
     /// Whether the record is one the reader may price or fail on when it has no time.
     /// Claude Code writes many untimed records the reader skips, such as titles and
-    /// prompts; Codex times all of its records.
+    /// prompts. Codex metadata and tool events can also be untimed, while usage and
+    /// compaction records may still be priced or fail the scan.
     untimed_matters: bool,
 }
 
@@ -921,7 +955,7 @@ mod tests {
     fn interrupted_summary_batches_are_kept_for_a_resumed_scan() {
         let w = crate::test_support::Workspace::new();
         let project = w.claude.join("projects/project");
-        for index in 0..BATCH {
+        for index in 0..BATCH_FILES {
             put(
                 &project.join(format!("{index:04}.jsonl")),
                 &[claude(
@@ -938,7 +972,7 @@ mod tests {
         let snapshots = crate::discovery::discover(&w.scan_options().discovery)
             .unwrap()
             .snapshots;
-        assert_eq!(snapshots.len(), BATCH + 1);
+        assert_eq!(snapshots.len(), BATCH_FILES + 1);
         let cache = w.home.join("window-cache");
         std::fs::remove_file(&broken).unwrap();
         std::fs::create_dir(&broken).unwrap();
@@ -951,7 +985,10 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(Store::load(&cache, SystemTime::now()).entries.len(), BATCH);
+        assert_eq!(
+            Store::load(&cache, SystemTime::now()).entries.len(),
+            BATCH_FILES
+        );
 
         std::fs::remove_dir(&broken).unwrap();
         put(
@@ -973,8 +1010,22 @@ mod tests {
             SystemTime::now(),
         )
         .unwrap();
-        assert_eq!(hits, BATCH);
-        assert_eq!(read.iter().filter(|read| **read).count(), BATCH + 1);
+        assert_eq!(hits, BATCH_FILES);
+        assert_eq!(read.iter().filter(|read| **read).count(), BATCH_FILES + 1);
+    }
+
+    #[test]
+    fn summary_batches_bound_bytes_before_the_file_limit() {
+        let mut snapshots: Vec<_> = (0..BATCH_FILES)
+            .map(|_| crate::test_support::make_snapshot("test", &[], 0))
+            .collect();
+        for snapshot in &mut snapshots {
+            snapshot.bytes = 1 << 20;
+        }
+        assert_eq!(batch_end(&snapshots, 0), 512);
+
+        snapshots[0].bytes = BATCH_BYTES + 1;
+        assert_eq!(batch_end(&snapshots, 0), 1);
     }
 
     /// When a cached test transcript was last modified, long before any scan.

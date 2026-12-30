@@ -2229,9 +2229,8 @@ fn metadata_with_reach(
     }
     // Decide which Claude turns can reach `idle::t3_comparison` once, before walking any
     // guard pages. A request is outside the retained idle window when its response ended
-    // before the prune boundary. Its gap can still begin before `--since` when the next
-    // request returns inside the selected window, so the gap end is the cutoff there.
-    let mut grouped: HashMap<&str, Vec<&NativeRequest<'_>>> = HashMap::default();
+    // before the prune boundary. Keep every later request when `--since` is set because
+    // comparison filters out idle-mode and message-less turns before finding a gap's end.
     let mut guard_turns = HashSet::default();
     if reach == crate::reader::Reach::History {
         for r in requests
@@ -2239,25 +2238,15 @@ fn metadata_with_reach(
             .copied()
             .filter(|r| r.harness == Harness::Claude && r.agent == Agent::Main)
         {
-            grouped.entry(r.native_session).or_default().push(r);
-        }
-        for list in grouped.values_mut() {
-            list.sort_unstable_by_key(|r| r.time);
-            for (i, r) in list.iter().enumerate() {
-                let gap_end = list.get(i + 1).map_or(bound_ms, |next| next.time);
-                if boundary.since.is_some_and(|s| r.end_time < s)
-                    || since.is_some_and(|s| gap_end < s)
-                {
-                    continue;
-                }
-                let Some(turns) = refs.get(&(driver(Harness::Claude), r.native_session.to_owned()))
-                else {
-                    continue;
-                };
-                for native in &r.native_turns {
-                    guard_turns
-                        .extend(turns.get(*native).into_iter().flatten().map(String::as_str));
-                }
+            if boundary.since.is_some_and(|s| r.end_time < s) {
+                continue;
+            }
+            let Some(turns) = refs.get(&(driver(Harness::Claude), r.native_session.to_owned()))
+            else {
+                continue;
+            };
+            for native in &r.native_turns {
+                guard_turns.extend(turns.get(*native).into_iter().flatten().map(String::as_str));
             }
         }
     }

@@ -30,6 +30,9 @@ use crate::safe::{ScanError, timestamp};
 /// The most threads that summarize transcripts at once.
 const THREADS: usize = 8;
 
+/// Persist this many summaries at a time so an interrupted cold scan keeps its progress.
+const BATCH: usize = 4096;
+
 /// Hashes identifiers the same way in every run of one build, so a cached summary's joins
 /// match a freshly read one's. A cached summary is kept only for the build that wrote it,
 /// whose fingerprint covers the hasher's version in the lockfile.
@@ -85,22 +88,27 @@ fn select(
     started: SystemTime,
 ) -> Result<(Vec<bool>, usize), ScanError> {
     let mut store = cache.map(|dir| Store::load(dir, started));
-    let summarized = summarize(snapshots, store.as_ref())?;
-    let hits = summarized
-        .iter()
-        .filter(|s| matches!(s, Summarized::Cached(_)))
-        .count();
-    // Each summary the store keeps moves into it, and is read from there.
+    // Keep the decisions in snapshot order while settling the cache in batches. A cold scan
+    // can be interrupted between batches and resume from the summaries already persisted.
+    let mut hits = 0;
     let mut loose = vec![];
-    let held: Vec<Result<Name, usize>> = summarized
-        .into_iter()
-        .map(|s| match (s, &mut store) {
+    let mut held = Vec::with_capacity(snapshots.len());
+    let mut dirty = false;
+    for batch in snapshots.chunks(BATCH) {
+        let summarized = summarize(batch, store.as_ref())?;
+        hits += summarized
+            .iter()
+            .filter(|s| matches!(s, Summarized::Cached(_)))
+            .count();
+        // Each summary the store keeps moves into it, and is read from there.
+        held.extend(summarized.into_iter().map(|s| match (s, &mut store) {
             (Summarized::Cached(name), Some(store)) => {
-                store.used(&name);
+                dirty |= store.used(&name);
                 Ok(name)
             }
             (Summarized::Read(summary, Some((name, stat))), Some(store)) => {
                 store.keep(name, stat, summary);
+                dirty = true;
                 Ok(name)
             }
             (Summarized::Read(summary, _), _) => {
@@ -108,9 +116,14 @@ fn select(
                 Err(loose.len() - 1)
             }
             (Summarized::Cached(_), None) => unreachable!("only a cache has cached summaries"),
-        })
-        .collect();
+        }));
+        if dirty && let Some(store) = &mut store {
+            store.save();
+            dirty = false;
+        }
+    }
     if let Some(store) = &mut store {
+        // Prune unused entries and stale build files once the selection is complete.
         store.save();
     }
     let summaries: Vec<&Summary> = held
@@ -390,12 +403,15 @@ impl Store {
     }
 
     /// Record a use of the entry `name`, when its last one is stale.
-    fn used(&mut self, name: &Name) {
+    fn used(&mut self, name: &Name) -> bool {
         let now = self.now();
         let entry = self.entries.get_mut(name).expect("a used entry is held");
         if now.saturating_sub(entry.used) > REFRESH.as_secs() {
             entry.used = now;
             self.changed = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -466,10 +482,12 @@ struct Found {
 }
 
 impl Found {
-    fn new(harness: Harness) -> Self {
+    fn new(_harness: Harness) -> Self {
         Self {
             time: None,
-            untimed_matters: harness == Harness::Codex,
+            // Most Codex records are metadata or tool events that the reader ignores when
+            // untimed. Only the priced records below need to seed every window.
+            untimed_matters: false,
         }
     }
 }
@@ -491,6 +509,8 @@ enum Node {
     Time,
     /// A Claude record's type.
     Kind,
+    /// A Codex record or payload type that may require a timestamp.
+    CodexKind,
 }
 
 const BLOCK: Node = Node::Object(&[("id", Node::Id), ("tool_use_id", Node::Id)]);
@@ -523,9 +543,11 @@ const CLAUDE: Node = Node::Object(&[
 /// turns, responses, tool calls and compactions.
 const CODEX: Node = Node::Object(&[
     ("timestamp", Node::Time),
+    ("type", Node::CodexKind),
     (
         "payload",
         Node::Object(&[
+            ("type", Node::CodexKind),
             ("id", Node::Id),
             ("session_id", Node::Id),
             ("parent_thread_id", Node::Id),
@@ -548,6 +570,11 @@ const CODEX: Node = Node::Object(&[
         ]),
     ),
 ]);
+
+/// Whether an untimed Codex record can produce a priced request or a scan error.
+fn codex_priced(kind: &str) -> bool {
+    matches!(kind, "token_usage_record" | "token_count" | "compacted")
+}
 
 /// Read one line's identifiers into `add` and return its time and type, or None when the
 /// reader would find it unreadable.
@@ -593,6 +620,9 @@ fn walk(value: &Value, node: &Node, found: &mut Found, add: &mut dyn FnMut(&str)
         (Node::Id, Value::String(id)) if !id.is_empty() => add(id),
         (Node::Time, value) => found.time = timestamp(value),
         (Node::Kind, value) => found.untimed_matters = value.as_str().is_some_and(priced),
+        (Node::CodexKind, value) => {
+            found.untimed_matters |= value.as_str().is_some_and(codex_priced)
+        }
         _ => {}
     }
 }
@@ -624,6 +654,7 @@ impl<'de> Visitor<'de> for Walk<'_, '_, '_> {
             Node::Id if !text.is_empty() => (self.add)(text),
             Node::Time => self.found.time = timestamp(&Value::from(text)),
             Node::Kind => self.found.untimed_matters = priced(text),
+            Node::CodexKind => self.found.untimed_matters |= codex_priced(text),
             _ => {}
         }
         Ok(())
@@ -698,7 +729,7 @@ impl Walk<'_, '_, '_> {
     fn clear_scalar(self) {
         match self.node {
             Node::Time => self.found.time = None,
-            Node::Kind => self.found.untimed_matters = false,
+            Node::Kind | Node::CodexKind => self.found.untimed_matters = false,
             _ => {}
         }
     }
@@ -776,14 +807,14 @@ mod tests {
                 r#"{"timestamp":"2026-11-01T00:00:00Z","payload":{"id":"a","session_id":"b","source":{"subagent":{"thread_spawn":{"parent_thread_id":"c"}}},"turn_id":"d","info":{"id":"skipped"}}}"#,
                 Harness::Codex,
                 at("2026-11-01T00:00:00Z"),
-                true,
+                false,
                 &["a", "b", "d", "c"],
             ),
             (
                 r#"{"type":"event_msg","payload":[{"id":"skipped"}]}"#,
                 Harness::Codex,
                 None,
-                true,
+                false,
                 &[],
             ),
         ] {
@@ -845,6 +876,105 @@ mod tests {
         std::fs::write(&replacement, format!("{line}\n")).unwrap();
         std::fs::rename(&replacement, &path).unwrap();
         assert!(reads(&snapshots, Seed::Since(0), None).is_err());
+    }
+
+    #[test]
+    fn codex_metadata_without_time_does_not_seed_a_window_but_priced_records_do() {
+        let w = crate::test_support::Workspace::new();
+        let codex = |id: &str, time: Option<&str>, kind: &str| {
+            let mut line = serde_json::json!({
+                "type": kind,
+                "payload": {"id": id, "usage": {"input_tokens": 1, "output_tokens": 1}}
+            });
+            if let Some(time) = time {
+                line["timestamp"] = serde_json::Value::from(time);
+            }
+            line
+        };
+        put(
+            &w.codex.join("sessions/old-meta.jsonl"),
+            &[codex("old", None, "session_meta")],
+        );
+        put(
+            &w.codex.join("sessions/untimed-usage.jsonl"),
+            &[codex("untimed", None, "token_usage_record")],
+        );
+        put(
+            &w.codex.join("sessions/recent-meta.jsonl"),
+            &[codex(
+                "recent",
+                Some("2026-11-20T00:00:00Z"),
+                "session_meta",
+            )],
+        );
+        let snapshots = crate::discovery::discover(&w.scan_options().discovery)
+            .unwrap()
+            .snapshots;
+        assert_eq!(
+            chosen(&snapshots, "2026-11-01T00:00:00Z"),
+            ["recent-meta.jsonl", "untimed-usage.jsonl"]
+        );
+        assert!(!chosen(&snapshots, "2026-11-01T00:00:00Z").contains(&"old-meta.jsonl".into()));
+    }
+
+    #[test]
+    fn interrupted_summary_batches_are_kept_for_a_resumed_scan() {
+        let w = crate::test_support::Workspace::new();
+        let project = w.claude.join("projects/project");
+        for index in 0..BATCH {
+            put(
+                &project.join(format!("{index:04}.jsonl")),
+                &[claude(
+                    &format!("session-{index}"),
+                    "user",
+                    Some("2026-11-01T00:00:00Z"),
+                    &format!("uuid-{index}"),
+                )],
+            );
+        }
+        let broken = project.join("zzz.jsonl");
+        std::fs::write(&broken, b"{\n").unwrap();
+        settle(&broken);
+        let snapshots = crate::discovery::discover(&w.scan_options().discovery)
+            .unwrap()
+            .snapshots;
+        assert_eq!(snapshots.len(), BATCH + 1);
+        let cache = w.home.join("window-cache");
+        std::fs::remove_file(&broken).unwrap();
+        std::fs::create_dir(&broken).unwrap();
+        assert!(
+            select(
+                &snapshots,
+                Seed::Since(at("2026-11-01T00:00:00Z")),
+                Some(&cache),
+                SystemTime::now(),
+            )
+            .is_err()
+        );
+        assert_eq!(Store::load(&cache, SystemTime::now()).entries.len(), BATCH);
+
+        std::fs::remove_dir(&broken).unwrap();
+        put(
+            &broken,
+            &[claude(
+                "repaired",
+                "user",
+                Some("2026-11-20T00:00:00Z"),
+                "repaired-uuid",
+            )],
+        );
+        let resumed = crate::discovery::discover(&w.scan_options().discovery)
+            .unwrap()
+            .snapshots;
+        let (read, hits) = select(
+            &resumed,
+            Seed::Since(at("2026-11-01T00:00:00Z")),
+            Some(&cache),
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(hits, BATCH);
+        assert_eq!(read.iter().filter(|read| **read).count(), BATCH + 1);
     }
 
     /// When a cached test transcript was last modified, long before any scan.

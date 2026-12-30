@@ -3747,6 +3747,115 @@ fn audit_slice_reads_only_transcripts_discovery_found() {
 }
 
 #[test]
+fn audit_slice_follows_a_codex_pointer_after_archival_and_pruning() {
+    let w = Workspace::new();
+    let sessions = w.codex.join("sessions");
+    let date = sessions.join("2026/11/01");
+    std::fs::create_dir_all(&date).unwrap();
+    let path = date.join("rollout.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let (status, stdout, stderr) = run(&mut command(
+        &w,
+        &[
+            "audit",
+            "--all",
+            "--since",
+            "2026-11-01",
+            "--prices-file",
+            &native_path(fixture("prices.json")),
+        ],
+    ));
+    assert_eq!((status, &*stderr), (0, ""));
+    let audit: Value = serde_json::from_str(&stdout).unwrap();
+    let file = audit["sessions"]["list"][0]["at"]["file"].as_str().unwrap();
+    assert_eq!(file, native_path(&path));
+    let read = || slice(&w, &[file, "--lines", "1-8"]);
+    let before = read();
+    assert_eq!((before.0, before.1.len(), &*before.2), (0, 8, ""));
+    let archive = w.codex.join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    std::fs::rename(&path, archive.join("rollout.jsonl")).unwrap();
+    assert_eq!(read(), before);
+    std::fs::remove_dir(date).unwrap();
+    assert_eq!(read(), before);
+    std::fs::remove_dir_all(sessions).unwrap();
+    assert_eq!(read(), before);
+}
+
+#[test]
+fn audit_slice_refuses_deleted_and_escaped_archived_rollouts() {
+    let w = Workspace::new();
+    let sessions = w.codex.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join("rollout.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let archive = w.codex.join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    let missing = native_path(&path);
+    std::fs::rename(&path, archive.join("rollout.jsonl")).unwrap();
+    let refused = |file: &str| {
+        let (status, lines, stderr) = slice(&w, &[file, "--lines", "1"]);
+        assert_eq!((status, lines.len()), (2, 0));
+        assert!(stderr.contains("is not a Claude Code or Codex transcript"));
+    };
+    refused(&native_path(
+        w.codex
+            .join("sessions/2026/11/01/../archived_sessions/rollout.jsonl"),
+    ));
+    std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
+    refused(&missing);
+    let outside = w.home.join("outside.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &outside).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, archive.join("rollout.jsonl")).unwrap();
+        refused(&missing);
+        std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_slice_refuses_ambiguous_archived_profiles_but_accepts_one() {
+    use std::os::unix::fs::symlink;
+    let w = Workspace::new();
+    let other = w.home.join("other-codex");
+    std::fs::create_dir_all(w.codex.join("archived_sessions")).unwrap();
+    std::fs::create_dir_all(other.join("archived_sessions")).unwrap();
+    symlink(w.codex.join("sessions"), other.join("sessions")).unwrap();
+    let date = w.codex.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&date).unwrap();
+    let path = date.join("shared.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    std::fs::copy(&path, w.codex.join("archived_sessions/shared.jsonl")).unwrap();
+    std::fs::copy(&path, other.join("archived_sessions/shared.jsonl")).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let path = native_path(&path);
+    let first = native_path(&w.codex);
+    let second = native_path(&other);
+    let both = [
+        path.as_str(),
+        "--lines",
+        "1",
+        "--codex-dir",
+        first.as_str(),
+        "--codex-dir",
+        second.as_str(),
+    ];
+    let (status, lines, stderr) = slice(&w, &both);
+    assert_eq!((status, lines.len()), (2, 0), "{stderr}");
+    let one = [
+        path.as_str(),
+        "--lines",
+        "1",
+        "--codex-dir",
+        second.as_str(),
+    ];
+    let (status, lines, stderr) = slice(&w, &one);
+    assert_eq!((status, lines.len(), &*stderr), (0, 1, ""));
+}
+
+#[test]
 fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     let w = Workspace::new();
     let stub = std::fs::read_to_string(
@@ -4241,6 +4350,78 @@ fn sessions_print_the_same_from_cached_window_summaries() {
         files.len() == 1 && files[0].starts_with("summaries-"),
         "{files:?}"
     );
+}
+
+#[test]
+fn codex_since_keeps_cross_file_parent_joins_and_matches_a_fresh_scan() {
+    let w = Workspace::new();
+    let meta = |id: &str, time: &str, parent: Option<&str>| {
+        let mut payload = json!({
+            "id": id,
+            "source": if parent.is_some() { json!({"subagent": "review"}) } else { json!("exec") },
+            "model_provider": "openai",
+        });
+        if let Some(parent) = parent {
+            payload["parent_thread_id"] = json!(parent);
+        }
+        json!({"type": "session_meta", "timestamp": time, "payload": payload})
+    };
+    let usage = |id: &str, time: &str| {
+        json!({"type": "token_usage_record", "timestamp": time,
+            "payload": {"response_id": format!("response-{id}"), "turn_id": format!("turn-{id}"),
+                "usage": {"input_tokens": 1000, "cached_input_tokens": 200,
+                    "cache_write_input_tokens": 0, "output_tokens": 100}}})
+    };
+    let parent = w.codex.join("sessions/parent.jsonl");
+    let child = w.codex.join("sessions/child.jsonl");
+    std::fs::write(
+        &parent,
+        format!(
+            "{}\n{}\n",
+            meta("parent", "2026-11-01T00:00:00Z", None),
+            usage("parent", "2026-11-01T00:00:01Z")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &child,
+        format!(
+            "{}\n{}\n",
+            meta("child", "2026-11-20T00:00:00Z", Some("parent")),
+            usage("child", "2026-11-20T00:00:01Z")
+        ),
+    )
+    .unwrap();
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for path in [&parent, &child] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+    let codex = native_path(&w.codex);
+    let prices = prices_args(&w);
+    let run_sessions = |cache: &Path| {
+        let mut args = vec!["sessions", "--harness", "codex", "--since", "2026-11-15"];
+        args.extend(["--codex-dir", &codex]);
+        args.extend(prices.iter().map(String::as_str));
+        let (status, stdout, stderr) =
+            run(command(&w, &args).env("XDG_CACHE_HOME", native_path(cache)));
+        assert_eq!(status, 0, "{stderr}");
+        stdout
+    };
+    let fresh = run_sessions(&w.home.join("fresh-codex-cache"));
+    let cached = run_sessions(&w.home.join("shared-codex-cache"));
+    assert_eq!(cached, fresh);
+    let lines: Vec<Value> = fresh
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["session"], "child");
+    assert_eq!(lines[0]["parent"], "parent");
 }
 
 /// `sessions --harness`, repeated, discovers and reads only the harnesses it names: an

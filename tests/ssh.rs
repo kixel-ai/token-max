@@ -2617,6 +2617,51 @@ fn a_slice_reads_the_destinations_transcript_and_redacts_it_here() {
     }
 }
 
+#[test]
+fn a_slice_follows_an_archived_codex_rollout_on_the_destination() {
+    let hosts = Hosts::new();
+    let home = hosts.host("devbox");
+    let sessions = home.join(".codex/sessions/2026/12/30");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join("rollout-archived.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let (status, stdout, stderr) = run(&mut hosts.invoke(
+        "audit",
+        &["--all", "--since", "2026-11-01", "--ssh", "devbox"],
+    ));
+    assert_eq!((status, &*stderr), (0, ""));
+    let audit: Value = serde_json::from_str(&stdout).unwrap();
+    let pointer = audit["sessions"]["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["at"])
+        .find(|at| at["file"] == path.to_str().unwrap())
+        .unwrap();
+    let args = [
+        "audit",
+        "slice",
+        pointer["file"].as_str().unwrap(),
+        "--lines",
+        "1-8",
+        "--ssh",
+        pointer["host"].as_str().unwrap(),
+    ];
+    let (status, before, stderr) = run(&mut hosts.bare(&args));
+    assert_eq!((status, &*stderr), (0, ""), "{before}");
+    assert_eq!(lines(&before).len(), 8);
+    assert!(!before.contains("SYNTHETIC_PRIVATE"));
+    std::fs::create_dir_all(home.join(".codex/archived_sessions")).unwrap();
+    std::fs::rename(
+        &path,
+        home.join(".codex/archived_sessions/rollout-archived.jsonl"),
+    )
+    .unwrap();
+    let (status, after, stderr) = run(&mut hosts.bare(&args));
+    assert_eq!((status, &*stderr), (0, ""), "{after}");
+    assert_eq!(after, before);
+}
+
 /// `--harness` reaches each destination before it scans, so neither host opens an
 /// unselected harness's history, even one that would fail the scan.
 #[test]

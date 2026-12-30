@@ -3783,6 +3783,38 @@ fn audit_slice_follows_a_codex_pointer_after_archival_and_pruning() {
 }
 
 #[test]
+fn audit_slice_refuses_deleted_and_escaped_archived_rollouts() {
+    let w = Workspace::new();
+    let sessions = w.codex.join("sessions/2026/11/01");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let path = sessions.join("rollout.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &path).unwrap();
+    let archive = w.codex.join("archived_sessions");
+    std::fs::create_dir(&archive).unwrap();
+    let missing = native_path(&path);
+    std::fs::rename(&path, archive.join("rollout.jsonl")).unwrap();
+    let refused = |file: &str| {
+        let (status, lines, stderr) = slice(&w, &[file, "--lines", "1"]);
+        assert_eq!((status, lines.len()), (2, 0));
+        assert!(stderr.contains("is not a Claude Code or Codex transcript"));
+    };
+    std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
+    refused(&missing);
+    let outside = w.home.join("outside.jsonl");
+    std::fs::copy(fixture("codex.jsonl"), &outside).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, archive.join("rollout.jsonl")).unwrap();
+        refused(&missing);
+        std::fs::remove_file(archive.join("rollout.jsonl")).unwrap();
+    }
+    refused(&native_path(
+        w.codex
+            .join("sessions/2026/11/01/../archived_sessions/rollout.jsonl"),
+    ));
+}
+
+#[test]
 fn skill_install_writes_the_stub_once_per_directory_and_keeps_edits() {
     let w = Workspace::new();
     let stub = std::fs::read_to_string(

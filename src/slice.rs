@@ -111,19 +111,6 @@ fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
         .iter()
         .flat_map(|p| &p.histories)
         .any(|history| Path::new(&canonical).starts_with(history));
-    if Path::new(file)
-        .components()
-        .any(|c| c == Component::ParentDir)
-        && discovery.profiles.iter().any(|profile| {
-            profile.harness == Harness::Codex
-                && profile
-                    .histories
-                    .iter()
-                    .any(|history| Path::new(&canonical).starts_with(history))
-        })
-    {
-        return None;
-    }
     if inside && let Some(snapshot) = discovery.snapshots.iter().find(|s| s.file == canonical) {
         return Some(snapshot);
     }
@@ -139,18 +126,10 @@ fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
         .iter()
         .filter(|p| p.harness == Harness::Codex)
     {
-        let lexical_archive = join(&[&profile.root, CODEX_ARCHIVE]);
-        let Some(archive) = profile.histories.iter().find(|history| {
-            Path::new(history)
-                .file_name()
-                .and_then(|name| name.to_str())
-                == Some(CODEX_ARCHIVE)
-        }) else {
-            continue;
+        let archive = match realpath(&join(&[&profile.root, CODEX_ARCHIVE])) {
+            Ok(archive) if profile.histories.contains(&archive) => archive,
+            _ => continue,
         };
-        if !Path::new(archive).starts_with(&lexical_archive) {
-            continue;
-        }
         let sessions = join(&[&profile.root, "sessions"]);
         let sessions = match realpath(&sessions) {
             Ok(path) if profile.histories.contains(&path) => path,
@@ -161,13 +140,13 @@ fn resolve<'a>(discovery: &'a Discovery, file: &str) -> Option<&'a Snapshot> {
             continue;
         }
         // A link out of the archive has a different canonical name.
-        let expected = join(&[archive, basename(file)]);
+        let expected = join(&[&archive, basename(file)]);
         if let Some(snapshot) = discovery.snapshots.iter().find(|s| {
             s.file == expected
-                && Path::new(&s.file).starts_with(archive)
+                && Path::new(&s.file).starts_with(&archive)
                 && s.profiles.contains(&profile.id)
         }) {
-            if found.is_some_and(|(previous_profile, _)| previous_profile != profile.id.as_str()) {
+            if found.is_some_and(|(_, previous)| previous.file != snapshot.file) {
                 return None;
             }
             found = Some((profile.id.as_str(), snapshot));

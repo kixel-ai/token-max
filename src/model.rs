@@ -1604,8 +1604,12 @@ pub struct T3Request {
     pub status: &'static str,
     pub completed_at: Option<Millis>,
     pub usage_updated_at: Option<Millis>,
+    pub cache_ttl_ms: Option<Millis>,
     pub used_tokens: Option<i64>,
     pub cache_expires_at: Option<Millis>,
+    /// A scheduled message can trigger a summary even in a short or final gap.
+    /// None when the run's input could not be identified.
+    pub scheduled: Option<bool>,
     pub idle_mode: Option<T3IdleMode>,
     /// The idle-timer guards after this turn's run, rebuilt from T3's event log; None when
     /// T3 pruned the run's completion. They are not proof that a lost in-memory timer fired.
@@ -1616,12 +1620,46 @@ pub struct T3Request {
 pub type T3Guard = Result<bool, &'static str>;
 
 /// T3's idle-timer guards after one completed run, from its completion until a later run starts.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct T3Guards {
     /// Each completed-run event that re-armed the thread's timer, and the guards just after it.
     pub arms: Vec<(Millis, T3Guard)>,
     /// The guards from each time until the next entry.
     pub spans: Vec<(Millis, T3Guard)>,
+    /// Arms that could compact immediately in either enabled mode.
+    pub scheduled: Vec<(Millis, Result<T3Schedule, &'static str>)>,
+    /// A later checkpoint update can reveal a wait at an earlier dispatch.
+    pub checkpoint_at: Option<Millis>,
+    /// A return dispatch sees the state just before the next run was queued.
+    pub returning: Option<T3Return>,
+    /// An interrupted idle command removed from the counterfactual timeline.
+    pub interrupted: Option<T3Interruption>,
+}
+
+/// Expiry must strictly precede the next continuation. Older servers checked
+/// only the sending task, so some expiries have no unanimous answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct T3Schedule {
+    pub possible_before: Millis,
+    pub certain_before: Option<Millis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct T3Return {
+    pub run: Id,
+    pub at: Millis,
+    pub busy: T3Guard,
+    pub latest_usage: T3Guard,
+    pub checks_staleness: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct T3Interruption {
+    pub at: Millis,
+    pub mode: T3IdleMode,
+    pub queued: T3Guard,
+    pub checks_retry: bool,
+    pub retried: bool,
 }
 
 /// A model request the client makes on its own, outside the turns the user drives.

@@ -2127,11 +2127,20 @@ compaction calibration and API pricing. Each mode's cost is what it changes
 from the recorded history, so charges every mode shares cancel. The proactive
 timer starts two minutes before the observed cache expiry, for eligible
 completed main threads with at least 200,000 tokens. Five-minute and one-hour
-caches both apply. In-memory timers disappear on server restart, so generation
-remains conditional on server liveness. `onReturn` assumes the SDK offers a
-resume dialog when a new run resumes a cold session of at least 200,000 tokens
-and the user accepts it; the adapter does not infer an unrecorded acceptance.
-It needs no T3 lifecycle guard. `off` also suppresses that dialog. Summaries
+caches both apply. Both enabled modes can also compact immediately after a
+scheduled run if all continuing tasks would miss expiry and no native work
+remains. A warm continuation holds that early send. Missing or changed task
+evidence can leave a gap unpriced, even a short or final gap.
+
+The [audited T3 revision](https://github.com/pingdotgg/t3code/tree/2cc6823dbc0ed54dc85d467a1e456e24517fda64)
+(2026-12-30) is the assumed predicate for newer databases. Earlier gaps use
+only rules established by migration times and server-clocked completions.
+Replay assumes a live server, settled turn-end checkpoint capture and background
+compaction preparation, and no owed background wake. Recorded evidence of an
+unresolved wait or interrupted retry leaves the affected cost unknown.
+`onReturn` assumes the user accepts an offer when a new run resumes a cold
+session of at least 200,000 tokens. A busy thread or still-warm usage can
+suppress a stale client command. `off` also suppresses the SDK dialog. Summaries
 pay warm or cold input plus output; later requests pay their full changed
 prefixes, and final proactive summaries have no invented return benefit.
 The lifecycle guards for each gap are rebuilt from T3's event log at every

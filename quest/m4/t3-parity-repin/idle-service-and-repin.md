@@ -51,8 +51,8 @@ Verified code paths (`main` at `f4c835a`):
 Steps:
 
 1. **Audit `IdleCompaction.ts`, `IdleCompactionService.ts`, and `ClaudeAdapterV2.ts` through the target SHA:**
-   - Use the target `pingdotgg/t3code` commit SHA recorded by
-     `/quest/m4/t3-parity-repin/audit-non-idle-and-schema.md`, and verify
+   - Use the target `pingdotgg/t3code` commit SHA and marker matrix recorded in
+     the non-idle audit section of `docs/t3.md`, and verify
      `test/fixtures/t3-schema.sql`'s header SHA matches that same target commit
      (if advancing to a newer SHA or reconciling a concurrent update from
      `/quest/m4/t3-guards-rebuild-io.md`, re-verify all 14 non-idle modules and
@@ -85,12 +85,18 @@ Steps:
      `projection_queries_follow_t3_indexes`.
 2. **Implement schema-marker probes and apply the older-T3 compatibility policy:**
    - Implement the read-only SQLite schema/migration marker probe helpers from
-     the marker matrix proven in
-     `/quest/m4/t3-parity-repin/audit-non-idle-and-schema.md` directly
+     the marker matrix proven in the non-idle audit section of `docs/t3.md` directly
      alongside their guard callers in `src/t3.rs` / `src/t3/guards.rs` (running
      within the existing read-only snapshot transaction, respecting
      `VALUE_BOUND`, and keeping any post-`c4ce7b0` table optional so `c4ce7b0`
      DBs never fail with `Unavailable::Schema`).
+   - Apply the marker matrix's ancestry rule per gap. A server-clocked arm with
+     `occurredAt > effect_sql_migrations.created_at` was evaluated by at least
+     that migration revision and its ancestors. Keep same-second ties,
+     downgrade spans, and gaps observed while an older server process still runs
+     conservatively. Codex's held-turn path copies the provider-supplied
+     `payload.turn.completedAt` without a server-clock comparison, so those gaps
+     need an independent timestamp bound before using the rule.
    - Update the 4 currently `DRIFTED` guards (`workflow_step`,
      `lost` / `restartCancelledBackgroundWork`, `modelSelection`, and
      `Tasks::Some` / `self.live` background tasks and session crons vs
@@ -118,8 +124,8 @@ Steps:
        known alongside any `DRIFTED` state.
 3. **Model observable `IdleCompactionService.ts` rules and separate conditional assumptions from unknown guards:**
    - Model every `IdleCompactionService.ts` rule observable from
-     `statev2.sqlite` (using the scheduled-task tables/columns/events added to
-     `test/fixtures/t3-schema.sql` in `audit-non-idle-and-schema.md`, kept
+     `statev2.sqlite` (using the scheduled-task tables and columns in
+     `test/fixtures/t3-schema.sql`, kept
      optional on `c4ce7b0` databases): scheduled-task warm-cache compaction in
      non-`off` modes when the next run misses cache expiry (`0923c44`),
      scheduled-task warm-cache reuse holds (`f4b9d9a`, `137283e`), and any
@@ -177,17 +183,9 @@ Steps:
        descriptions leave SQLite) and `projection_queries_follow_t3_indexes`.
    - Run `just check`.
 
-## Required
-
-- [Audit non-idle T3 modules, refresh schema fixture, and prove schema markers](/quest/m4/t3-parity-repin/audit-non-idle-and-schema.md) - non-idle modules, refreshed schema fixture, and provable schema-marker boundaries must land before re-pinning `t3::SOURCE`
-
 ## Closes
 
 - [#548](https://github.com/kixel-ai/token-max/issues/548) - Audit T3 idle-compaction parity and re-pin SOURCE past c4ce7b0
-
-## Related
-
-- [Bound t3::guards::Reader::rebuild SQLite I/O and skip dead rebuilds](/quest/m4/t3-guards-rebuild-io.md) - coordinates changes in `src/t3/guards.rs`
 
 ## Role
 

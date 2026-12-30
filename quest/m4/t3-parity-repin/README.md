@@ -44,10 +44,9 @@ Work splits into two sequential `[M]` quests so non-idle parity, the refreshed
 and preserved legacy schema fixtures, and the proven schema-marker matrix land
 before `IdleCompactionService.ts` modeling and the `t3::SOURCE` re-pin:
 
-1. [Audit non-idle T3 modules, refresh schema fixture, and prove schema markers](/quest/m4/t3-parity-repin/audit-non-idle-and-schema.md)
+1. Audit non-idle T3 modules, refresh schema fixture, and prove schema markers (completed in its implementation PR)
 2. [Audit T3 idle compaction, apply schema-gated compatibility, and re-pin SOURCE](/quest/m4/t3-parity-repin/idle-service-and-repin.md)
 
 ## Related
 
-- [Bound t3::guards::Reader::rebuild SQLite I/O and skip dead rebuilds](/quest/m4/t3-guards-rebuild-io.md) - shares `test/fixtures/t3-schema.sql`, `projection_queries_follow_t3_indexes`, and `src/t3/guards.rs` SQLite query plans
 - [#548](https://github.com/kixel-ai/token-max/issues/548) - parent tracking issue (closed by `/quest/m4/t3-parity-repin/idle-service-and-repin.md`)

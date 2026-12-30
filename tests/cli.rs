@@ -4352,6 +4352,78 @@ fn sessions_print_the_same_from_cached_window_summaries() {
     );
 }
 
+#[test]
+fn codex_since_keeps_cross_file_parent_joins_and_matches_a_fresh_scan() {
+    let w = Workspace::new();
+    let meta = |id: &str, time: &str, parent: Option<&str>| {
+        let mut payload = json!({
+            "id": id,
+            "source": if parent.is_some() { json!({"subagent": "review"}) } else { json!("exec") },
+            "model_provider": "openai",
+        });
+        if let Some(parent) = parent {
+            payload["parent_thread_id"] = json!(parent);
+        }
+        json!({"type": "session_meta", "timestamp": time, "payload": payload})
+    };
+    let usage = |id: &str, time: &str| {
+        json!({"type": "token_usage_record", "timestamp": time,
+            "payload": {"response_id": format!("response-{id}"), "turn_id": format!("turn-{id}"),
+                "usage": {"input_tokens": 1000, "cached_input_tokens": 200,
+                    "cache_write_input_tokens": 0, "output_tokens": 100}}})
+    };
+    let parent = w.codex.join("sessions/parent.jsonl");
+    let child = w.codex.join("sessions/child.jsonl");
+    std::fs::write(
+        &parent,
+        format!(
+            "{}\n{}\n",
+            meta("parent", "2026-11-01T00:00:00Z", None),
+            usage("parent", "2026-11-01T00:00:01Z")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &child,
+        format!(
+            "{}\n{}\n",
+            meta("child", "2026-11-20T00:00:00Z", Some("parent")),
+            usage("child", "2026-11-20T00:00:01Z")
+        ),
+    )
+    .unwrap();
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for path in [&parent, &child] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+    let codex = native_path(&w.codex);
+    let prices = prices_args(&w);
+    let run_sessions = |cache: &Path| {
+        let mut args = vec!["sessions", "--harness", "codex", "--since", "2026-11-15"];
+        args.extend(["--codex-dir", &codex]);
+        args.extend(prices.iter().map(String::as_str));
+        let (status, stdout, stderr) =
+            run(command(&w, &args).env("XDG_CACHE_HOME", native_path(cache)));
+        assert_eq!(status, 0, "{stderr}");
+        stdout
+    };
+    let fresh = run_sessions(&w.home.join("fresh-codex-cache"));
+    let cached = run_sessions(&w.home.join("shared-codex-cache"));
+    assert_eq!(cached, fresh);
+    let lines: Vec<Value> = fresh
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["session"], "child");
+    assert_eq!(lines[0]["parent"], "parent");
+}
+
 /// `sessions --harness`, repeated, discovers and reads only the harnesses it names: an
 /// unselected backend that would fail the scan is never opened, and the selected harnesses'
 /// lines are the ones an unfiltered export prints for them.

@@ -110,7 +110,7 @@ Steps:
 
 ## Related
 
-- [Keep codex sessions --since fast on multi-GiB histories](/quest/m4/codex-sessions-since-timeout.md) - `sessions --harness codex --since` currently also triggers `t3::enrich` and `guards::Reader::rebuild` on large `statev2.sqlite`
+- [Keep codex sessions --since fast on multi-GiB histories](https://github.com/kixel-ai/token-max/issues/568) - `sessions --harness codex --since` currently also triggers `t3::enrich` and `guards::Reader::rebuild` on large `statev2.sqlite`
 
 ## Role
 

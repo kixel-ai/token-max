@@ -1674,14 +1674,15 @@ const ATTEMPT: &str = concat!(
     turn_attempt!()
 );
 // Each run selection one thread recorded, in order. Ids that are not JSON strings never
-// match a run or attempt, so no nested value leaves SQLite.
+// match a run or attempt, so no nested value leaves SQLite. T3 keeps no planner statistics,
+// and without `likely` SQLite reads the whole version 2 log in order instead of one stream.
 const SELECTIONS: &str = "SELECT sequence,
  CASE WHEN json_type(payload_json,'$.id')='text' THEN json_extract(payload_json,'$.id') END,
  CASE WHEN json_type(payload_json,'$.activeAttemptId')='text'
    THEN json_extract(payload_json,'$.activeAttemptId') END,
  json_extract(payload_json,'$.status')='running'
  FROM orchestration_events
- WHERE aggregate_kind='thread' AND application_event_version=2 AND stream_id=?1
+ WHERE aggregate_kind='thread' AND likely(application_event_version=2) AND stream_id=?1
    AND event_type='run.updated'
  ORDER BY sequence";
 // Native identities and the earliest running selection, `?2`, are the join.
@@ -5455,6 +5456,14 @@ mod tests {
                     })
                     .count();
                 assert_eq!(full, scans, "{fixture_name} {details:#?}");
+                // Most of T3's log is version 2 thread events, so an index that leads with
+                // anything but the stream reads every thread's events.
+                if [OWNER_EVENT, SELECTIONS, &guards::events_query()].contains(&query.as_str()) {
+                    assert!(
+                        details.iter().any(|d| d.contains("stream_id=?")),
+                        "{fixture_name} {details:#?}"
+                    );
+                }
                 if covering {
                     assert!(
                         details.iter().all(|d| d.contains("COVERING INDEX")),

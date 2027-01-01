@@ -142,7 +142,8 @@ const VALUE: &str = "CASE j.key
  ELSE j.atom END";
 
 /// One thread's retained events after the boundary, one row per snapshot key. Payloads past
-/// the value bound stay unread, and only guard entities' payloads are parsed.
+/// the value bound stay unread, and only guard entities' payloads are parsed. `likely` is
+/// there for the same reason as in `SELECTIONS`.
 pub(super) fn events_query() -> String {
     let parsed = THREAD
         .iter()
@@ -156,7 +157,7 @@ pub(super) fn events_query() -> String {
  FROM orchestration_events e
  LEFT JOIN json_each(CASE WHEN e.event_type IN ({parsed}) AND octet_length(e.payload_json)<=?3
    THEN e.payload_json END) j ON j.key IN {KEYS}
- WHERE e.application_event_version=2 AND e.aggregate_kind='thread' AND e.stream_id=?1
+ WHERE likely(e.application_event_version=2) AND e.aggregate_kind='thread' AND e.stream_id=?1
    AND e.sequence>?2
  ORDER BY e.sequence"
     )

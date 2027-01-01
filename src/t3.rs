@@ -1606,7 +1606,7 @@ const PROVIDER_THREADS: &str = "SELECT provider_thread_id, driver,
 // earlier event that already linked it.
 const OWNER_EVENT: &str = "SELECT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads pt
  JOIN orchestration_events e ON e.stream_id=pt.thread_id
- WHERE pt.provider_thread_id=?1 AND e.application_event_version=2 AND e.aggregate_kind='thread'
+ WHERE pt.provider_thread_id=?1 AND likely(e.application_event_version=2) AND e.aggregate_kind='thread'
    AND e.event_type='provider-thread.updated' AND e.occurred_at<=?2
    AND json_extract(e.payload_json,'$.id')=pt.provider_thread_id
    AND json_extract(e.payload_json,'$.providerInstanceId')=pt.provider_instance_id
@@ -5417,6 +5417,19 @@ mod tests {
             let w = Workspace::new();
             let root = state(&w, json!({}));
             let database = db_with_fixture(&root, fixture);
+            // The planner weighs an index against the table's width, so restore the columns that
+            // the fixtures leave out of T3's event log.
+            database
+                .execute_batch(
+                    "ALTER TABLE orchestration_events ADD COLUMN event_id TEXT;
+                     ALTER TABLE orchestration_events ADD COLUMN stream_version INTEGER;
+                     ALTER TABLE orchestration_events ADD COLUMN command_id TEXT;
+                     ALTER TABLE orchestration_events ADD COLUMN causation_event_id TEXT;
+                     ALTER TABLE orchestration_events ADD COLUMN correlation_id TEXT;
+                     ALTER TABLE orchestration_events ADD COLUMN actor_kind TEXT;
+                     ALTER TABLE orchestration_events ADD COLUMN metadata_json TEXT;",
+                )
+                .unwrap();
             // Listing a thread's items reads an index alone, since an item row holds its tool output.
             for (query, scans, covering) in [
                 (PROVIDER_THREADS.to_string(), 1, false),
